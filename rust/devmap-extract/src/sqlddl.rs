@@ -10,8 +10,8 @@
 //! Recovery reparses that statement and installs the symbol the grammar
 //! itself emits for it, shifted back into the file. A virtual table never
 //! parses, so its name and span come from the statement text and it is a
-//! `Struct`, the kind every other relation already has. Indexes and triggers
-//! stay non-symbols. Nothing is invented for an unterminated statement, or
+//! `Struct`, the kind every other relation already has. A trigger or procedure
+//! is a `Function` read the same way; an index stays a non-symbol. Nothing is invented for an unterminated statement, or
 //! for a `CREATE` inside a string, a comment, a dollar quote, a parenthesised
 //! expression, or a `BEGIN`/`END` body, and a name that cannot be read in full
 //! is not recovered at all.
@@ -19,9 +19,8 @@
 //! The text scan is a second reader of a file the grammar already read, so it
 //! is never trusted over the grammar where the grammar had no complaint: on a
 //! file that parsed `Clean` recovery removes nothing, and on a `Partial` file
-//! it removes only a symbol whose start lies strictly inside a skipped body
-//! (a trigger, routine or dollar-quoted body with a matched terminator) and
-//! that overlaps a grammar error range. A scan that loses sync is evidence the
+//! it removes only what [`drop_spurious`] can prove was never declared, and
+//! never a routine declared at its own `CREATE`. A scan that loses sync is evidence the
 //! scanner is wrong, not that the grammar invented declarations: recovery
 //! stops at that point and everything after it keeps the grammar's output,
 //! with no removal and no synthesis. The scan is bounded by the file's own
@@ -32,7 +31,10 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use crate::model::{ExtractedSymbol, Extraction, ParseOutcome, Span, SymbolKind};
+use crate::model::{
+    ExtractedCall, ExtractedReference, ExtractedSymbol, Extraction, ParseOutcome, ReferenceKind,
+    Span, SqlRoutineSchema, SymbolKind, TextRange,
+};
 
 /// Reparsed statements per file. Past this the file is left as the grammar
 /// read it: a cap is not a finished scan, and a half-applied recovery would
@@ -150,7 +152,7 @@ pub(crate) fn recover_lost_relations(extraction: &mut Extraction, source: &str, 
         Ok(_) if past(deadline) => extraction.diagnostics.push(Abandon::Deadline.diagnostic()),
         Ok(plan) => {
             let stopped = plan.scan.unterminated_at;
-            apply(extraction, plan, &errors);
+            apply(extraction, source, plan, &errors, deadline);
             if let Some(at) = stopped {
                 extraction.diagnostics.push(format!(
                     "SQL relation recovery stopped at byte {at}, where the text scan lost sync; what follows is as the grammar read it"
@@ -161,15 +163,122 @@ pub(crate) fn recover_lost_relations(extraction: &mut Extraction, source: &str, 
     }
 }
 
+/// Record the schema each routine's declaration writes (`audit` for `CREATE
+/// FUNCTION audit.log_it`), which the symbol's bare name does not keep. It is
+/// read from the source under the symbol, so a routine the grammar parsed and
+/// one recovery installed are read the same way. A call that names a schema is
+/// bound by it.
+pub(crate) fn record_routine_schemas(extraction: &mut Extraction, source: &str) {
+    if extraction.language != "sql" {
+        return;
+    }
+    let mut schemas: Vec<SqlRoutineSchema> = extraction
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind == SymbolKind::Function)
+        .filter_map(|symbol| {
+            let text = source.get(symbol.span.start_byte..symbol.span.end_byte)?;
+            let declared = declared_name(text)?;
+            Some(SqlRoutineSchema {
+                start_byte: symbol.span.start_byte,
+                schema: declared.schema.filter(|schema| !schema.is_empty())?,
+            })
+        })
+        .collect();
+    schemas.sort();
+    schemas.dedup();
+    extraction.sql_routine_schemas = schemas;
+}
+
+/// Words a declaration may write between `CREATE` and the name it declares
+/// (`OR REPLACE`, `TEMP`, `IF NOT EXISTS`, the kind itself, `SQL SECURITY
+/// INVOKER`). Past this the text is not a declaration header.
+const MAX_HEADER_WORDS: usize = 12;
+
+/// The name the `CREATE` at the start of `text` declares. `None` when the text
+/// does not start with a `CREATE` whose name can be read.
+fn declared_name(text: &str) -> Option<QualifiedName> {
+    if !keyword(text, 0, "CREATE") {
+        return None;
+    }
+    let mut cursor = skip_sep(text, "CREATE".len())?;
+    let mut kind_seen = false;
+    for _ in 0..MAX_HEADER_WORDS {
+        if let Some((word, next)) = read_word(text, cursor) {
+            if !kind_seen && word.eq_ignore_ascii_case("DEFINER") {
+                cursor = skip_definer(text, next)?;
+                continue;
+            }
+            let is_kind = [
+                "FUNCTION",
+                "PROCEDURE",
+                "PROC",
+                "TRIGGER",
+                "TABLE",
+                "VIEW",
+                "TYPE",
+                "SCHEMA",
+            ]
+            .iter()
+            .any(|kind| word.eq_ignore_ascii_case(kind));
+            let guard = ["IF", "NOT", "EXISTS"]
+                .iter()
+                .any(|part| word.eq_ignore_ascii_case(part));
+            if !kind_seen || guard {
+                kind_seen |= is_kind;
+                cursor = skip_sep(text, next)?;
+                continue;
+            }
+        } else if !kind_seen {
+            return None;
+        }
+        return read_qualified_name(text, cursor);
+    }
+    None
+}
+
+/// The cursor after MySQL's `DEFINER = user@host` clause; `after` is the byte
+/// after the word `DEFINER`. The user and host are names or strings, and the
+/// user may be `CURRENT_USER` with or without `()`.
+fn skip_definer(source: &str, after: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let part = |at: usize| match eat_string(source, at, false) {
+        Some(Eat::Ate(end)) => Some(end),
+        Some(_) => None,
+        None => word_end(source, at),
+    };
+    let equals = skip_sep(source, after)?;
+    if bytes.get(equals) != Some(&b'=') {
+        return None;
+    }
+    let mut cursor = skip_sep(source, part(skip_sep(source, equals + 1)?)?)?;
+    if source[cursor..].starts_with("()") {
+        cursor = skip_sep(source, cursor + 2)?;
+    }
+    if bytes.get(cursor) == Some(&b'@') {
+        cursor = skip_sep(source, part(skip_sep(source, cursor + 1)?)?)?;
+    }
+    Some(cursor)
+}
+
 struct Plan {
     scan: Scan,
     installs: Vec<Install>,
+    error_calls: Vec<RecoveredCall>,
 }
 
 struct Install {
     start: usize,
     end: usize,
+    is_routine: bool,
     desired: ExtractedSymbol,
+}
+
+struct RecoveredCall {
+    schema: Option<String>,
+    name: String,
+    call_span: Span,
+    name_span: Span,
 }
 
 fn plan(
@@ -205,6 +314,7 @@ fn plan(
             &anchors,
             source,
             statement,
+            errors,
             &mut reparses,
             deadline,
         )?;
@@ -212,14 +322,25 @@ fn plan(
             installs.push(Install {
                 start: statement.start,
                 end: statement.end,
+                is_routine: matches!(statement.kind, DeclKind::Trigger | DeclKind::Procedure),
                 desired,
             });
         }
     }
+    let error_calls = if errors.is_empty() {
+        Vec::new()
+    } else {
+        let limit = scan.unterminated_at.unwrap_or(source.len());
+        scan_error_calls(source, limit, errors, deadline)?
+    };
     if past(deadline) {
         return Err(Abandon::Deadline);
     }
-    Ok(Plan { scan, installs })
+    Ok(Plan {
+        scan,
+        installs,
+        error_calls,
+    })
 }
 
 /// Where the grammar's reading is suspect: every error range, widened to the
@@ -314,7 +435,13 @@ impl Names {
     }
 }
 
-fn apply(extraction: &mut Extraction, plan: Plan, errors: &ErrorRanges) {
+fn apply(
+    extraction: &mut Extraction,
+    source: &str,
+    plan: Plan,
+    errors: &ErrorRanges,
+    deadline: Instant,
+) {
     let file = extraction.file_path.clone();
     let mut names = Names::default();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -327,13 +454,25 @@ fn apply(extraction: &mut Extraction, plan: Plan, errors: &ErrorRanges) {
                 .push(index);
         }
     }
+    let mut installed_routines = false;
     for install in plan.installs {
+        if install.is_routine {
+            installed_routines = true;
+        }
         install_symbol(extraction, &mut by_name, &mut names, install);
     }
     apply_scanned_names(extraction, &plan.scan.relations, &file, &mut names);
     normalize_quoted_names(extraction, &file, &mut names);
     retarget(extraction, &names.renames);
-    drop_spurious(extraction, &plan.scan, errors);
+    drop_spurious(extraction, source, &plan.scan, errors);
+    let clamped = clamp_overrunning_routines(extraction, source, &plan.scan, errors);
+    let added_calls = install_error_calls(extraction, plan.error_calls);
+    if !errors.is_empty() && (installed_routines || clamped || added_calls) {
+        reattribute_routine_calls(extraction, &file, deadline);
+    }
+    if !errors.is_empty() {
+        confine_spanning_errors(extraction, source, &plan.scan.skipped, deadline);
+    }
 }
 
 /// The grammar's name node ends at the first quote or space inside a delimited
@@ -404,8 +543,11 @@ struct Statement {
     name: String,
     /// The name was written between quotes or brackets.
     delimited: bool,
+    kind: DeclKind,
     /// `CREATE VIRTUAL TABLE` — the grammar has no node for it.
     virtual_table: bool,
+    /// Whether a terminator (rather than EOF) ended this statement.
+    closed: bool,
 }
 
 fn symbol_for(
@@ -413,11 +555,30 @@ fn symbol_for(
     anchors: &HashMap<usize, Vec<usize>>,
     source: &str,
     statement: &Statement,
+    errors: &ErrorRanges,
     reparses: &mut usize,
     deadline: Instant,
 ) -> Result<Option<ExtractedSymbol>, Abandon> {
     if statement.virtual_table {
-        return Ok(Some(synthesized(extraction, statement)));
+        return Ok(Some(synthesized(extraction, statement, SymbolKind::Struct)));
+    }
+    if matches!(statement.kind, DeclKind::Trigger | DeclKind::Procedure) {
+        let anchored = anchors.get(&statement.start).is_some_and(|indices| {
+            indices.iter().any(|&index| {
+                let symbol = &extraction.symbols[index];
+                symbol.span.end_byte <= statement.end
+                    && same_name(&symbol.name, &statement.name)
+                    && !errors.overlaps(symbol.span.end_byte, statement.end)
+            })
+        });
+        if anchored {
+            return Ok(None);
+        }
+        return Ok(Some(synthesized(
+            extraction,
+            statement,
+            SymbolKind::Function,
+        )));
     }
     // The grammar already anchored this table at its own `CREATE`. A confined
     // error inside it (`CHECK(abs(a)>0)`) is not a reason to read it again.
@@ -469,12 +630,16 @@ fn symbol_for(
     Ok(Some(symbol))
 }
 
-fn synthesized(extraction: &Extraction, statement: &Statement) -> ExtractedSymbol {
+fn synthesized(
+    extraction: &Extraction,
+    statement: &Statement,
+    kind: SymbolKind,
+) -> ExtractedSymbol {
     let file = extraction.file_path.clone();
     ExtractedSymbol {
         qualified_name: format!("{file}::{}", statement.name),
         name: statement.name.clone(),
-        kind: SymbolKind::Struct,
+        kind,
         span: Span {
             start_byte: statement.start,
             end_byte: statement.end,
@@ -512,6 +677,7 @@ fn install_symbol(
     let Install {
         start,
         end,
+        is_routine: _,
         desired,
     } = install;
     let key = bare_name(&desired.name);
@@ -553,8 +719,8 @@ fn overlaps(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool 
 
 struct Scan {
     relations: Vec<Statement>,
-    /// Non-relation statements (`CREATE FUNCTION`, `CREATE TRIGGER`, …) that
-    /// ended at a terminator, start inclusive and end exclusive, in file order
+    /// Routine and other non-relation statements (`CREATE FUNCTION`, `CREATE
+    /// TRIGGER`, `CREATE INDEX`, …) that ended at a terminator, start inclusive and end exclusive, in file order
     /// and disjoint. A symbol that starts strictly inside one of these is a
     /// declaration the body text mentioned, not a schema object. A statement
     /// the end of the file closed is not listed: nothing positively ended it.
@@ -660,6 +826,14 @@ fn scan(source: &str, backslash: bool, deadline: Instant) -> Result<Scan, Abando
                 Classified::Relation(statement) => {
                     if relations.len() >= MAX_STATEMENTS {
                         return Err(Abandon::Cap("relation statement"));
+                    }
+                    if statement.closed
+                        && matches!(statement.kind, DeclKind::Trigger | DeclKind::Procedure)
+                    {
+                        if skipped.len() >= MAX_SKIPPED {
+                            return Err(Abandon::Cap("skipped statement"));
+                        }
+                        skipped.push((statement.start, statement.end));
                     }
                     i = statement.end;
                     relations.push(statement);
@@ -933,9 +1107,15 @@ fn classify(source: &str, create_at: usize, ctx: Ctx) -> Classified {
                 };
                 cursor = after_sep;
             }
-            "TEMP" | "TEMPORARY" | "UNLOGGED" | "GLOBAL" | "LOCAL" | "UNIQUE" => {
+            "TEMP" | "TEMPORARY" | "UNLOGGED" | "GLOBAL" | "LOCAL" | "UNIQUE" | "CONSTRAINT" => {
                 let Some(after) = skip_sep(source, next) else {
                     return Classified::Stop;
+                };
+                cursor = after;
+            }
+            "DEFINER" => {
+                let Some(after) = skip_definer(source, next) else {
+                    return finish_non_relation(source, create_at, ctx);
                 };
                 cursor = after;
             }
@@ -959,17 +1139,19 @@ fn classify(source: &str, create_at: usize, ctx: Ctx) -> Classified {
                 // Leave the cursor on VIEW so the step below consumes it,
                 // the same way TABLE and VIEW already sit under the cursor.
                 cursor = after;
-                break RelationKind::View;
+                break DeclKind::View;
             }
-            "TABLE" => break RelationKind::Table,
-            "VIEW" => break RelationKind::View,
+            "TABLE" => break DeclKind::Table,
+            "VIEW" => break DeclKind::View,
+            "TRIGGER" => break DeclKind::Trigger,
+            "PROCEDURE" => break DeclKind::Procedure,
             _ => return finish_non_relation(source, create_at, ctx),
         }
     };
     let Some(mut cursor) = skip_sep(
         source,
         match kind {
-            RelationKind::Table | RelationKind::View => {
+            DeclKind::Table | DeclKind::View | DeclKind::Trigger | DeclKind::Procedure => {
                 // `cursor` still points at the kind word. Step over it.
                 let Some((_, next)) = read_word(source, cursor) else {
                     return Classified::Stop;
@@ -1006,10 +1188,18 @@ fn classify(source: &str, create_at: usize, ctx: Ctx) -> Classified {
             cursor = after;
         }
     }
-    let Some((name, delimited)) = read_qualified_name(source, cursor) else {
+    let Some(QualifiedName {
+        name, delimited, ..
+    }) = read_qualified_name(source, cursor)
+    else {
         return finish_non_relation(source, create_at, ctx);
     };
-    let Some((end, _)) = statement_end(source, create_at, ctx) else {
+    let ended = if matches!(kind, DeclKind::Procedure | DeclKind::Trigger) {
+        routine_end(source, create_at, ctx)
+    } else {
+        statement_end(source, create_at, ctx)
+    };
+    let Some((end, closed)) = ended else {
         return Classified::Stop;
     };
     if name.is_empty() || end <= create_at {
@@ -1020,13 +1210,18 @@ fn classify(source: &str, create_at: usize, ctx: Ctx) -> Classified {
         end,
         name,
         delimited,
-        virtual_table: virtual_table && matches!(kind, RelationKind::Table),
+        kind,
+        virtual_table: virtual_table && matches!(kind, DeclKind::Table),
+        closed,
     })
 }
 
-enum RelationKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclKind {
     Table,
     View,
+    Trigger,
+    Procedure,
 }
 
 fn finish_non_relation(source: &str, create_at: usize, ctx: Ctx) -> Classified {
@@ -1044,12 +1239,115 @@ fn finish_non_relation(source: &str, create_at: usize, ctx: Ctx) -> Classified {
 /// parenthesis, no block, no quote or comment. `None` when the statement never
 /// ends.
 fn statement_end(source: &str, start: usize, ctx: Ctx) -> Option<(usize, bool)> {
+    find_statement_end(source, start, ctx, false)
+}
+
+/// [`statement_end`] of a `CREATE PROCEDURE` or `CREATE TRIGGER`, whose body may
+/// hold semicolons outside any block: Oracle's declarations stand between `IS`
+/// (or `AS`) and `BEGIN`, and a T-SQL body without a block runs to its `GO`.
+/// [`body_runs_on`] decides at the first such semicolon.
+fn routine_end(source: &str, start: usize, ctx: Ctx) -> Option<(usize, bool)> {
+    find_statement_end(source, start, ctx, true)
+}
+
+/// What a semicolon inside an unblocked routine body is followed by.
+enum RunsOn {
+    /// A `BEGIN` block: the text before it was declarations, and the statement
+    /// ends after the block's `END`.
+    Block,
+    /// A `GO` line: a T-SQL batch, all of it the routine's body.
+    Batch,
+    /// Neither, before the next `CREATE`, a SQL*Plus `/` line or the end of the
+    /// file: the semicolon ends the statement.
+    No,
+}
+
+/// Look past a semicolon at `from` for what continues an `IS`/`AS` body. It
+/// stops at the next `CREATE`, so the text it reads is read once per statement. A
+/// `GO` decides over a block before it: the batch holds both.
+fn body_runs_on(source: &str, from: usize, ctx: Ctx) -> RunsOn {
+    let mut i = from;
+    let mut steps = 0usize;
+    let mut block = false;
+    let otherwise = |block: bool| if block { RunsOn::Block } else { RunsOn::No };
+    while i < source.len() {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_STRIDE) && past(ctx.deadline) {
+            ctx.timed_out.set(true);
+            return RunsOn::No;
+        }
+        match eat_noise(source, i, ctx) {
+            Eat::Unclosed => return otherwise(block),
+            Eat::Ate(next) if next > i => {
+                i = next;
+                continue;
+            }
+            Eat::Ate(_) | Eat::No => {}
+        }
+        if go_line(source, i).is_some() {
+            return RunsOn::Batch;
+        }
+        if keyword(source, i, "CREATE") || slash_line(source, i) {
+            return otherwise(block);
+        }
+        block = block || opens_block_at(source, i);
+        i = word_end(source, i).unwrap_or_else(|| next_char(source, i));
+    }
+    otherwise(block)
+}
+
+fn opens_block_at(source: &str, i: usize) -> bool {
+    keyword(source, i, "BEGIN") && begins_block(source, i + "BEGIN".len())
+}
+
+/// SQL*Plus's run command: a line holding only `/`.
+fn slash_line(source: &str, i: usize) -> bool {
+    let bytes = source.as_bytes();
+    bytes[i] == b'/'
+        && at_line_start(source, i)
+        && bytes[i + 1..]
+            .iter()
+            .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r'))
+            .is_none_or(|byte| *byte == b'\n')
+}
+
+/// The body that `IS` or `AS` at `i` introduces is written out, not quoted
+/// (`AS $$ … $$`, `AS '…'`). Returns the byte after the word.
+fn opens_unquoted_body(source: &str, i: usize) -> Option<usize> {
+    if !keyword(source, i, "IS") && !keyword(source, i, "AS") {
+        return None;
+    }
+    let after = i + "AS".len();
+    let next = skip_sep(source, after)?;
+    let quoted = matches!(source.as_bytes().get(next), None | Some(b'$'))
+        || eat_string(source, next, false).is_some();
+    (!quoted).then_some(after)
+}
+
+/// PostgreSQL's `EXECUTE FUNCTION f()`, which is all the body its trigger has:
+/// the `AS` of `REFERENCING NEW TABLE AS n` before it opened none.
+fn executes_a_function(source: &str, i: usize) -> bool {
+    keyword(source, i, "EXECUTE")
+        && skip_sep(source, i + "EXECUTE".len()).is_some_and(|next| {
+            keyword(source, next, "FUNCTION") || keyword(source, next, "PROCEDURE")
+        })
+}
+
+fn find_statement_end(
+    source: &str,
+    start: usize,
+    ctx: Ctx,
+    routine: bool,
+) -> Option<(usize, bool)> {
     let bytes = source.as_bytes();
     let custom = ctx.custom_delimiter();
     let mut i = start;
     let mut steps = 0usize;
     let mut paren = 0i32;
     let mut block = 0i32;
+    // An `IS`/`AS` body whose first semicolon has not been judged yet.
+    let mut undecided_body = false;
+    let mut to_batch_end = false;
     while i < bytes.len() {
         steps += 1;
         if steps.is_multiple_of(DEADLINE_STRIDE) && past(ctx.deadline) {
@@ -1081,7 +1379,34 @@ fn statement_end(source: &str, start: usize, ctx: Ctx) -> Option<(usize, bool)> 
                 paren = paren.saturating_sub(1);
                 i += 1;
             }
-            b';' if !custom && paren == 0 && block == 0 => return Some((i + 1, true)),
+            b';' if !custom && paren == 0 && block == 0 => {
+                if undecided_body && !to_batch_end {
+                    undecided_body = false;
+                    match body_runs_on(source, i + 1, ctx) {
+                        RunsOn::Block => {
+                            i += 1;
+                            // The semicolons up to the block are declarations.
+                            while i < bytes.len() && !opens_block_at(source, i) {
+                                i = match eat_noise(source, i, ctx) {
+                                    Eat::Unclosed => return None,
+                                    Eat::Ate(next) if next > i => next,
+                                    Eat::Ate(_) | Eat::No => {
+                                        word_end(source, i).unwrap_or_else(|| next_char(source, i))
+                                    }
+                                };
+                            }
+                            continue;
+                        }
+                        RunsOn::Batch => to_batch_end = true,
+                        RunsOn::No if ctx.timed_out.get() => return None,
+                        RunsOn::No => {}
+                    }
+                }
+                if !to_batch_end {
+                    return Some((i + 1, true));
+                }
+                i += 1;
+            }
             _ => {
                 let token = if paren == 0 && !custom {
                     block_token(source, i, block > 0)
@@ -1091,7 +1416,20 @@ fn statement_end(source: &str, start: usize, ctx: Ctx) -> Option<(usize, bool)> 
                 match token {
                     Some((next, delta)) => {
                         block += delta;
+                        // The body is a block: its `END` is what ends it.
+                        undecided_body &= delta <= 0;
                         i = next;
+                    }
+                    None if routine && paren == 0 && block == 0 => {
+                        // The `AS` before this named a transition table.
+                        undecided_body &= !executes_a_function(source, i);
+                        match opens_unquoted_body(source, i) {
+                            Some(next) => {
+                                undecided_body = true;
+                                i = next;
+                            }
+                            None => i = next_char(source, i),
+                        }
                     }
                     None => i = next_char(source, i),
                 }
@@ -1105,11 +1443,20 @@ fn statement_end(source: &str, start: usize, ctx: Ctx) -> Option<(usize, bool)> 
     (end > start).then_some((end, false))
 }
 
-/// The last component of a possibly qualified name, and whether it was written
-/// between quotes or brackets.
-fn read_qualified_name(source: &str, start: usize) -> Option<(String, bool)> {
+/// A possibly qualified name.
+struct QualifiedName {
+    /// The component before the last one: the schema of `db.audit.log_it`.
+    schema: Option<String>,
+    /// The last component.
+    name: String,
+    /// The last component was written between quotes or brackets.
+    delimited: bool,
+}
+
+fn read_qualified_name(source: &str, start: usize) -> Option<QualifiedName> {
     let (mut name, mut cursor) = read_ident(source, start)?;
     let mut delimited = is_delimited_at(source, start);
+    let mut schema = None;
     loop {
         let after = skip_sep(source, cursor)?;
         if after >= source.len() || source.as_bytes()[after] != b'.' {
@@ -1117,11 +1464,15 @@ fn read_qualified_name(source: &str, start: usize) -> Option<(String, bool)> {
         }
         let after_dot = skip_sep(source, after + 1)?;
         let (next, next_cursor) = read_ident(source, after_dot)?;
-        name = next;
+        schema = Some(std::mem::replace(&mut name, next));
         delimited = is_delimited_at(source, after_dot);
         cursor = next_cursor;
     }
-    (!name.is_empty()).then_some((name, delimited))
+    (!name.is_empty()).then_some(QualifiedName {
+        schema,
+        name,
+        delimited,
+    })
 }
 
 fn is_delimited_at(source: &str, at: usize) -> bool {
@@ -1140,7 +1491,15 @@ fn read_ident(source: &str, start: usize) -> Option<(String, usize)> {
     match bytes[start] {
         b'"' => read_quoted(source, start, b'"', b'"'),
         b'`' => read_quoted(source, start, b'`', b'`'),
-        b'[' => read_quoted(source, start, b']', b']'),
+        // Bounded like [`eat_brackets`]: a `[` that never closes would send every
+        // reader that meets one to the end of the file.
+        b'[' => {
+            let mut limit = bytes.len().min(start + MAX_BRACKET_RUN);
+            while !source.is_char_boundary(limit) {
+                limit -= 1;
+            }
+            read_quoted(&source[..limit], start, b']', b']')
+        }
         _ => {
             let end = word_end(source, start)?;
             let next = source[end..].chars().next();
@@ -1346,11 +1705,19 @@ fn eat_dollar(source: &str, i: usize) -> Option<Eat> {
     let tag_len = if source[after..].starts_with('$') {
         0
     } else {
-        let len = source[after..]
-            .bytes()
-            .take_while(|byte| is_ident_continue(*byte))
+        // A `$` glued to a word is part of it (`a$b$c`), and the tag itself
+        // holds no `$`: reading one made `$body$` no quote at all.
+        let bytes = source.as_bytes();
+        let len = bytes[after..]
+            .iter()
+            .take_while(|byte| is_ident_continue(**byte) && **byte != b'$')
             .count();
-        if len == 0 || !source[after + len..].starts_with('$') {
+        let glued = source[..i].chars().next_back().is_some_and(is_ident_char);
+        if len == 0
+            || glued
+            || !is_ident_start(bytes[after])
+            || !source[after + len..].starts_with('$')
+        {
             return None;
         }
         len
@@ -1619,39 +1986,52 @@ fn retarget(extraction: &mut Extraction, renames: &HashMap<String, String>) {
     }
 }
 
-/// Drop declarations that are not schema objects: a symbol whose start lies
-/// strictly inside a skipped body that ended at a terminator (a table written
-/// in a trigger or routine body) and that overlaps a grammar error range. The
-/// start decides, because the grammar can hand a symbol inside a routine a span
-/// that runs on past the routine's end. The scan is a second reader of the
-/// text; where the grammar had no complaint it is not allowed to overrule it,
-/// so a file that parsed `Clean` loses nothing, and a scan that lost sync
-/// removes nothing. Edges that named a removed symbol as their caller go with
-/// it. A symbol that begins at the skipped statement itself — the routine —
-/// stays.
-fn drop_spurious(extraction: &mut Extraction, scan: &Scan, errors: &ErrorRanges) {
+/// Drop declarations that are not schema objects, on proof only.
+///
+/// * A symbol whose start lies strictly inside a skipped body that ended at a
+///   terminator (a table written in a trigger or routine body).
+/// * A relation whose span ends inside a later skipped body and whose own start
+///   declares another name: the grammar joined a broken statement to a
+///   declaration inside the body.
+///
+/// Both must overlap a grammar error range. The scan is a second reader of the
+/// text; where the grammar had no complaint it is not allowed to overrule it, so
+/// a file that parsed `Clean` loses nothing, and a scan that lost sync removes
+/// nothing. A routine is never removed for where its span *ends*: the grammar
+/// can run a routine on into the next statement, and the routine is still
+/// declared at its start ([`clamp_overrunning_routines`] ends it there). Edges
+/// that named a removed symbol as their caller go with it.
+fn drop_spurious(extraction: &mut Extraction, source: &str, scan: &Scan, errors: &ErrorRanges) {
     if errors.is_empty() || scan.skipped.is_empty() {
         return;
     }
     let mut removed: HashSet<String> = HashSet::new();
     extraction.symbols.retain(|symbol| {
-        if symbol.kind == SymbolKind::File
-            || !errors.overlaps(symbol.span.start_byte, symbol.span.end_byte)
-        {
+        let (start, end) = (symbol.span.start_byte, symbol.span.end_byte);
+        if symbol.kind == SymbolKind::File || !errors.overlaps(start, end) {
             return true;
         }
-        let at = scan
-            .skipped
-            .partition_point(|&(start, _)| start < symbol.span.start_byte);
-        let inside_skipped = at
-            .checked_sub(1)
-            .and_then(|previous| scan.skipped.get(previous))
-            .is_some_and(|&(_, end)| symbol.span.start_byte < end);
-        if inside_skipped {
+        let start_inside_skipped =
+            last_before(&scan.skipped, start).is_some_and(|(_, skipped_end)| start < skipped_end);
+        let ends_inside_skipped = || {
+            last_before(&scan.skipped, end).is_some_and(|(skipped_start, skipped_end)| {
+                start < skipped_start && end < skipped_end
+            })
+        };
+        let declares_another_name = || {
+            source
+                .get(start..end)
+                .and_then(declared_name)
+                .is_some_and(|declared| !same_name(&symbol.name, &declared.name))
+        };
+        let spurious = start_inside_skipped
+            || (symbol.kind != SymbolKind::Function
+                && ends_inside_skipped()
+                && declares_another_name());
+        if spurious {
             removed.insert(symbol.qualified_name.clone());
-            return false;
         }
-        true
+        !spurious
     });
     if removed.is_empty() {
         return;
@@ -1673,6 +2053,598 @@ fn drop_spurious(extraction: &mut Extraction, scan: &Scan, errors: &ErrorRanges)
             Some(enclosing) => !removed.contains(enclosing),
             None => true,
         });
+}
+
+/// The last of the sorted, disjoint `ranges` that starts before `at`.
+fn last_before(ranges: &[(usize, usize)], at: usize) -> Option<(usize, usize)> {
+    ranges
+        .partition_point(|&(start, _)| start < at)
+        .checked_sub(1)
+        .map(|index| ranges[index])
+}
+
+/// End each routine the grammar ran on into a later statement where its own
+/// statement ends, and hand the calls it had taken from there back to the file,
+/// for [`reattribute_routine_calls`] to place. Only a routine that starts at a
+/// scanned statement, and that covers the start of a later one, is touched.
+/// Returns whether anything changed.
+fn clamp_overrunning_routines(
+    extraction: &mut Extraction,
+    source: &str,
+    scan: &Scan,
+    errors: &ErrorRanges,
+) -> bool {
+    if errors.is_empty() || scan.skipped.is_empty() {
+        return false;
+    }
+    let mut starts: Vec<usize> = scan
+        .skipped
+        .iter()
+        .map(|&(start, _)| start)
+        .chain(scan.relations.iter().map(|statement| statement.start))
+        .collect();
+    starts.sort_unstable();
+    let mut clamped: HashSet<String> = HashSet::new();
+    for symbol in &mut extraction.symbols {
+        let (start, end) = (symbol.span.start_byte, symbol.span.end_byte);
+        if symbol.kind != SymbolKind::Function || !errors.overlaps(start, end) {
+            continue;
+        }
+        let Ok(at) = scan.skipped.binary_search_by_key(&start, |&(from, _)| from) else {
+            continue;
+        };
+        let own_end = scan.skipped[at].1;
+        let runs_on = starts
+            .get(starts.partition_point(|&other| other < own_end))
+            .is_some_and(|&next| next < end);
+        let is_its_own_name = source
+            .get(start..own_end)
+            .and_then(declared_name)
+            .is_some_and(|declared| same_name(&symbol.name, &declared.name));
+        if runs_on && is_its_own_name {
+            symbol.span.end_byte = own_end;
+            clamped.insert(symbol.qualified_name.clone());
+        }
+    }
+    if clamped.is_empty() {
+        return false;
+    }
+    // Overloads share one qualified name, so a call stays with the name when any
+    // of them still covers it.
+    let mut held: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    for symbol in &extraction.symbols {
+        if clamped.contains(&symbol.qualified_name) {
+            held.entry(&symbol.qualified_name)
+                .or_default()
+                .push((symbol.span.start_byte, symbol.span.end_byte));
+        }
+    }
+    let held: HashMap<&str, SpanIndex> = held
+        .into_iter()
+        .map(|(name, spans)| (name, SpanIndex::new(spans)))
+        .collect();
+    let lost = |caller: &Option<String>, span: &Span| {
+        caller
+            .as_deref()
+            .and_then(|caller| held.get(caller))
+            .is_some_and(|spans| !spans.any_covers(span.start_byte, span.end_byte))
+    };
+    for call in &mut extraction.calls {
+        if lost(&call.caller_symbol, &call.span) {
+            call.caller_symbol = None;
+        }
+    }
+    for reference in &mut extraction.references {
+        if lost(&reference.enclosing_symbol, &reference.span) {
+            reference.enclosing_symbol = None;
+        }
+    }
+    true
+}
+
+/// Spans sorted by start with the furthest end up to each, so asking whether one
+/// covers or touches a range is a binary search.
+struct SpanIndex {
+    spans: Vec<(usize, usize)>,
+    /// `max_end[i]` is the largest end in `spans[..=i]`.
+    max_end: Vec<usize>,
+}
+
+impl SpanIndex {
+    fn new(mut spans: Vec<(usize, usize)>) -> Self {
+        spans.sort_unstable();
+        let mut furthest = 0usize;
+        let max_end = spans
+            .iter()
+            .map(|&(_, end)| {
+                furthest = furthest.max(end);
+                furthest
+            })
+            .collect();
+        Self { spans, max_end }
+    }
+
+    /// Whether a span that starts before `limit` ends at or after `end`.
+    fn reaches(&self, limit: usize, end: usize) -> bool {
+        self.spans
+            .partition_point(|&(start, _)| start < limit)
+            .checked_sub(1)
+            .is_some_and(|last| self.max_end[last] >= end)
+    }
+
+    /// A span holds all of `[start, end)`.
+    fn any_covers(&self, start: usize, end: usize) -> bool {
+        self.reaches(start.saturating_add(1), end)
+    }
+
+    /// A span shares a byte with `[start, end)`.
+    fn any_overlaps(&self, start: usize, end: usize) -> bool {
+        self.reaches(end, start.saturating_add(1))
+    }
+
+    /// The spans that share a byte with `[start, end)`, in order.
+    fn overlapping(&self, start: usize, end: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let first = self.max_end.partition_point(|&furthest| furthest <= start);
+        self.spans[first..]
+            .iter()
+            .copied()
+            .take_while(move |&(from, _)| from < end)
+            .filter(move |&(_, to)| start < to)
+    }
+}
+
+/// Bounded recovery scan for `CALL [schema.]routine(...)` statements inside
+/// error-covered SQL regions, including inside the bodies of routines.
+///
+/// One pass: a call's closing parenthesis is found by the walk itself, which
+/// keeps the calls whose list is still open, so an unclosed `CALL f(` costs
+/// nothing beyond its own text. A `;` ends every open list.
+///
+/// A dollar quote is read as code only where it is a body (`AS $$ … $$`, `DO $$
+/// … $$`); any other one is data (`COMMENT … IS $$usage: CALL p()$$`) and is
+/// stepped over.
+fn scan_error_calls(
+    source: &str,
+    limit: usize,
+    errors: &ErrorRanges,
+    deadline: Instant,
+) -> Result<Vec<RecoveredCall>, Abandon> {
+    let limit = limit.min(source.len());
+    let bytes = source.as_bytes();
+    let mut out: Vec<RecoveredCall> = Vec::new();
+    // Calls whose argument list is open, with the depth outside the list.
+    let mut open: Vec<(usize, RecoveredCall)> = Vec::new();
+    let mut depth = 0usize;
+    let mut bodies: Vec<&str> = Vec::new();
+    // The words since the last punctuation, latest first.
+    let mut words = [""; 3];
+    let mut delimiter = ";";
+    let mut i = 0usize;
+    let mut steps = 0usize;
+    while i < limit {
+        steps += 1;
+        if steps.is_multiple_of(DEADLINE_STRIDE) && past(deadline) {
+            return Err(Abandon::Deadline);
+        }
+        match eat_separator(source, i) {
+            Eat::Unclosed => break,
+            Eat::Ate(next) if next > i => {
+                i = next;
+                continue;
+            }
+            Eat::Ate(_) | Eat::No => {}
+        }
+        if let Some(closer) = bodies.last().filter(|tag| source[i..].starts_with(**tag)) {
+            i += closer.len();
+            bodies.pop();
+            open.clear();
+            depth = 0;
+            words = [""; 3];
+            continue;
+        }
+        if !delimiter.contains('$') {
+            if let Some(eaten) = eat_dollar(source, i) {
+                let is_body = words[0].eq_ignore_ascii_case("AS")
+                    || words[0].eq_ignore_ascii_case("DO")
+                    || (words[1].eq_ignore_ascii_case("LANGUAGE")
+                        && words[2].eq_ignore_ascii_case("DO"));
+                words = [""; 3];
+                match eaten {
+                    Eat::Unclosed => break,
+                    Eat::Ate(_) if is_body => {
+                        let tag_end = source[i + 1..].find('$').map_or(i + 1, |at| i + at + 2);
+                        bodies.push(&source[i..tag_end]);
+                        i = tag_end;
+                    }
+                    Eat::Ate(next) => i = next,
+                    Eat::No => i += 1,
+                }
+                continue;
+            }
+        }
+        if let Some(eaten) = eat_string(source, i, false) {
+            match eaten {
+                Eat::Unclosed => break,
+                Eat::Ate(next) if next > i => {
+                    i = next;
+                    continue;
+                }
+                Eat::Ate(_) | Eat::No => {}
+            }
+        }
+        if let Some((token, next)) = delimiter_directive(source, i) {
+            delimiter = token;
+            i = next;
+            continue;
+        }
+        if let Some(mut end) = word_end(source, i) {
+            // `$` is a word character, so `END$$` would carry the body's closer.
+            if let Some(at) = bodies.last().and_then(|tag| source[i..end].find(*tag)) {
+                end = i + at;
+            }
+            let word = &source[i..end];
+            // `1call` is one token, not a keyword after a digit.
+            let glued = source[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+            if word.eq_ignore_ascii_case("CALL") && !glued && !preceded_by_dot(bytes, i) {
+                if let Some((call, paren_at)) = read_call_header(source, i, limit) {
+                    if out.len() + open.len() >= MAX_STATEMENTS {
+                        return Err(Abandon::Cap("call statement"));
+                    }
+                    open.push((depth, call));
+                    depth += 1;
+                    i = paren_at + 1;
+                    words = [""; 3];
+                    continue;
+                }
+            }
+            words = [word, words[0], words[1]];
+            i = end;
+            continue;
+        }
+        words = [""; 3];
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if open.last().is_some_and(|&(outside, _)| outside == depth) {
+                    if let Some((_, mut call)) = open.pop() {
+                        call.call_span.end_byte = i + 1;
+                        if errors.overlaps(call.call_span.start_byte, call.call_span.end_byte) {
+                            out.push(call);
+                        }
+                    }
+                }
+            }
+            b';' => {
+                open.clear();
+                depth = 0;
+            }
+            _ => {}
+        }
+        i = next_char(source, i);
+    }
+    // A call inside another's argument list closed first.
+    out.sort_by_key(|call| call.call_span.start_byte);
+    Ok(out)
+}
+
+fn preceded_by_dot(bytes: &[u8], i: usize) -> bool {
+    let mut at = i;
+    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    at > 0 && bytes[at - 1] == b'.'
+}
+
+/// The call that `CALL` at `call_at` begins and the byte of its `(`. The span
+/// ends at the parenthesis until the scan finds the one that closes it.
+fn read_call_header(source: &str, call_at: usize, limit: usize) -> Option<(RecoveredCall, usize)> {
+    let inside = |at: usize| (at < limit).then_some(at);
+    let first_start = inside(skip_sep(source, call_at + "CALL".len())?)?;
+    let (first, first_end) = read_ident(source, first_start)?;
+    let after_first = inside(skip_sep(source, first_end)?)?;
+    let (schema, name, name_start, name_end) = if source.as_bytes()[after_first] == b'.' {
+        let second_start = inside(skip_sep(source, after_first + 1)?)?;
+        let (second, second_end) = read_ident(source, second_start)?;
+        (Some(first), second, second_start, second_end)
+    } else {
+        (None, first, first_start, first_end)
+    };
+    let paren_at = inside(skip_sep(source, name_end)?)?;
+    if name.is_empty() || source.as_bytes()[paren_at] != b'(' {
+        return None;
+    }
+    let call = RecoveredCall {
+        schema,
+        name,
+        call_span: Span {
+            start_byte: call_at,
+            end_byte: paren_at + 1,
+        },
+        name_span: Span {
+            start_byte: name_start,
+            end_byte: name_end,
+        },
+    };
+    Some((call, paren_at))
+}
+
+/// Add the calls the grammar did not already record. `recovered` is in file
+/// order.
+fn install_error_calls(extraction: &mut Extraction, recovered: Vec<RecoveredCall>) -> bool {
+    if recovered.is_empty() {
+        return false;
+    }
+    let mut spans: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for call in &extraction.calls {
+        spans
+            .entry(bare_name(&call.callee_name))
+            .or_default()
+            .push((call.span.start_byte, call.span.end_byte));
+    }
+    let known: HashMap<String, SpanIndex> = spans
+        .into_iter()
+        .map(|(name, spans)| (name, SpanIndex::new(spans)))
+        .collect();
+    let mut added = false;
+    for rc in recovered {
+        let already_present = known.get(&rc.name).is_some_and(|spans| {
+            spans.any_overlaps(rc.name_span.start_byte, rc.name_span.end_byte)
+        });
+        if already_present {
+            continue;
+        }
+        extraction.references.push(ExtractedReference {
+            name: rc.name.clone(),
+            kind: ReferenceKind::Call,
+            span: rc.name_span,
+            enclosing_symbol: None,
+            assigned_to: None,
+            receiver_expr: None,
+            access_mode: None,
+        });
+        extraction.calls.push(ExtractedCall {
+            caller_symbol: None,
+            callee_name: rc.name,
+            receiver_expr: rc.schema,
+            receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
+            span: rc.call_span,
+        });
+        added = true;
+    }
+    added
+}
+
+/// Attach file-level `ExtractedCall` and `ExtractedReference` records whose
+/// spans fall inside a SQL routine (`Function`: trigger, procedure, function)
+/// to the innermost enclosing routine symbol.
+///
+/// A sweep in file order over the routines still open, so the cost follows how
+/// deep routines nest and not how many there are. `deadline` bounds a file whose
+/// broken routines all run on over each other.
+fn reattribute_routine_calls(extraction: &mut Extraction, file: &str, deadline: Instant) {
+    let mut routines: Vec<(usize, usize, &str)> = extraction
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind == SymbolKind::Function)
+        .map(|symbol| {
+            (
+                symbol.span.start_byte,
+                symbol.span.end_byte,
+                symbol.qualified_name.as_str(),
+            )
+        })
+        .collect();
+    if routines.is_empty() {
+        return;
+    }
+    routines.sort_by_key(|&(start, end, _)| (start, end));
+    let at_file_level = |holder: &Option<String>| holder.as_deref().is_none_or(|name| name == file);
+    let mut sites: Vec<(Span, &mut Option<String>)> = extraction
+        .calls
+        .iter_mut()
+        .map(|call| (call.span.clone(), &mut call.caller_symbol))
+        .chain(
+            extraction
+                .references
+                .iter_mut()
+                .map(|reference| (reference.span.clone(), &mut reference.enclosing_symbol)),
+        )
+        .filter(|(_, holder)| at_file_level(holder))
+        .collect();
+    sites.sort_by_key(|(span, _)| span.start_byte);
+    let mut upcoming = routines.into_iter().peekable();
+    let mut open: Vec<(usize, usize, &str)> = Vec::new();
+    for (index, (span, holder)) in sites.into_iter().enumerate() {
+        if (index + 1).is_multiple_of(DEADLINE_STRIDE) && past(deadline) {
+            return;
+        }
+        while let Some(routine) = upcoming.next_if(|&(start, _, _)| start <= span.start_byte) {
+            open.push(routine);
+        }
+        open.retain(|&(_, end, _)| end > span.start_byte);
+        let innermost = open
+            .iter()
+            .filter(|&&(_, end, _)| span.end_byte <= end)
+            .min_by_key(|&&(start, end, _)| end - start);
+        if let Some(&(_, _, name)) = innermost {
+            *holder = Some(name.to_string());
+        }
+    }
+}
+
+/// Split multi-statement `ERROR` ranges that span across adjacent recovered or
+/// surviving declarations separated only by whitespace/comments, confining each
+/// dialect error inside its own declaration while keeping any non-separator
+/// uncovered gap as an error range.
+fn confine_spanning_errors(
+    extraction: &mut Extraction,
+    source: &str,
+    skipped: &[(usize, usize)],
+    deadline: Instant,
+) {
+    let decls: Vec<(usize, usize)> = extraction
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind != SymbolKind::File)
+        .map(|symbol| (symbol.span.start_byte, symbol.span.end_byte))
+        .collect();
+    if decls.is_empty() {
+        return;
+    }
+    let decls = SpanIndex::new(decls);
+    let file_path = extraction.file_path.clone();
+    let ParseOutcome::Partial {
+        error_ranges,
+        nameless_ranges,
+    } = &mut extraction.parse_outcome
+    else {
+        return;
+    };
+    let nameless: HashSet<(usize, usize)> = nameless_ranges
+        .iter()
+        .map(|range| (range.start_byte, range.end_byte))
+        .collect();
+    let mut reparses = 0usize;
+    let mut confined = Vec::with_capacity(error_ranges.len());
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut push_unique = |range: TextRange| {
+        if seen.insert((range.start_byte, range.end_byte)) {
+            confined.push(range);
+        }
+    };
+    for range in error_ranges.drain(..) {
+        if range.end_byte <= range.start_byte
+            || nameless.contains(&(range.start_byte, range.end_byte))
+            || decls.any_covers(range.start_byte, range.end_byte)
+            || past(deadline)
+        {
+            push_unique(range);
+            continue;
+        }
+        let overlapping: Vec<(usize, usize)> = decls
+            .overlapping(range.start_byte, range.end_byte)
+            .collect();
+        if overlapping.is_empty() {
+            push_unique(range);
+            continue;
+        }
+        let mut cursor = range.start_byte;
+        for (s, e) in overlapping {
+            if s > cursor
+                && !is_separator_only(source, cursor, s)
+                && !is_clean_collateral_gap(
+                    &file_path,
+                    source,
+                    skipped,
+                    cursor,
+                    s,
+                    &mut reparses,
+                    deadline,
+                )
+            {
+                push_unique(TextRange {
+                    start_byte: cursor,
+                    end_byte: s,
+                });
+            }
+            let sub_start = cursor.max(s);
+            let sub_end = range.end_byte.min(e);
+            if sub_end > sub_start {
+                push_unique(TextRange {
+                    start_byte: sub_start,
+                    end_byte: sub_end,
+                });
+                cursor = sub_end;
+            }
+        }
+        if cursor < range.end_byte
+            && !is_separator_only(source, cursor, range.end_byte)
+            && !is_clean_collateral_gap(
+                &file_path,
+                source,
+                skipped,
+                cursor,
+                range.end_byte,
+                &mut reparses,
+                deadline,
+            )
+        {
+            push_unique(TextRange {
+                start_byte: cursor,
+                end_byte: range.end_byte,
+            });
+        }
+    }
+    *error_ranges = confined;
+}
+
+/// Whether a gap between/after recovered declarations parses `Clean` on its own
+/// with no declarations or calls (e.g. a trailing `UPDATE` or `CREATE INDEX`
+/// statement whose tokens were swallowed by a preceding SQLite trigger's
+/// `ERROR` node). Bounded by `MAX_REPARSES` and `deadline`; conservatively
+/// returns `false` on any cap/budget hit.
+fn is_clean_collateral_gap(
+    file_path: &str,
+    source: &str,
+    skipped: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    reparses: &mut usize,
+    deadline: Instant,
+) -> bool {
+    let mut trimmed_start = start;
+    while trimmed_start < end {
+        if source.as_bytes()[trimmed_start] == b';' {
+            trimmed_start += 1;
+            continue;
+        }
+        match eat_separator(source, trimmed_start) {
+            Eat::Ate(next) if next > trimmed_start => trimmed_start = next.min(end),
+            _ => break,
+        }
+    }
+    if trimmed_start >= end {
+        return true;
+    }
+    let mut snippet_end = end;
+    if let Some((_, skip_end)) = last_before(skipped, trimmed_start + 1) {
+        if trimmed_start < skip_end {
+            snippet_end = snippet_end.max(skip_end);
+        }
+    }
+    if *reparses >= MAX_REPARSES {
+        return false;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let Some(snippet) = source.get(trimmed_start..snippet_end) else {
+        return false;
+    };
+    *reparses += 1;
+    let parsed =
+        crate::treesitter::extract_treesitter_with_budget(file_path, "sql", snippet, remaining);
+    parsed.parse_outcome == ParseOutcome::Clean
+        && parsed.symbols.iter().all(|s| s.kind == SymbolKind::File)
+        && parsed.calls.is_empty()
+}
+
+fn is_separator_only(source: &str, start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end {
+        match eat_separator(source, i) {
+            Eat::Ate(next) if next > i => i = next.min(end),
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1998,5 +2970,412 @@ CREATE TABLE work_events (id INT CHECK(json_valid(id)));
         assert!(!starts_hash_comment("a #= b", 2));
         assert!(!starts_hash_comment("CREATE TABLE #tmp (id INT);", 13));
         assert!(starts_hash_comment("  #tmp comment\n", 2));
+    }
+
+    #[test]
+    fn recovers_sqlite_triggers_with_full_spans_and_no_spurious_inner_symbols() {
+        let runs_sql = "\
+CREATE TABLE work_run_inputs (
+    run_id TEXT PRIMARY KEY,
+    brief TEXT NOT NULL CHECK(json_valid(brief))
+);
+CREATE TRIGGER work_run_inputs_immutable BEFORE UPDATE ON work_run_inputs
+BEGIN SELECT RAISE(ABORT,'run inputs are immutable'); END;
+";
+        let runs_ext = crate::extract_file("runs.sql", runs_sql);
+        let trig = runs_ext
+            .symbols
+            .iter()
+            .find(|s| s.name == "work_run_inputs_immutable")
+            .expect("work_run_inputs_immutable should be recovered");
+        assert_eq!(trig.kind, SymbolKind::Function);
+        assert_eq!(trig.qualified_name, "runs.sql::work_run_inputs_immutable");
+        let trig_text = &runs_sql[trig.span.start_byte..trig.span.end_byte];
+        assert!(
+            trig_text.starts_with("CREATE TRIGGER work_run_inputs_immutable")
+                && trig_text.ends_with("END;"),
+            "unexpected trigger span: {trig_text:?}"
+        );
+
+        let schema_sql = "\
+CREATE TABLE work_items (id TEXT PRIMARY KEY, body TEXT NOT NULL CHECK(json_valid(body)));
+CREATE VIRTUAL TABLE work_items_fts USING fts5(title, description);
+CREATE TRIGGER work_items_insert AFTER INSERT ON work_items BEGIN
+    CREATE TABLE inner_spurious (id INT CHECK(json_valid(id)));
+    INSERT INTO work_items_fts(rowid,title,description) VALUES(new.rowid,new.title,new.description);
+END;
+CREATE TEMP TRIGGER work_items_update AFTER UPDATE OF body ON work_items
+WHEN old.title IS NOT new.title BEGIN
+    INSERT INTO work_items_fts(rowid,title,description) VALUES(new.rowid,new.title,new.description);
+END;
+";
+        let schema_ext = crate::extract_file("schema.sql", schema_sql);
+        for name in ["work_items_insert", "work_items_update"] {
+            let sym = schema_ext
+                .symbols
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing trigger {name}: {:?}", schema_ext.symbols));
+            assert_eq!(sym.kind, SymbolKind::Function, "{name}");
+            let slice = &schema_sql[sym.span.start_byte..sym.span.end_byte];
+            assert!(
+                slice.contains(name) && slice.ends_with("END;"),
+                "bad span for {name}: {slice:?}"
+            );
+        }
+        assert!(
+            !schema_ext
+                .symbols
+                .iter()
+                .any(|s| s.name == "inner_spurious"),
+            "spurious inner table inside trigger body must not survive: {:?}",
+            schema_ext.symbols
+        );
+    }
+
+    #[test]
+    fn recovers_create_procedure_with_accurate_spans_and_reattributes_body_calls() {
+        let source = "\
+CREATE FUNCTION add_one(n integer) RETURNS integer AS $$
+  SELECT n + 1;
+$$ LANGUAGE sql;
+
+CREATE OR REPLACE PROCEDURE refresh_all() LANGUAGE sql AS $$
+  SELECT add_one(1);
+  SELECT public.add_one(2);
+  SELECT ADD_ONE(3);
+$$;
+
+CREATE PROCEDURE run_job() LANGUAGE sql AS $$
+  CREATE TABLE proc_inner_fake (id INT CHECK(json_valid(id)));
+  CALL refresh_all();
+  CALL public.refresh_all();
+$$;
+";
+        let ext = crate::extract_file("procs.sql", source);
+        for proc_name in ["refresh_all", "run_job"] {
+            let sym = ext
+                .symbols
+                .iter()
+                .find(|s| s.name == proc_name)
+                .unwrap_or_else(|| panic!("missing procedure {proc_name}: {:?}", ext.symbols));
+            assert_eq!(sym.kind, SymbolKind::Function, "{proc_name}");
+            assert_eq!(sym.qualified_name, format!("procs.sql::{proc_name}"));
+            let slice = &source[sym.span.start_byte..sym.span.end_byte];
+            assert!(
+                slice.contains(proc_name) && slice.ends_with("$$;"),
+                "bad span for {proc_name}: {slice:?}"
+            );
+        }
+        assert!(
+            !ext.symbols.iter().any(|s| s.name == "proc_inner_fake"),
+            "spurious inner table inside procedure body must not survive: {:?}",
+            ext.symbols
+        );
+
+        let refresh_calls: Vec<_> = ext
+            .calls
+            .iter()
+            .filter(|c| c.caller_symbol.as_deref() == Some("procs.sql::refresh_all"))
+            .collect();
+        assert!(
+            refresh_calls
+                .iter()
+                .any(|c| c.callee_name == "add_one" && c.receiver_expr.is_none()),
+            "expected bare add_one call attributed to refresh_all: {:?}",
+            ext.calls
+        );
+        assert!(
+            refresh_calls
+                .iter()
+                .any(|c| c.callee_name == "add_one" && c.receiver_expr.as_deref() == Some("public")),
+            "expected public.add_one call attributed to refresh_all: {:?}",
+            ext.calls
+        );
+        assert!(
+            refresh_calls.iter().any(|c| c.callee_name == "ADD_ONE"),
+            "expected ADD_ONE call attributed to refresh_all: {:?}",
+            ext.calls
+        );
+
+        let run_job_calls: Vec<_> = ext
+            .calls
+            .iter()
+            .filter(|c| c.caller_symbol.as_deref() == Some("procs.sql::run_job"))
+            .collect();
+        assert!(
+            run_job_calls
+                .iter()
+                .any(|c| c.callee_name == "refresh_all" && c.receiver_expr.is_none()),
+            "expected CALL refresh_all() attributed to run_job: {:?}",
+            ext.calls
+        );
+        assert!(
+            run_job_calls
+                .iter()
+                .any(|c| c.callee_name == "refresh_all"
+                    && c.receiver_expr.as_deref() == Some("public")),
+            "expected CALL public.refresh_all() attributed to run_job: {:?}",
+            ext.calls
+        );
+    }
+
+    fn call_rows(extraction: &Extraction) -> Vec<(Option<&str>, &str)> {
+        extraction
+            .calls
+            .iter()
+            .map(|call| (call.caller_symbol.as_deref(), call.callee_name.as_str()))
+            .collect()
+    }
+
+    fn symbol_text<'a>(extraction: &Extraction, source: &'a str, name: &str) -> &'a str {
+        let symbol = extraction
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == name)
+            .unwrap_or_else(|| panic!("missing {name}: {:?}", extraction.symbols));
+        &source[symbol.span.start_byte..symbol.span.end_byte]
+    }
+
+    #[test]
+    fn a_routine_the_grammar_runs_on_into_the_next_statement_is_kept_and_cut_back() {
+        let source = "\
+CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql WEIRD OPTION AS $$ BEGIN END $$;
+CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT f(1); END;
+CREATE FUNCTION g() RETURNS int AS $$ SELECT f(2); $$ LANGUAGE sql;
+";
+        let raw = grammar(source);
+        assert!(
+            raw.symbols
+                .iter()
+                .any(|s| s.name == "f" && s.span.end_byte > source.find("CREATE TRIGGER").unwrap()),
+            "the fixture needs a grammar span that runs on: {:?}",
+            raw.symbols
+        );
+        let extraction = crate::extract_file("a.sql", source);
+        let f = symbol_text(&extraction, source, "f");
+        assert!(f.ends_with("BEGIN END $$;"), "{f:?}");
+        assert_eq!(
+            call_rows(&extraction),
+            vec![(Some("a.sql::t"), "f"), (None, "f")],
+            "neither call is f calling itself, and neither is lost"
+        );
+    }
+
+    #[test]
+    fn a_dollar_quote_that_is_data_is_not_read_for_calls() {
+        let source = "\
+CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; END;
+COMMENT ON PROCEDURE p() IS $$usage: CALL ghost(1)$$;
+COMMENT ON PROCEDURE p() IS $doc$usage: CALL ghost(2)$doc$;
+DO $$ BEGIN CALL from_do(1); END $$;
+CREATE PROCEDURE q() LANGUAGE plpgsql AS $body$ BEGIN CALL from_body(1); END$body$;
+CREATE PROCEDURE r() LANGUAGE plpgsql AS $$CALL glued(1)$$;
+";
+        let everything = ErrorRanges::new([(0, source.len())].into_iter());
+        let found: Vec<String> = scan_error_calls(source, source.len(), &everything, far())
+            .unwrap_or_else(|_| panic!("the scan finished"))
+            .into_iter()
+            .map(|call| call.name)
+            .collect();
+        assert_eq!(found, ["from_do", "from_body", "glued"]);
+        let extraction = crate::extract_file("a.sql", source);
+        assert!(
+            call_rows(&extraction).iter().all(|(_, to)| *to != "ghost"),
+            "{:?}",
+            extraction.calls
+        );
+        // Under `DELIMITER $$` the token ends a statement and quotes nothing.
+        let mysql = "DELIMITER $$\nCREATE PROCEDURE a() BEGIN CALL x(); END$$\nCREATE PROCEDURE b() BEGIN CALL y(); END$$\n";
+        let everything = ErrorRanges::new([(0, mysql.len())].into_iter());
+        let calls = scan_error_calls(mysql, mysql.len(), &everything, far())
+            .unwrap_or_else(|_| panic!("the scan finished"));
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn a_recovered_call_ends_at_its_own_parenthesis() {
+        let source =
+            "CALL a(f(1), ')', (2)); CALL open(1; CALL s.b(CALL c(3)); xCALL d(1); r.CALL(1);";
+        let everything = ErrorRanges::new([(0, source.len())].into_iter());
+        let found: Vec<&str> = scan_error_calls(source, source.len(), &everything, far())
+            .unwrap_or_else(|_| panic!("the scan finished"))
+            .iter()
+            .map(|call| &source[call.call_span.start_byte..call.call_span.end_byte])
+            .collect();
+        assert_eq!(
+            found,
+            ["CALL a(f(1), ')', (2))", "CALL s.b(CALL c(3))", "CALL c(3)"]
+        );
+    }
+
+    #[test]
+    fn a_tagged_dollar_quote_is_one_token() {
+        let end = |text: &str, at: usize| match eat_dollar(text, at) {
+            Some(Eat::Ate(end)) => Some(end),
+            _ => None,
+        };
+        assert_eq!(end("$body$ a; b $$ ; $body$;", 0), Some(23));
+        assert_eq!(end("$$ a; $$;", 0), Some(8));
+        assert!(eat_dollar("a$b$c", 1).is_none());
+        assert!(eat_dollar("$1$ x", 0).is_none());
+        let source = "CREATE PROCEDURE p() LANGUAGE plpgsql AS $body$ BEGIN CALL q(1); CALL r(2); END; $body$;";
+        let extraction = crate::extract_file("a.sql", source);
+        assert_eq!(symbol_text(&extraction, source, "p"), source);
+        assert_eq!(
+            call_rows(&extraction),
+            [(Some("a.sql::p"), "q"), (Some("a.sql::p"), "r")]
+        );
+    }
+
+    #[test]
+    fn a_procedure_spans_its_declarations_and_its_batch() {
+        let oracle = "CREATE OR REPLACE PROCEDURE p IS v NUMBER; w NUMBER; BEGIN CALL q(1); END;";
+        let source = format!("{oracle}\nCREATE TABLE z (id int);\n");
+        let extraction = crate::extract_file("a.sql", &source);
+        assert_eq!(symbol_text(&extraction, &source, "p"), oracle);
+        assert_eq!(call_rows(&extraction), [(Some("a.sql::p"), "q")]);
+
+        let tsql = "CREATE PROCEDURE dbo.p @id INT AS SET NOCOUNT ON;\nCALL q(1);\nSELECT 1;";
+        let source = format!("{tsql}\nGO\nCREATE TABLE z (id int);\n");
+        let extraction = crate::extract_file("a.sql", &source);
+        assert_eq!(symbol_text(&extraction, &source, "p"), tsql);
+        assert_eq!(call_rows(&extraction), [(Some("a.sql::p"), "q")]);
+
+        // Nothing continues this body: its semicolon still ends it, and the
+        // block of the next procedure is not taken for its own.
+        let plain = "CREATE PROCEDURE p AS SELECT 1;";
+        let source = format!("{plain}\nCREATE PROCEDURE q() BEGIN CALL p(); END;\n");
+        let extraction = crate::extract_file("a.sql", &source);
+        assert_eq!(symbol_text(&extraction, &source, "p"), plain);
+        assert_eq!(call_rows(&extraction), [(Some("a.sql::q"), "p")]);
+    }
+
+    #[test]
+    fn the_name_of_a_transition_table_does_not_open_a_trigger_body() {
+        let trigger = "CREATE TRIGGER tr AFTER INSERT ON a REFERENCING NEW TABLE AS n \
+                       FOR EACH STATEMENT EXECUTE FUNCTION f();";
+        let source = format!("{trigger}\nCALL load(1);\nNOT SQL AT ALL;\nBEGIN CALL x(1); END;\n");
+        let extraction = crate::extract_file("a.sql", &source);
+        assert_eq!(
+            symbol_text(&extraction, &source, "tr"),
+            trigger.trim_end_matches(';'),
+            "the grammar's own span is kept"
+        );
+        let rows = call_rows(&extraction);
+        assert!(rows.contains(&(None, "load")), "{rows:?}");
+        assert!(!rows.contains(&(Some("a.sql::tr"), "load")), "{rows:?}");
+        assert!(!rows.contains(&(Some("a.sql::tr"), "x")), "{rows:?}");
+    }
+
+    #[test]
+    fn a_procedure_with_a_definer_is_recovered() {
+        for definer in [
+            "`root`@`localhost`",
+            "'app'@'%'",
+            "CURRENT_USER",
+            "CURRENT_USER()",
+            "admin",
+        ] {
+            let create = format!("CREATE DEFINER = {definer} PROCEDURE p() BEGIN CALL q(); END$$");
+            let source = format!("DELIMITER $$\n{create}\nDELIMITER ;\n");
+            let extraction = crate::extract_file("a.sql", &source);
+            assert_eq!(symbol_text(&extraction, &source, "p"), create);
+            assert_eq!(call_rows(&extraction), [(Some("a.sql::p"), "q")]);
+        }
+    }
+
+    #[test]
+    fn the_schema_a_routine_declares_is_recorded() {
+        let source = "\
+CREATE FUNCTION audit.log_it(n int) RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;
+CREATE OR REPLACE FUNCTION plain() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;
+CREATE FUNCTION \"App\".\"Fn\"() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;
+CREATE TABLE audit.rows (id int);
+CREATE PROCEDURE ops.run() BEGIN CALL audit.log_it(1); END;
+";
+        let extraction = crate::extract_file("a.sql", source);
+        let schemas: Vec<(&str, &str)> = extraction
+            .sql_routine_schemas
+            .iter()
+            .map(|entry| {
+                let symbol = extraction
+                    .symbols
+                    .iter()
+                    .find(|s| {
+                        s.kind == SymbolKind::Function && s.span.start_byte == entry.start_byte
+                    })
+                    .expect("an entry names a routine");
+                (symbol.name.as_str(), entry.schema.as_str())
+            })
+            .collect();
+        assert_eq!(
+            schemas,
+            [("log_it", "audit"), ("Fn", "App"), ("run", "ops")]
+        );
+        assert_eq!(
+            extraction.for_durable_store().sql_routine_schemas,
+            extraction.sql_routine_schemas,
+            "a build over stored rows binds the same calls"
+        );
+        assert_eq!(
+            extraction
+                .clone()
+                .into_index_projection()
+                .sql_routine_schemas,
+            extraction.sql_routine_schemas
+        );
+    }
+
+    /// Each input is tens of times what the quadratic readers could take in the
+    /// time allowed, and a small part of it for a linear one.
+    #[test]
+    fn call_recovery_is_linear_in_the_file() {
+        const N: usize = 60_000;
+        let soon = Instant::now() + Duration::from_secs(20);
+        let mut extraction = grammar("SELECT 1;");
+        for (what, line) in [
+            ("unclosed lists", "CALL f(\n"),
+            ("open brackets", "CALL [f\n"),
+        ] {
+            let source = line.repeat(N);
+            let everything = ErrorRanges::new([(0, source.len())].into_iter());
+            let calls = scan_error_calls(&source, source.len(), &everything, soon);
+            assert!(matches!(calls, Ok(calls) if calls.is_empty()), "{what}");
+        }
+
+        let source: String = (0..N).map(|i| format!("CALL h{i}();\n")).collect();
+        let everything = ErrorRanges::new([(0, source.len())].into_iter());
+        let scanned = || {
+            scan_error_calls(&source, source.len(), &everything, soon)
+                .unwrap_or_else(|_| panic!("the scan ran out of time"))
+        };
+        assert!(install_error_calls(&mut extraction, scanned()));
+        assert_eq!(extraction.calls.len(), N);
+        assert!(
+            !install_error_calls(&mut extraction, scanned()),
+            "each call is found again"
+        );
+        extraction.symbols = extraction
+            .calls
+            .iter()
+            .map(|call| {
+                let statement = Statement {
+                    start: call.span.start_byte,
+                    end: call.span.end_byte,
+                    name: format!("r{}", call.span.start_byte),
+                    delimited: false,
+                    kind: DeclKind::Procedure,
+                    virtual_table: false,
+                    closed: true,
+                };
+                synthesized(&extraction, &statement, SymbolKind::Function)
+            })
+            .collect();
+        reattribute_routine_calls(&mut extraction, "t.sql", soon);
+        assert!(!past(soon), "recovery took longer than linear work can");
+        assert!(extraction.calls.iter().all(|call| {
+            call.caller_symbol.as_deref() == Some(&format!("t.sql::r{}", call.span.start_byte))
+        }));
     }
 }

@@ -485,11 +485,12 @@ fn the_family_table_has_three_groups() {
 
 // ---- admission-only tripwires ------------------------------------------------
 
-/// No builtin table was shared by `CStyle` (its `is_builtin` arm is
-/// `return false`), so the split must keep every name a non-builtin for all
-/// three families, whatever table the name belongs to elsewhere.
+/// `CStyle` now carries `C_BUILTINS` (`printf`, `malloc`, `assert`, etc.), so
+/// the split must keep those C builtins out of `Java` and `CSharp`, keep
+/// non-C builtins out of all three families, and keep host globals `None` for
+/// all three.
 #[test]
-fn the_split_families_keep_no_builtins_and_no_host_globals() {
+fn only_the_c_family_has_the_c_builtins_and_none_has_host_globals() {
     let families = [
         ("c", LangFamily::from_lang("c")),
         ("cpp", LangFamily::from_lang("cpp")),
@@ -498,12 +499,20 @@ fn the_split_families_keep_no_builtins_and_no_host_globals() {
     ];
     for (lang, family) in families {
         for name in [
-            "len", "print", "println", "append", "Some", "echo", "printf", "malloc", "String",
-            "Console", "System", "require", "range", "map", "min", "max", "panic", "assert",
+            "len", "print", "println", "append", "Some", "echo", "String", "Console", "System",
+            "require", "range", "map", "min", "max", "panic",
         ] {
             assert!(
                 !is_builtin(family, name),
                 "{lang}: {name} must not be a builtin"
+            );
+        }
+        for c_builtin in ["printf", "malloc", "assert"] {
+            let expected = matches!(family, LangFamily::CStyle);
+            assert_eq!(
+                is_builtin(family, c_builtin),
+                expected,
+                "{lang}: {c_builtin} builtin mismatch"
             );
         }
         assert_eq!(

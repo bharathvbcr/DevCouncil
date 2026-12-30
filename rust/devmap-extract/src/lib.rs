@@ -1793,6 +1793,7 @@ fn extract_file_unfiltered(path: &str, source: &str, budget: std::time::Duration
     let deadline = std::time::Instant::now() + budget;
     let mut extraction = treesitter::extract_treesitter_with_budget(path, lang, source, budget);
     sqlddl::recover_lost_relations(&mut extraction, source, deadline);
+    sqlddl::record_routine_schemas(&mut extraction, source);
     if std::time::Instant::now() >= deadline
         && !matches!(
             extraction.parse_outcome,

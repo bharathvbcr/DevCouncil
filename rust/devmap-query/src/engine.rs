@@ -14,7 +14,6 @@ use crate::model::*;
 // `pub(super)` there and imported here, so `engine::` names are unchanged.
 mod budget;
 mod cold_edges;
-pub mod context_pack;
 mod dependencies;
 mod gaps;
 mod hits;
@@ -24,10 +23,12 @@ pub(crate) mod traversal;
 mod verdict;
 pub(crate) mod workspace;
 
+pub(crate) use self::budget::take_affected_tests;
 use self::budget::{
-    affected_test_tokens, atomic_budget_take, blast_layer_tokens, budget_page_size,
-    edges_per_direction, explore_budget, explore_definition_tokens, record_test_hit,
-    search_page_size, search_rank_pool_size, unavailable_response, unbuilt_response,
+    affected_budget_shares, affected_test_tokens, atomic_budget_take, blast_layer_tokens,
+    budget_page_size, edges_per_direction, explore_budget, explore_definition_tokens,
+    record_test_hit, search_page_size, search_rank_pool_size, unavailable_response,
+    unbuilt_response,
 };
 pub use self::budget::{
     budget_take, budget_take_with_total, is_test_path, BYTES_PER_TOKEN, SEARCH_PAGE_MAX,
@@ -255,25 +256,6 @@ struct DeferredAttributionGap {
     side: RadiusSide,
     reached: BTreeSet<(String, String)>,
     trailing_caveat: Option<crate::honesty::HonestyCaveat>,
-}
-
-/// Test files a caller selects beyond the inbound walk, and what it could not
-/// check while selecting them. See [`StoreQueryEngine::affected_tests_selecting`].
-#[derive(Debug, Default)]
-pub struct TestSelection {
-    pub added: Vec<AffectedTest>,
-    pub gaps: Vec<String>,
-}
-
-/// A caller's selection, given the walk's seeds and the tests it reached.
-type SelectTests<'w> = dyn Fn(&[String], &[AffectedTest]) -> TestSelection + 'w;
-
-/// What an `affected_tests` caller brings to the walk, each part optional.
-#[derive(Default)]
-struct AffectedExtras<'w> {
-    test_symbols: Option<&'w std::collections::HashSet<String>>,
-    cursor: Option<&'w BlastBandCursor>,
-    select: Option<&'w SelectTests<'w>>,
 }
 
 impl<'a> StoreQueryEngine<'a> {
@@ -4175,13 +4157,7 @@ path, or `file::symbol` for both `from` and `to`"
         max_depth: usize,
     ) -> anyhow::Result<AffectedTestsReport> {
         self.exit(|| {
-            self.affected_tests_inner(
-                targets,
-                token_budget,
-                min_confidence,
-                max_depth,
-                AffectedExtras::default(),
-            )
+            self.affected_tests_inner(targets, token_budget, min_confidence, max_depth, None, None)
         })
     }
 
@@ -4201,38 +4177,8 @@ path, or `file::symbol` for both `from` and `to`"
                 token_budget,
                 min_confidence,
                 max_depth,
-                AffectedExtras {
-                    cursor,
-                    ..AffectedExtras::default()
-                },
-            )
-        })
-    }
-
-    /// [`Self::affected_tests_with_cursor`] with tests the caller selects beyond
-    /// the walk. `select` is handed the walk's seeds and every test the walk
-    /// reached, before any cut; what it adds is ranked and cut to the budget
-    /// with them, so one set of counters describes the whole list.
-    pub fn affected_tests_selecting(
-        &self,
-        targets: &[String],
-        token_budget: u32,
-        min_confidence: f32,
-        max_depth: usize,
-        cursor: Option<&BlastBandCursor>,
-        select: &SelectTests<'_>,
-    ) -> anyhow::Result<AffectedTestsReport> {
-        self.exit(|| {
-            self.affected_tests_inner(
-                targets,
-                token_budget,
-                min_confidence,
-                max_depth,
-                AffectedExtras {
-                    cursor,
-                    select: Some(select),
-                    ..AffectedExtras::default()
-                },
+                None,
+                cursor,
             )
         })
     }
@@ -4254,10 +4200,8 @@ path, or `file::symbol` for both `from` and `to`"
                 token_budget,
                 min_confidence,
                 max_depth,
-                AffectedExtras {
-                    test_symbols: Some(test_symbols),
-                    ..AffectedExtras::default()
-                },
+                Some(test_symbols),
+                None,
             )
         })
     }
@@ -4271,17 +4215,12 @@ path, or `file::symbol` for both `from` and `to`"
         token_budget: u32,
         min_confidence: f32,
         max_depth: usize,
-        extras: AffectedExtras<'_>,
+        preloaded_test_symbols: Option<&std::collections::HashSet<String>>,
+        cursor: Option<&BlastBandCursor>,
     ) -> anyhow::Result<AffectedTestsReport> {
-        let AffectedExtras {
-            test_symbols: preloaded_test_symbols,
-            cursor,
-            select,
-        } = extras;
         devmap_store::checked_min_confidence(min_confidence)?;
         validate_blast_cursor_bounds(cursor)?;
-        let layer_budget = token_budget / 2;
-        let list_budget = token_budget.saturating_sub(layer_budget);
+        let (layer_budget, _) = affected_budget_shares(token_budget);
         let empty_report = |reason: String| {
             let tests = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
@@ -4387,33 +4326,14 @@ path, or `file::symbol` for both `from` and `to`"
                 reason: None,
             })
             .collect();
-        // What the walk itself could not answer is judged on what it found.
-        let walk_found_none = tests.is_empty();
-        let mut selection_gaps = Vec::new();
-        if let Some(select) = select {
-            let seeds: Vec<String> = walk
-                .seeds
-                .iter()
-                .map(|(symbol, _)| symbol.clone())
-                .collect();
-            let selection = select(&seeds, &tests);
-            let held: BTreeSet<String> = tests.iter().map(|test| test.path.clone()).collect();
-            tests.extend(
-                selection
-                    .added
-                    .into_iter()
-                    .filter(|test| !held.contains(&test.path)),
-            );
-            selection_gaps = selection.gaps;
-        }
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
-        let mut response = budget_take(tests, list_budget, affected_test_tokens);
+        let mut response = take_affected_tests(tests, token_budget);
         if let Some(reason) = walk.unavailable_reason() {
-            if walk.unresolved_seeds || walk_found_none || response.items.is_empty() {
+            if walk.unresolved_seeds || response.items.is_empty() {
                 response.resolution = ResolutionAvailability::Unavailable { reason };
             }
-        } else if walk.every_start_is_blind && (walk_found_none || response.items.is_empty()) {
+        } else if walk.every_start_is_blind && response.items.is_empty() {
             let detail = walk
                 .call_blind_caveat
                 .as_ref()
@@ -4440,11 +4360,6 @@ path, or `file::symbol` for both `from` and `to`"
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
         response.merge_honesty(walk.honesty_summary());
-        let mut unchecked = crate::honesty::HonestySummary::default();
-        for gap in selection_gaps {
-            unchecked.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
-        }
-        response.merge_honesty(unchecked);
         let blast_radius = walk.into_radius_paginated(layer_budget, cursor, index.generation());
         let completeness = CompositeCompleteness::from_responses([
             ResponseCompleteness::from(&response),

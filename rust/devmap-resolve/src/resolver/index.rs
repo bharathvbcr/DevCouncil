@@ -157,6 +157,7 @@ impl Resolver {
         self.uppercase_local_names.clear();
         self.rust_deref_targets.clear();
         self.rust_blanket_methods.clear();
+        self.rust_item_macro_names.clear();
         self.cpp_index.clear();
         self.csharp_index.clear();
         self.php_index.clear();
@@ -918,9 +919,21 @@ impl Resolver {
                 })
                 .clone();
             self.scope_children
-                .entry((ext.file_path.clone(), parent, sym.name.clone()))
+                .entry((ext.file_path.clone(), parent.clone(), sym.name.clone()))
                 .or_default()
                 .push((sym.kind, Arc::clone(&identity)));
+            for key in Self::sql_routine_keys(ext, sym) {
+                self.scope_children
+                    .entry((ext.file_path.clone(), parent.clone(), key.clone()))
+                    .or_default()
+                    .push((sym.kind, Arc::clone(&identity)));
+                self.symbol_index.entry(key).or_default().push((
+                    ext.file_path.clone(),
+                    sym.kind,
+                    family,
+                    Arc::clone(&identity),
+                ));
+            }
             if matches!(sym.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule) {
                 let declaring = self.selector_symbols.entry(sym.name.clone()).or_default();
                 if !declaring.iter().any(|known| known.file == ext.file_path) {
@@ -993,6 +1006,14 @@ impl Resolver {
                     }
                 })
                 .or_insert_with(|| Some(target.clone()));
+        }
+        if family == LangFamily::Rust {
+            for name in super::call_chain::item_macro_names(ext) {
+                self.rust_item_macro_names
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(ext.file_path.clone());
+            }
         }
         if !ext.rust_blanket_impl_params.is_empty() {
             for sym in ext

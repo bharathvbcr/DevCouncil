@@ -326,27 +326,6 @@ pub(crate) fn sweep(engine: &StoreQueryEngine) -> (Seen, Vec<String>) {
             Err(e) => errored.push(format!("affected_tests_with_symbols({targets:?}): {e}")),
         }
     }
-    // The variant that adds a caller's own selection to the walk; one that adds
-    // nothing is enough to reach every exit.
-    for targets in [vec!["chain.py"], vec!["d"], vec!["nope_unknown"], vec![]] {
-        let select = |_: &[String], _: &[devmap_query::AffectedTest]| devmap_query::TestSelection {
-            added: Vec::new(),
-            gaps: Vec::new(),
-        };
-        match engine.affected_tests_selecting(&s(&targets), 4_000, 0.0, 3, None, &select) {
-            Ok(r) => {
-                rec!(
-                    format!("affected_tests_selecting({targets:?}).tests"),
-                    r.tests.source_freshness
-                );
-                rec!(
-                    format!("affected_tests_selecting({targets:?}).layers"),
-                    r.blast_radius.layers.source_freshness
-                );
-            }
-            Err(e) => errored.push(format!("affected_tests_selecting({targets:?}): {e}")),
-        }
-    }
     resp!("dead_symbols", engine.dead_symbols(4_000));
     match engine.clones(4_000, None, 3, None) {
         Ok(r) => rec!("clones.groups", r.groups.source_freshness),

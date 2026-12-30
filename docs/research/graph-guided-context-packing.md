@@ -1,8 +1,10 @@
 # Graph-Guided Context Packing (`devmap_context_pack`) — Research & Benchmark Report
 
-**Status:** Experimental (`DEVMAP_EXP_CONTEXT_PACK=1`), ledger status `iterate`
+**Status:** Dropped on 2026-12-30, ledger status `drop`; the code is removed
 **Date:** 2026-12-15 (first trial, debug build); 2026-12-18 (Stage 1 release-build evaluation, section 5)
-**Recommendation:** **Drop, pending an owner decision.** The Stage 1 release-build evaluation failed both gates: p95 latency and the paired MRR interval (section 5). Nothing has been removed.
+**Decision:** **Drop**, approved by the repository owner. The Stage 1 release-build evaluation failed both gates: p95 latency and the paired MRR interval (section 5).
+
+**This is a record of removed code.** The present tense below describes the code as it was measured. The flag, the packer, the CLI command, the MCP tool, `rank-eval context-pack` and `agenttokens` arm G no longer exist, so the commands that use them need commit `8b4344ae`, the last one that has them.
 
 ---
 
@@ -96,12 +98,12 @@ Measured across all 50 queries (unoptimized debug `devmap` binary, cold process 
 
 ## 3. Paired Agent Benchmark Arms (`agenttokens` & `manvibench`)
 
-Live LLM agent runs were **not** executed in this sandbox (no `claude` binary or live LLM API credentials are provisioned here). Instead, both harnesses now ship with reproducible paired arm definitions and unit tests so operators can run the live token-efficiency & pass-rate study directly:
+Live LLM agent runs were **not** executed in this sandbox (no `claude` binary or live LLM API credentials are provisioned here). Instead, both harnesses got reproducible paired arm definitions and unit tests so that operators could run the live token-efficiency & pass-rate study directly:
 
 ### 3.1 `DevCouncil/benchmarks/agenttokens` (`ArmG`)
 - **Arm `V`:** Vanilla Claude Code (grep/read baseline, no DevCouncil).
 - **Arm `F`:** Agent build + Dev Map Claude plugin (`devmap ask` / default MCP surface, `DEVMAP_EXP_CONTEXT_PACK` unset).
-- **Arm `G` (new):** Identical to `F`, plus `DEVMAP_EXP_CONTEXT_PACK=1` injected in `armEnv`, exposing `devmap_context_pack` and `devmap context-pack`.
+- **Arm `G` (removed with the packer):** Identical to `F`, plus `DEVMAP_EXP_CONTEXT_PACK=1` injected in `armEnv`, exposing `devmap_context_pack` and `devmap context-pack`.
 - **Paired comparisons in `analyze.go`:** `{ArmG, ArmV}` (`G/V`) and `{ArmG, ArmF}` (`G/F`) are computed automatically when `G` rows exist.
 - **Reproducible command:**
   ```bash
@@ -145,7 +147,7 @@ Live LLM agent runs were **not** executed in this sandbox (no `claude` binary or
 
 These figures are copied from the report in pull request #740, which was closed without merging. Its run files and logs were not committed, so the numbers have not been checked against raw output, and they have not been re-measured on current code.
 
-**What was measured is not what the build does today.** The evaluation ran `devmap build` with `StoreQueryEngine::build_body_fts_index` wired in behind `DEVMAP_EXP_CONTEXT_PACK=1`, on that pull request's branch, so that `context-pack` could use the `<store>.body_fts.sqlite` pre-filter. On main, `devmap build` does not call that function (only tests do). Without the sidecar, a repository of more than 128 indexed files is pre-filtered from the symbol-search hits and file paths instead.
+**What was measured is not what the build does today.** The evaluation ran `devmap build` with `StoreQueryEngine::build_body_fts_index` wired in behind `DEVMAP_EXP_CONTEXT_PACK=1`, on that pull request's branch, so that `context-pack` could use the `<store>.body_fts.sqlite` pre-filter. On main, `devmap build` never called that function (only tests did). Without the sidecar, a repository of more than 128 indexed files was pre-filtered from the symbol-search hits and file paths instead.
 
 Release binaries of `devmap` and `rank-eval` were built (`opt-level=3`, with LTO off and 16 codegen units for `devmap`, unlike the shipped release profile). The repositories were the five pinned in `benchmarks/retrieval-eval/repos.json`, plus DevCouncil at `358514d78` (3,295 files) for the latency gate. No paid API calls were made.
 
@@ -240,8 +242,8 @@ The `HEAD` rows index `358514d78` but are differenced against the `devmap-ask` r
 
 ---
 
-## 6. Ship / Drop Recommendation
+## 6. Decision: Drop (2026-12-30)
 
-**Recommendation: drop, pending an owner decision.** Both Stage 1 gates failed, which meets the refuting result stated in [context-pack.md](context-pack.md). Until the owner decides, the ledger stays at `iterate`, the code stays, and the tool stays off by default. The paid agent runs in section 3 were not run.
+**Dropped, approved by the repository owner.** Both Stage 1 gates failed, which meets the refuting result stated in [context-pack.md](context-pack.md). The ledger says `drop` and the code is removed; context-pack.md lists what went. The paid agent runs in section 3 were not run.
 
-This replaces the earlier recommendation to keep iterating, which rested on the debug-build trial in section 2: +0.097 MRR over `devmap ask` on `W-stranger-nodocs` (95% CI [+0.010, +0.194]). That lead did not hold against a `devmap ask` that includes `ask_body_fts`.
+The first recommendation was to keep iterating. It rested on the debug-build trial in section 2: +0.097 MRR over `devmap ask` on `W-stranger-nodocs` (95% CI [+0.010, +0.194]). That lead did not hold against a `devmap ask` that includes `ask_body_fts`.

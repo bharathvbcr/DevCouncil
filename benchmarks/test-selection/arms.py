@@ -6,8 +6,6 @@ ground truth. The test-file universe (files that executed at least one test in
 the clean runs) is applied afterwards, identically, to every arm.
 
   arms.py --repo NAME --devmap BIN     writes data/NAME/selected.jsonl
-      --prototype-devmap BIN           adds the `prototype` arm: a build from before the
-                                       rule shipped, which still reads DEVMAP_EXP_TEST_SELECTION
 """
 import argparse
 import ast
@@ -354,8 +352,8 @@ class DevMap:
             ms += t
         return files, complete, ms, sorted(kinds)
 
-    def affected(self, locs, *extra, env=None):
-        v, ms = self.call("affected", *sorted({l[0] for l in locs}), *extra, env=env)
+    def affected(self, locs, *extra):
+        v, ms = self.call("affected", *sorted({l[0] for l in locs}), *extra)
         complete = not v["tests"].get("hidden") and not v.get("walk_incomplete") and not v["tests"].get("walk_incomplete")
         return {x["path"] for x in v["tests"]["items"]}, bool(complete), ms, [f"hidden:{v['tests'].get('hidden')}"]
 
@@ -366,22 +364,22 @@ def files_with_tests(repo, data):
     return {f for f in files if not f.startswith(tuple(repo.get("not_tests", ())))}
 
 
-def build(devmap, root, db):
-    """A cold index of `root` at `db`; the seconds it took."""
+def build_store(devmap, root, name):
+    """A fresh store of `root`, built by the `devmap` that will answer from it."""
+    db = oracle.WORK / "db" / f"{name}.sqlite"
     db.parent.mkdir(exist_ok=True)
     for old in db.parent.glob(db.name + "*"):
         old.unlink()
-    t = time.time()
     subprocess.run([devmap, "--root", str(root), "--db", str(db), "--no-daemon", "--progress", "never", "build"], check=True,
                    capture_output=True)
-    return time.time() - t
+    return db
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
     ap.add_argument("--devmap", required=True)
-    ap.add_argument("--prototype-devmap")
+    ap.add_argument("--prototype", help="a devmap built at 5c946751, the commit that added the flagged prototype; without it that arm is left out")
     a = ap.parse_args()
     repo = oracle.corpus()[a.repo]
     root = oracle.WORK / "repos" / repo["name"]
@@ -389,30 +387,31 @@ def main():
     dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, capture_output=True, text=True).stdout
     if dirty:
         sys.exit(f"{repo['name']}: the tree is not clean:\n{dirty}")
-    db = oracle.WORK / "db" / f"{repo['name']}.sqlite"
-    build_s = build(a.devmap, root, db)
+    t = time.time()
+    db = build_store(a.devmap, root, repo["name"])
+    build_s = time.time() - t
     tests = files_with_tests(repo, data)
     tree = Tree(root, repo)
     names, closure, dm = Names(tree), Closure(tree), DevMap(a.devmap, root, db)
     prototype = None
-    if a.prototype_devmap:
-        old_db = oracle.WORK / "db" / f"{repo['name']}.prototype.sqlite"
-        build(a.prototype_devmap, root, old_db)
-        prototype = DevMap(a.prototype_devmap, root, old_db)
+    if a.prototype:
+        # Its own store: the two builds need not read each other's format.
+        prototype = DevMap(a.prototype, root, build_store(a.prototype, root, f"{repo['name']}-prototype"))
     with (data / "selected.jsonl").open("w") as h:
         for f in json.loads((data / "faults.json").read_text()):
             if f["kind"] == "placebo":
                 continue
             locs = locations(f)
             row = {"id": f["id"], "arms": {}}
-            prototyped = {"prototype": prototype.blast(locs, env={"DEVMAP_EXP_TEST_SELECTION": "1"})} if prototype else {}
-            for arm, (files, complete, ms, why) in {
+            selected = {
                 "blast": dm.blast(locs),
-                **prototyped,
                 "blast_deep": dm.blast(locs, "--depth", "16"),
                 "affected": dm.affected(locs),
                 "affected_wide": dm.affected(locs, "--budget", "100000", "--depth", "16"),
-            }.items():
+            }
+            if prototype:
+                selected["prototype"] = prototype.blast(locs, env={"DEVMAP_EXP_TEST_SELECTION": "1"})
+            for arm, (files, complete, ms, why) in selected.items():
                 row["arms"][arm] = {"files": sorted(files & tests), "outside": len(files - tests), "complete": complete, "ms": round(ms, 1), "why": why}
             for arm, files in {
                 "mention": arm_mention(tree, locs, tests), "convention": arm_convention(tree, locs, tests),

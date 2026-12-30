@@ -1569,6 +1569,8 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_project_root: None,
                     php_uses: php_using_extraction.usings,
                     php_namespace_scopes: php_using_extraction.namespace_scopes,
+                    // Read from the text after recovery (`sqlddl`).
+                    sql_routine_schemas: Vec::new(),
                     clone_blocks,
                     process_invocations: Vec::new(),
                     go_binary_hints: Vec::new(),

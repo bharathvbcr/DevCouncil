@@ -22,7 +22,7 @@ use crate::model::{
     BreakingSeverity, BreakingVerdict, CacheStats, CachedSymbolDecl, DegradedReason,
     FileBreakingDelta, RouteContractFinding, SymbolDelta, SymbolDeltaKind, SCHEMA_VERSION,
 };
-use crate::routes::{evaluate_route_contracts, evaluate_route_contracts_stacked};
+use crate::routes::{evaluate_route_contracts, evaluate_route_contracts_stacked, RouteCheck};
 
 #[derive(Clone, Copy)]
 enum BreakingCheckSource<'a> {
@@ -76,7 +76,7 @@ impl<'a> BreakingCheckSource<'a> {
         repo_root: &Path,
         changed_files: &BTreeSet<String>,
         cancel: &Cancel,
-    ) -> anyhow::Result<Option<Vec<RouteContractFinding>>> {
+    ) -> anyhow::Result<Option<RouteCheck>> {
         match self {
             Self::Plain(store) => evaluate_route_contracts(repo_root, store, changed_files, cancel),
             Self::Stacked(stacked) => {
@@ -532,9 +532,21 @@ fn check_range_source(
         // Taken before the scan, so that an edit made during it is not missed.
         let before = on_disk();
         match source.evaluate_routes(repo_root, &diff_ctx.changed_files, cancel) {
-            Ok(Some(rc)) => {
+            Ok(Some(check)) => {
                 scanned = before;
-                rc
+                // What was found stands; "nothing found" would not.
+                if check.unsearched > 0 {
+                    degraded.push(DegradedReason {
+                        code: "route_scan_incomplete".to_string(),
+                        path: None,
+                        message: format!(
+                            "{} file(s) that this change concerns were not searched to the \
+                             end: past a limit of the scan, too large or unreadable",
+                            check.unsearched
+                        ),
+                    });
+                }
+                check.findings
             }
             Ok(None) => Vec::new(),
             Err(err) => {

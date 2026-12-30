@@ -339,7 +339,8 @@ Verifies the working-tree diff for `TASK_ID` through Go `verify.Run()`: no-work,
 
 `devcouncil pr-gate` judges a commit range. Exit 0 is a pass, 1 a blocking finding, 2 a check that could not run (`degraded`). `notices` in the report never change the outcome.
 
-- **A changed file that cannot be read** at the merge base degrades its preview, and changed lines that cannot be read degrade breaking-check. What was found is still reported.
+- **A changed file that cannot be read** at the merge base degrades its preview, and changed lines that cannot be read degrade breaking-check. What was found is still reported. `route_scan_incomplete` means that a changed file, or a handler of a route whose client changed, was not searched to the end. When that handler changed too, any other indexed file that was not searched gives this code as well, because it may hold an unchanged client that reads a key the handler no longer returns.
+- **Response fields** are compared only for routes whose client file changed. A change of only the handler is not checked against its clients. Files over 1 MiB are not in the index and are left out of this comparison without a message.
 - **Another base commit.** When diff-check compared against a commit other than the merge base, the gate degrades with `diff_check_base_mismatch` and keeps the findings.
 - **Merge results** withhold secret-spelled paths.
 
@@ -520,7 +521,7 @@ devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept
 ### Complete `devmap` Subcommand Reference
 
 <!-- BEGIN GENERATED: devmap-commands -->
-Live `devmap` CLI subcommands (69 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+Live `devmap` CLI subcommands (68 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
 
 | Subcommand | Aliases | Summary |
 |---|---|---|
@@ -530,7 +531,6 @@ Live `devmap` CLI subcommands (69 commands from `Cli::command()` in `rust/devmap
 | `devmap search` | — | Find symbols by name (FTS5 prefix or `--semantic` TF-IDF). |
 | `devmap ask` | — | Plain-language find over names, docstrings, and the call graph. |
 | `devmap ask-evidence` | — | Alias for `ask --evidence` matching MCP `devmap_ask_evidence`. |
-| `devmap context-pack` | — | Experimental graph-guided context packing (requires `DEVMAP_EXP_CONTEXT_PACK=1`). |
 | `devmap deps` | `dependencies` | Outbound dependencies of a file or symbol. |
 | `devmap impact` | — | Inbound callers and blast radius of a file or symbol. |
 | `devmap neighbors` | — | Callers and callees for several targets in one invocation. |

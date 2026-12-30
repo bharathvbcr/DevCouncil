@@ -21,7 +21,7 @@ pub mod bounded;
 pub mod cancel;
 pub mod cas;
 pub mod code_graph;
-pub use crate::engine::{context_pack, BLAST_LAYER_NODE_SAMPLE};
+pub use crate::engine::BLAST_LAYER_NODE_SAMPLE;
 pub mod contract;
 pub mod cypher;
 pub mod definition_lines;
@@ -109,14 +109,6 @@ pub use code_graph::{
     write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING, CODE_GRAPH_EXPORT_MAX_BYTES,
     CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
 };
-pub use context_pack::{
-    body_fts_path_for_store, is_context_pack_enabled, parse_exp_flag, BodyFtsBuildStats,
-    ContextPackOmissions, ContextPackOptions, ContextPackReport, FocalSymbol, NeighborSkeleton,
-    CONTEXT_PACK_DEFAULT_BUDGET, CONTEXT_PACK_DEFAULT_FOCAL_COUNT, CONTEXT_PACK_DEFAULT_HOPS,
-    CONTEXT_PACK_DEFAULT_MAX_NODES, CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE,
-    CONTEXT_PACK_MAX_FOCAL_COUNT, CONTEXT_PACK_MAX_HOPS, CONTEXT_PACK_MAX_NODES,
-    EXP_CONTEXT_PACK_ENV,
-};
 pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{
     diff_check_stacked, diff_check_store, is_diff_check_eligible, DiffCheckDegraded,
@@ -134,7 +126,6 @@ pub use diff_fingerprint::{
     compute_working_tree_diff_fingerprint, extract_file_symbol_signatures,
 };
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
-pub use engine::TestSelection;
 pub use engine::{
     budget_take, clone_group_tokens, clone_path_scope, god_file_tokens, god_node_tokens,
     graph_core_for_stacked, graph_core_for_stacked_cancellable, graph_core_for_store,

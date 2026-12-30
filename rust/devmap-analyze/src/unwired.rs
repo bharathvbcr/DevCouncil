@@ -9,11 +9,11 @@ use devmap_extract::framework_registry::{
 };
 use devmap_extract::languages::Capability;
 use devmap_extract::model::{
-    confidence_millis, EdgeKind, Extraction, FileLiveness, ParseOutcome, WiringKind,
+    confidence_millis, EdgeKind, Extraction, FileLiveness, ParseOutcome, SymbolKind, WiringKind,
 };
-use devmap_resolve::model::ResolvedEdge;
+use devmap_resolve::model::{Evidence, ResolutionKind, ResolvedEdge};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Milliconfidence floor for the confident (`extracted`) tier.
 ///
@@ -280,6 +280,111 @@ fn is_wiring_evidence(edge: &ResolvedEdge) -> bool {
     is_wiring_evidence_fields(edge.edge_kind, edge.confidence.0)
 }
 
+fn parent_dir(path: &str) -> &str {
+    path.rfind(['/', '\\']).map_or("", |at| &path[..at])
+}
+
+/// Production Go package-level function targets declared across two or more
+/// mutually exclusive `//go:build`-constrained files in the same package.
+///
+/// Mirrors `Resolver::go_build_variants` in `devmap-resolve` and
+/// `go_build_variant_identities` in `liveness.rs`: Go forbids two
+/// package-level declarations of one name in a package, so two or more
+/// build-constrained files declaring the same function name in one
+/// `(dir, package)` can only coexist because their build tags are mutually
+/// exclusive. Any unconstrained sibling or duplicate declaration in the same
+/// file disqualifies the group.
+fn go_build_variant_function_targets<'a>(
+    extractions: &'a [Extraction],
+) -> HashSet<(&'a str, &'a str)> {
+    struct Group<'a> {
+        files: HashSet<&'a str>,
+        constrained: usize,
+        has_same_file_dup: bool,
+        targets: Vec<(&'a str, &'a str, &'a str)>,
+    }
+
+    let mut groups: HashMap<(&'a str, &'a str, &'a str), Group<'a>> = HashMap::new();
+    for ext in extractions {
+        if ext.language != "go" {
+            continue;
+        }
+        if ext.file_path.ends_with("_test.go")
+            || ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile)
+        {
+            continue;
+        }
+        let Some(package) = ext.go_package.as_deref().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let dir = parent_dir(&ext.file_path);
+        for sym in &ext.symbols {
+            if sym.kind != SymbolKind::Function {
+                continue;
+            }
+            let file_level = sym
+                .parent_symbol
+                .as_deref()
+                .is_none_or(|parent| parent == ext.file_path);
+            if !file_level {
+                continue;
+            }
+            let group = groups
+                .entry((dir, package, sym.name.as_str()))
+                .or_insert_with(|| Group {
+                    files: HashSet::new(),
+                    constrained: 0,
+                    has_same_file_dup: false,
+                    targets: Vec::new(),
+                });
+            if group.files.insert(ext.file_path.as_str()) {
+                group.constrained += usize::from(ext.go_build_constrained);
+                group.targets.push((
+                    ext.file_path.as_str(),
+                    sym.qualified_name.as_str(),
+                    sym.name.as_str(),
+                ));
+            } else {
+                group.has_same_file_dup = true;
+            }
+        }
+    }
+
+    let mut targets = HashSet::new();
+    for group in groups.into_values() {
+        if group.has_same_file_dup
+            || group.files.len() < 2
+            || group.files.len() != group.constrained
+        {
+            continue;
+        }
+        for (file_path, qualified_name, name) in group.targets {
+            targets.insert((file_path, qualified_name));
+            targets.insert((file_path, name));
+        }
+    }
+    targets
+}
+
+/// Whether a resolved edge is a verified Go build-variant dispatch call.
+///
+/// `Resolver::go_build_variants` emits same-package calls to mutually exclusive
+/// `//go:build` functions as `Resolution::Dispatch` edges at 0.40 confidence,
+/// which falls below `EXTRACTED_FLOOR_MILLIS` (900). Uses `evidence` rather
+/// than `resolution` or `details` because persisted store reads omit
+/// `resolution` and `details` while preserving `evidence.kind`.
+fn is_go_build_variant_dispatch_wiring(
+    edge_kind: EdgeKind,
+    evidence: Option<Evidence>,
+    target_file: &str,
+    target_symbol: &str,
+    go_variant_targets: &HashSet<(&str, &str)>,
+) -> bool {
+    edge_kind == EdgeKind::Calls
+        && evidence.map(|e| e.kind) == Some(ResolutionKind::Dispatch)
+        && go_variant_targets.contains(&(target_file, target_symbol))
+}
+
 /// Iterative Tarjan's SCC over a file dependency graph.
 ///
 /// Returns components in reverse topological order (sinks before sources), so
@@ -530,10 +635,19 @@ pub fn extract_unwired_repo_summary(
         .filter(|f| f.is_non_authoring_importer)
         .map(|f| f.file_path.as_str())
         .collect();
-    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    let go_variant_targets = go_build_variant_function_targets(extractions);
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     let mut wiring_edges: Vec<(String, String)> = Vec::new();
     for edge in edges {
-        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
+        let is_wiring = is_wiring_evidence(edge)
+            || is_go_build_variant_dispatch_wiring(
+                edge.edge_kind,
+                edge.evidence,
+                edge.target_file.as_str(),
+                edge.target_symbol.as_str(),
+                &go_variant_targets,
+            );
+        if !is_wiring || edge.source_file == edge.target_file {
             continue;
         }
         if non_authoring.contains(edge.source_file.as_str()) {
@@ -595,12 +709,19 @@ pub fn unwired_candidates_view<R: devmap_resolve::interned::ResolutionView>(
         .filter(|f| f.is_non_authoring_importer)
         .map(|f| f.file_path.as_str())
         .collect();
-    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    let go_variant_targets = go_build_variant_function_targets(extractions);
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     let mut wiring_edges: Vec<(String, String)> = Vec::new();
     for edge in resolution.edges_iter() {
-        if !is_wiring_evidence_fields(edge.edge_kind, edge.confidence.0)
-            || edge.source_file == edge.target_file
-        {
+        let is_wiring = is_wiring_evidence_fields(edge.edge_kind, edge.confidence.0)
+            || is_go_build_variant_dispatch_wiring(
+                edge.edge_kind,
+                edge.evidence,
+                edge.target_file,
+                edge.target_symbol,
+                &go_variant_targets,
+            );
+        if !is_wiring || edge.source_file == edge.target_file {
             continue;
         }
         if non_authoring.contains(edge.source_file) {
@@ -1655,5 +1776,317 @@ mod tests {
             "uncalled internal helper inside a route file must remain detectable by symbol liveness: {:?}",
             dead_symbols
         );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn go_build_variant_dispatch_wires_live_siblings_in_process_view_and_persisted_edges() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::model::ResolutionKind;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            (
+                "cmd/app/main.go",
+                "package main\n\nfunc main() {\n\tconfigurePlatform()\n}\n",
+            ),
+            (
+                "cmd/app/platform_unix.go",
+                "//go:build unix\n\npackage main\n\nfunc configurePlatform() {}\n",
+            ),
+            (
+                "cmd/app/platform_windows.go",
+                "//go:build windows\n\npackage main\n\nfunc configurePlatform() {}\n",
+            ),
+        ];
+
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        for target in ["cmd/app/platform_unix.go", "cmd/app/platform_windows.go"] {
+            assert!(
+                resolved.edges.iter().any(|e| {
+                    e.source_file == "cmd/app/main.go"
+                        && e.target_file == target
+                        && e.edge_kind == EdgeKind::Calls
+                        && e.evidence.map(|ev| ev.kind) == Some(ResolutionKind::Dispatch)
+                        && confidence_millis(e.confidence.0) < EXTRACTED_FLOOR_MILLIS
+                }),
+                "expected sub-0.90 Dispatch call edge from main.go to {target}, got: {:?}",
+                resolved.edges
+            );
+        }
+
+        // 1. In-process ResolvedEdge slice
+        let scan_in_process = unwired_candidates(&extractions, &resolved.edges);
+        assert!(
+            scan_in_process.paths.is_empty(),
+            "live Go build-variant siblings must not be unwired (in-process): {:?}",
+            scan_in_process.paths
+        );
+
+        // 2. ResolutionView path (used during generation analysis)
+        let scan_view = unwired_candidates_view(&extractions, &resolved);
+        assert!(
+            scan_view.paths.is_empty(),
+            "live Go build-variant siblings must not be unwired (view): {:?}",
+            scan_view.paths
+        );
+
+        // 3. Persisted-style edges where resolution and details are None, matching stored_edge_to_resolved
+        let persisted_edges: Vec<ResolvedEdge> = resolved
+            .edges
+            .iter()
+            .cloned()
+            .map(|mut edge| {
+                edge.resolution = None;
+                edge.details = None;
+                edge
+            })
+            .collect();
+        let scan_persisted = unwired_candidates(&extractions, &persisted_edges);
+        assert!(
+            scan_persisted.paths.is_empty(),
+            "live Go build-variant siblings must not be unwired (persisted edges): {:?}",
+            scan_persisted.paths
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn go_build_variant_dispatch_negative_cases_stay_unwired() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            // Live entry point so the corpus has a real root.
+            ("cmd/app/main.go", "package main\n\nfunc main() {}\n"),
+            // 1. Uncalled build-variant files must stay DirectZeroInbound.
+            (
+                "pkg/uncalled/impl_unix.go",
+                "//go:build unix\n\npackage uncalled\n\nfunc orphanVariant() {}\n",
+            ),
+            (
+                "pkg/uncalled/impl_windows.go",
+                "//go:build windows\n\npackage uncalled\n\nfunc orphanVariant() {}\n",
+            ),
+            // 2. Build-variant files called only by an unwired file must peel as PeeledDeadChain.
+            (
+                "pkg/deadchain/caller.go",
+                "package deadchain\n\nfunc unusedCaller() {\n\tchainedVariant()\n}\n",
+            ),
+            (
+                "pkg/deadchain/impl_unix.go",
+                "//go:build unix\n\npackage deadchain\n\nfunc chainedVariant() {}\n",
+            ),
+            (
+                "pkg/deadchain/impl_windows.go",
+                "//go:build windows\n\npackage deadchain\n\nfunc chainedVariant() {}\n",
+            ),
+            // 3. Build-variant files called only by a _test.go file must stay DirectZeroInbound.
+            (
+                "pkg/testonly/only_test.go",
+                "package testonly\n\nimport \"testing\"\n\nfunc TestOnly(t *testing.T) {\n\ttestOnlyVariant()\n}\n",
+            ),
+            (
+                "pkg/testonly/impl_unix.go",
+                "//go:build unix\n\npackage testonly\n\nfunc testOnlyVariant() {}\n",
+            ),
+            (
+                "pkg/testonly/impl_windows.go",
+                "//go:build windows\n\npackage testonly\n\nfunc testOnlyVariant() {}\n",
+            ),
+            // 4. Dead unconstrained Go file must stay DirectZeroInbound.
+            (
+                "pkg/dead/orphan.go",
+                "package dead\n\nfunc neverCalled() {}\n",
+            ),
+        ];
+
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        let scan = unwired_candidates(&extractions, &resolved.edges);
+        let by_path: HashMap<&str, UnwiredReason> = scan
+            .candidates
+            .iter()
+            .map(|c| (c.path.as_str(), c.reason))
+            .collect();
+
+        assert_eq!(
+            by_path.get("pkg/uncalled/impl_unix.go"),
+            Some(&UnwiredReason::DirectZeroInbound),
+            "uncalled variant must remain DirectZeroInbound: {:?}",
+            scan.candidates
+        );
+        assert_eq!(
+            by_path.get("pkg/uncalled/impl_windows.go"),
+            Some(&UnwiredReason::DirectZeroInbound),
+            "uncalled variant must remain DirectZeroInbound: {:?}",
+            scan.candidates
+        );
+        assert_eq!(
+            by_path.get("pkg/deadchain/caller.go"),
+            Some(&UnwiredReason::DirectZeroInbound),
+            "dead caller must remain DirectZeroInbound: {:?}",
+            scan.candidates
+        );
+        assert_eq!(
+            by_path.get("pkg/deadchain/impl_unix.go"),
+            Some(&UnwiredReason::PeeledDeadChain),
+            "variant called only by dead file must peel as PeeledDeadChain: {:?}",
+            scan.candidates
+        );
+        assert_eq!(
+            by_path.get("pkg/deadchain/impl_windows.go"),
+            Some(&UnwiredReason::PeeledDeadChain),
+            "variant called only by dead file must peel as PeeledDeadChain: {:?}",
+            scan.candidates
+        );
+        assert_eq!(
+            by_path.get("pkg/testonly/impl_unix.go"),
+            Some(&UnwiredReason::DirectZeroInbound),
+            "variant called only by _test.go must remain DirectZeroInbound: {:?}",
+            scan.candidates
+        );
+        assert_eq!(
+            by_path.get("pkg/testonly/impl_windows.go"),
+            Some(&UnwiredReason::DirectZeroInbound),
+            "variant called only by _test.go must remain DirectZeroInbound: {:?}",
+            scan.candidates
+        );
+        assert_eq!(
+            by_path.get("pkg/dead/orphan.go"),
+            Some(&UnwiredReason::DirectZeroInbound),
+            "dead unconstrained Go file must remain DirectZeroInbound: {:?}",
+            scan.candidates
+        );
+    }
+
+    #[test]
+    fn go_build_variant_dispatch_excludes_interface_methods_and_unconstrained_dups() {
+        use devmap_extract::model::{ExtractedSymbol, Span, SymbolKind};
+        use devmap_resolve::model::{Evidence, ResolutionKind, ResolutionSource};
+
+        let make_sym =
+            |file: &str, name: &str, qualified: &str, kind: SymbolKind| ExtractedSymbol {
+                name: name.to_string(),
+                qualified_name: qualified.to_string(),
+                kind,
+                span: Span {
+                    start_byte: 0,
+                    end_byte: 10,
+                },
+                is_exported: false,
+                docstring: None,
+                signature: None,
+                parent_symbol: Some(file.to_string()),
+                body_signature: None,
+                declaration_hash: None,
+                return_type: None,
+                php_namespace: None,
+                is_test_scoped: false,
+            };
+
+        let mut entry = synthetic_extraction(
+            "pkg/entry.go",
+            "go",
+            vec![WiringAnnotation {
+                kind: WiringKind::RuntimeEntryPoint,
+                target_symbol: "main".to_string(),
+                details: "func main".to_string(),
+            }],
+        );
+        entry.go_package = Some("pkg".to_string());
+
+        // Two unconstrained files declaring the same function name -> NOT valid build variants.
+        let mut uncon_a = synthetic_extraction("pkg/uncon_a.go", "go", vec![]);
+        uncon_a.go_package = Some("pkg".to_string());
+        uncon_a.go_build_constrained = false;
+        uncon_a.symbols.push(make_sym(
+            "pkg/uncon_a.go",
+            "dupFn",
+            "pkg/uncon_a.go::dupFn",
+            SymbolKind::Function,
+        ));
+
+        let mut uncon_b = synthetic_extraction("pkg/uncon_b.go", "go", vec![]);
+        uncon_b.go_package = Some("pkg".to_string());
+        uncon_b.go_build_constrained = true;
+        uncon_b.symbols.push(make_sym(
+            "pkg/uncon_b.go",
+            "dupFn",
+            "pkg/uncon_b.go::dupFn",
+            SymbolKind::Function,
+        ));
+
+        // Two constrained files declaring a Method (interface dispatch, not package-level Function).
+        let mut iface_a = synthetic_extraction("pkg/iface_a.go", "go", vec![]);
+        iface_a.go_package = Some("pkg".to_string());
+        iface_a.go_build_constrained = true;
+        iface_a.symbols.push(make_sym(
+            "pkg/iface_a.go",
+            "Run",
+            "pkg/iface_a.go::ImplA.Run",
+            SymbolKind::Method,
+        ));
+
+        let mut iface_b = synthetic_extraction("pkg/iface_b.go", "go", vec![]);
+        iface_b.go_package = Some("pkg".to_string());
+        iface_b.go_build_constrained = true;
+        iface_b.symbols.push(make_sym(
+            "pkg/iface_b.go",
+            "Run",
+            "pkg/iface_b.go::ImplB.Run",
+            SymbolKind::Method,
+        ));
+
+        let dispatch_edge = |target_file: &str, target_symbol: &str| ResolvedEdge {
+            source_file: "pkg/entry.go".to_string(),
+            source_symbol: "pkg/entry.go::main".to_string(),
+            target_file: target_file.to_string(),
+            target_symbol: target_symbol.to_string(),
+            edge_kind: EdgeKind::Calls,
+            confidence: Confidence(0.4),
+            resolution: None,
+            evidence: Some(Evidence {
+                kind: ResolutionKind::Dispatch,
+                source: ResolutionSource::Resolver,
+            }),
+            details: None,
+            access_mode: None,
+        };
+
+        let extractions = vec![entry, uncon_a, uncon_b, iface_a, iface_b];
+        let edges = vec![
+            dispatch_edge("pkg/uncon_a.go", "pkg/uncon_a.go::dupFn"),
+            dispatch_edge("pkg/uncon_b.go", "pkg/uncon_b.go::dupFn"),
+            dispatch_edge("pkg/iface_a.go", "pkg/iface_a.go::ImplA.Run"),
+            dispatch_edge("pkg/iface_b.go", "pkg/iface_b.go::ImplB.Run"),
+        ];
+
+        let scan = unwired_candidates(&extractions, &edges);
+        for expected_unwired in [
+            "pkg/uncon_a.go",
+            "pkg/uncon_b.go",
+            "pkg/iface_a.go",
+            "pkg/iface_b.go",
+        ] {
+            assert!(
+                scan.paths.iter().any(|p| p == expected_unwired),
+                "non-variant Dispatch target {expected_unwired} must stay unwired: {:?}",
+                scan.paths
+            );
+        }
     }
 }

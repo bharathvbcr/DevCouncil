@@ -662,6 +662,27 @@ impl Resolver {
         )
     }
 
+    /// `Box` of `Box<T>`, when the type arguments end the type: `Box<T>.Inner`
+    /// and `Box<T>?` are other types.
+    fn swift_generic_head(written: &str) -> Option<&str> {
+        let (head, arguments) = written.split_at(written.find('<')?);
+        let mut depth = 0usize;
+        for (index, ch) in arguments.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' if !arguments[..index].ends_with('-') => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return (index + 1 == arguments.len() && Self::is_plain_ident(head))
+                            .then_some(head);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub(super) fn swift_chained_receiver(
         &self,
         file: &str,
@@ -706,6 +727,17 @@ impl Resolver {
             .strip_prefix("some ")
             .or_else(|| written.trim().strip_prefix("any "))
             .unwrap_or_else(|| written.trim());
+        // `-> Box<T>` is a `Box`: a Swift generic is the type its name declares,
+        // where the shared rule sees through a wrapper of Rust or C++ that has
+        // the same name.
+        let written = Self::swift_generic_head(written).unwrap_or(written);
+        // `x.me()?.m()` reaches here as `x.me()`: the mark is not in the text.
+        // A method that hands back its own type leaves the chain on that type,
+        // and any other optional stays untyped, since `.map` may be meant.
+        let written = match written.strip_suffix('?') {
+            Some(value) if value == base => value,
+            _ => written,
+        };
         let mut nominal = Self::admissible_nominal_type(written)?;
         if nominal == "Self" {
             // `-> Self` is the receiver's own concrete type, whichever

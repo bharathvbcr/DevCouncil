@@ -40,11 +40,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
-use dc_regress::rust_tests::{self, DEEP_WALK};
+use dc_regress::rust_tests::{self, RustTree, DEEP_WALK};
 use dc_regress::{
     AffectedTestFile, AffectedTestReason, BlobIdentity, BlobReader, CodeGraph, ConeEntry,
     GraphSymbol, WalkCaveat, WalkCompleteness, WalkReasonCollector,
 };
+use devmap_extract::safe_fs::RepoReader;
+use devmap_extract::MAX_SOURCE_BYTES;
 use devmap_query::model::{Request, ResolutionAvailability};
 use devmap_query::{
     HonestyCategory, HonestyCaveat, HonestySummary, StackedStore, StoreQueryEngine,
@@ -74,235 +76,293 @@ const TESTS_BUDGET: u32 = 60_000;
 /// compiled into it.
 const SEAM_WALK_DEPTH: usize = 8;
 
-/// The Rust test-selection rule over one set of changed files, shared by
-/// `blast` ([`StoreGraph::affected_tests`]) and `affected`
-/// ([`affected_tests_with_rust_selection`]):
+/// Retry the inbound walk at [`DEEP_WALK`] for each changed Rust file whose walk
+/// at `depth` found no test, so that one file's tests never stand in for
+/// another's. Only Rust tests are taken from the deeper walk.
 ///
-/// 1. A `DEEP_WALK` retry for each changed file whose own walk at the asked
-///    depth reached no test, so one file's tests never suppress another's.
-/// 2. Inline tests, and the integration tests of active Cargo workspace
-///    binaries, read at the indexed commit with bounded reads.
-struct RustSelection<'a> {
-    engine: &'a StoreQueryEngine<'a>,
-    preloaded: Option<&'a std::collections::HashSet<String>>,
-    git_program: &'a std::ffi::OsStr,
-    repo: &'a Path,
-    blobs: &'a BlobReader,
-    head_sha: Option<&'a str>,
+/// `alone_found_tests` is the answer for a single changed file, already known
+/// from the caller's own walk.
+fn deep_walk_tests(
+    engine: &StoreQueryEngine<'_>,
+    seeds_by_file: &BTreeMap<String, Vec<String>>,
+    depth: usize,
     min_confidence: f32,
-}
-
-impl RustSelection<'_> {
-    /// The tests to add for `rust_seeds_by_file`, and what could not be checked.
-    /// `seeds` is every seed of the walk, and `walk_found_tests` whether that
-    /// walk reached any test at all.
-    fn select(
-        &self,
-        seeds: &[String],
-        rust_seeds_by_file: &BTreeMap<String, Vec<String>>,
-        walk_found_tests: bool,
-        depth: u32,
-    ) -> (Vec<AffectedTestFile>, Vec<String>) {
-        let mut added: Vec<AffectedTestFile> = Vec::new();
-        let mut gaps: Vec<String> = Vec::new();
-        if depth < DEEP_WALK {
-            // One changed Rust file and no other seed: the walk already made
-            // answers for that file alone.
-            let one_file = rust_seeds_by_file.len() == 1
-                && seeds
-                    .iter()
-                    .all(|s| file_of(s).unwrap_or(s.as_str()).ends_with(".rs"));
-            let mut deep_added: BTreeMap<String, u32> = BTreeMap::new();
-            for file_seeds in rust_seeds_by_file.values() {
-                let file_has_tests = if one_file {
-                    walk_found_tests
-                } else {
-                    file_seeds
-                        .chunks(devmap_query::MAX_NEIGHBOR_TARGETS)
-                        .any(|chunk| {
-                            self.walk(chunk, depth as usize)
-                                .is_ok_and(|r| !r.tests.items.is_empty())
-                        })
-                };
-                if file_has_tests {
-                    continue;
-                }
-                for chunk in file_seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
-                    match self.walk(chunk, DEEP_WALK as usize) {
-                        Ok(deep_report) => {
-                            for test in &deep_report.tests.items {
-                                if !test.path.ends_with(".rs") {
-                                    continue;
-                                }
-                                let dist = test.depth as u32;
-                                deep_added
-                                    .entry(test.path.clone())
-                                    .and_modify(|held| *held = (*held).min(dist))
-                                    .or_insert(dist);
-                            }
+    alone_found_tests: Option<bool>,
+    test_symbols: Option<&HashSet<String>>,
+    gaps: &mut Vec<String>,
+) -> Vec<AffectedTestFile> {
+    if depth >= DEEP_WALK as usize {
+        return Vec::new();
+    }
+    let ask = |chunk: &[String], depth: usize| match test_symbols {
+        Some(symbols) => {
+            engine.affected_tests_with_symbols(chunk, TESTS_BUDGET, min_confidence, depth, symbols)
+        }
+        None => engine.affected_tests(chunk, TESTS_BUDGET, min_confidence, depth),
+    };
+    let mut nearest: BTreeMap<String, u32> = BTreeMap::new();
+    for seeds in seeds_by_file.values() {
+        let chunks = || seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS);
+        let found = alone_found_tests.unwrap_or_else(|| {
+            chunks().any(|chunk| ask(chunk, depth).is_ok_and(|r| r.tests.total > 0))
+        });
+        if found {
+            continue;
+        }
+        for chunk in chunks() {
+            match ask(chunk, DEEP_WALK as usize) {
+                Ok(report) => {
+                    if report.tests.truncated {
+                        gaps.push("rust deep-walk test list truncated by token budget".to_string());
+                    }
+                    for test in report.tests.items {
+                        if test.path.ends_with(".rs") {
+                            let distance = test.depth as u32;
+                            nearest
+                                .entry(test.path)
+                                .and_modify(|held| *held = (*held).min(distance))
+                                .or_insert(distance);
                         }
-                        Err(err) => gaps.push(format!("rust deep-walk fallback failed: {err}")),
                     }
                 }
+                Err(err) => gaps.push(format!("rust deep-walk fallback failed: {err}")),
             }
-            added.extend(
-                deep_added
-                    .into_iter()
-                    .map(|(path, distance)| AffectedTestFile {
-                        path,
-                        distance,
-                        reason: Some(AffectedTestReason::DeepWalk),
-                    }),
-            );
         }
+    }
+    nearest
+        .into_iter()
+        .map(|(path, distance)| AffectedTestFile {
+            path,
+            distance,
+            reason: Some(AffectedTestReason::DeepWalk),
+        })
+        .collect()
+}
 
-        let rust_files: Vec<String> = rust_seeds_by_file.keys().cloned().collect();
-        match self.head_sha {
-            Some(rev) if !rev.is_empty() && rev != "unknown" => {
-                let outcome = rust_tests::widen_at_commit(
-                    self.git_program,
-                    self.repo,
-                    self.blobs,
-                    rev,
-                    &rust_files,
-                    depth,
-                );
-                gaps.extend(outcome.gaps);
-                rust_tests::merge_widened_tests(&mut added, outcome.added);
+/// The working tree a generation was indexed from, as the Rust widening reads
+/// it: `affected` answers about what was indexed, uncommitted files included,
+/// so neither the list nor the text comes from a commit alone.
+struct IndexedTree {
+    files: BTreeSet<String>,
+    reader: RepoReader,
+}
+
+/// Whether the Rust widening looks at `path` at all.
+fn is_rust_or_manifest(path: &str) -> bool {
+    path.ends_with(".rs") || path == "Cargo.toml" || path.ends_with("/Cargo.toml")
+}
+
+impl IndexedTree {
+    /// The indexed files under `root`, and with them the committed files the
+    /// index does not hold (it can be told to skip some) that are still there.
+    ///
+    /// The second half comes from git when git can say; it is a gap only when
+    /// the index holds no manifest to go by.
+    fn new(
+        store: &Store,
+        stacked: Option<&StackedStore>,
+        root: &Path,
+        gaps: &mut Vec<String>,
+    ) -> Self {
+        let indexed = match stacked {
+            Some(stacked) => stacked.all_indexed_files().map(|inputs| {
+                let files = inputs.map(|(_, _, files)| files).unwrap_or_default();
+                files.into_iter().map(|(path, _)| path).collect()
+            }),
+            None => store
+                .latest_indexed_file_paths()
+                .map_err(anyhow::Error::from),
+        };
+        let mut files: BTreeSet<String> = match indexed {
+            Ok(paths) => paths,
+            Err(err) => {
+                gaps.push(format!(
+                    "rust test widening: could not list indexed files: {err}"
+                ));
+                Vec::new()
             }
-            Some(_) => {}
-            None => {
-                if self.repo.join(".git").exists() {
-                    gaps.push(
-                        "rust test widening skipped: store has no recorded head commit".to_string(),
-                    );
+        }
+        .into_iter()
+        .filter(|path| is_rust_or_manifest(path))
+        .collect();
+
+        let git = std::ffi::OsStr::new("git");
+        let rev = match stacked {
+            Some(_) => dc_regress::history::commit_oid(git, root, "HEAD")
+                .map(Some)
+                .map_err(|refusal| refusal.describe()),
+            None => store
+                .latest_generation_head_sha()
+                .map(|rev| rev.filter(|rev| !rev.is_empty() && rev != "unknown"))
+                .map_err(|err| err.to_string()),
+        };
+        let committed = rev.and_then(|rev| {
+            let Some(rev) = rev else {
+                return if root.join(".git").exists() {
+                    Err("the index records no commit".to_string())
+                } else {
+                    Ok(BTreeSet::new())
+                };
+            };
+            let blobs = BlobReader::new(git, root);
+            rust_tests::CommitTree::new(git, root, &blobs, &rev).files()
+        });
+        match committed {
+            Ok(committed) => files.extend(committed.into_iter().filter(|path| {
+                is_rust_or_manifest(path) && root.join(path).symlink_metadata().is_ok()
+            })),
+            Err(reason) => {
+                if !files.iter().any(|path| path.ends_with("Cargo.toml")) {
+                    gaps.push(format!(
+                        "rust test widening: the index holds no Cargo.toml and git could not list the repository: {reason}"
+                    ));
                 }
             }
         }
-        (added, gaps)
-    }
-
-    fn walk(
-        &self,
-        targets: &[String],
-        depth: usize,
-    ) -> anyhow::Result<devmap_query::AffectedTestsReport> {
-        match self.preloaded {
-            Some(symbols) => self.engine.affected_tests_with_symbols(
-                targets,
-                TESTS_BUDGET,
-                self.min_confidence,
-                depth,
-                symbols,
-            ),
-            None => self
-                .engine
-                .affected_tests(targets, TESTS_BUDGET, self.min_confidence, depth),
+        Self {
+            files,
+            reader: RepoReader::new(root),
         }
     }
 }
 
-/// The `.rs` files among `seeds`, each with its seeds.
-fn rust_seeds_by_file(seeds: &[String]) -> BTreeMap<String, Vec<String>> {
-    let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for seed in seeds {
+impl RustTree for IndexedTree {
+    fn files(&self) -> Result<BTreeSet<String>, String> {
+        Ok(self.files.clone())
+    }
+
+    fn read(&self, path: &str) -> Result<String, String> {
+        self.reader
+            .read(path, MAX_SOURCE_BYTES)
+            .map_err(|err| err.to_string())
+    }
+
+    fn is_whole_repository(&self) -> bool {
+        self.reader.root().join(".git").exists()
+    }
+}
+
+/// Apply the shared Rust test-selection widening (per-file `DEEP_WALK`, inline
+/// tests, and the integration tests of every binary built from a changed crate)
+/// to a `devmap affected` / MCP `devmap_affected_tests` report.
+///
+/// `repo_root` is the directory the generation was indexed from. `token_budget`,
+/// `depth` and `min_confidence` are the ones `report` was asked with: added
+/// tests share its budget with the rest, nearest first.
+///
+/// Non-Rust targets return immediately without touching `report`. Any read or
+/// parse gap is recorded on `report.tests.honesty` and `report.completeness`
+/// while preserving the base report.
+pub fn widen_affected_tests_report(
+    store: &Store,
+    stacked: Option<&StackedStore>,
+    repo_root: &Path,
+    token_budget: u32,
+    depth: usize,
+    min_confidence: f32,
+    report: &mut devmap_query::AffectedTestsReport,
+) {
+    let root_text = repo_root.to_string_lossy();
+    let file_named = |target: &str| {
+        let target = devmap_query::path_norm::normalize_query_target(target, Some(&root_text));
+        file_of(&target).unwrap_or(&target).to_string()
+    };
+    let mut rust_seeds_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for seed in &report.blast_radius.seeds {
         let file = file_of(seed).unwrap_or(seed.as_str());
         if file.ends_with(".rs") {
-            by_file
+            rust_seeds_by_file
                 .entry(file.to_string())
                 .or_default()
                 .push(seed.clone());
         }
     }
-    by_file
-}
+    for target in &report.targets {
+        let file = file_named(target);
+        if file.ends_with(".rs") {
+            rust_seeds_by_file.entry(file).or_default();
+        }
+    }
+    if rust_seeds_by_file.is_empty() {
+        return;
+    }
 
-/// `devmap affected` / MCP `devmap_affected_tests`: the engine's walk with the
-/// shared Rust test selection added before the list is ranked and cut to
-/// `token_budget`.
-///
-/// Non-Rust targets, and a caller with no `repo_root`, get the walk alone. A
-/// read or parse gap is recorded on the report while preserving what the walk
-/// found.
-#[allow(clippy::too_many_arguments)]
-pub fn affected_tests_with_rust_selection(
-    engine: &StoreQueryEngine<'_>,
-    store: &Store,
-    stacked: Option<&StackedStore>,
-    repo_root: Option<&Path>,
-    targets: &[String],
-    token_budget: u32,
-    min_confidence: f32,
-    depth: usize,
-    cursor: Option<&devmap_query::BlastBandCursor>,
-) -> anyhow::Result<devmap_query::AffectedTestsReport> {
-    let Some(repo_root) = repo_root else {
-        return engine.affected_tests_with_cursor(
-            targets,
-            token_budget,
-            min_confidence,
-            depth,
-            cursor,
-        );
-    };
-    let git_program = std::ffi::OsStr::new("git");
-    let select = |seeds: &[String], walked: &[devmap_query::AffectedTest]| {
-        let mut by_file = rust_seeds_by_file(seeds);
-        // A changed Rust file with no seed still has inline and binary tests.
-        for target in targets {
-            let file = file_of(target).unwrap_or(target.as_str());
-            if file.ends_with(".rs") {
-                by_file.entry(file.to_string()).or_default();
-            }
+    let mut gaps: Vec<String> = Vec::new();
+    let engine = StoreQueryEngine::new(store).with_stacked(stacked);
+
+    // What the budget cut is needed too: to rank it against what is added, and
+    // so that a test already found is not added again.
+    let mut tests = std::mem::take(&mut report.tests.items);
+    if report.tests.truncated {
+        match engine.affected_tests(&report.targets, u32::MAX, min_confidence, depth) {
+            Ok(whole) => tests = whole.tests.items,
+            Err(err) => gaps.push(format!(
+                "rust test widening: the untrimmed test list could not be read again: {err}"
+            )),
         }
-        if by_file.is_empty() {
-            return devmap_query::TestSelection::default();
-        }
-        let head_sha = match stacked {
-            Some(stacked) => {
-                dc_regress::history::commit_oid(git_program, stacked.worktree_root(), "HEAD").ok()
-            }
-            None => store.latest_generation_head_sha().ok().flatten(),
-        };
-        let preloaded = engine.latest_test_entry_symbols().ok();
-        let blobs = BlobReader::new(git_program, repo_root);
-        let (added, gaps) = RustSelection {
-            engine,
-            preloaded: preloaded.as_ref(),
-            git_program,
-            repo: repo_root,
-            blobs: &blobs,
-            head_sha: head_sha.as_deref(),
-            min_confidence,
-        }
-        .select(
-            seeds,
-            &by_file,
-            !walked.is_empty(),
-            u32::try_from(depth).unwrap_or(u32::MAX),
-        );
-        devmap_query::TestSelection {
-            added: added
-                .into_iter()
-                .map(|test| devmap_query::AffectedTest {
-                    path: test.path,
-                    depth: test.distance as usize,
-                    symbols: Vec::new(),
-                    reached_symbols: 0,
-                    reason: test.reason.map(|r| r.as_str().to_string()),
-                })
-                .collect(),
-            gaps,
-        }
-    };
-    engine.affected_tests_selecting(
-        targets,
-        token_budget,
-        min_confidence,
+    }
+
+    let only_one_rust_file = rust_seeds_by_file.len() == 1
+        && report
+            .blast_radius
+            .seeds
+            .iter()
+            .all(|seed| file_of(seed).unwrap_or(seed).ends_with(".rs"));
+    let mut added = deep_walk_tests(
+        &engine,
+        &rust_seeds_by_file,
         depth,
-        cursor,
-        &select,
-    )
+        min_confidence,
+        only_one_rust_file.then_some(!tests.is_empty()),
+        (depth < DEEP_WALK as usize)
+            .then(|| engine.latest_test_entry_symbols().ok())
+            .flatten()
+            .as_ref(),
+        &mut gaps,
+    );
+
+    let changed: Vec<String> = rust_seeds_by_file.into_keys().collect();
+    let tree = IndexedTree::new(store, stacked, repo_root, &mut gaps);
+    let outcome = rust_tests::widen(&tree, &changed, u32::try_from(depth).unwrap_or(u32::MAX));
+    gaps.extend(outcome.gaps);
+    added.extend(outcome.added);
+    // The report already says so when nothing goes by a target's name.
+    let unmatched: BTreeSet<String> = report
+        .blast_radius
+        .unmatched_targets
+        .iter()
+        .map(|target| file_named(target))
+        .collect();
+    for path in outcome.absent {
+        if !unmatched.contains(&path) {
+            gaps.push(format!(
+                "rust test widening: inline tests unknown for {path}, which is not in the working tree"
+            ));
+        }
+    }
+
+    let mut held: BTreeSet<String> = tests.iter().map(|test| test.path.clone()).collect();
+    for test in added {
+        if held.insert(test.path.clone()) {
+            tests.push(devmap_query::AffectedTest {
+                path: test.path,
+                depth: test.distance as usize,
+                symbols: Vec::new(),
+                reached_symbols: 0,
+                reason: test.reason.map(|reason| reason.as_str().to_string()),
+            });
+        }
+    }
+    report.replace_tests(tests, token_budget);
+
+    for gap in gaps {
+        if report.tests.walk_incomplete.is_none() {
+            report.tests.walk_incomplete = Some(gap.clone());
+        }
+        let caveat = HonestyCaveat::coverage_gap(HonestyCategory::CoverageGap, None, gap);
+        report.tests.honesty.push(caveat.clone());
+        report.completeness.push_caveat(caveat);
+    }
 }
 
 /// Symbols of some files, with the nodes that name a file kept apart.
@@ -1110,16 +1170,7 @@ impl CodeGraph for StoreGraph<'_> {
         seeds: &[String],
         depth: u32,
     ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
-        self.affected_tests_of_change(seeds, &[], depth)
-    }
-
-    fn affected_tests_of_change(
-        &self,
-        seeds: &[String],
-        changed_files: &[String],
-        depth: u32,
-    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
-        if seeds.is_empty() && !changed_files.iter().any(|file| file.ends_with(".rs")) {
+        if seeds.is_empty() {
             return (Vec::new(), WalkCompleteness::Complete);
         }
         // `affected_tests` refuses more than `MAX_NEIGHBOR_TARGETS` targets
@@ -1256,25 +1307,67 @@ impl CodeGraph for StoreGraph<'_> {
             })
             .collect();
 
-        let mut by_file = rust_seeds_by_file(seeds);
-        for file in changed_files.iter().filter(|file| file.ends_with(".rs")) {
-            by_file.entry(file.clone()).or_default();
-        }
-        if !by_file.is_empty() {
-            let (added, gaps) = RustSelection {
-                engine: &engine,
-                preloaded: preloaded_test_symbols.as_ref(),
-                git_program: &self.git_program,
-                repo: &self.repo,
-                blobs: &self.blobs,
-                head_sha: self.head_sha.as_deref(),
-                min_confidence: 0.0,
+        // Shared Rust test-selection graduation:
+        // 1. Per-file `DEEP_WALK` fallback for changed Rust files whose base
+        //    walk at `depth` found zero tests (so one file's tests never
+        //    suppress deeper discovery for another changed Rust file).
+        // 2. Inline tests + active Cargo workspace binary integration tests
+        //    read at the indexed commit with bounded reads.
+        let mut rust_seeds_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for seed in seeds {
+            let file = file_of(seed).unwrap_or(seed.as_str());
+            if file.ends_with(".rs") {
+                rust_seeds_by_file
+                    .entry(file.to_string())
+                    .or_default()
+                    .push(seed.clone());
             }
-            .select(seeds, &by_file, !tests.is_empty(), depth);
+        }
+        if !rust_seeds_by_file.is_empty() {
+            let only_one_rust_file = rust_seeds_by_file.len() == 1
+                && seeds
+                    .iter()
+                    .all(|seed| file_of(seed).unwrap_or(seed).ends_with(".rs"));
+            let mut gaps = Vec::new();
+            let deep = deep_walk_tests(
+                &engine,
+                &rust_seeds_by_file,
+                depth as usize,
+                0.0,
+                only_one_rust_file.then_some(!tests.is_empty()),
+                preloaded_test_symbols.as_ref(),
+                &mut gaps,
+            );
             for gap in gaps {
                 collector.push_reason(gap);
             }
-            rust_tests::merge_widened_tests(&mut tests, added);
+            rust_tests::merge_widened_tests(&mut tests, deep);
+
+            let rust_files: Vec<String> = rust_seeds_by_file.keys().cloned().collect();
+            match self.head_sha.as_deref() {
+                Some(head_sha) if !head_sha.is_empty() && head_sha != "unknown" => {
+                    let outcome = rust_tests::widen_at_commit(
+                        &self.git_program,
+                        &self.repo,
+                        &self.blobs,
+                        head_sha,
+                        &rust_files,
+                        depth,
+                    );
+                    for gap in outcome.gaps {
+                        collector.push_reason(gap);
+                    }
+                    rust_tests::merge_widened_tests(&mut tests, outcome.added);
+                }
+                Some(_) => {}
+                None => {
+                    if self.repo.join(".git").exists() {
+                        collector.push_reason(
+                            "rust test widening skipped: store has no recorded head commit",
+                        );
+                    }
+                }
+            }
         }
 
         tests.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.path.cmp(&b.path)));

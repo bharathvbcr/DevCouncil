@@ -501,3 +501,57 @@ pub fn unknown_path_chain() {
         "arbitrary unknown path chain must abstain: {edges:?}"
     );
 }
+
+/// `pub use proc_kit as subprocess;` makes `app::subprocess::Captured` the other
+/// crate's type, and `http::Response` stays outside the repository.
+#[test]
+fn a_return_type_path_follows_a_reexported_crate_and_stops_at_an_external_one() {
+    let krate = |name: &str| RustCrateManifest {
+        dir: format!("crates/{name}"),
+        names: vec![name.to_string()],
+        ..RustCrateManifest::default()
+    };
+    let edges = resolve_with_manifests(
+        &[
+            (
+                "crates/proc_kit/src/lib.rs",
+                "\
+pub struct Captured<T>(T);
+impl<T> Captured<T> { pub fn code(&self) {} }
+pub struct Response<T>(T);
+impl<T> Response<T> { pub fn status(&self) {} }
+",
+            ),
+            (
+                "crates/app/src/lib.rs",
+                "pub use proc_kit as subprocess;\npub fn go() {}\n",
+            ),
+            (
+                "crates/app/tests/run.rs",
+                "\
+fn run() -> app::subprocess::Captured<u8> { todo!() }
+fn fetch() -> http::Response<u8> { todo!() }
+fn uses_run() { let done = run(); done.code(); }
+fn uses_fetch() { let got = fetch(); got.status(); }
+",
+            ),
+        ],
+        vec![krate("proc_kit"), krate("app")],
+    );
+    assert!(
+        has_call(
+            &edges,
+            "crates/app/tests/run.rs::uses_run",
+            "crates/proc_kit/src/lib.rs::Captured.code"
+        ),
+        "{edges:?}"
+    );
+    assert!(
+        !has_call(
+            &edges,
+            "crates/app/tests/run.rs::uses_fetch",
+            "crates/proc_kit/src/lib.rs::Response.status"
+        ),
+        "{edges:?}"
+    );
+}
