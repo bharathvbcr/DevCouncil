@@ -2572,6 +2572,24 @@ impl Daemon {
         let project_manifests_changed = warm_entry
             .as_ref()
             .is_some_and(|w| w.project_manifests != manifests);
+        // What this batch means to the graph: a path the store never held and
+        // this drain did not extract (an editor's temporary file, an over-limit
+        // file) changes no row. The inventory reports it, and the write below
+        // still names it: an empty scope there is a full rewrite.
+        let fresh_paths: std::collections::HashSet<&str> =
+            fresh.iter().map(|e| e.file_path.as_str()).collect();
+        let graph_affected: std::collections::BTreeSet<String> = affected
+            .iter()
+            .filter(|path| {
+                previous_hashes.contains_key(*path) || fresh_paths.contains(path.as_str())
+            })
+            .cloned()
+            .collect();
+        let graph_deleted: std::collections::BTreeSet<String> = deleted
+            .iter()
+            .filter(|path| previous_hashes.contains_key(*path))
+            .cloned()
+            .collect();
         // Prefer the CLI's identical-tree restamp before resolve/analyze: a
         // batch whose bytes still match the latest generation (touch,
         // rewrite-same-content, empty HEAD move already handled above) must not
@@ -2604,8 +2622,8 @@ impl Daemon {
                         .iter()
                         .map(|e| (e.file_path.as_str(), e.content_hash))
                         .collect();
-                    deleted.is_empty()
-                        && affected.iter().all(|path| {
+                    graph_deleted.is_empty()
+                        && graph_affected.iter().all(|path| {
                             matches!(
                                 (fresh_by_path.get(path.as_str()), previous_hashes.get(path)),
                                 (Some(a), Some(b)) if a == b
@@ -2647,7 +2665,7 @@ impl Daemon {
             std::collections::BTreeSet<String>,
             std::collections::BTreeSet<String>,
         ) = match &write_scope {
-            DrainWriteScope::Batch => (affected.clone(), deleted.clone()),
+            DrainWriteScope::Batch => (graph_affected, graph_deleted),
             DrainWriteScope::Scanned {
                 affected: sa,
                 deleted: sd,

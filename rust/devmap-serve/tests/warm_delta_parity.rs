@@ -503,3 +503,84 @@ fn warm_delta_parity_drain_pending_batch_line_moving_and_deletion() {
     assert!(drained_del > 0);
     ws.assert_cold_parity("drain-deletion");
 }
+
+/// `lib.py`, its importer and a warm daemon that has built both.
+fn warm_two_file_daemon(label: &str) -> (ParityWorkspace, Daemon) {
+    let ws = ParityWorkspace::new(label);
+    ws.write("lib.py", "def helper():\n    return 1\n");
+    ws.write(
+        "app.py",
+        "from lib import helper\n\ndef main():\n    return helper()\n",
+    );
+    let daemon = ws.daemon();
+    daemon
+        .run_incremental_build(DaemonBuildRequest { full: true })
+        .unwrap();
+    (ws, daemon)
+}
+
+/// An editor's temporary file is gone before its event is drained. The store
+/// never held it, so there is nothing to resolve and no generation to write.
+#[test]
+fn drain_of_a_missing_never_indexed_path_keeps_the_generation() {
+    let (ws, daemon) = warm_two_file_daemon("drain-missing");
+    let generation = ws.store().latest_generation_id().unwrap();
+    for missing in ["scratch.py", "scratch.py", "4913"] {
+        ws.enqueue(missing);
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+        assert_eq!(
+            ws.store().latest_generation_id().unwrap(),
+            generation,
+            "[{missing}] must not write a generation"
+        );
+        let stats = daemon.warm_cache().stats();
+        assert_eq!(stats.full_fallbacks, 0, "[{missing}]");
+        assert_eq!(stats.entries, 1, "[{missing}] warm state must be kept");
+    }
+    ws.assert_cold_parity("drain-missing");
+}
+
+/// The usual shape of an atomic save: the edited file and its temporary.
+#[test]
+fn drain_of_an_edit_beside_a_missing_path_stays_on_the_delta_path() {
+    let (ws, daemon) = warm_two_file_daemon("drain-edit-missing");
+    let before = daemon.warm_cache().stats();
+    ws.write("lib.py", "def helper():\n    return 2\n");
+    ws.enqueue("lib.py");
+    ws.enqueue("lib.py.tmp");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 2);
+    let after = daemon.warm_cache().stats();
+    assert_eq!(after.delta_resolutions, before.delta_resolutions + 1);
+    assert_eq!(after.full_fallbacks, before.full_fallbacks);
+    ws.assert_cold_parity("drain-edit-missing");
+}
+
+/// A new over-limit file changes the inventory and no row: one generation
+/// records it, with every indexed file kept, and touching it again writes none.
+#[test]
+fn drain_of_an_over_limit_file_records_it_once_and_keeps_every_file() {
+    let (ws, daemon) = warm_two_file_daemon("drain-over-limit");
+    let store = ws.store();
+    let before = store.latest_generation_id().unwrap();
+    let files = store.latest_indexed_file_paths().unwrap();
+    let size = usize::try_from(devmap_extract::MAX_SOURCE_BYTES).unwrap() + 1;
+    ws.write("big.py", &"#".repeat(size));
+
+    ws.enqueue("big.py");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    let recorded = store.latest_generation_id().unwrap();
+    assert_ne!(recorded, before, "the new inventory row needs a generation");
+    let assert_recorded = || {
+        assert_eq!(store.latest_indexed_file_paths().unwrap(), files);
+        let over_limit = store.latest_discovery_inventory().unwrap().over_limit;
+        let paths: Vec<&str> = over_limit.iter().map(|row| row.path.as_str()).collect();
+        assert_eq!(paths, ["big.py"]);
+    };
+    assert_recorded();
+    ws.assert_cold_parity("drain-over-limit");
+
+    ws.enqueue("big.py");
+    assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+    assert_eq!(store.latest_generation_id().unwrap(), recorded);
+    assert_recorded();
+}
