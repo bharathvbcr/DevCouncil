@@ -35,10 +35,8 @@ use crate::engine::byte_span_to_line_range_in;
 use crate::manifest::{entry_root_paths, CONSUMER_MAP_ENGINE, UNWIRED_CANDIDATE_CAP};
 use crate::model::FreshnessInfo;
 use devmap_analyze::model::{AnalysisStatus, AnalysisSummary};
-use devmap_extract::languages::Capability;
 use devmap_extract::model::{
-    confidence_millis, EdgeKind, ExtractedSymbol, Extraction, LineIndex, ParseOutcome, SymbolKind,
-    WiringKind,
+    confidence_millis, EdgeKind, ExtractedSymbol, Extraction, LineIndex, SymbolKind, WiringKind,
 };
 use devmap_resolve::model::ResolvedEdge;
 use serde::ser::SerializeMap;
@@ -1915,7 +1913,7 @@ mod tests {
     use crate::model::StampedFreshness;
     use devmap_analyze::model::{AnalysisStatus, CommunityReport, DeadSymbolReport};
     use devmap_extract::extract_file;
-    use devmap_extract::model::Confidence;
+    use devmap_extract::model::{Confidence, ParseOutcome};
 
     fn edge(source: &str, target: &str, kind: EdgeKind, confidence: Confidence) -> ResolvedEdge {
         ResolvedEdge {

@@ -859,7 +859,7 @@ fn a_generation_without_a_recorded_scan_has_the_same_unwired_files() {
         .into_iter()
         .map(|(tag, analysis)| {
             let dir = scratch_dir(tag);
-            let store = Store::open(&dir.join("devmap.sqlite")).unwrap();
+            let store = Store::open(dir.join("devmap.sqlite")).unwrap();
             store
                 .save_generation_with_metadata(
                     &extractions,

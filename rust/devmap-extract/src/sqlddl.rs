@@ -183,7 +183,7 @@ pub(crate) fn record_routine_schemas(extraction: &mut Extraction, source: &str) 
                 .name
                 .and_then(|name| name.schema)
                 .unwrap_or_default();
-            (declared.is_trigger || !schema.is_empty()).then(|| SqlRoutineSchema {
+            (declared.is_trigger || !schema.is_empty()).then_some(SqlRoutineSchema {
                 start_byte: symbol.span.start_byte,
                 schema,
                 is_trigger: declared.is_trigger,
