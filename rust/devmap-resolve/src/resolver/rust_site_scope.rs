@@ -3579,16 +3579,12 @@ impl Resolver {
             RustOriginOutcome::Unknown => return None,
         };
         let tail = home.1.rsplit("::").next().unwrap_or(&home.1);
-        let ty_id = self.interner.lookup_str(tail)?;
-        let callee_id = self.interner.lookup_str(&call.callee_name)?;
-        let hits = self
-            .type_methods
-            .get(&(LangFamily::Rust, ty_id, callee_id))?;
+        let hits = self.type_methods_get(LangFamily::Rust, tail, &call.callee_name)?;
         let picked = self.rust_pick_method_cached(
             cache,
-            (self.interned_file(&home.0)?, self.resolve_str(ty_id)),
+            (self.interned_file(&home.0)?, self.interned_text(tail)?),
             hits,
-            self.resolve_str(callee_id),
+            &call.callee_name,
             file,
             site_scope_id,
         );
@@ -3615,11 +3611,20 @@ impl Resolver {
         }
     }
 
-    fn interned_file<'a>(&'a self, file: &str) -> Option<&'a str> {
-        let path_id = self.interner.lookup_path(file)?;
-        self.file_symbols
-            .contains_key(&path_id)
-            .then(|| self.resolve_path(path_id))
+    pub(super) fn interned_file<'a>(&'a self, file: &str) -> Option<&'a str> {
+        if !self.file_symbols_contains(file) {
+            return None;
+        }
+        self.interner
+            .lookup_path(file)
+            .map(|id| self.resolve_path(id))
+    }
+
+    /// The interner's own copy of `text`, which outlives the caller's.
+    fn interned_text(&self, text: &str) -> Option<&str> {
+        self.interner
+            .lookup_str(text)
+            .map(|id| self.resolve_str(id))
     }
 
     /// `self.method(..)` written in a method of `enclosing`, when the `impl`
@@ -3743,11 +3748,7 @@ impl Resolver {
 }
 
 fn mod_file_ref<'a>(resolver: &'a Resolver, file: &str) -> &'a str {
-    resolver
-        .interner
-        .lookup_path(file)
-        .filter(|id| resolver.file_symbols.contains_key(id))
-        .map_or("", |id| resolver.resolve_path(id))
+    resolver.interned_file(file).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

@@ -615,10 +615,12 @@ impl Resolver {
     }
 
     pub(super) fn type_declares_any_method(&self, family: LangFamily, type_name: &str) -> bool {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::TypeMethods));
         let Some(type_id) = self.interner.lookup_str(type_name) else {
             return false;
         };
         self.type_methods
+            .as_untracked()
             .range((family, type_id, SymbolStrId::MIN)..=(family, type_id, SymbolStrId::MAX))
             .next()
             .is_some()

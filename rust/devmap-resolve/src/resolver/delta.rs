@@ -30,7 +30,7 @@ use devmap_extract::model::{
 
 use super::deps::{
     self, BucketSet, DeclaredSlot, DetHasher, Fingerprint, InternedFingerprint, InternedKey,
-    NotedEntries, ReceiverKey, TrackedMap, TrackedSet,
+    NotedEntries, ReceiverKey, SpelledKey, TrackedMap, TrackedSet,
 };
 use super::snapshot::{DeltaIndexOutcome, FileSurfaceDigest};
 use super::{LangFamily, Resolver};
@@ -365,7 +365,7 @@ fn compute_exported_names_hash(ext: &Extraction) -> u64 {
 
 /// Remove all entries from a `TrackedMap<(String, A), V>` whose `.0 == file`,
 /// returning the removed keys and noting in `before` what each held.
-fn remove_tuple2_by_file<A: Ord + Hash + Clone + Default, V: Fingerprint>(
+fn remove_tuple2_by_file<A: Ord + SpelledKey + Clone + Default, V: Fingerprint>(
     map: &mut TrackedMap<(String, A), V>,
     file: &str,
     before: &mut NotedEntries,
@@ -387,8 +387,8 @@ fn remove_tuple2_by_file<A: Ord + Hash + Clone + Default, V: Fingerprint>(
 /// Remove all entries from a `TrackedMap<(String, A, B), V>` whose `.0 == file`,
 /// returning the removed keys and noting in `before` what each held.
 fn remove_tuple3_by_file<
-    A: Ord + Hash + Clone + Default,
-    B: Ord + Hash + Clone + Default,
+    A: Ord + SpelledKey + Clone + Default,
+    B: Ord + SpelledKey + Clone + Default,
     V: Fingerprint,
 >(
     map: &mut TrackedMap<(String, A, B), V>,
@@ -414,7 +414,7 @@ fn remove_tuple3_by_file<
 
 /// Remove all entries from a `TrackedSet<(String, A)>` whose `.0 == file`,
 /// returning the removed keys and noting in `before` what each held.
-fn remove_set_tuple2_by_file<A: Ord + Hash + Clone + Default>(
+fn remove_set_tuple2_by_file<A: Ord + SpelledKey + Clone + Default>(
     set: &mut TrackedSet<(String, A)>,
     file: &str,
     before: &mut NotedEntries,
@@ -435,7 +435,10 @@ fn remove_set_tuple2_by_file<A: Ord + Hash + Clone + Default>(
 
 /// Remove all entries from a `TrackedSet<(String, A, B)>` whose `.0 == file`,
 /// returning the removed keys and noting in `before` what each held.
-fn remove_set_tuple3_by_file<A: Ord + Hash + Clone + Default, B: Ord + Hash + Clone + Default>(
+fn remove_set_tuple3_by_file<
+    A: Ord + SpelledKey + Clone + Default,
+    B: Ord + SpelledKey + Clone + Default,
+>(
     set: &mut TrackedSet<(String, A, B)>,
     file: &str,
     before: &mut NotedEntries,
@@ -649,7 +652,7 @@ fn refresh_interned_set_keys<K: Ord + InternedKey>(
 
 /// Bring the buckets of `keys` in a `TrackedMap`, and the table's own, from
 /// what `before` noted to what the table holds now.
-fn refresh_map_keys<K: Ord + Hash, V: Fingerprint>(
+fn refresh_map_keys<K: Ord + SpelledKey, V: Fingerprint>(
     map: &TrackedMap<K, V>,
     keys: &BTreeSet<K>,
     before: &NotedEntries,
@@ -663,7 +666,7 @@ fn refresh_map_keys<K: Ord + Hash, V: Fingerprint>(
 
 /// Bring the buckets of `keys` in a `TrackedSet`, and the table's own, from
 /// what `before` noted to what the table holds now. Returns whether any moved.
-fn refresh_set_keys<K: Ord + Hash>(
+fn refresh_set_keys<K: Ord + SpelledKey>(
     set: &TrackedSet<K>,
     keys: &BTreeSet<K>,
     before: &NotedEntries,

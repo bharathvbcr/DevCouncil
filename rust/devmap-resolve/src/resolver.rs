@@ -1961,3 +1961,6 @@ mod reference_resolution_tests;
 
 #[cfg(all(test, feature = "parse"))]
 mod published_tests;
+
+#[cfg(all(test, feature = "parse"))]
+mod interned_reads_tests;

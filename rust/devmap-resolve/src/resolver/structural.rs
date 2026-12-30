@@ -44,6 +44,8 @@ pub(super) enum StructuralKey {
     TypeAlias(String, String),
 }
 
+impl deps::SpelledKey for StructuralKey {}
+
 impl Fingerprint for StructuralKey {
     fn fingerprint(&self, h: &mut DetHasher) {
         match self {

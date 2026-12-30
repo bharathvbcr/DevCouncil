@@ -1,5 +1,9 @@
 use super::*;
 
+/// [`Resolver::type_methods_get`] or [`Resolver::type_fields_get`].
+type TypeMemberLookup =
+    for<'a> fn(&'a Resolver, LangFamily, &str, &str) -> Option<&'a [(PathId, SymbolStrId)]>;
+
 impl Resolver {
     /// X42. Where `self.m()` / `cls.m()` / `this.m()` / a Go receiver's `s.M()`
     /// goes, given the type the call is written inside.
@@ -269,7 +273,7 @@ impl Resolver {
         frontier: Vec<String>,
         method: &str,
     ) -> Option<(String, String, String)> {
-        self.supertype_member(&self.type_methods, family, frontier, method)
+        self.supertype_member(Self::type_methods_get, family, frontier, method)
     }
 
     pub(super) fn supertype_field(
@@ -278,12 +282,12 @@ impl Resolver {
         frontier: Vec<String>,
         field: &str,
     ) -> Option<(String, String, String)> {
-        self.supertype_member(&self.type_fields, family, frontier, field)
+        self.supertype_member(Self::type_fields_get, family, frontier, field)
     }
 
     fn supertype_member(
         &self,
-        table: &TypeMemberIndex,
+        lookup: TypeMemberLookup,
         family: LangFamily,
         mut frontier: Vec<String>,
         member: &str,
@@ -299,11 +303,7 @@ impl Resolver {
                 if !self.type_name_is_identifiable(family, type_name) {
                     return None;
                 }
-                if let Some(hits) = self.interner.lookup_str(type_name).and_then(|t| {
-                    self.interner
-                        .lookup_str(member)
-                        .and_then(|m| table.get(&(family, t, m)))
-                }) {
+                if let Some(hits) = lookup(self, family, type_name, member) {
                     // One type declaring the same member twice is an ambiguity
                     // inside that type, and nothing here can choose.
                     if hits.len() != 1 {

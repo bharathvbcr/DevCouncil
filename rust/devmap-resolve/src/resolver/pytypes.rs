@@ -744,6 +744,7 @@ impl Resolver {
         let package = format!("{tail}/__init__.py");
         let nested_module = format!("/{module}");
         let nested_package = format!("/{package}");
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::FileSymbols));
         let namesakes = self
             .file_symbols
             .as_untracked()
@@ -931,6 +932,9 @@ impl Resolver {
         if self.python_dynamic_all.contains(file) {
             return None;
         }
+        // The table, not the names listed now: a name added to the list, or a
+        // first `__all__`, is in none of their buckets.
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::ScopeLocals));
         let all_key = format!("{file}::__all__");
         let pid = self.interner.lookup_path(file)?;
         let all_sid = self.interner.lookup_str(&all_key)?;
@@ -938,14 +942,7 @@ impl Resolver {
             .scope_locals
             .as_untracked()
             .range((pid, all_sid, SymbolStrId::MIN)..=(pid, all_sid, SymbolStrId::MAX))
-            .map(|&(_, _, name_id)| {
-                let name = self.resolve_str(name_id);
-                deps::record_bucket(deps::bucket_id(
-                    deps::TableId::ScopeLocals,
-                    &(file, all_key.as_str(), name),
-                ));
-                name
-            })
+            .map(|&(_, _, name_id)| self.resolve_str(name_id))
             .collect();
         (!listed.is_empty()).then_some(listed)
     }

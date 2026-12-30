@@ -447,6 +447,42 @@ pub(super) enum TableId {
     RustItemMacroNames = 160,
 }
 
+/// A key that hashes as the text it spells, so one name is in one bucket in
+/// every index that holds it, and in the same bucket in one that does not.
+///
+/// [`PathId`] and [`SymbolStrId`] are left out on purpose. Two indexes number
+/// a name differently, and a name no file writes has no number, so a bucket
+/// made from an id says nothing about the read. A table keyed by ids is read
+/// through `interned_tables.rs`, which records the text first; reading one
+/// with `get` or `contains_key` does not compile.
+pub(super) trait SpelledKey: Hash {}
+
+impl<T: SpelledKey + ?Sized> SpelledKey for &T {}
+impl<T: SpelledKey> SpelledKey for Option<T> {}
+impl<T: SpelledKey> SpelledKey for Vec<T> {}
+
+macro_rules! spelled_keys {
+    ($($ty:ty),+ $(,)?) => {$(impl SpelledKey for $ty {})+};
+}
+spelled_keys!(
+    str,
+    String,
+    bool,
+    u8,
+    u32,
+    usize,
+    LangFamily,
+    SymbolKind,
+    DeclaredSlot
+);
+
+macro_rules! spelled_key_tuples {
+    ($(($($field:ident),+)),+ $(,)?) => {$(
+        impl<$($field: SpelledKey),+> SpelledKey for ($($field,)+) {}
+    )+};
+}
+spelled_key_tuples!((A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E));
+
 /// Bitmask bounding per-key dependency bucket IDs to a 28-bit space
 /// (`268,435,456` buckets). Collisions are sound because a bucket's
 /// fingerprint is the sum of its entries' terms ([`add_bucket_term`]): it
@@ -461,7 +497,7 @@ const KEY_BUCKET_MASK: u64 = (1u64 << 28) - 1;
 const WHOLE_BUCKET_BASE: u64 = 1u64 << 28;
 
 #[inline]
-pub(super) fn bucket_id<K: Hash + ?Sized>(table: TableId, key: &K) -> u64 {
+pub(super) fn bucket_id<K: SpelledKey + ?Sized>(table: TableId, key: &K) -> u64 {
     let mut h = DetHasher::new();
     0x01u8.hash(&mut h);
     (table as u16).hash(&mut h);
@@ -508,7 +544,7 @@ pub(super) fn put_fingerprint(out: &mut BucketMap, bucket: u64, fp: u64) {
 /// 64-bit identity of one entry, for what it contributes to a bucket and for
 /// what a delta update notes about it before an edit.
 #[inline]
-fn entry_key_hash<K: Hash + ?Sized>(table: TableId, key: &K) -> u64 {
+fn entry_key_hash<K: SpelledKey + ?Sized>(table: TableId, key: &K) -> u64 {
     let mut h = DetHasher::new();
     0x02u8.hash(&mut h);
     (table as u16).hash(&mut h);
@@ -528,7 +564,7 @@ const fn entry_term(key_hash: u64, value_fp: u64) -> u64 {
 }
 
 /// Add one present entry to its own bucket and to its table's.
-pub(super) fn write_entry<K: Hash + ?Sized>(
+pub(super) fn write_entry<K: SpelledKey + ?Sized>(
     out: &mut BucketMap,
     table: TableId,
     key: &K,
@@ -545,7 +581,12 @@ pub(super) struct NotedEntries(BucketMap);
 
 impl NotedEntries {
     /// Record what `key` holds, unless something is on record already.
-    fn note<K: Hash + ?Sized>(&mut self, table: TableId, key: &K, value_fp: impl FnOnce() -> u64) {
+    fn note<K: SpelledKey + ?Sized>(
+        &mut self,
+        table: TableId,
+        key: &K,
+        value_fp: impl FnOnce() -> u64,
+    ) {
         self.0
             .entry(entry_key_hash(table, key))
             .or_insert_with(value_fp);
@@ -556,7 +597,7 @@ impl NotedEntries {
     /// them in `mutated` if they changed. Only this entry's own terms move, so
     /// a second key sharing the 28-bit bucket neither makes an unchanged key
     /// look edited nor has its contribution lost.
-    fn refresh<K: Hash + ?Sized>(
+    fn refresh<K: SpelledKey + ?Sized>(
         &self,
         table: TableId,
         key: &K,
@@ -1139,7 +1180,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
     pub(super) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         record_bucket(bucket_id(self.table, key));
         self.inner.get(key)
@@ -1148,7 +1189,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
     pub(super) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         record_bucket(bucket_id(self.table, key));
         self.inner.contains_key(key)
@@ -1165,7 +1206,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
     }
 }
 
-impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
+impl<K: Ord + SpelledKey, V: Fingerprint> TrackedMap<K, V> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
         for (k, v) in &self.inner {
             write_entry(out, self.table, k, fingerprint_of(v));
@@ -1190,7 +1231,7 @@ impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
     pub(super) fn note_fingerprint<Q>(&self, key: &Q, before: &mut NotedEntries)
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         before.note(self.table, key, || self.value_fingerprint(key));
     }
@@ -1317,7 +1358,7 @@ impl<K: Ord> TrackedSet<K> {
     pub(super) fn contains<Q>(&self, value: &Q) -> bool
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         self.record_read(value);
         self.inner.contains(value)
@@ -1326,7 +1367,7 @@ impl<K: Ord> TrackedSet<K> {
     /// Record the dependency `contains` records, for a caller that already
     /// knows the answer. `value` only has to hash as the stored key does, so a
     /// borrowed spelling of an owned tuple needs no clone.
-    pub(super) fn record_read<Q: Hash + ?Sized>(&self, value: &Q) {
+    pub(super) fn record_read<Q: SpelledKey + ?Sized>(&self, value: &Q) {
         record_bucket(bucket_id(self.table, value));
     }
 
@@ -1341,7 +1382,7 @@ impl<K: Ord> TrackedSet<K> {
     }
 }
 
-impl<K: Ord + Hash> TrackedSet<K> {
+impl<K: Ord + SpelledKey> TrackedSet<K> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
         for k in &self.inner {
             write_entry(out, self.table, k, PRESENT_FINGERPRINT);
@@ -1364,7 +1405,7 @@ impl<K: Ord + Hash> TrackedSet<K> {
     pub(super) fn note_fingerprint<Q>(&self, key: &Q, before: &mut NotedEntries)
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: Ord + SpelledKey + ?Sized,
     {
         before.note(self.table, key, || self.value_fingerprint(key));
     }
