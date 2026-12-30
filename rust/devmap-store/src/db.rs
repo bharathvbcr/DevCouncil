@@ -20,9 +20,8 @@ pub use clean::EXPORTS_ON_REQUEST;
 mod delta_reuse;
 #[cfg(feature = "parse")]
 pub(crate) use delta_reuse::{
-    create_private_temp, encode_raw_deps_blob, encode_zst_bincode, sweep_orphaned_build_temps,
-    unique_temp_path, STAGE2_DELTA_STATE_TEMP_PREFIX, STAGE2_UNRESOLVED_TEMP_PREFIX,
-    STAGING_DB_PREFIX,
+    create_private_temp, encode_raw_deps_blob, sweep_orphaned_build_temps, unique_temp_path,
+    STAGE2_DELTA_STATE_TEMP_PREFIX, STAGE2_UNRESOLVED_TEMP_PREFIX, STAGING_DB_PREFIX,
 };
 #[cfg(feature = "parse")]
 pub use delta_reuse::{

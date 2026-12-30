@@ -5334,33 +5334,31 @@ fn merge_sorted_edges(
     let mut out = Vec::with_capacity(l_hint.saturating_add(r_hint));
     let mut l_next = left.next();
     let mut r_next = right.next();
-    let mut push_dedup = |edge: ResolvedEdge| {
+    fn push_right_dedup(out: &mut Vec<ResolvedEdge>, edge: ResolvedEdge) {
         if out.last().is_some_and(|prev| edges_equal(prev, &edge)) {
             return;
         }
         out.push(edge);
-    };
+    }
     while let (Some(l), Some(r)) = (&l_next, &r_next) {
         if edge_order(l, r) != std::cmp::Ordering::Greater {
             let item = l_next.take().unwrap();
             l_next = left.next();
-            push_dedup(item);
+            out.push(item);
         } else {
             let item = r_next.take().unwrap();
             r_next = right.next();
-            push_dedup(item);
+            push_right_dedup(&mut out, item);
         }
     }
     if let Some(item) = l_next {
-        push_dedup(item);
-        for item in left {
-            push_dedup(item);
-        }
+        out.push(item);
+        out.extend(left);
     }
     if let Some(item) = r_next {
-        push_dedup(item);
+        push_right_dedup(&mut out, item);
         for item in right {
-            push_dedup(item);
+            push_right_dedup(&mut out, item);
         }
     }
     out

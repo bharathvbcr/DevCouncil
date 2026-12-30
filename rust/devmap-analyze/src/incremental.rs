@@ -642,8 +642,16 @@ type EdgeSignature<'a> = (&'a str, &'a str, &'a str, &'a str, &'static str, i64)
 type LivenessEdge<'a> = (EdgeSignature<'a>, bool, bool);
 
 /// What liveness and the resolution rate read of one ledger row. The class is
-/// rendered because its borrowed form has no order to sort by.
-type LedgerRow<'a> = (&'a str, &'a str, &'a str, UnresolvedKind, String, bool);
+/// compared by its persisted label because its borrowed form has no order to
+/// sort by and downstream consumers only inspect the variant label.
+type LedgerRow<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    UnresolvedKind,
+    &'static str,
+    bool,
+);
 
 fn edge_kind_key(kind: EdgeKind) -> &'static str {
     match kind {
@@ -725,7 +733,7 @@ fn ledger_rows_for<'a, R: ResolutionView>(
                 u.source_symbol,
                 u.callee_name,
                 u.kind,
-                format!("{:?}", u.class),
+                u.class.label(),
                 is_namesake_veto_row(&u),
             )
         })
