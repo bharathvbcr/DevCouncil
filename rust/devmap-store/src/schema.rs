@@ -2373,14 +2373,13 @@ CREATE TABLE IF NOT EXISTS literal_values (
 );
 
 CREATE TABLE IF NOT EXISTS literal_rows (
-    payload_id INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    payload_id INTEGER NOT NULL,
     span_start INTEGER NOT NULL,
     value_id   INTEGER NOT NULL,
     owner_id   INTEGER NOT NULL,
     name_id    INTEGER NOT NULL,
-    line       INTEGER NOT NULL,
-    PRIMARY KEY (payload_id, span_start, value_id, owner_id)
-) WITHOUT ROWID;
+    line       INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS clone_block_rows (
     payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
@@ -2429,10 +2428,6 @@ SELECT b.payload_id, b.ord_in_file, q.id, n.id, b.block_kind, b.span_start, b.sp
 pub const V47_LITERAL_INDEXES: &str = r#"
 CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
 CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
--- For readers up to schema 45, which ask `payload_literals` for one symbol at a
--- time: without it each asks for a scan, and `explore` cost them 4 to 6 times
--- what it did.
-CREATE INDEX IF NOT EXISTS idx_literal_rows_owner ON literal_rows(owner_id);
 "#;
 
 /// Replace the v28 literal table and the v37 clone-block table with views.
@@ -2717,7 +2712,7 @@ SELECT l.generation_id     AS generation_id,
 /// is declared again on the table that replaced it.
 pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 48;
+pub const CURRENT_SCHEMA_VERSION: i32 = 49;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2756,10 +2751,14 @@ pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 ///   too: it empties `generation_scoped_attribution_buckets`, which a v43 to
 ///   v47 reader takes for a store that never had buckets. It then answers by
 ///   name alone and leaves out caveats it would have given, without an error.
+///   v49 is this too: it drops `idx_literal_rows_owner`, which a v48 reader's
+///   `validate_schema` demands as a declared index, so raising the floor to 49
+///   gives older readers a clear future-schema refusal instead of a spurious
+///   missing-index error.
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 48;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 49;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2788,6 +2787,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (45, 30),
     (47, 30),
     (48, 48),
+    (49, 49),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].

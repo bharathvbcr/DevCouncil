@@ -159,8 +159,7 @@ pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
 pub(super) const LITERAL_VALUES: Dictionary = Dictionary {
     table: "literal_values",
     drop_indexes: "DROP INDEX IF EXISTS idx_literal_values_text;
-                   DROP INDEX IF EXISTS idx_payload_literals_value;
-                   DROP INDEX IF EXISTS idx_literal_rows_owner;",
+                   DROP INDEX IF EXISTS idx_payload_literals_value;",
     create_indexes: crate::schema::V47_LITERAL_INDEXES,
 };
 
@@ -678,6 +677,37 @@ pub(super) struct LiteralRow<'a> {
     pub(super) symbol_name: &'a str,
 }
 
+/// Pack `(payload_id, ord)` into a `literal_rows` rowid using [`crate::schema::NODE_ORD_BITS`].
+///
+/// Refuses an ordinal that would overflow into the payload bits or a payload id
+/// that would overflow a signed 63-bit rowid, matching [`Store::fts_rowid`].
+#[cfg(feature = "parse")]
+pub(super) fn literal_rowid(payload_id: i64, ord: usize) -> Result<i64> {
+    let ord = u32::try_from(ord)
+        .ok()
+        .filter(|ord| *ord < crate::schema::MAX_NODES_PER_PAYLOAD)
+        .ok_or_else(|| {
+            refusal(format!(
+                "payload {payload_id} holds more than {} literals, which a literal's \
+                 rowid cannot address; refusing to wrap into another payload's rowid",
+                crate::schema::MAX_NODES_PER_PAYLOAD
+            ))
+        })?;
+    if payload_id <= 0 || payload_id >= (1i64 << (62 - crate::schema::NODE_ORD_BITS)) {
+        return Err(refusal(format!(
+            "payload id {payload_id} does not fit a literal rowid"
+        )));
+    }
+    Ok((payload_id << crate::schema::NODE_ORD_BITS) | i64::from(ord))
+}
+
+/// Half-open `[low, high)` `literal_rows` rowid range for `payload_id`.
+pub(super) fn literal_rowid_range(payload_id: i64) -> (i64, i64) {
+    let low = payload_id << crate::schema::NODE_ORD_BITS;
+    let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
+    (low, high)
+}
+
 /// Write one payload's literals. Two sites that agree on span, value and owner
 /// are one row.
 #[cfg(feature = "parse")]
@@ -688,6 +718,9 @@ pub(super) fn insert_literals(
     payload_id: i64,
     rows: &[LiteralRow<'_>],
 ) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
     values.intern_all(tx, rows.iter().map(|row| row.value))?;
     symbols.intern_all(
         tx,
@@ -695,20 +728,31 @@ pub(super) fn insert_literals(
             .map(|row| row.qualified_name)
             .chain(rows.iter().map(|row| row.symbol_name)),
     )?;
+    let mut seen: std::collections::HashSet<(i64, i64, i64)> =
+        std::collections::HashSet::with_capacity(rows.len());
     let mut insert = tx.prepare_cached(
-        "INSERT OR IGNORE INTO literal_rows
-             (payload_id, span_start, value_id, owner_id, name_id, line)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO literal_rows
+             (rowid, payload_id, span_start, value_id, owner_id, name_id, line)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
+    let mut ord: usize = 0;
     for row in rows {
+        let value_id = values.id(row.value)?;
+        let owner_id = symbols.id(row.qualified_name)?;
+        if !seen.insert((row.span_start, value_id, owner_id)) {
+            continue;
+        }
+        let rowid = literal_rowid(payload_id, ord)?;
         insert.execute([
+            rowid,
             payload_id,
             row.span_start,
-            values.id(row.value)?,
-            symbols.id(row.qualified_name)?,
+            value_id,
+            owner_id,
             symbols.id(row.symbol_name)?,
             row.line,
         ])?;
+        ord += 1;
     }
     Ok(())
 }

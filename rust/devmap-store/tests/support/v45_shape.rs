@@ -49,11 +49,18 @@ BEGIN
     INSERT OR IGNORE INTO literal_values (text) VALUES (NEW.value);
     INSERT OR IGNORE INTO symbol_texts (text)
         SELECT NEW.qualified_name UNION SELECT NEW.symbol_name;
-    INSERT INTO literal_rows (payload_id, span_start, value_id, owner_id, name_id, line)
-    VALUES (NEW.payload_id, NEW.span_start,
-            (SELECT id FROM literal_values WHERE text = NEW.value),
-            (SELECT id FROM symbol_texts WHERE text = NEW.qualified_name),
-            (SELECT id FROM symbol_texts WHERE text = NEW.symbol_name), NEW.line);
+    INSERT INTO literal_rows (rowid, payload_id, span_start, value_id, owner_id, name_id, line)
+    VALUES (
+        COALESCE(
+            (SELECT MAX(rowid) + 1 FROM literal_rows
+              WHERE rowid >= (NEW.payload_id << 24)
+                AND rowid < ((NEW.payload_id + 1) << 24)),
+            (NEW.payload_id << 24)
+        ),
+        NEW.payload_id, NEW.span_start,
+        (SELECT id FROM literal_values WHERE text = NEW.value),
+        (SELECT id FROM symbol_texts WHERE text = NEW.qualified_name),
+        (SELECT id FROM symbol_texts WHERE text = NEW.symbol_name), NEW.line);
 END;
 CREATE TEMP TRIGGER plant_dead_symbols INSTEAD OF INSERT ON main.generation_dead_symbols
 BEGIN
@@ -272,6 +279,56 @@ PRAGMA user_version = 45;
 "
     };
 }
+
+/// Undo `Store::migrate_to_v49`: restore `literal_rows` as a 4-column
+/// `WITHOUT ROWID` table with `idx_literal_rows_owner`.
+#[allow(dead_code)]
+pub const REDUCE_V49_TO_V48: &str = "
+CREATE TABLE literal_rows_v48 (
+    payload_id INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    span_start INTEGER NOT NULL,
+    value_id   INTEGER NOT NULL,
+    owner_id   INTEGER NOT NULL,
+    name_id    INTEGER NOT NULL,
+    line       INTEGER NOT NULL,
+    PRIMARY KEY (payload_id, span_start, value_id, owner_id)
+) WITHOUT ROWID;
+INSERT INTO literal_rows_v48
+    (payload_id, span_start, value_id, owner_id, name_id, line)
+SELECT payload_id, span_start, value_id, owner_id, name_id, line
+  FROM literal_rows;
+DROP VIEW IF EXISTS generation_literals;
+DROP VIEW IF EXISTS payload_literals;
+DROP TABLE literal_rows;
+ALTER TABLE literal_rows_v48 RENAME TO literal_rows;
+CREATE INDEX idx_payload_literals_value ON literal_rows(value_id);
+CREATE INDEX idx_literal_rows_owner ON literal_rows(owner_id);
+CREATE VIEW payload_literals AS
+SELECT l.payload_id AS payload_id,
+       l.line       AS line,
+       l.span_start AS span_start,
+       v.text       AS value,
+       q.text       AS qualified_name,
+       n.text       AS symbol_name
+  FROM literal_rows l
+  LEFT JOIN literal_values v ON v.id = l.value_id
+  LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+  LEFT JOIN symbol_texts n   ON n.id = l.name_id;
+CREATE VIEW generation_literals AS
+SELECT g.id          AS generation_id,
+       r.file_id     AS file_id,
+       l.line        AS line,
+       l.span_start  AS span_start,
+       l.value       AS value,
+       l.qualified_name AS qualified_name,
+       l.symbol_name AS symbol_name
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN payload_literals l ON l.payload_id = r.payload_id;
+PRAGMA user_version = 48;
+";
 
 /// Undo `Store::migrate_to_v48`, except for the attribution buckets: SQL cannot
 /// open a compressed run, so the v47 table stays empty, as it is in a store that

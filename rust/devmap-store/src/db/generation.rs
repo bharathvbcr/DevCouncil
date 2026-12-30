@@ -4445,9 +4445,9 @@ generation {latest}; run `devmap status` to re-verify",
         Ok(Some((rows, total)))
     }
 
-    /// Whether any symbol in `qualified_names` writes, in `generation`, a
-    /// string literal whose whole text is an identifier — the only shape a
-    /// runtime looks a name up by (`devmap_extract::entry_names`).
+    /// Whether any `(qualified_name, file_path)` pair in `symbols` writes, in
+    /// `generation`, a string literal whose whole text is an identifier — the
+    /// only shape a runtime looks a name up by (`devmap_extract::entry_names`).
     ///
     /// For a walk from host code toward its callees: a kernel lost in a
     /// `.metal` file's unread region can only be missing from such a walk if a
@@ -4456,20 +4456,37 @@ generation {latest}; run `devmap status` to re-verify",
     pub fn writes_identifier_literal_in(
         &self,
         generation: u32,
-        qualified_names: &[&str],
+        symbols: &[(&str, &str)],
     ) -> Result<Option<bool>> {
         let conn = lock_conn(&self.conn)?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        let mut stmt = snapshot.prepare(&format!(
-            "SELECT v.text FROM {}
+        let mut payload_stmt = snapshot.prepare(crate::db::FILE_PAYLOAD_IN)?;
+        let mut lit_stmt = snapshot.prepare(
+            "SELECT v.text FROM literal_rows l
                LEFT JOIN literal_values v ON v.id = l.value_id
-              WHERE l.owner_id = (SELECT id FROM symbol_texts WHERE text = ?2)",
-            crate::db::LITERAL_SITES
-        ))?;
-        for name in qualified_names {
-            let mut rows = stmt.query(params![i64::from(generation), name])?;
+              WHERE l.rowid >= ?1 AND l.rowid < ?2
+                AND l.owner_id = (SELECT id FROM symbol_texts WHERE text = ?3)",
+        )?;
+        let mut payload_cache: std::collections::HashMap<&str, Option<i64>> =
+            std::collections::HashMap::new();
+        for &(name, file_path) in symbols {
+            let payload_id = match payload_cache.get(file_path) {
+                Some(&cached) => cached,
+                None => {
+                    let found: Option<i64> = payload_stmt
+                        .query_row(params![i64::from(generation), file_path], |row| row.get(0))
+                        .optional()?;
+                    payload_cache.insert(file_path, found);
+                    found
+                }
+            };
+            let Some(payload_id) = payload_id else {
+                continue;
+            };
+            let (low, high) = super::interned::literal_rowid_range(payload_id);
+            let mut rows = lit_stmt.query(params![low, high, name])?;
             while let Some(row) = rows.next()? {
                 let value: String = row.get(0)?;
                 let mut chars = value.chars();

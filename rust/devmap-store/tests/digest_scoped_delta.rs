@@ -1327,8 +1327,8 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // (precomputed graph-intelligence summary tables), and v45 (body-token
     // FTS) each raised the store schema and kept the reader floor of v30. v48
     // moved the attribution buckets and raised it.
-    assert_eq!(version, 48);
-    assert_eq!(floor, 48);
+    assert_eq!(version, 49);
+    assert_eq!(floor, 49);
 
     let _ = fs::remove_dir_all(&dir);
 }

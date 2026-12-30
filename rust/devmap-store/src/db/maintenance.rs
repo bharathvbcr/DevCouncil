@@ -1121,9 +1121,9 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM clone_block_rows WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        let values = literal_values_of(tx, "payload_id = ?1", &[&payload_id])?;
-        tx.prepare_cached("DELETE FROM literal_rows WHERE payload_id = ?1")?
-            .execute(params![payload_id])?;
+        let values = literal_values_of(tx, "rowid >= ?1 AND rowid < ?2", &[&low, &high])?;
+        tx.prepare_cached("DELETE FROM literal_rows WHERE rowid >= ?1 AND rowid < ?2")?
+            .execute(params![low, high])?;
         let _literal_values = retire_literal_values(tx, &values)?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;

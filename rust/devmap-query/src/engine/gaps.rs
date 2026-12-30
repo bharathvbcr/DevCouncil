@@ -1172,10 +1172,10 @@ impl StoreQueryEngine<'_> {
         if side == RadiusSide::Callers || !holes.iter().any(|path| is_metal_source(path)) {
             return Ok(None);
         }
-        let hosts: Vec<&str> = reached
+        let hosts: Vec<(&str, &str)> = reached
             .iter()
             .filter(|(_, file)| names_metal_kernels(family_of_path(file)))
-            .map(|(symbol, _)| symbol.as_str())
+            .map(|(symbol, file)| (symbol.as_str(), file.as_str()))
             .collect();
         let reached_host = !hosts.is_empty()
             && (hosts.len() > MAX_SCOPED_LITERAL_SYMBOLS

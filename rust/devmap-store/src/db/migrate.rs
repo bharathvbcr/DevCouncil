@@ -686,6 +686,97 @@ impl Store {
         Self::drop_dead_lists_before(conn, newest)
     }
 
+    /// The v49 rung: convert `literal_rows` from a 4-column `WITHOUT ROWID`
+    /// table to a standard rowid table with packed `rowid = (payload_id << 24) | ord`,
+    /// drop `idx_literal_rows_owner`, and rebuild `idx_payload_literals_value`.
+    fn migrate_to_v49(conn: &Connection) -> Result<()> {
+        if !Self::relation_is_table(conn, "literal_rows")? {
+            return Ok(());
+        }
+        let max_payload_id = 1i64 << (62 - crate::schema::NODE_ORD_BITS);
+        if let Some((bad_payload, count)) = conn
+            .query_row(
+                "SELECT payload_id, COUNT(*)
+                   FROM literal_rows
+                  GROUP BY payload_id
+                 HAVING COUNT(*) >= ?1 OR payload_id <= 0 OR payload_id >= ?2
+                  LIMIT 1",
+                params![
+                    i64::from(crate::schema::MAX_NODES_PER_PAYLOAD),
+                    max_payload_id
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        {
+            return Err(refusal(format!(
+                "cannot migrate `literal_rows` to schema 49: payload {bad_payload} has {count} \
+                 rows (max {}) or payload_id out of packed-rowid range",
+                crate::schema::MAX_NODES_PER_PAYLOAD
+            )));
+        }
+        let before: i64 =
+            conn.query_row("SELECT COUNT(*) FROM literal_rows", [], |row| row.get(0))?;
+        conn.execute_batch(
+            "DROP VIEW IF EXISTS generation_literals;
+             DROP VIEW IF EXISTS payload_literals;
+             DROP INDEX IF EXISTS idx_literal_rows_owner;
+             DROP INDEX IF EXISTS idx_payload_literals_value;
+             ALTER TABLE literal_rows RENAME TO literal_rows_v48_old;
+             CREATE TABLE literal_rows (
+                 payload_id INTEGER NOT NULL,
+                 span_start INTEGER NOT NULL,
+                 value_id   INTEGER NOT NULL,
+                 owner_id   INTEGER NOT NULL,
+                 name_id    INTEGER NOT NULL,
+                 line       INTEGER NOT NULL
+             );
+             INSERT INTO literal_rows
+                 (rowid, payload_id, span_start, value_id, owner_id, name_id, line)
+             SELECT (payload_id << 24) | (ROW_NUMBER() OVER (
+                         PARTITION BY payload_id
+                         ORDER BY span_start, value_id, owner_id
+                     ) - 1),
+                    payload_id, span_start, value_id, owner_id, name_id, line
+               FROM literal_rows_v48_old;
+             DROP TABLE literal_rows_v48_old;
+             CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
+             CREATE VIEW payload_literals AS
+             SELECT l.payload_id AS payload_id,
+                    l.line       AS line,
+                    l.span_start AS span_start,
+                    v.text       AS value,
+                    q.text       AS qualified_name,
+                    n.text       AS symbol_name
+               FROM literal_rows l
+               LEFT JOIN literal_values v ON v.id = l.value_id
+               LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+               LEFT JOIN symbol_texts n   ON n.id = l.name_id;
+             CREATE VIEW generation_literals AS
+             SELECT g.id          AS generation_id,
+                    r.file_id     AS file_id,
+                    l.line        AS line,
+                    l.span_start  AS span_start,
+                    l.value       AS value,
+                    l.qualified_name AS qualified_name,
+                    l.symbol_name AS symbol_name
+               FROM file_rows r
+               JOIN generations g
+                 ON g.id >= r.valid_from
+                AND (r.valid_to IS NULL OR g.id < r.valid_to)
+               JOIN payload_literals l ON l.payload_id = r.payload_id;",
+        )?;
+        let after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM literal_rows", [], |row| row.get(0))?;
+        if before != after {
+            return Err(refusal(format!(
+                "moving `literal_rows` to schema 49 changed its row count: {before} before, \
+                 {after} after; the store has been left unmigrated"
+            )));
+        }
+        Ok(())
+    }
+
     /// Take the dead-symbol list out of the analysis document of every
     /// generation before `newest`.
     ///
@@ -778,12 +869,23 @@ impl Store {
               WHERE payload_id = ?1
               ORDER BY ord_in_file",
         )?;
-        let mut literals_stmt = conn.prepare(
-            "SELECT span_start, value
-               FROM payload_literals
-              WHERE payload_id = ?1
-              ORDER BY span_start, line",
-        )?;
+        let has_literal_rows = Self::relation_is_table(conn, "literal_rows")?;
+        let mut literals_stmt = if has_literal_rows {
+            conn.prepare(
+                "SELECT l.span_start, v.text
+                   FROM literal_rows l
+                   LEFT JOIN literal_values v ON v.id = l.value_id
+                  WHERE l.rowid >= ?1 AND l.rowid < ?2
+                  ORDER BY l.span_start, l.line",
+            )?
+        } else {
+            conn.prepare(
+                "SELECT span_start, value
+                   FROM payload_literals
+                  WHERE payload_id = ?1
+                  ORDER BY span_start, line",
+            )?
+        };
         let mut insert_stmt = conn.prepare(
             "INSERT INTO ask_body_fts (rowid, body)
              VALUES (?1, ?2)",
@@ -827,13 +929,24 @@ impl Store {
             };
 
             let fallback_literals: Vec<(usize, String)> = if disk_source.is_none() {
-                let rows = literals_stmt.query_map(params![payload_id], |row| {
-                    Ok((
-                        usize::try_from(row.get::<_, i64>(0)?.max(0)).unwrap_or(0),
-                        row.get::<_, String>(1)?,
-                    ))
-                })?;
-                rows.collect::<Result<Vec<_>>>()?
+                if has_literal_rows {
+                    let (low, high) = super::interned::literal_rowid_range(payload_id);
+                    let rows = literals_stmt.query_map(params![low, high], |row| {
+                        Ok((
+                            usize::try_from(row.get::<_, i64>(0)?.max(0)).unwrap_or(0),
+                            row.get::<_, String>(1)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>>>()?
+                } else {
+                    let rows = literals_stmt.query_map(params![payload_id], |row| {
+                        Ok((
+                            usize::try_from(row.get::<_, i64>(0)?.max(0)).unwrap_or(0),
+                            row.get::<_, String>(1)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>>>()?
+                }
             } else {
                 Vec::new()
             };
@@ -2056,6 +2169,11 @@ impl Store {
             Self::migrate_to_v48(conn)?;
             conn.execute("PRAGMA user_version = 48", [])?;
             version = 48;
+        }
+        if version == 48 {
+            Self::migrate_to_v49(conn)?;
+            conn.execute("PRAGMA user_version = 49", [])?;
+            version = 49;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

@@ -3,8 +3,8 @@ use super::integrity::StoredSummary;
 #[cfg(feature = "parse")]
 use super::interned::{
     close_edges, close_ledger_rows, insert_clone_block, insert_literals, intern_ledger_texts,
-    literal_values_of, retire_literal_values, CloneBlockRow, EdgeInsert, EdgeRow, LedgerInsert,
-    LedgerRow, LiteralRow, TextIds, LITERAL_VALUES, SYMBOL_TEXTS,
+    literal_rowid, literal_rowid_range, retire_literal_values, CloneBlockRow, EdgeInsert, EdgeRow,
+    LedgerInsert, LedgerRow, LiteralRow, TextIds, LITERAL_VALUES, SYMBOL_TEXTS,
 };
 use super::Store;
 #[cfg(feature = "parse")]
@@ -642,13 +642,22 @@ impl Store {
         // Every payload of a secret file, retained or not yet pruned: a
         // payload is the only place a literal lives, so there is no per-
         // generation copy to reach separately.
-        const SECRET_LITERALS: &str =
-            "payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
-             AND value_id <> ?2";
         let mut marker: Option<i64> = None;
         let mut holds_values = tx.prepare(
-            "SELECT EXISTS(SELECT 1 FROM literal_rows l JOIN file_payloads f USING (payload_id)
-                            WHERE f.file_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM literal_rows WHERE rowid >= ?1 AND rowid < ?2)",
+        )?;
+        let mut read_payload_literals = tx.prepare(
+            "SELECT span_start, value_id, owner_id, name_id, line
+               FROM literal_rows
+              WHERE rowid >= ?1 AND rowid < ?2
+              ORDER BY rowid",
+        )?;
+        let mut delete_payload_literals =
+            tx.prepare("DELETE FROM literal_rows WHERE rowid >= ?1 AND rowid < ?2")?;
+        let mut insert_payload_literal = tx.prepare(
+            "INSERT INTO literal_rows
+                 (rowid, payload_id, span_start, value_id, owner_id, name_id, line)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         let mut payloads =
             tx.prepare("SELECT payload_id, extraction_json FROM file_payloads WHERE file_id = ?1")?;
@@ -665,31 +674,6 @@ impl Store {
             None
         };
         for (id, path) in secret_ids {
-            if holds_values.query_row(params![id], |row| row.get(0))? {
-                let marker = match marker {
-                    Some(marker) => marker,
-                    None => {
-                        let mut values = TextIds::open(tx, LITERAL_VALUES)?;
-                        values.intern_all(tx, std::iter::once(WITHHELD_LITERAL_VALUE))?;
-                        *marker.insert(values.id(WITHHELD_LITERAL_VALUE)?)
-                    }
-                };
-                tx.execute(
-                    &format!(
-                        "INSERT OR IGNORE INTO literal_rows
-                             (payload_id, span_start, value_id, owner_id, name_id, line)
-                         SELECT payload_id, span_start, ?2, owner_id, name_id, line
-                           FROM literal_rows WHERE {SECRET_LITERALS}"
-                    ),
-                    params![id, marker],
-                )?;
-                let withheld = literal_values_of(tx, SECRET_LITERALS, &[&id, &marker])?;
-                tx.execute(
-                    &format!("DELETE FROM literal_rows WHERE {SECRET_LITERALS}"),
-                    params![id, marker],
-                )?;
-                retire_literal_values(tx, &withheld)?;
-            }
             if has_route_sites {
                 crate::route_site_rows::withhold(tx, Some(id))?;
             }
@@ -701,9 +685,56 @@ impl Store {
                 })?
                 .collect::<Result<Vec<_>>>()?;
             for (payload_id, json) in rows {
+                let (low, high) = literal_rowid_range(payload_id);
+                let has_literals: bool =
+                    holds_values.query_row(params![low, high], |row| row.get(0))?;
+                if has_literals {
+                    let marker = match marker {
+                        Some(marker) => marker,
+                        None => {
+                            let mut values = TextIds::open(tx, LITERAL_VALUES)?;
+                            values.intern_all(tx, std::iter::once(WITHHELD_LITERAL_VALUE))?;
+                            *marker.insert(values.id(WITHHELD_LITERAL_VALUE)?)
+                        }
+                    };
+                    let existing: Vec<(i64, i64, i64, i64, i64)> = read_payload_literals
+                        .query_map(params![low, high], |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut withheld: Vec<i64> = Vec::new();
+                    let mut withheld_seen: std::collections::HashSet<i64> =
+                        std::collections::HashSet::new();
+                    for &(_, value_id, _, _, _) in &existing {
+                        if value_id != marker && withheld_seen.insert(value_id) {
+                            withheld.push(value_id);
+                        }
+                    }
+                    if !withheld.is_empty() {
+                        delete_payload_literals.execute(params![low, high])?;
+                        let mut seen: std::collections::HashSet<(i64, i64, i64)> =
+                            std::collections::HashSet::with_capacity(existing.len());
+                        let mut ord: usize = 0;
+                        for (span_start, _, owner_id, name_id, line) in existing {
+                            if !seen.insert((span_start, marker, owner_id)) {
+                                continue;
+                            }
+                            let rowid = literal_rowid(payload_id, ord)?;
+                            insert_payload_literal.execute(params![
+                                rowid, payload_id, span_start, marker, owner_id, name_id, line
+                            ])?;
+                            ord += 1;
+                        }
+                        retire_literal_values(tx, &withheld)?;
+                    }
+                }
                 if let Some(ref mut stmt) = drop_body_fts {
-                    let low = payload_id << crate::schema::NODE_ORD_BITS;
-                    let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
                     stmt.execute(params![low, high])?;
                 }
                 let mut payload: serde_json::Value =

@@ -1256,17 +1256,25 @@ fn a_symbol_is_looked_up_by_itself() {
     let (run, note) = (name_in(0), name_in(1));
     commit(&store, &files);
     let generation = store.latest_generation_id().unwrap().unwrap();
-    let writes = |names: &[&str]| {
+    let writes = |symbols: &[(&str, &str)]| {
         store
-            .writes_identifier_literal_in(generation, names)
+            .writes_identifier_literal_in(generation, symbols)
             .unwrap()
     };
-    assert_eq!(writes(&[&run]), Some(true));
-    assert_eq!(writes(&[&note]), Some(false));
-    assert_eq!(writes(&[&note, "nowhere.rs::gone", &run]), Some(true));
+    assert_eq!(writes(&[(&run, "kernel.rs")]), Some(true));
+    assert_eq!(writes(&[(&note, "prose.rs")]), Some(false));
+    assert_eq!(
+        writes(&[
+            (&note, "prose.rs"),
+            ("nowhere.rs::gone", "nowhere.rs"),
+            (&run, "kernel.rs")
+        ]),
+        Some(true)
+    );
+    assert_eq!(writes(&[(&run, "prose.rs")]), Some(false));
     assert_eq!(
         store
-            .writes_identifier_literal_in(generation + 1, &[&run])
+            .writes_identifier_literal_in(generation + 1, &[(&run, "kernel.rs")])
             .unwrap(),
         None
     );
@@ -1285,29 +1293,250 @@ fn a_symbol_is_looked_up_by_itself() {
     assert_eq!(exported(0, "prose.rs"), None);
 }
 
-/// A schema-45 reader asks the `payload_literals` view for one symbol's
-/// literals, once per symbol an `explore` reaches. Each must be a seek.
+/// Schema 49: `literal_rows` is a packed-rowid table (not `WITHOUT ROWID`),
+/// `idx_literal_rows_owner` is absent, duplicate literals in one payload are
+/// ignored, and both `writes_identifier_literal_in` and `search_literals`
+/// execute with `SEARCH` plans only and preserve identical results across
+/// v48 -> v49 migration.
 #[test]
-fn an_older_reader_finds_a_symbols_literals_without_a_scan() {
-    let dir = scratch("old-reader-plan");
+fn literal_rows_packed_rowid_schema49_parity() {
+    let dir = scratch("packed-rowid-v49");
     let db = dir.join("store.sqlite");
-    commit(&Store::open(&db).unwrap(), &extractions(0));
+
+    let mut files = vec![
+        extract_file(
+            "kernel.rs",
+            "pub fn run() -> &'static str {\n    \"blur_pass\"\n}\n",
+        ),
+        extract_file(
+            "prose.rs",
+            "fn note() -> &'static str {\n    \"not an identifier\"\n}\n",
+        ),
+    ];
+    // Duplicate an existing literal site in the same payload to verify Rust
+    // deduplication matches the old 4-column PRIMARY KEY (INSERT OR IGNORE).
+    let dup = files[0].literals[0].clone();
+    files[0].literals.push(dup);
+
+    let run = files[0]
+        .symbols
+        .iter()
+        .find(|symbol| symbol.kind == SymbolKind::Function)
+        .unwrap()
+        .qualified_name
+        .clone();
+    let note = files[1]
+        .symbols
+        .iter()
+        .find(|symbol| symbol.kind == SymbolKind::Function)
+        .unwrap()
+        .qualified_name
+        .clone();
+
+    {
+        let store = Store::open(&db).unwrap();
+        commit(&store, &files);
+    }
+
     let conn = Connection::open(&db).unwrap();
-    let plan = rows(
+    let table_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'literal_rows'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !table_sql.to_ascii_uppercase().contains("WITHOUT ROWID"),
+        "literal_rows must be a standard rowid table: {table_sql}"
+    );
+    let owner_index_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'index' AND name = 'idx_literal_rows_owner'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        owner_index_count, 0,
+        "idx_literal_rows_owner must be absent in schema 49"
+    );
+
+    // Every rowid must pack (payload_id << 24) | ord.
+    let bad_rowids: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM literal_rows WHERE (rowid >> 24) <> payload_id",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        bad_rowids, 0,
+        "all literal_rows rowids must pack payload_id"
+    );
+
+    // Duplicate literal in kernel.rs must have been ignored.
+    let blur_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM payload_literals WHERE value = 'blur_pass'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(blur_count, 1, "duplicate literal site must be deduplicated");
+
+    // Query plan for writes_identifier_literal_in must use SEARCH only (no SCAN).
+    let owner_plan = rows(
         &conn,
         "EXPLAIN QUERY PLAN
-         SELECT l.value FROM payload_literals l
-           JOIN file_rows r ON r.payload_id = l.payload_id
-           JOIN generations g
-             ON g.id = 1 AND g.id >= r.valid_from
-            AND (r.valid_to IS NULL OR g.id < r.valid_to)
-          WHERE l.qualified_name = 'app.py::helper'",
+         SELECT v.text FROM literal_rows l
+           LEFT JOIN literal_values v ON v.id = l.value_id
+          WHERE l.rowid >= (1 << 24) AND l.rowid < (2 << 24)
+            AND l.owner_id = (SELECT id FROM symbol_texts WHERE text = 'kernel.rs::run')",
     );
     assert!(
-        plan.iter()
-            .any(|step| step.contains("idx_literal_rows_owner")),
-        "{plan:#?}"
+        owner_plan.iter().any(|step| step.contains("SEARCH")),
+        "owner lookup must use SEARCH: {owner_plan:#?}"
     );
-    assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:#?}");
+    assert!(
+        !owner_plan.iter().any(|step| step.contains("SCAN")),
+        "owner lookup must not SCAN: {owner_plan:#?}"
+    );
+
+    // Query plan for search_literals (exact value lookup) must use idx_payload_literals_value.
+    let value_plan = rows(
+        &conn,
+        "EXPLAIN QUERY PLAN
+         SELECT p.path, l.line, l.span_start, x.text, q.text, n.text
+           FROM literal_rows l
+           JOIN file_rows r ON r.payload_id = l.payload_id
+           JOIN generations g
+             ON g.id = 1 AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+           JOIN paths p ON p.id = r.file_id
+           LEFT JOIN literal_values x ON x.id = l.value_id
+           LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+           LEFT JOIN symbol_texts n   ON n.id = l.name_id
+          WHERE l.value_id = (SELECT v.id FROM literal_values v WHERE v.text = 'blur_pass')",
+    );
+    assert!(
+        value_plan
+            .iter()
+            .any(|step| step.contains("idx_payload_literals_value")),
+        "literal search must use idx_payload_literals_value: {value_plan:#?}"
+    );
+    assert!(
+        !value_plan.iter().any(|step| step.contains("SCAN")),
+        "literal search must not SCAN: {value_plan:#?}"
+    );
+
+    // Verify store APIs on the fresh schema-49 DB.
+    let store = Store::open(&db).unwrap();
+    let generation = store.latest_generation_id().unwrap().unwrap();
+    assert_eq!(
+        store
+            .writes_identifier_literal_in(generation, &[(&run, "kernel.rs")])
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        store
+            .writes_identifier_literal_in(generation, &[(&note, "prose.rs")])
+            .unwrap(),
+        Some(false)
+    );
+    let page = store
+        .search_literals("blur_pass", true, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].file_path, "kernel.rs");
+    assert_eq!(page.rows[0].value, "blur_pass");
+
+    // Simulate a schema-48 store (WITHOUT ROWID + idx_literal_rows_owner) and
+    // verify migrate_to_v49 produces identical rows and packed rowids.
+    let before_rows = rows(&conn, "SELECT * FROM payload_literals ORDER BY 1, 3, 4, 5");
+    drop(store);
+    conn.execute_batch(
+        "CREATE TABLE literal_rows_v48 (
+             payload_id INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+             span_start INTEGER NOT NULL,
+             value_id   INTEGER NOT NULL,
+             owner_id   INTEGER NOT NULL,
+             name_id    INTEGER NOT NULL,
+             line       INTEGER NOT NULL,
+             PRIMARY KEY (payload_id, span_start, value_id, owner_id)
+         ) WITHOUT ROWID;
+         INSERT INTO literal_rows_v48
+             (payload_id, span_start, value_id, owner_id, name_id, line)
+         SELECT payload_id, span_start, value_id, owner_id, name_id, line
+           FROM literal_rows;
+         DROP VIEW IF EXISTS generation_literals;
+         DROP VIEW IF EXISTS payload_literals;
+         DROP TABLE literal_rows;
+         ALTER TABLE literal_rows_v48 RENAME TO literal_rows;
+         CREATE INDEX idx_payload_literals_value ON literal_rows(value_id);
+         CREATE INDEX idx_literal_rows_owner ON literal_rows(owner_id);
+         CREATE VIEW payload_literals AS
+         SELECT l.payload_id AS payload_id,
+                l.line       AS line,
+                l.span_start AS span_start,
+                v.text       AS value,
+                q.text       AS qualified_name,
+                n.text       AS symbol_name
+           FROM literal_rows l
+           LEFT JOIN literal_values v ON v.id = l.value_id
+           LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+           LEFT JOIN symbol_texts n   ON n.id = l.name_id;
+         CREATE VIEW generation_literals AS
+         SELECT g.id          AS generation_id,
+                r.file_id     AS file_id,
+                l.line        AS line,
+                l.span_start  AS span_start,
+                l.value       AS value,
+                l.qualified_name AS qualified_name,
+                l.symbol_name AS symbol_name
+           FROM file_rows r
+           JOIN generations g
+             ON g.id >= r.valid_from
+            AND (r.valid_to IS NULL OR g.id < r.valid_to)
+           JOIN payload_literals l ON l.payload_id = r.payload_id;
+         PRAGMA user_version = 48;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let migrated = Store::open(&db).unwrap();
+    assert_eq!(schema_version(&db), CURRENT_SCHEMA_VERSION);
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        rows(&conn, "SELECT * FROM payload_literals ORDER BY 1, 3, 4, 5"),
+        before_rows
+    );
+    let migrated_bad_rowids: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM literal_rows WHERE (rowid >> 24) <> payload_id",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(migrated_bad_rowids, 0);
+    let migrated_owner_idx: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'index' AND name = 'idx_literal_rows_owner'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(migrated_owner_idx, 0);
+    assert_eq!(
+        migrated
+            .writes_identifier_literal_in(generation, &[(&run, "kernel.rs")])
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), [r#"Text("ok")"#]);
     let _ = fs::remove_dir_all(&dir);
 }
