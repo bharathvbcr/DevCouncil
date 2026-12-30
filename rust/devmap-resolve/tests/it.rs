@@ -350,7 +350,7 @@ mod unique_global_scope_guards;
 mod unresolved_member;
 
 /// Files that keep a process of their own, and why (see the file's header).
-const ISOLATED: &[&str] = &[];
+const ISOLATED: &[&str] = &["streamed_resolution_stays_on_the_callers_pool"];
 
 mod every_test_file_is_a_module {
     use std::collections::BTreeSet;

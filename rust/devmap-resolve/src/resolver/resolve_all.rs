@@ -1240,22 +1240,21 @@ impl Resolver {
             } else if offset < total_files {
                 let next_count = (total_files - offset).min(chunk_size);
                 let next_offset = offset;
-                let (res_result, next_result) = std::thread::scope(|s| {
-                    let resolve_handle = s.spawn(|| {
-                        par_try_map_largest_first(
+                // `in_place_scope` keeps the loader on this thread, so it need
+                // not be `Send`, and spawns the resolve on the caller's rayon
+                // pool rather than the global one.
+                let mut res_result = None;
+                let next_result = rayon::in_place_scope(|s| {
+                    s.spawn(|_| {
+                        res_result = Some(par_try_map_largest_first(
                             &current_chunk,
                             file_resolution_weight,
                             resolve_one,
-                        )
+                        ));
                     });
-                    let next =
-                        load_chunk(next_offset, next_count).map_err(StreamedResolutionError::Sink);
-                    let res = resolve_handle.join().unwrap_or_else(|payload| {
-                        std::panic::resume_unwind(payload);
-                    });
-                    (res, next)
+                    load_chunk(next_offset, next_count).map_err(StreamedResolutionError::Sink)
                 });
-                let res = res_result?;
+                let res = res_result.expect("a scope returns only after its spawned work")?;
                 let next = next_result?;
                 offset += next.len();
                 (res, next)
