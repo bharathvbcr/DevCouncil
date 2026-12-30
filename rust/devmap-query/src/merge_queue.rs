@@ -587,12 +587,15 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
                 &precollected,
                 &commit_pairs,
                 deadline,
+                engine.cancel(),
                 quarantine_temp_dir,
             ) {
                 Ok(native_conflicts) => {
                     merged_opts.external_conflicts.extend(native_conflicts);
                 }
                 Err(reason) => {
+                    // A caller that stopped waiting is not a degraded plan.
+                    engine.cancel().check()?;
                     let mut report =
                         MergeQueuePlanReport::degraded(targets, Some(base_sha), reason);
                     report.csr_graph_available = true;
@@ -754,6 +757,7 @@ fn run_native_git_merge_tree_with_program(
     precollected: &[PrecollectedMergeTarget],
     pairs: &[(usize, usize, &str, &str)],
     deadline: Instant,
+    cancel: &crate::cancel::Cancel,
     quarantine_temp_dir: Option<&Path>,
 ) -> std::result::Result<Vec<ExternalConflictPair>, String> {
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -821,14 +825,18 @@ fn run_native_git_merge_tree_with_program(
         stdout_cap: MERGE_TREE_STDOUT_CAP,
         stderr_cap: MERGE_TREE_STDERR_CAP,
     };
-    let captured =
-        devmap_extract::subprocess::run_bounded_with_stdin(&mut cmd, stdin_buf.as_bytes(), bounds)
-            .map_err(|err| match err {
-                devmap_extract::subprocess::Failure::Deadline { .. } => {
-                    "native git merge-tree timed out within wall-clock budget".to_string()
-                }
-                other => format!("native git merge-tree execution failed: {other}"),
-            })?;
+    let captured = devmap_extract::subprocess::run_bounded_with_stdin_until(
+        &mut cmd,
+        stdin_buf.as_bytes(),
+        bounds,
+        || cancel.is_cancelled(),
+    )
+    .map_err(|err| match err {
+        devmap_extract::subprocess::Failure::Deadline { .. } => {
+            "native git merge-tree timed out within wall-clock budget".to_string()
+        }
+        other => format!("native git merge-tree execution failed: {other}"),
+    })?;
 
     if captured.stdout_truncated {
         return Err(format!(
@@ -3465,6 +3473,81 @@ pub fn handle(v: i32) -> i32 {
         assert_eq!(
             after_fsck, before_fsck,
             "plan_merge_queue must add zero dangling objects to git fsck --dangling"
+        );
+    }
+
+    /// A caller that gave up ends the merge-tree child at once, and the plan is
+    /// abandoned rather than reported as degraded.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_cancelled_request_stops_the_running_merge_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = scratch_path("merge-tree-cancel");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+        for branch in ["br-a", "br-b"] {
+            run_git_ok(&repo, &["checkout", "-b", branch, &base_sha]);
+            std::fs::write(repo.join("src/shared.txt"), branch).unwrap();
+            run_git_ok(&repo, &["add", "src/shared.txt"]);
+            run_git_ok(&repo, &["commit", "-m", branch]);
+        }
+
+        let bin_dir = scratch_path("merge-tree-cancel-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let hanging_git = bin_dir.join("git-hanging");
+        let running = bin_dir.join("running");
+        std::fs::write(
+            &hanging_git,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    version) echo \"git version 2.45.0\"; exit 0 ;;\n    config) exit 0 ;;\n  esac\ndone\n: > '{}'\nsleep 60\n",
+                running.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hanging_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Store::open(&db_path).expect("open store");
+        let cancel = crate::cancel::Cancel::new();
+        let engine = StoreQueryEngine::new(&store).with_cancel(cancel.clone());
+        let budget_ms = 20_000;
+        let caller = std::thread::spawn({
+            let running = running.clone();
+            move || {
+                let give_up = Instant::now() + Duration::from_millis(budget_ms);
+                while !running.exists() && Instant::now() < give_up {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let started = running.exists();
+                cancel.cancel();
+                started
+            }
+        });
+        let outcome = plan_merge_queue_inner_with_git_program(
+            &engine,
+            &repo,
+            &["br-a".to_string(), "br-b".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                budget_ms,
+                ..Default::default()
+            },
+            hanging_git.as_os_str(),
+        );
+        let started = caller.join().unwrap();
+        let _ = std::fs::remove_dir_all(&bin_dir);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert!(started, "the merge-tree child never started: {outcome:?}");
+        let err = outcome.expect_err("a cancelled plan must not wait for its budget");
+        assert!(
+            err.downcast_ref::<crate::cancel::QueryCancelled>()
+                .is_some(),
+            "{err}"
         );
     }
 
