@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ts_chain_types::TsChainMember;
 use super::*;
+use devmap_extract::par_try_map_largest_first;
 
 /// Identity of the resolver rules that produced a resolution.
 ///
@@ -975,6 +976,13 @@ struct StreamPassConfig {
     chunk_size: usize,
 }
 
+fn file_resolution_weight(ext: &Extraction) -> usize {
+    ext.symbols
+        .len()
+        .saturating_add(ext.calls.len())
+        .saturating_add(ext.references.len())
+}
+
 impl Resolver {
     pub fn resolve_all(
         &self,
@@ -1061,6 +1069,10 @@ impl Resolver {
     ///
     /// Uses pre-collected [`SeamIndexState`] for cross-language seam edges and
     /// emits per-file contract edges while each chunk is resident.
+    ///
+    /// Under the strict pass the next chunk is loaded while the current one
+    /// resolves, so two chunks are resident at once. The degrade pass loads
+    /// after resolving.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_all_streaming_from_chunks_with_limits_reusing<F>(
         &self,
@@ -1119,7 +1131,7 @@ impl Resolver {
     where
         F: FnMut(usize, usize) -> Result<Vec<Extraction>, String>,
     {
-        let global_candidates = Mutex::new(GlobalCandidateCache {
+        let global_candidates = RwLock::new(GlobalCandidateCache {
             degrade,
             ..Default::default()
         });
@@ -1134,46 +1146,82 @@ impl Resolver {
         let mut contract_edges: Vec<ResolvedEdge> = Vec::new();
         self.emit_contract_edges(&[], &mut contract_edges);
 
-        let mut offset = 0usize;
-        while offset < total_files {
-            let count = (total_files - offset).min(chunk_size);
-            let chunk_exts = load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
-            if chunk_exts.is_empty() {
-                break;
-            }
-            offset += chunk_exts.len();
-
-            self.emit_contract_edges_for_files(&chunk_exts, &mut contract_edges);
-
-            let resolve_one =
-                |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
-                    if let Some(cached) = reused.get(&ext.file_path) {
-                        if cached.content_hash == ext.content_hash
-                            && self.dependencies_match(&cached.index_deps)
-                        {
-                            return Ok(None);
-                        }
+        let resolve_one =
+            |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
+                if let Some(cached) = reused.get(&ext.file_path) {
+                    if cached.content_hash == ext.content_hash
+                        && self.dependencies_match(&cached.index_deps)
+                    {
+                        return Ok(None);
                     }
-                    self.resolve_single_file(ext, limits, &global_candidates)
-                        .map(Some)
-                };
-            let chunk_res: Vec<Option<FileResolution>> = if degrade {
-                chunk_exts
+                }
+                self.resolve_single_file(ext, limits, &global_candidates)
+                    .map(Some)
+            };
+
+        let mut offset = 0usize;
+        let mut current_chunk = if offset < total_files {
+            let count = (total_files - offset).min(chunk_size);
+            let loaded = load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
+            offset += loaded.len();
+            loaded
+        } else {
+            Vec::new()
+        };
+
+        while !current_chunk.is_empty() {
+            self.emit_contract_edges_for_files(&current_chunk, &mut contract_edges);
+
+            let (chunk_res, next_chunk) = if degrade {
+                let res = current_chunk
                     .iter()
-                    .map(resolve_one)
-                    .collect::<Result<Vec<_>, _>>()?
+                    .map(&resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let next = if offset < total_files {
+                    let count = (total_files - offset).min(chunk_size);
+                    let loaded =
+                        load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
+                    offset += loaded.len();
+                    loaded
+                } else {
+                    Vec::new()
+                };
+                (res, next)
+            } else if offset < total_files {
+                let next_count = (total_files - offset).min(chunk_size);
+                let next_offset = offset;
+                // `in_place_scope` keeps the loader on this thread, so it need
+                // not be `Send`, and spawns the resolve on the caller's rayon
+                // pool rather than the global one.
+                let mut res_result = None;
+                let next_result = rayon::in_place_scope(|s| {
+                    s.spawn(|_| {
+                        res_result = Some(par_try_map_largest_first(
+                            &current_chunk,
+                            file_resolution_weight,
+                            |_, ext| resolve_one(ext),
+                        ));
+                    });
+                    load_chunk(next_offset, next_count).map_err(StreamedResolutionError::Sink)
+                });
+                let res = res_result.expect("a scope returns only after its spawned work")?;
+                let next = next_result?;
+                offset += next.len();
+                (res, next)
             } else {
-                chunk_exts
-                    .par_iter()
-                    .map(resolve_one)
-                    .collect::<Result<Vec<_>, _>>()?
+                let res =
+                    par_try_map_largest_first(&current_chunk, file_resolution_weight, |_, ext| {
+                        resolve_one(ext)
+                    })?;
+                (res, Vec::new())
             };
 
             chunks_processed += 1;
-            max_chunk_files = max_chunk_files.max(chunk_exts.len());
+            max_chunk_files = max_chunk_files.max(current_chunk.len());
 
-            let mut chunk_outputs: Vec<ChunkFileOutput<'_>> = Vec::with_capacity(chunk_exts.len());
-            for (ext, per) in chunk_exts.iter().zip(chunk_res) {
+            let mut chunk_outputs: Vec<ChunkFileOutput<'_>> =
+                Vec::with_capacity(current_chunk.len());
+            for (ext, per) in current_chunk.iter().zip(chunk_res) {
                 match per {
                     None => {
                         if let Some(cached) = reused.get(&ext.file_path) {
@@ -1241,13 +1289,14 @@ impl Resolver {
             sink.accept_chunk(chunk_outputs)
                 .map_err(StreamedResolutionError::Sink)?;
             // In parallel: a chunk's extractions are many small allocations, and
-            // the next chunk waits for them to be freed.
-            chunk_exts.into_par_iter().for_each(drop);
+            // freeing them before advancing keeps at most two chunks resident.
+            current_chunk.into_par_iter().for_each(drop);
+            current_chunk = next_chunk;
         }
 
         let budget = {
             let cache = global_candidates
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ResolutionBudgetUsage {
                 visits: cache.visits,
@@ -1358,7 +1407,7 @@ impl Resolver {
             degrade,
             chunk_size,
         } = config;
-        let global_candidates = Mutex::new(GlobalCandidateCache {
+        let global_candidates = RwLock::new(GlobalCandidateCache {
             degrade,
             ..Default::default()
         });
@@ -1386,8 +1435,8 @@ impl Resolver {
         //
         // Sound because `resolve_single_file` reads only `self` — the symbol
         // and type indexes, both immutable and fully built before this point —
-        // and writes only its own file's output. `par_iter().map().collect()`
-        // into a chunk `Vec` preserves input order, and iterating
+        // and writes only its own file's output. `par_try_map_largest_first`
+        // returns a chunk's results in input order, and iterating
         // `extractions.chunks(chunk_size)` in order preserves exact corpus
         // ordering across chunks. Under `LimitPolicy::Degrade` serial retry,
         // the caller installs a 1-thread Rayon pool so `global_candidates` is
@@ -1425,10 +1474,9 @@ impl Resolver {
                     .map(resolve_one)
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                chunk_exts
-                    .par_iter()
-                    .map(resolve_one)
-                    .collect::<Result<Vec<_>, _>>()?
+                par_try_map_largest_first(chunk_exts, file_resolution_weight, |_, ext| {
+                    resolve_one(ext)
+                })?
             };
 
             chunks_processed += 1;
@@ -1506,7 +1554,7 @@ impl Resolver {
 
         let budget = {
             let cache = global_candidates
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ResolutionBudgetUsage {
                 visits: cache.visits,
@@ -1587,7 +1635,7 @@ impl Resolver {
         meta: &mut ResolutionMetaSnapshot,
         limits: ResolutionLimits,
     ) -> Result<DeltaResolutionPatch, ResolutionLimitError> {
-        let global_candidates = Mutex::new(GlobalCandidateCache {
+        let global_candidates = RwLock::new(GlobalCandidateCache {
             degrade: false,
             ..Default::default()
         });
@@ -1602,7 +1650,7 @@ impl Resolver {
 
         let delta_budget = {
             let cache = global_candidates
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ResolutionBudgetUsage {
                 visits: cache.visits,
@@ -1706,7 +1754,7 @@ impl Resolver {
         prior_state: &mut ResolutionStateSnapshot,
         limits: ResolutionLimits,
     ) -> Result<ResolutionBudgetUsage, ResolutionLimitError> {
-        let global_candidates = Mutex::new(GlobalCandidateCache {
+        let global_candidates = RwLock::new(GlobalCandidateCache {
             degrade: false,
             ..Default::default()
         });
@@ -1721,7 +1769,7 @@ impl Resolver {
 
         let delta_budget = {
             let cache = global_candidates
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ResolutionBudgetUsage {
                 visits: cache.visits,
@@ -1838,7 +1886,7 @@ impl Resolver {
         &self,
         ext: &Extraction,
         limits: ResolutionLimits,
-        global_candidates: &Mutex<GlobalCandidateCache>,
+        global_candidates: &RwLock<GlobalCandidateCache>,
     ) -> Result<FileResolution, ResolutionLimitError> {
         let dep_guard = deps::DepRecordGuard::push();
         let _glob_memo = super::glob_memo::GlobMemoGuard::open();

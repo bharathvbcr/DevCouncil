@@ -860,8 +860,15 @@ impl<K: Ord> TrackedSet<K> {
         K: Borrow<Q>,
         Q: Ord + Hash + ?Sized,
     {
-        record_bucket(bucket_id(self.table, value));
+        self.record_read(value);
         self.inner.contains(value)
+    }
+
+    /// Record the dependency `contains` records, for a caller that already
+    /// knows the answer. `value` only has to hash as the stored key does, so a
+    /// borrowed spelling of an owned tuple needs no clone.
+    pub(super) fn record_read<Q: Hash + ?Sized>(&self, value: &Q) {
+        record_bucket(bucket_id(self.table, value));
     }
 
     pub(super) fn range<T, R>(&self, range: R) -> std::collections::btree_set::Range<'_, K>

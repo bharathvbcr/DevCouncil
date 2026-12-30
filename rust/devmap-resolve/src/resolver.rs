@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::{Borrow, Cow};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use rayon::prelude::*;
 
@@ -138,11 +139,145 @@ struct CandidateCap {
     /// skipped.
     distinct_total: usize,
 }
-type CandidateKey = (LangFamily, String, String);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CandidateView {
+    Global,
+    RustCrateSet(Option<usize>),
+    Path(Box<str>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CandidateViewRef<'a> {
+    Global,
+    RustCrateSet(Option<usize>),
+    Path(&'a str),
+}
+
+impl CandidateView {
+    fn as_ref(&self) -> CandidateViewRef<'_> {
+        match self {
+            Self::Global => CandidateViewRef::Global,
+            Self::RustCrateSet(id) => CandidateViewRef::RustCrateSet(*id),
+            Self::Path(path) => CandidateViewRef::Path(path),
+        }
+    }
+}
+
+impl CandidateViewRef<'_> {
+    fn to_owned(self) -> CandidateView {
+        match self {
+            Self::Global => CandidateView::Global,
+            Self::RustCrateSet(id) => CandidateView::RustCrateSet(id),
+            Self::Path(path) => CandidateView::Path(Box::from(path)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CandidateKey {
+    family: LangFamily,
+    caller_in_type: bool,
+    name: Box<str>,
+    view: CandidateView,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CandidateKeyRef<'a> {
+    family: LangFamily,
+    caller_in_type: bool,
+    name: &'a str,
+    view: CandidateViewRef<'a>,
+}
+
+impl CandidateKeyRef<'_> {
+    fn to_owned(self) -> CandidateKey {
+        CandidateKey {
+            family: self.family,
+            caller_in_type: self.caller_in_type,
+            name: Box::from(self.name),
+            view: self.view.to_owned(),
+        }
+    }
+}
+
+trait CandidateKeyLike {
+    fn family(&self) -> LangFamily;
+    fn caller_in_type(&self) -> bool;
+    fn name(&self) -> &str;
+    fn view(&self) -> CandidateViewRef<'_>;
+}
+
+impl CandidateKeyLike for CandidateKey {
+    fn family(&self) -> LangFamily {
+        self.family
+    }
+
+    fn caller_in_type(&self) -> bool {
+        self.caller_in_type
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn view(&self) -> CandidateViewRef<'_> {
+        self.view.as_ref()
+    }
+}
+
+impl CandidateKeyLike for CandidateKeyRef<'_> {
+    fn family(&self) -> LangFamily {
+        self.family
+    }
+
+    fn caller_in_type(&self) -> bool {
+        self.caller_in_type
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn view(&self) -> CandidateViewRef<'_> {
+        self.view
+    }
+}
+
+impl<'a> Borrow<dyn CandidateKeyLike + 'a> for CandidateKey {
+    fn borrow(&self) -> &(dyn CandidateKeyLike + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn CandidateKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.family() == other.family()
+            && self.caller_in_type() == other.caller_in_type()
+            && self.name() == other.name()
+            && self.view() == other.view()
+    }
+}
+
+impl Eq for dyn CandidateKeyLike + '_ {}
+
+impl std::hash::Hash for dyn CandidateKeyLike + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.family().hash(state);
+        self.caller_in_type().hash(state);
+        self.name().hash(state);
+        self.view().hash(state);
+    }
+}
+
+impl std::hash::Hash for CandidateKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as &dyn CandidateKeyLike).hash(state);
+    }
+}
 
 #[derive(Default)]
 struct GlobalCandidateCache {
-    sets: BTreeMap<CandidateKey, Arc<GlobalCandidates>>,
+    sets: HashMap<CandidateKey, Arc<GlobalCandidates>>,
     visits: u64,
     retained_bytes: u64,
     /// Escaped-JSON upper bound of every distinct ambiguous list held, charged
@@ -516,6 +651,13 @@ pub struct Resolver {
     /// a TS/JS module, a non-`pub` Rust item. Read by the bare-name rung so
     /// it never binds a name its caller cannot see (S2).
     unexported_symbols: TrackedSet<(String, String)>,
+    /// Precomputed set of `symbol_index` keys that have at least one entry in
+    /// `unexported_symbols`. Derived from `symbol_index` and
+    /// `unexported_symbols` during indexing, delta updates, and snapshot load.
+    /// `global_candidates` clones and looks up `(path, identity)` pairs only
+    /// for a listed name; every name still has each hit's read recorded.
+    #[serde(skip)]
+    names_with_unexported: HashSet<String>,
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
     reexport_chains: TrackedMap<String, String>,
@@ -1268,6 +1410,7 @@ impl Resolver {
             swift_targets: TrackedVec::new(TableId::SwiftTargets),
             rust_signatures: TrackedMap::new(TableId::RustSignatures),
             unexported_symbols: TrackedSet::new(TableId::UnexportedSymbols),
+            names_with_unexported: HashSet::new(),
             reexport_chains: TrackedMap::new(TableId::ReexportChains),
             ts_export_graph: TrackedMap::new(TableId::TsExportGraph),
             reexport_glob_cutoff: TrackedValue::new(TableId::ReexportGlobCutoff, None),

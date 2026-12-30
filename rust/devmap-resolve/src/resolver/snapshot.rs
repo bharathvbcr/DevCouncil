@@ -170,6 +170,7 @@ impl Resolver {
         resolver.fingerprints_built = was_built;
         // Rehydrate skipped lazy caches.
         resolver.go_model.rehydrate_caches();
+        resolver.rebuild_names_with_unexported();
         resolver.disabled_rungs = Self::rungs_disabled_by_env();
         if !resolver.disabled_rungs.is_empty() {
             return Err("disabled rungs active; snapshot cannot be used".to_string());
