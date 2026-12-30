@@ -20357,6 +20357,60 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
+    /// The standard library's own source imports its packages as `net/http`,
+    /// from a module called `std`. A lane finds them where a build does.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_lane_of_the_standard_librarys_source_links_what_a_build_links() {
+        const STD: &str = "module std\n\ngo 1.27\n";
+        let sources = [
+            ("go.mod", STD),
+            ("fmt/print.go", "package fmt\n\nfunc Println() {}\n"),
+            (
+                "net/http/server.go",
+                "package http\n\ntype Server struct{}\n\nfunc (*Server) Serve() {}\n",
+            ),
+            ("expvar/expvar.go", "package expvar\n"),
+        ];
+        let root = temp_repo_dir("go-std-source");
+        let anchor = root.join("anchor");
+        for (rel, text) in sources {
+            let at = anchor.join(rel);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, text).unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let files: Vec<&str> = sources.iter().map(|(path, _)| *path).collect();
+        let modules = [devmap_extract::parse_go_mod("go.mod", STD).unwrap()];
+        index_tree_with_go_modules(&anchor, &files, &modules);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(
+            lane.join("expvar/expvar.go"),
+            "package expvar\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n)\n\nfunc Handle(s *http.Server) {\n\tfmt.Println()\n\ts.Serve()\n}\n",
+        )
+        .unwrap();
+        let from_expvar = |edges: BTreeSet<String>| -> BTreeSet<String> {
+            edges
+                .into_iter()
+                .filter(|edge| edge.contains(" expvar/expvar.go"))
+                .collect()
+        };
+        let cold = from_expvar(cold_all_edges(&lane, &files, STD));
+        let live = from_expvar(live_all_edges(&lane));
+        assert_eq!(live, cold);
+        for called in ["Println", "Server.Serve"] {
+            assert!(
+                live.iter()
+                    .any(|edge| edge.starts_with("Calls ") && edge.ends_with(called)),
+                "{called}: {live:?}"
+            );
+        }
+        let _ = remove_readonly_tree(&root);
+    }
+
     /// Once a `go.mod` covers a file it settles every import of it: paths that
     /// tie are not reported as unresolved. An unedited importer follows the lane's
     /// own `go.mod`, whether that is new, changed or gone, and is left alone when

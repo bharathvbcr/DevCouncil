@@ -37,6 +37,11 @@ func TestNamesCmdProgramReadsOnlyCommandPosition(t *testing.T) {
 		"echo $(cmd /C x)",
 		"echo `cmd /C x`",
 		"echo \"$(ls; cmd /C x)\"",
+		"(cmd /C x)",
+		"( (true); (cmd /C x) )",
+		"echo $( (cmd /C x) )",
+		"true && (cmd /C x) || true",
+		"f() (cmd /C x)",
 	} {
 		if !NamesCmdProgram(line) {
 			t.Errorf("%q: cmd is in command position; want it named", line)
@@ -56,6 +61,9 @@ func TestNamesCmdProgramReadsOnlyCommandPosition(t *testing.T) {
 		"git log -- cmd/devcouncil",
 		"echo 'cmd /C x'",
 		"echo $(ls cmd)",
+		"(go vet ./cmd)",
+		"(cd cmd && ls)",
+		"echo '(cmd /C x)'",
 		"xargs xargs xargs xargs xargs xargs xargs xargs xargs echo hi",
 	} {
 		if NamesCmdProgram(line) {

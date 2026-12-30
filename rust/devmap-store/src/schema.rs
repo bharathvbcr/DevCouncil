@@ -2825,6 +2825,20 @@ CREATE TABLE IF NOT EXISTS seed_rebind (
 );
 "#;
 
+/// Where the index in this store was made: see [`crate::index_origin`]. Added
+/// without a `user_version` bump, like the tables around it: a reader that does not
+/// know it has nothing to misread, and a store without it says it has no record.
+///
+/// `repo_root` is null only between creation and the first binding.
+pub const INDEX_ORIGIN_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS index_origin (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    origin TEXT NOT NULL CHECK (origin IN ('built', 'seeded', 'imported')),
+    repo_root TEXT,
+    donor TEXT
+);
+"#;
+
 /// Generation-scoped FTS5 integrity verification watermark.
 ///
 /// Added without a `user_version` bump (so the reader floor did not move),
@@ -3046,6 +3060,7 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
     SEED_REBIND_TABLE,
+    INDEX_ORIGIN_TABLE,
     FTS_INTEGRITY_WATERMARK_TABLE,
     GENERATION_ANALYSIS_META_TABLE,
     FULL_TEXT_COMPACTION_TABLE,

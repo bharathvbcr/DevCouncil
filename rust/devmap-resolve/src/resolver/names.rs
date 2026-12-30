@@ -1774,3 +1774,67 @@ impl Resolver {
 fn visible_from(row: &JvmDecl, file: &str) -> bool {
     !row.private_to_file || &*row.id.file == file
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `entry` answers with `depth` lookups open, the depth it then
+    /// reports as reached, and why it was cut.
+    fn asked_at(depth: usize, entry: &MemoEntry) -> (Option<NameVerdict>, usize, Option<Cut>) {
+        OPEN_LOOKUPS.set(OpenLookups {
+            depth,
+            peak: depth,
+            ..OpenLookups::default()
+        });
+        let answer = entry.clone().answer_here();
+        let open = OPEN_LOOKUPS.take();
+        (answer, open.peak, open.cut)
+    }
+
+    /// A stored answer holds where computing it would still fit the limit; one
+    /// lookup deeper, the name is cut as computing it would be.
+    #[test]
+    fn a_whole_answer_holds_as_deep_as_its_height_fits() {
+        const HEIGHT: usize = 10;
+        let verdict = NameVerdict::External("a.B".to_string());
+        let entry = MemoEntry::Whole {
+            verdict: verdict.clone(),
+            height: HEIGHT,
+        };
+        let deepest = NAME_DEPTH_MAX - HEIGHT;
+        for depth in [0, 3, deepest] {
+            assert_eq!(
+                asked_at(depth, &entry),
+                (Some(verdict.clone()), depth + HEIGHT, None)
+            );
+        }
+        assert_eq!(
+            asked_at(deepest + 1, &entry),
+            (
+                Some(NameVerdict::MaybeExternal),
+                deepest + 1,
+                Some(Cut::Depth)
+            )
+        );
+    }
+
+    /// A name cut at one depth is cut at every greater one, and must be
+    /// computed again where there is more room.
+    #[test]
+    fn a_cut_answer_holds_only_from_the_depth_it_was_cut_at() {
+        let entry = MemoEntry::Cut { depth: 5 };
+        assert_eq!(asked_at(4, &entry), (None, 4, None));
+        for depth in [5, 6] {
+            assert_eq!(
+                asked_at(depth, &entry),
+                (Some(NameVerdict::MaybeExternal), depth, Some(Cut::Depth))
+            );
+        }
+        let cycle = MemoEntry::Cut { depth: 0 };
+        assert_eq!(
+            asked_at(0, &cycle),
+            (Some(NameVerdict::MaybeExternal), 0, Some(Cut::Cycle))
+        );
+    }
+}

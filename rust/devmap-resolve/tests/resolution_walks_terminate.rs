@@ -500,3 +500,58 @@ fn a_cut_java_lookup_does_not_depend_on_who_asked_first() {
         assert_eq!(first, edges(&order, 4), "{order:?} on four threads");
     }
 }
+
+/// One chain in two files, each class finding `C` through the next. `N extends
+/// C` names it without its owner, which is the lookup whose answer is stored.
+/// The file with the chain's end stores whole answers when it is asked first;
+/// the other file must still give up where the depth limit says, not take a
+/// stored answer it had no room to compute.
+#[test]
+fn a_stored_java_answer_is_not_read_from_past_the_depth_limit() {
+    const LINKS: usize = 400;
+    let link = |i: usize| {
+        format!(
+            "class L{i} extends L{}.N {{ static class N extends C {{}} void u{i}() {{ new C(); }} }}\n",
+            i + 1
+        )
+    };
+    // The callers whose `C` is bound to the one class of that name.
+    let bound = |files: Vec<devmap_extract::model::Extraction>| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("pool")
+            .install(|| {
+                let mut resolver = Resolver::new();
+                resolver.index_extractions(&files);
+                let edges = resolver.resolve_all(&files).unwrap().edges;
+                (0..LINKS)
+                    .filter(|i| {
+                        let caller = format!("::L{i}.u{i}");
+                        edges.iter().any(|edge| {
+                            edge.source_symbol.ends_with(&caller)
+                                && edge.target_symbol.ends_with("::L400.C")
+                                && edge.resolution.is_some()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+    };
+    for end in [10, 20, 40, 80] {
+        let near: String = (0..LINKS - end).map(link).collect();
+        let far: String = (LINKS - end..LINKS).map(link).collect();
+        let near = extract_file("p/Near.java", &format!("package p;\n{near}"));
+        // `C` extends its owner, so a class that extends `C` has a `C` too.
+        let far = extract_file(
+            "p/Far.java",
+            &format!(
+                "package p;\n{far}class L{LINKS} {{ static class C extends L{LINKS} {{}} static class N extends C {{}} }}\n"
+            ),
+        );
+        let near_first = bound(vec![near.clone(), far.clone()]);
+        let far_first = bound(vec![far, near]);
+        assert_eq!(near_first, far_first, "{end} links in the second file");
+        assert!(near_first.contains(&(LINKS - 1)), "{near_first:?}");
+        assert!(!near_first.contains(&0), "{near_first:?}");
+    }
+}

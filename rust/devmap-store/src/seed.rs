@@ -28,6 +28,7 @@ use devmap_extract::paths::csr_path_for_store;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::csr::{CsrGraphReader, CsrHeader};
+pub use crate::index_origin::CopiedFrom;
 
 /// How the staged file was produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,6 +520,23 @@ pub fn seed_artifact(source: &Path, target: &Path) -> Result<Option<SeedMethod>>
     placed.map(Some)
 }
 
+/// Whether `db` is the store `root` keeps in its own state directory.
+///
+/// Caches of resolved edges live in that directory and not beside the store, and
+/// the next build of `root` reads them. So an import into any other store must not
+/// put them there: the store of `root` would take edges from an index it does not
+/// hold, and still say it was built here.
+pub fn is_own_store(db: &Path, root: &Path) -> bool {
+    let own = devmap_extract::paths::store_path(root);
+    let place = |path: &Path| {
+        Some((
+            path.parent()?.canonicalize().ok()?,
+            path.file_name()?.to_owned(),
+        ))
+    };
+    db == own || place(db).is_some_and(|at| Some(at) == place(&own))
+}
+
 /// File in a `resolution-reuse-*` directory that says which generation row its
 /// blobs were resolved for. Written by `devmap build`, last, and only while that
 /// generation is still the store's latest.
@@ -855,7 +873,10 @@ fn try_clone(_source: &Path, _staged: &Path) -> bool {
 /// while raw SQLite readers of the latest generation also observe `root`.
 /// Note: stacked/zero-copy mode (`base.sqlite`) never invokes `rebind_staged` at
 /// all (`0 B` CoW write amplification).
-pub fn rebind_staged(staged: &Path, root: &Path) -> Result<()> {
+///
+/// `from` replaces the copy's own account of where its index was made; see
+/// [`crate::index_origin`].
+pub fn rebind_staged(staged: &Path, root: &Path, from: CopiedFrom<'_>) -> Result<()> {
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", root.display()))?;
@@ -867,6 +888,7 @@ pub fn rebind_staged(staged: &Path, root: &Path) -> Result<()> {
     conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA synchronous = OFF;")?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::Store::record_copy(&tx, from, &root)?;
     tx.execute_batch(crate::schema::SEED_REBIND_TABLE)?;
     tx.execute(
         "INSERT INTO seed_rebind (singleton, seeded_repo_root) VALUES (1, ?1)
@@ -1003,7 +1025,9 @@ pub fn promote_immutable_base_to_store(
             let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
             conn.close().map_err(|(_, e)| e)?;
         }
-        rebind_staged(&staged, worktree_root)?;
+        // The base is a snapshot in the shared git directory, which is not the main
+        // checkout's store.
+        rebind_staged(&staged, worktree_root, CopiedFrom::Elsewhere)?;
         settle_staged(&staged)?;
         std::fs::rename(&staged, target_db)
             .with_context(|| format!("cannot place {}", target_db.display()))?;
@@ -1182,7 +1206,7 @@ mod tests {
         let staged_db = tmp.join("staged.sqlite");
         let method = stage_seed_healing_wal(&source_db, &staged_db).unwrap();
         assert_ne!(method, SeedMethod::Backup);
-        rebind_staged(&staged_db, &lane_canon).unwrap();
+        rebind_staged(&staged_db, &lane_canon, CopiedFrom::Elsewhere).unwrap();
         settle_staged(&staged_db).unwrap();
 
         // Historical generations MUST remain untouched (CoW-shared), while MAX(id) and seed_rebind bind lane_canon.
@@ -1298,7 +1322,7 @@ mod tests {
         }
         settle_staged(&source_db).unwrap();
         stage_seed_healing_wal(&source_db, &staged_db).unwrap();
-        rebind_staged(&staged_db, &lane).unwrap();
+        rebind_staged(&staged_db, &lane, CopiedFrom::Elsewhere).unwrap();
         settle_staged(&staged_db).unwrap();
 
         // An older writer (one that does not know seed_rebind) moves the store.
