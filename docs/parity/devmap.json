@@ -218,14 +218,14 @@
       "tool_id": "sourcegraph-scip",
       "dimension_id": "symbol_reference_accuracy",
       "status": "unverified",
-      "verification_path": "competition_bench",
+      "verification_path": "not_applicable",
       "blocker_reason": "Its indexes are the reference the other tools are scored against, so it cannot be scored by the same run"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "impact_affected_test_recall",
       "status": "unverified",
-      "verification_path": "accuracy_harness",
+      "verification_path": "not_applicable",
       "blocker_reason": "An index format with no impact command"
     },
     {
@@ -392,7 +392,7 @@
       "tool_id": "semgrep",
       "dimension_id": "symbol_reference_accuracy",
       "status": "unverified",
-      "verification_path": "competition_bench",
+      "verification_path": "not_applicable",
       "blocker_reason": "Semgrep CE has no caller query, so the caller benchmark has nothing to ask it"
     },
     {
@@ -475,14 +475,14 @@
       "tool_id": "aider-repo-map",
       "dimension_id": "symbol_reference_accuracy",
       "status": "unverified",
-      "verification_path": "competition_bench",
+      "verification_path": "not_applicable",
       "blocker_reason": "Aider's repo map has no caller query, so the caller benchmark has nothing to ask it"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "impact_affected_test_recall",
       "status": "unverified",
-      "verification_path": "accuracy_harness",
+      "verification_path": "not_applicable",
       "blocker_reason": "The repo map has no caller or impact query"
     },
     {

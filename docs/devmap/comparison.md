@@ -38,7 +38,7 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 88/99 total cells verified · 79/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 4 `accuracy_harness`, 3 `competition_bench`, 4 `not_applicable` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 88/99 total cells verified · 79/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 2 `accuracy_harness`, 9 `not_applicable` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
 | Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
 | --- | --- | ---: | ---: | --- | --- |
