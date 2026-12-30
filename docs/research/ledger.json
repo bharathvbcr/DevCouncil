@@ -37,7 +37,7 @@
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_CONTEXT_PACK",
       "flag_kind": "env",
-      "status": "iterate",
+      "status": "drop",
       "hypothesis_summary": "Two-channel seeding (FTS5 symbols plus BM25 over file bodies, fused by reciprocal rank) followed by a token-budgeted call-graph ego pack retrieves the files a natural-language question is about more often than devmap ask.",
       "owning_loop": "devmap-query",
       "study_path": "docs/research/context-pack.md"

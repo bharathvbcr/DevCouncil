@@ -13,7 +13,6 @@ use crate::model::*;
 // defined in this file: public ones are re-exported below, and private ones are
 // `pub(super)` there and imported here, so `engine::` names are unchanged.
 mod budget;
-pub mod context_pack;
 mod dependencies;
 mod gaps;
 mod hits;

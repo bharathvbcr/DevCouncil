@@ -323,22 +323,6 @@ fn default_budget() -> u32 {
     devmap_query::params::DEFAULT_TOKEN_BUDGET
 }
 
-fn default_context_pack_budget() -> u32 {
-    devmap_query::CONTEXT_PACK_DEFAULT_BUDGET
-}
-
-fn default_context_pack_hops() -> u32 {
-    devmap_query::CONTEXT_PACK_DEFAULT_HOPS
-}
-
-fn default_context_pack_max_nodes() -> usize {
-    devmap_query::CONTEXT_PACK_DEFAULT_MAX_NODES
-}
-
-fn default_context_pack_focal_count() -> usize {
-    devmap_query::CONTEXT_PACK_DEFAULT_FOCAL_COUNT
-}
-
 fn default_depth() -> usize {
     devmap_query::params::DEFAULT_WALK_DEPTH
 }
@@ -650,27 +634,6 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        #[serde(default)]
-        min_confidence: Option<f32>,
-        #[serde(default)]
-        min_rung: Option<String>,
-        #[serde(default)]
-        paths: Vec<String>,
-        #[serde(default)]
-        languages: Vec<String>,
-    },
-    /// Experimental graph-guided context packer gated behind
-    /// `DEVMAP_EXP_CONTEXT_PACK=1`.
-    ContextPack {
-        query: String,
-        #[serde(default = "default_context_pack_budget")]
-        budget: u32,
-        #[serde(default = "default_context_pack_hops")]
-        max_hops: u32,
-        #[serde(default = "default_context_pack_max_nodes")]
-        max_nodes: usize,
-        #[serde(default = "default_context_pack_focal_count")]
-        focal_count: usize,
         #[serde(default)]
         min_confidence: Option<f32>,
         #[serde(default)]
@@ -1416,7 +1379,6 @@ fn request_min_rung(command: &IpcCommand) -> Option<&str> {
     match command {
         IpcCommand::Ask { min_rung, .. }
         | IpcCommand::AskEvidence { min_rung, .. }
-        | IpcCommand::ContextPack { min_rung, .. }
         | IpcCommand::Deps { min_rung, .. }
         | IpcCommand::Impact { min_rung, .. }
         | IpcCommand::Trace { min_rung, .. }
@@ -1471,9 +1433,6 @@ fn scope_of(command: &IpcCommand) -> Result<Option<devmap_query::SymbolScope>, S
         }
         | IpcCommand::AskEvidence {
             paths, languages, ..
-        }
-        | IpcCommand::ContextPack {
-            paths, languages, ..
         } => scope_from(paths, languages, true),
         _ => Ok(None),
     }
@@ -1490,7 +1449,7 @@ fn scope_from(
     devmap_query::SymbolScope::new(paths, languages).map_err(|err| err.to_string())
 }
 
-/// A ranked question (`ask`, `ask_evidence`, `context_pack`) must say something.
+/// A ranked question (`ask`, `ask_evidence`) must say something.
 fn refuse_blank_question(query: &str) -> Result<(), String> {
     if query.trim().is_empty() {
         return Err(
@@ -1897,42 +1856,6 @@ filter for non-semantic search); pass a symbol name or prefix in `query`, or nar
             // nothing instead.
             refuse_blank_question(query)?;
             (query.as_str(), *budget, 1, *min_confidence)
-        }
-        IpcCommand::ContextPack {
-            query,
-            budget,
-            max_hops,
-            max_nodes,
-            focal_count,
-            min_confidence,
-            ..
-        } => {
-            refuse_blank_question(query)?;
-            if *max_hops > devmap_query::CONTEXT_PACK_MAX_HOPS {
-                return Err(format!(
-                    "max_hops exceeds ceiling of {}",
-                    devmap_query::CONTEXT_PACK_MAX_HOPS
-                ));
-            }
-            if *max_nodes > devmap_query::CONTEXT_PACK_MAX_NODES {
-                return Err(format!(
-                    "max_nodes exceeds ceiling of {}",
-                    devmap_query::CONTEXT_PACK_MAX_NODES
-                ));
-            }
-            if *focal_count == 0 || *focal_count > devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT {
-                return Err(format!(
-                    "focal_count must be between 1 and {}, got {}",
-                    devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT,
-                    focal_count
-                ));
-            }
-            (
-                query.as_str(),
-                *budget,
-                (*max_hops).max(1) as usize,
-                *min_confidence,
-            )
         }
         IpcCommand::Deps {
             target,
@@ -3554,37 +3477,6 @@ pub(crate) fn dispatch_with_stacked(
                 &query,
                 budget,
                 effective_confidence,
-                scope.as_ref(),
-            )?)?)
-        }
-        IpcCommand::ContextPack {
-            query,
-            budget,
-            max_hops,
-            max_nodes,
-            focal_count,
-            min_confidence,
-            min_rung,
-            paths,
-            languages,
-        } => {
-            let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
-            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
-                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
-                (Some(conf), None) => conf,
-                (None, Some(_)) => rung_floor(&min_rung),
-                (None, None) => devmap_query::CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE,
-            };
-            let opts = devmap_query::ContextPackOptions {
-                token_budget: budget,
-                max_hops,
-                max_nodes,
-                focal_count,
-                min_confidence: effective_confidence,
-            };
-            Ok(serde_json::to_value(engine.context_pack_scoped(
-                &query,
-                &opts,
                 scope.as_ref(),
             )?)?)
         }
@@ -9024,7 +8916,6 @@ mod workspace_socket_tests {
             json!({"version": 1, "cmd": "ask", "query": "", "paths": ["src/"]}),
             json!({"version": 1, "cmd": "ask_evidence", "query": ""}),
             json!({"version": 1, "cmd": "ask_evidence", "query": "  "}),
-            json!({"version": 1, "cmd": "context_pack", "query": " \n"}),
             json!({"version": 1, "cmd": "search", "query": ""}),
             json!({"version": 1, "cmd": "search", "query": "   \t"}),
             json!({"version": 1, "cmd": "search", "query": "  ", "semantic": true, "paths": ["src/"]}),
