@@ -371,6 +371,10 @@ pub struct Daemon {
     artifact_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     connect_time_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs in [`Daemon::run_incremental_build`] between reading the tree and
+    /// writing the generation.
+    #[cfg(test)]
+    build_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Stands in for the process's write counter, so a test can state what a
     /// drain wrote instead of depending on what other tests in the same
     /// process happen to be writing.
@@ -1001,6 +1005,8 @@ impl Daemon {
             artifact_probe: None,
             #[cfg(test)]
             connect_time_probe: None,
+            #[cfg(test)]
+            build_probe: None,
             #[cfg(test)]
             write_meter: None,
         }
@@ -3099,6 +3105,8 @@ impl Daemon {
             );
         }
 
+        // Taken before HEAD and the tree are read: see the end of this build.
+        let queued_before = self.store.pending_watermark()?;
         let policy = PathPolicy::for_root(&root);
         let policy_rule_set = policy.rule_set_stamp();
         let head_sha =
@@ -3478,6 +3486,10 @@ impl Daemon {
             )
         };
 
+        #[cfg(test)]
+        if let Some(probe) = &self.build_probe {
+            probe();
+        }
         let persist_started = std::time::Instant::now();
         let write_started = std::time::Instant::now();
         let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
@@ -3558,19 +3570,15 @@ impl Daemon {
             }
         }
 
-        // Clear any watcher-queued paths we just committed so the background
-        // drain does not redundantly re-process them. On a `full_scope` build
-        // the entire workspace was just committed, so clear all queued paths.
-        if full_scope {
-            if let Ok(pending) = self.store.get_pending_paths() {
-                if !pending.is_empty() {
-                    let _ = self.store.clear_pending_paths(&pending);
-                }
-            }
-        } else if !affected_paths.is_empty() || !deleted_paths.is_empty() {
-            let mut cleared = affected_paths;
-            cleared.extend(deleted_paths);
-            let _ = self.store.clear_pending_paths(&cleared);
+        // The scan read the whole tree, so this generation answers what was
+        // queued before it, and nothing queued since.
+        if let Err(error) =
+            self.store
+                .clear_pending_superseded(devmap_store::PendingSupersede::WholeTreeThrough(
+                    &queued_before,
+                ))
+        {
+            warn!("could not retire the paths this build answered: {error}");
         }
 
         let _ = self.store.finalize_build_ms(generation_id, build_started);
@@ -6975,6 +6983,47 @@ mod tests {
         fs::write(root.join("src/a.py"), "def a():\n    return 1\n").unwrap();
         let daemon = Daemon::new(Store::open_in_memory().unwrap(), root.clone());
         (root, daemon)
+    }
+
+    /// A path queued while a build runs names bytes that build may not have read,
+    /// and the git HEAD marker a HEAD it did not see. Both have to outlive it; a
+    /// path queued before it started is answered by it.
+    #[test]
+    fn a_build_retires_only_what_was_queued_before_it_read_the_tree() {
+        for full in [true, false] {
+            let (root, _) = daemon_with_one_indexed_source(&format!("queued-{full}"));
+            let db = root.join(".devcouncil/codeintel/devmap.sqlite");
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let edited = root.join("src/a.py");
+            let mut daemon = Daemon::new(Store::open(&db).unwrap(), root.clone());
+            daemon
+                .run_incremental_build(DaemonBuildRequest { full: true })
+                .unwrap();
+
+            fs::write(root.join("src/b.py"), "def b():\n    return 1\n").unwrap();
+            fs::write(&edited, "def a():\n    return 2\n").unwrap();
+            let earlier = root.join("src").to_string_lossy().into_owned();
+            let late = vec![
+                "src/a.py".to_string(),
+                crate::watcher::GIT_HEAD_SENTINEL.to_string(),
+            ];
+            daemon.store.enqueue_pending_paths(&[earlier]).unwrap();
+            let queued = late.clone();
+            let writer = Store::open(&db).unwrap();
+            daemon.build_probe = Some(Arc::new(move || {
+                fs::write(&edited, "def a():\n    return 3\n").unwrap();
+                writer.enqueue_pending_paths(&queued).unwrap();
+            }));
+            daemon
+                .run_incremental_build(DaemonBuildRequest { full })
+                .unwrap();
+            let mut left = daemon.store.get_pending_paths().unwrap();
+            left.sort();
+            let mut late = late;
+            late.sort();
+            assert_eq!(left, late, "full={full}");
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     /// A file removed between the existence check and the read is a deletion,
