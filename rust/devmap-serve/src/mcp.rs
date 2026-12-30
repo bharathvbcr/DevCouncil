@@ -11246,13 +11246,20 @@ mod cache_open_stat_and_poison_tests {
         let (description, _) = super::describe("suspects");
         assert!(!description.contains("cannot have caused"), "{description}");
         for wanted in ["symptom's file", "`touched` is empty", "ambiguous"] {
-            assert!(description.contains(wanted), "missing {wanted:?}: {description}");
+            assert!(
+                description.contains(wanted),
+                "missing {wanted:?}: {description}"
+            );
         }
         let suspects = super::describe_output("suspects");
         let rows = suspects["properties"]["suspects"]["description"]
             .as_str()
             .expect("suspects description");
-        for wanted in ["`score` first", "`evidence` first", "`nearest_distance` is omitted"] {
+        for wanted in [
+            "`score` first",
+            "`evidence` first",
+            "`nearest_distance` is omitted",
+        ] {
             assert!(rows.contains(wanted), "missing {wanted:?}: {rows}");
         }
     }

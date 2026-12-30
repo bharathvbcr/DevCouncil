@@ -841,7 +841,8 @@ mod tests {
             ),
         ] {
             let report = refused_for_git(script, label, since);
-            let has = |wanted: fn(&crate::Unavailable) -> bool| report.unavailable.iter().any(wanted);
+            let has =
+                |wanted: fn(&crate::Unavailable) -> bool| report.unavailable.iter().any(wanted);
             assert!(
                 has(|u| matches!(u, crate::Unavailable::GitUnavailable { .. })),
                 "{label}: {:?}",
