@@ -444,3 +444,31 @@ fn cold_edge_readiness_falls_back_when_indexes_missing_or_anomaly_present() {
     drop(ro);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A path can hold the `::` that ends it in a symbol's name.
+#[test]
+fn a_symbol_is_found_in_a_file_whose_path_holds_the_separator() {
+    let store = Store::open_in_memory().unwrap();
+    let source = "def baz():\n    return 1\n";
+    let generation = save(
+        &store,
+        &[
+            extract_file("lib/Foo::Bar.py", source),
+            extract_file("x.py", source),
+        ],
+    );
+    let names = [
+        "lib/Foo::Bar.py",
+        "lib/Foo::Bar.py::baz",
+        "x.py",
+        "x.py::baz",
+    ]
+    .map(String::from);
+    let found: Vec<String> = store
+        .symbols_by_qualified_names_in_generation(generation, &names)
+        .unwrap()
+        .into_iter()
+        .map(|symbol| symbol.qualified_name)
+        .collect();
+    assert_eq!(found, names);
+}

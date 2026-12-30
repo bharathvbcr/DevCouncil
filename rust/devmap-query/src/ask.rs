@@ -503,6 +503,21 @@ pub fn call_neighborhood_weighted_adjacency_from_store(
         }
     }
 
+    // A symbol of the generation normally has at least the edge from its file. For
+    // a seed with no id, read its file's edges: one of them may have lost the
+    // seed's name, and that read refuses it.
+    let unnamed_files: Vec<&str> = unique_seeds
+        .iter()
+        .filter(|seed| !seed_text_to_id.contains_key(**seed))
+        .flat_map(|seed| devmap_store::Store::files_a_name_can_be_in(seed))
+        .collect();
+    store.edges_for_file_ids_in_generation(
+        generation,
+        &store.file_ids_for_paths(&unnamed_files)?,
+        devmap_store::SymbolEdgeSide::Either,
+        0.0,
+    )?;
+
     if initial_seed_ids.is_empty() {
         let nodes = node_names.into_iter().flatten().collect();
         let weighted = vec![Vec::new(); unique_seeds.len()];
@@ -722,6 +737,7 @@ pub fn call_neighborhood_weighted_adjacency_from_store(
         .zip(node_sym_ids)
         .map(|(name, sym_id)| {
             name.unwrap_or_else(|| {
+                // `symbol_texts_for_ids` refused any id it could not name.
                 sym_id
                     .and_then(|id| resolved_map.get(&id).cloned())
                     .unwrap_or_default()

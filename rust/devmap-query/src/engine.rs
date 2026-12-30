@@ -3215,6 +3215,27 @@ path, or `file::symbol` for both `from` and `to`"
         Ok((response, deferred))
     }
 
+    /// Close matches for `target` in the whole generation. A neighborhood read
+    /// by index does not name them, so only this refusal decodes the edges.
+    fn suggest_symbols(
+        &self,
+        index: &GenerationEdges,
+        target: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let whole = if index.is_subgraph() {
+            self.generation_edges_with_id()?
+                .filter(|(generation, _)| Some(*generation) == index.generation())
+        } else {
+            None
+        };
+        let index = whole.as_ref().map_or(index, |(_, whole)| whole.as_ref());
+        Ok(crate::recovery::suggest_symbols_from_edges(
+            index,
+            target,
+            &self.cancel,
+        )?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn traverse_walked_inner(
         &self,
@@ -3401,7 +3422,7 @@ path, or `file::symbol` for both `from` and `to`"
             }
             let suggestions = match cached_suggestions {
                 Some(cached) => cached.to_vec(),
-                None => crate::recovery::suggest_symbols_from_edges(index, target, &self.cancel)?,
+                None => self.suggest_symbols(index, target)?,
             };
             let reason = match call_blind.reason() {
                 Some(blind) => format!("{target} has no indexed call edges: {blind}"),

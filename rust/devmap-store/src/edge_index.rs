@@ -830,6 +830,7 @@ impl GenerationEdgesBuilder {
             text: self.text,
             analysis,
             generation: None,
+            is_subgraph: false,
             empty: Vec::new(),
         }
     }
@@ -921,6 +922,9 @@ pub struct GenerationEdges {
     /// ledger read needs the id to make both describe one generation, and
     /// without it must say the paired read could not run.
     generation: Option<u32>,
+    /// Whether these are only the edges around one question's targets, so that
+    /// a symbol missing here can still be in the generation.
+    is_subgraph: bool,
     by_source_symbol: Adjacency,
     by_target_symbol: Adjacency,
     by_source_file: Adjacency,
@@ -986,9 +990,17 @@ impl GenerationEdges {
         edges: &[StoredEdge],
         analysis: Option<AnalysisDisclosure>,
     ) -> anyhow::Result<Self> {
-        Ok(Self::builder_over(edges)?
+        let mut index = Self::builder_over(edges)?
             .finish_with_stored_evidence(analysis, EdgeOrder::ReadOrder)?
-            .with_generation(generation))
+            .with_generation(generation);
+        index.is_subgraph = true;
+        Ok(index)
+    }
+
+    /// Whether this holds a neighborhood ([`Self::from_stored_subgraph`]) and
+    /// not every edge of its generation.
+    pub fn is_subgraph(&self) -> bool {
+        self.is_subgraph
     }
 
     fn builder_over(edges: &[StoredEdge]) -> Result<GenerationEdgesBuilder, UnknownEdgeKind> {
@@ -1562,6 +1574,7 @@ impl GenerationEdges {
             confidence_mismatches: computed_mismatches,
             analysis,
             generation: Some(generation_id),
+            is_subgraph: false,
             by_source_symbol,
             by_target_symbol,
             by_source_file,
@@ -1908,6 +1921,7 @@ impl GenerationEdges {
             confidence_mismatches,
             analysis: None,
             generation: Some(new_gen),
+            is_subgraph: false,
             by_source_symbol,
             by_target_symbol,
             by_source_file,

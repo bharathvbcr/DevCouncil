@@ -12,7 +12,8 @@
 //! Any edge case that needs whole-graph symbol scanning (such as recovery
 //! suggestions for an unindexed symbol miss, or a hub reaching
 //! `TRAVERSAL_MAX_NODES` where node-cap priority order could diverge) falls
-//! back cleanly to `Store::generation_edges_with_id`.
+//! back cleanly to `Store::generation_edges_with_id`. A refusal worded over a
+//! subgraph reads the decoded edges for its close matches only.
 
 use std::collections::{BTreeSet, HashSet};
 

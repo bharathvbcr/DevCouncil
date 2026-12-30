@@ -371,6 +371,27 @@ fn mixed_corpus() -> Vec<Extraction> {
             "jobs/base.py",
             "class Base:\n    def helper(self):\n        return 0\n\n    def run(self):\n        raise NotImplementedError\n",
         ),
+        // What follows is refused with close matches from other files: a leaf
+        // whose file did not parse whole, jobs read by pattern, and a file
+        // node that nothing leads to.
+        (
+            "names/broken.py",
+            "def load_item(x):\n    return x\n\ndef cut(:\n    return (\n",
+        ),
+        (
+            "names/fine.py",
+            "def load_items(x):\n    return x\n\ndef load_all(x):\n    return load_items(x)\n",
+        ),
+        (
+            ".github/workflows/ci.yml",
+            "on: push\njobs:\n  build-one:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make one\n  \
+             build-all:\n    needs: build-one\n    runs-on: ubuntu-latest\n    steps:\n      - run: make all\n",
+        ),
+        ("Makefile", "all: one\n\ttrue\n\none:\n\ttrue\n"),
+        (
+            "names/makefile.py",
+            "class Makefile2:\n    pass\n\ndef makefile_x():\n    return Makefile2()\n",
+        ),
     ]
     .into_iter()
     .map(|(path, source)| extract_file(path, source))
@@ -491,6 +512,7 @@ fn a_mixed_language_graph_answers_the_same_by_index_and_decoded() {
         "store::New",
         "Formatter::run",
         "nothing_here",
+        "Makefile",
         "web/none.ts",
         "",
     ]
@@ -657,6 +679,53 @@ fn an_unreadable_edge_row_is_reported_and_not_worked_around() {
         engine.explore(unsure, 5, 4_000, 1.0, 3).map(drop)
     });
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An edge whose file or symbol has lost its name is a refusal. Left out, it
+/// made the list of callers shorter in an answer that looked whole.
+#[test]
+fn an_edge_with_a_lost_name_is_refused_by_index() {
+    for (table, column, lost) in [
+        ("paths", "path", "src/service.py"),
+        ("symbol_texts", "text", "src/service.py::handle_request"),
+    ] {
+        let (dir, db_path) = build_store(&format!("lost-{table}"), &[build_corpus()]);
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.pragma_update(None, "foreign_keys", false).unwrap();
+        let sql = format!("DELETE FROM {table} WHERE {column} = ?1");
+        assert_eq!(raw.execute(&sql, [lost]).unwrap(), 1);
+        drop(raw);
+
+        let refused = |what: &str, ask: &dyn Fn(&StoreQueryEngine) -> String| {
+            let store = one_question_store(&db_path);
+            let answer = ask(&StoreQueryEngine::new(&store));
+            assert!(
+                answer.starts_with("refused: ")
+                    && answer.contains(&format!("which is not in `{table}`"))
+                    && store.edge_snapshot_decode_calls() == 0,
+                "{what} without the {table} row: {answer}"
+            );
+        };
+        let kernel = "src/core.py::shared_kernel";
+        refused("impact", &|engine| {
+            shown(engine.impact(Request {
+                query: kernel.to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            }))
+        });
+        refused("explore", &|engine| {
+            shown(engine.explore(kernel, 5, 4_000, 0.0, 3))
+        });
+        refused("ask about what it calls", &|engine| {
+            shown(engine.ask("core kernel pipeline", 4_000, 0.0))
+        });
+        refused("ask about itself", &|engine| {
+            shown(engine.ask("incoming service request", 4_000, 0.0))
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// Reading by index is for a handle that answers one question. A server's handle

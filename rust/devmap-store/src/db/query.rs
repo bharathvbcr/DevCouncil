@@ -49,6 +49,15 @@ fn without_edge_ids(edges: Vec<(i64, StoredEdge)>) -> Vec<StoredEdge> {
     edges.into_iter().map(|(_, edge)| edge).collect()
 }
 
+/// The refusal for an edge whose file or symbol has no row in `table`.
+fn lost_edge_name(table: &str, id: i64) -> rusqlite::Error {
+    refusal(format!(
+        "an edge names id {id}, which is not in `{table}`; the store is \
+         inconsistent and answering over the edges that remain would be a wrong \
+         answer rather than a partial one"
+    ))
+}
+
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
         if query.trim().is_empty() || limit == 0 {
@@ -2025,7 +2034,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Resolve a batch of `symbol_texts.id` values back to their text strings.
+    /// Resolve a batch of `symbol_texts.id` values, read from edges, back to
+    /// their text strings. Refuses an id that has no row.
     pub fn symbol_texts_for_ids(&self, ids: &[i64]) -> Result<Vec<(i64, String)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -2050,6 +2060,10 @@ impl Store {
             for row in rows {
                 out.push(row?);
             }
+        }
+        let named: std::collections::HashSet<i64> = out.iter().map(|(id, _)| *id).collect();
+        if let Some(&lost) = ids.iter().find(|id| !named.contains(id)) {
+            return Err(lost_edge_name("symbol_texts", lost));
         }
         Ok(out)
     }
@@ -2114,8 +2128,9 @@ impl Store {
 
     /// Integer-ID-only `Calls` edge lookup for cold `ask` BFS.
     ///
-    /// Avoids joining `paths` and `symbol_texts` and avoids `String`
-    /// allocations during frontier expansion. When `generation` is the latest
+    /// Reads no `paths` or `symbol_texts` text during frontier expansion, and
+    /// refuses an edge on a file that is not in `paths`; a lost symbol name is
+    /// refused by [`Self::symbol_texts_for_ids`]. When `generation` is the latest
     /// generation, uses `e.valid_to IS NULL` for a single B-tree probe per
     /// symbol ID instead of SQLite's `MULTI-INDEX OR`.
     pub fn call_edge_ids_for_symbol_ids_in_generation(
@@ -2154,8 +2169,11 @@ impl Store {
                 let sql = if is_latest {
                     format!(
                         "SELECT e.edge_id, e.source_id, e.target_id,
-                                e.source_file_id, e.target_file_id, e.confidence
+                                e.source_file_id, e.target_file_id, e.confidence,
+                                sp.id, tp.id
                            FROM edge_facts e
+                           LEFT JOIN paths sp ON sp.id = e.source_file_id
+                           LEFT JOIN paths tp ON tp.id = e.target_file_id
                           WHERE e.{col} IN ({placeholders})
                             AND e.valid_to IS NULL
                             AND e.edge_kind = 'Calls'
@@ -2164,8 +2182,11 @@ impl Store {
                 } else {
                     format!(
                         "SELECT e.edge_id, e.source_id, e.target_id,
-                                e.source_file_id, e.target_file_id, e.confidence
+                                e.source_file_id, e.target_file_id, e.confidence,
+                                sp.id, tp.id
                            FROM edge_facts e
+                           LEFT JOIN paths sp ON sp.id = e.source_file_id
+                           LEFT JOIN paths tp ON tp.id = e.target_file_id
                           WHERE e.{col} IN ({placeholders})
                             AND e.valid_from <= ?1
                             AND (e.valid_to IS NULL OR ?1 < e.valid_to)
@@ -2187,6 +2208,11 @@ impl Store {
                 }
                 let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
                 while let Some(row) = rows.next()? {
+                    for (file_id, found) in [(3, 6), (4, 7)] {
+                        if row.get::<_, Option<i64>>(found)?.is_none() {
+                            return Err(lost_edge_name("paths", row.get(file_id)?));
+                        }
+                    }
                     out.push(StoredCallEdgeIds {
                         edge_id: row.get(0)?,
                         source_id: row.get(1)?,
@@ -2213,10 +2239,10 @@ impl Store {
                 "SELECT e.edge_id, sp.path, tp.path, ss.text, ts.text,
                         e.edge_kind, e.confidence, e.resolution
                    FROM edge_facts e
-                   JOIN paths sp ON sp.id = e.source_file_id
-                   JOIN paths tp ON tp.id = e.target_file_id
-                   JOIN symbol_texts ss ON ss.id = e.source_id
-                   JOIN symbol_texts ts ON ts.id = e.target_id
+                   LEFT JOIN paths sp ON sp.id = e.source_file_id
+                   LEFT JOIN paths tp ON tp.id = e.target_file_id
+                   LEFT JOIN symbol_texts ss ON ss.id = e.source_id
+                   LEFT JOIN symbol_texts ts ON ts.id = e.target_id
                   WHERE e.{col} = ?2
                     AND e.valid_from <= ?1
                     AND (e.valid_to IS NULL OR ?1 < e.valid_to)
@@ -2339,14 +2365,17 @@ impl Store {
                 } else {
                     "AND e.valid_from <= ?1 AND (e.valid_to IS NULL OR ?1 < e.valid_to)"
                 };
+                // LEFT, so an edge whose name is gone is refused below. An inner
+                // join would leave it out of an answer that looks whole.
                 let sql = format!(
                     "SELECT e.edge_id, sp.path, tp.path, ss.text, ts.text,
-                            e.edge_kind, e.confidence, e.resolution
+                            e.edge_kind, e.confidence, e.resolution,
+                            e.source_file_id, e.target_file_id, e.source_id, e.target_id
                        FROM edge_facts e
-                       JOIN paths sp ON sp.id = e.source_file_id
-                       JOIN paths tp ON tp.id = e.target_file_id
-                       JOIN symbol_texts ss ON ss.id = e.source_id
-                       JOIN symbol_texts ts ON ts.id = e.target_id
+                       LEFT JOIN paths sp ON sp.id = e.source_file_id
+                       LEFT JOIN paths tp ON tp.id = e.target_file_id
+                       LEFT JOIN symbol_texts ss ON ss.id = e.source_id
+                       LEFT JOIN symbol_texts ts ON ts.id = e.target_id
                       WHERE e.{col} IN ({placeholders})
                         {valid_clause}
                         AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?2 * 1000) AS INTEGER){kind_clause}"
@@ -2368,13 +2397,19 @@ impl Store {
                     if dedup_needed && !seen_edge_ids.insert(edge_id) {
                         continue;
                     }
+                    let name = |text: usize, id: usize, table: &str| -> Result<String> {
+                        match row.get(text)? {
+                            Some(name) => Ok(name),
+                            None => Err(lost_edge_name(table, row.get(id)?)),
+                        }
+                    };
                     out.push((
                         edge_id,
                         StoredEdge {
-                            source_file: row.get(1)?,
-                            target_file: row.get(2)?,
-                            source_symbol: row.get(3)?,
-                            target_symbol: row.get(4)?,
+                            source_file: name(1, 8, "paths")?,
+                            target_file: name(2, 9, "paths")?,
+                            source_symbol: name(3, 10, "symbol_texts")?,
+                            target_symbol: name(4, 11, "symbol_texts")?,
                             edge_kind: row.get(5)?,
                             confidence: row.get(6)?,
                             resolution: row.get(7)?,
@@ -6055,6 +6090,15 @@ impl Store {
             .map(Some)
     }
 
+    /// Every path the file of the node `name` can have. A path can itself contain
+    /// `::`, so each `::` may be the one that ends it, and a file's own node is
+    /// named by the whole path.
+    pub fn files_a_name_can_be_in(name: &str) -> impl Iterator<Item = &str> {
+        name.match_indices("::")
+            .map(|(at, _)| &name[..at])
+            .chain(std::iter::once(name))
+    }
+
     /// Look up `StoredSymbol` rows in a specific `generation` whose
     /// `qualified_name` is in `qualified_names`. Used to materialize promoted
     /// non-seed neighbors discovered by bidirectional PPR in `devmap ask`.
@@ -6071,20 +6115,18 @@ impl Store {
         // Partition into `path::symbol` qualified names (which can seek
         // directly via `paths.path` instead of scanning every `payload_nodes`
         // row in the generation) and any bare names without `::`.
-        let mut with_path: Vec<(&str, &str)> = Vec::new();
-        let mut without_path: Vec<&str> = Vec::new();
-        for q in qualified_names {
-            if let Some((path, _)) = q.split_once("::") {
-                with_path.push((path, q.as_str()));
-            } else {
-                without_path.push(q.as_str());
-            }
-        }
+        let (with_path, without_path): (Vec<&str>, Vec<&str>) = qualified_names
+            .iter()
+            .map(String::as_str)
+            .partition(|name| name.contains("::"));
 
         // Chunk `IN (...)` to stay well below SQLite's bind parameter limit.
         const CHUNK: usize = 200;
         for chunk in with_path.chunks(CHUNK) {
-            let mut paths: Vec<&str> = chunk.iter().map(|(p, _)| *p).collect();
+            let mut paths: Vec<&str> = chunk
+                .iter()
+                .flat_map(|name| Self::files_a_name_can_be_in(name))
+                .collect();
             paths.sort_unstable();
             paths.dedup();
             let path_ph: String = (0..paths.len())
@@ -6115,7 +6157,7 @@ impl Store {
             for p in &paths {
                 bind.push(Box::new((*p).to_string()));
             }
-            for &(_, q) in chunk {
+            for &q in chunk {
                 bind.push(Box::new(q.to_string()));
             }
             let rows =
