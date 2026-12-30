@@ -55,7 +55,7 @@ test("committed DevCouncil docs match live code registries deterministically", (
   const reg = loadRegistry(REPO_ROOT);
   assert.equal(reg.goSubcommands.length, 29);
   assert.equal(reg.goToolSpecs.length, 9);
-  assert.equal(reg.devmapCommands.length, 69);
+  assert.equal(reg.devmapCommands.length, 68);
   assert.equal(reg.devmapMcpTools.length, 39);
   assert.equal(reg.schemas.storeSchema, 48);
 
