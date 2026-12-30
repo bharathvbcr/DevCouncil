@@ -2316,8 +2316,14 @@ fn run_suite_b_scenario(
             .collect();
         for sym in all_syms.iter().take(8) {
             let susp = suspects(&root, &graph, sym, &parent_of_head, &head_sha, depth);
-            let blames_head = susp.suspects.iter().any(|s| s.commit == head_sha);
-            if blames_head && !container_of_reached.contains(sym) {
+            // Graph-cone duality applies to graph-attributed suspects (`!touched.is_empty()`);
+            // `rank_fused` intentionally also surfaces symptom-file blame-recency suspects
+            // (`touched.is_empty()`) for edits elsewhere in the symptom's file.
+            let blames_head_via_cone = susp
+                .suspects
+                .iter()
+                .any(|s| s.commit == head_sha && !s.touched.is_empty());
+            if blames_head_via_cone && !container_of_reached.contains(sym) {
                 return Some(CheckFailure::new(
                     "duality_suspects_implies_blast",
                     "DualityCheck",

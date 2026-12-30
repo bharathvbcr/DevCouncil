@@ -198,9 +198,9 @@ pub fn rank(inputs: Vec<RankInputs>) -> Vec<Suspect> {
 
 /// Symptom-file `git blame` recency signal for a commit in the window.
 ///
-/// Used by [`rank_fused`] under `DEVMAP_EXP_SUSPECTS_FUSION=1` to combine
-/// static dependency-cone evidence with file-level blame recency when the
-/// static cone is small, ambiguous, or yields zero blamed commits.
+/// Used by [`rank_fused`] to combine static dependency-cone evidence with
+/// file-level blame recency when the static cone is small, ambiguous, or
+/// yields zero blamed commits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlameRecencyInput {
     pub commit: String,

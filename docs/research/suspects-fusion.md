@@ -4,7 +4,7 @@
 - **Repository**: `DevCouncil`
 - **Flag**: `DEVMAP_EXP_SUSPECTS_FUSION` (environment variable; `1` enables it, off by default)
 - **Code references**: `rust/dc-regress/src/suspects.rs`, `rust/dc-regress/src/rank.rs`, `benchmarks/accuracy/run_accuracy.py`
-- **Status**: `active` (study passed; awaiting follow-up graduation PR to promote to default-on and remove the flag)
+- **Status**: `adopt` (graduated to default-on in `dc-regress`; `DEVMAP_EXP_SUSPECTS_FUSION` removed from production code)
 - **Owning loop**: `dc-regress`
 - **Measurements**: [20261222-exp-receiver-suspects-fusion/REPORT.md](../../benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md)
 
@@ -30,10 +30,10 @@ Default behavior with `DEVMAP_EXP_SUSPECTS_FUSION` unset reproduced the exact `2
 
 ## Decision
 
-**Study verdict: PASSED (recommended for adoption). Ledger status: `active` pending graduation PR.** Keep the behavior strictly opt-in behind `DEVMAP_EXP_SUSPECTS_FUSION=1` in this study PR so default CLI/MCP output has zero drift. In a dedicated follow-up graduation PR, promote the multi-target union and RRF rank fusion to default-on, remove `DEVMAP_EXP_SUSPECTS_FUSION` from code, and set the ledger entry status to `adopt`.
+**Study verdict: PASSED. Ledger status: `adopt`.** Bounded multi-target cone union (capped at 32 targets) and deterministic integer RRF rank fusion have been promoted to default-on in `dc-regress`, `DEVMAP_EXP_SUSPECTS_FUSION` has been removed from Rust production code, and the ledger entry is closed as `adopt`.
 
 ## Owning-loop handover spec
 
 - **Owner**: `dc-regress` maintainers.
-- **Next step**: Open a focused graduation PR promoting bounded multi-target union and deterministic integer RRF fusion to default in `rust/dc-regress/src/suspects.rs` and `rust/dc-regress/src/rank.rs`, removing `DEVMAP_EXP_SUSPECTS_FUSION`, and updating `docs/research/ledger.json` status to `adopt`.
+- **Graduation**: Completed — bounded multi-target union (`MAX_AMBIGUOUS_TARGETS = 32`) and deterministic integer RRF fusion (`rank_fused`, `SMALL_CONE_THRESHOLD = 8`) are enabled by default in `rust/dc-regress/src/suspects.rs` and `rust/dc-regress/src/rank.rs`, `DEVMAP_EXP_SUSPECTS_FUSION` is removed, and `docs/research/ledger.json` records `adopt`.
 - **Guardrails**: Preserve the `Unavailable::SymptomAmbiguous` honesty caveat on ambiguous symptom resolution and keep integer-only deterministic ranking with zero extra `git blame` subprocesses.

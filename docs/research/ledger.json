@@ -77,7 +77,7 @@
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_SUSPECTS_FUSION",
       "flag_kind": "env",
-      "status": "active",
+      "status": "adopt",
       "hypothesis_summary": "Replacing hard SymptomAmbiguous zero-candidate refusals with bounded multi-target cone union (capped at 32) and fusing static cone rank with symptom-file git blame recency via deterministic integer RRF beats the git blame recency baseline on Hit@5 and MRR across the 8-repository external corpus.",
       "owning_loop": "dc-regress",
       "study_path": "docs/research/suspects-fusion.md"
