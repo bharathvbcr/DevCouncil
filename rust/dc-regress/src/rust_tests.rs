@@ -499,7 +499,13 @@ struct GlobSteps(u64);
 
 impl GlobSteps {
     fn spend(&mut self) -> bool {
-        self.0 = self.0.saturating_sub(1);
+        self.spend_many(1)
+    }
+
+    fn spend_many(&mut self, steps: usize) -> bool {
+        self.0 = self
+            .0
+            .saturating_sub(u64::try_from(steps).unwrap_or(u64::MAX));
         self.0 > 0
     }
 }
@@ -551,12 +557,14 @@ fn glob_segment_match(pattern: &[GlobChar], text: &str, steps: &mut GlobSteps) -
         &text,
         steps,
         |item| *item == GlobChar::Many,
-        |item, &c, _| match item {
+        |item, &c, steps| match item {
             GlobChar::Exact(want) => *want == c,
             GlobChar::One => true,
             GlobChar::Many => false,
+            // A class can be as long as the manifest, so it costs what it holds.
             GlobChar::Class { negated, ranges } => {
-                ranges.iter().any(|&(low, high)| low <= c && c <= high) != *negated
+                steps.spend_many(ranges.len())
+                    && ranges.iter().any(|&(low, high)| low <= c && c <= high) != *negated
             }
         },
     )
@@ -730,8 +738,10 @@ enum Home {
     /// On its own, as a package outside every workspace.
     Alone,
     /// Nowhere: it sits in a workspace that does not list it, which Cargo
-    /// reports as "believes it's in a workspace when it's not".
-    Refused,
+    /// reports as "believes it's in a workspace when it's not". It can still be
+    /// a path dependency of a package elsewhere, and then inherits from the
+    /// workspace with this root manifest.
+    Refused(String),
 }
 
 /// How the packages of a tree are grouped and which are built from which.
@@ -804,26 +814,28 @@ impl<'a> PackageGraph<'a> {
         if let Some(pointer) = &info.workspace_pointer {
             return match pointer {
                 Some(root) if holds(root) => Home::Workspace(root.clone()),
-                Some(root) if self.manifests.parsed.contains_key(root) => Home::Refused,
+                Some(root) if self.manifests.parsed.contains_key(root) => {
+                    Home::Refused(root.clone())
+                }
                 _ => Home::Alone,
             };
         }
-        let mut refused = false;
+        let mut refused = None;
         for dir in self_and_ancestors(&info.dir) {
             let root = dir_to_manifest_path(dir);
             if holds(&root) {
                 return Home::Workspace(root);
             }
-            refused |= self
-                .rules
-                .get(root.as_str())
-                .is_some_and(|rules| !rules.excludes(&info.dir));
+            if refused.is_none()
+                && self
+                    .rules
+                    .get(root.as_str())
+                    .is_some_and(|rules| !rules.excludes(&info.dir))
+            {
+                refused = Some(root);
+            }
         }
-        if refused {
-            Home::Refused
-        } else {
-            Home::Alone
-        }
+        refused.map_or(Home::Alone, Home::Refused)
     }
 
     /// Record what the package at `path` is built from.
@@ -837,12 +849,12 @@ impl<'a> PackageGraph<'a> {
     ) {
         let parsed = &self.manifests.parsed;
         let root = match home {
-            Home::Workspace(root) => parsed.get(root),
-            Home::Alone | Home::Refused => None,
+            Home::Workspace(root) | Home::Refused(root) => parsed.get(root),
+            Home::Alone => None,
         };
         let mates = match home {
             Home::Workspace(root) => members.get(root.as_str()),
-            Home::Alone | Home::Refused => None,
+            Home::Alone | Home::Refused(_) => None,
         };
         let mut targets = BTreeSet::new();
         for dep in &info.dependencies {
@@ -874,7 +886,8 @@ impl<'a> PackageGraph<'a> {
         }
         // A patch also reaches a member through registry crates, whose own
         // dependencies are not in the tree to read.
-        for dir in &root.unwrap_or(info).patch_dirs {
+        let patches = root.filter(|_| mates.is_some()).unwrap_or(info);
+        for dir in &patches.patch_dirs {
             let target = dir_to_manifest_path(dir);
             if parsed.contains_key(&target) && target != path {
                 targets.insert(target);
@@ -898,6 +911,11 @@ impl<'a> PackageGraph<'a> {
             }
         }
         reached
+    }
+
+    /// Whether Cargo refuses to build the package at `path` by itself.
+    fn is_refused(&self, path: &str) -> bool {
+        matches!(self.homes.get(path), Some(Home::Refused(_)))
     }
 
     /// Whether the workspace `owner` is built in excludes the package at `path`.
@@ -1008,7 +1026,7 @@ fn binary_tests(
             let Some(pkg) = manifests.parsed.get(path).filter(|pkg| pkg.builds_binary) else {
                 continue;
             };
-            if path != owner && graph.homes.get(path) == Some(&Home::Refused) {
+            if path != owner && graph.is_refused(path) {
                 continue;
             }
             let tests = package_integration_test_targets(pkg, files);
@@ -1043,7 +1061,8 @@ fn report_gaps(
     whole_repository: bool,
 ) -> Vec<String> {
     let mut gaps = Vec::new();
-    let unparsed = malformed_that_matter(graph, involved, changed);
+    let mut steps = GlobSteps(MAX_GLOB_STEPS);
+    let unparsed = malformed_that_matter(graph, involved, changed, &mut steps);
     if !unparsed.is_empty() {
         gaps.push(sampled(
             "manifests this change may depend on did not parse",
@@ -1054,7 +1073,7 @@ fn report_gaps(
         let hidden: BTreeSet<String> = graph
             .out_of_sight
             .iter()
-            .filter(|path| graph.homes.get(**path) != Some(&Home::Refused))
+            .filter(|path| !graph.is_refused(path))
             .map(|path| (*path).to_string())
             .collect();
         if !hidden.is_empty() {
@@ -1064,7 +1083,7 @@ fn report_gaps(
             ));
         }
     }
-    if graph.globs_exhausted {
+    if graph.globs_exhausted || steps.0 == 0 {
         gaps.push(
             "rust test widening: matching [workspace] member globs took too long; members may be missing"
                 .to_string(),
@@ -1082,10 +1101,11 @@ fn malformed_that_matter(
     graph: &PackageGraph<'_>,
     involved: &BTreeSet<&str>,
     changed: &[&String],
+    steps: &mut GlobSteps,
 ) -> BTreeSet<String> {
     let mut needed: BTreeSet<&str> = BTreeSet::new();
     for (path, targets) in &graph.dependencies {
-        if graph.homes.get(path) != Some(&Home::Refused) {
+        if !graph.is_refused(path) {
             needed.extend(targets.iter().map(String::as_str));
         }
     }
@@ -1103,7 +1123,6 @@ fn malformed_that_matter(
             needed.insert(root);
         }
     }
-    let mut steps = GlobSteps(MAX_GLOB_STEPS);
     graph
         .manifests
         .malformed
@@ -1115,7 +1134,7 @@ fn malformed_that_matter(
                 || roots
                     .iter()
                     .filter_map(|root| graph.rules.get(root))
-                    .any(|rules| rules.lists(&dir, &mut steps))
+                    .any(|rules| rules.lists(&dir, steps))
         })
         .map(|(path, reason)| format!("{path}: {reason}"))
         .collect()
@@ -1632,6 +1651,20 @@ mod tests {
         assert!(gaps.iter().any(|g| g.contains("globs")), "{gaps:?}");
     }
 
+    /// One class as long as the manifest, tried at every character of a name.
+    #[test]
+    fn a_long_glob_class_spends_what_it_holds() {
+        let glob = vec![compile_segment(&format!("*[{}]", "b".repeat(1_000)))];
+        let mut steps = GlobSteps(MAX_GLOB_STEPS);
+        assert!(!glob_path_match(&glob, &"a".repeat(100), &mut steps));
+        assert!(MAX_GLOB_STEPS - steps.0 >= 100_000, "{}", steps.0);
+        assert!(!glob_path_match(
+            &glob,
+            &"a".repeat(100),
+            &mut GlobSteps(50_000)
+        ));
+    }
+
     #[test]
     fn member_globs_follow_cargo() {
         let matches = |pattern: &str, path: &str| {
@@ -1714,6 +1747,40 @@ mod tests {
             "core/src/lib.rs",
         );
         assert_eq!(tests, ["cli/tests/e2e.rs"]);
+        assert!(gaps.is_empty(), "{gaps:?}");
+    }
+
+    /// Checked against `cargo metadata`: `helper` cannot be built by itself, as
+    /// its workspace does not list it, but `app` builds it as a dependency, and
+    /// what it inherits is read from that workspace all the same.
+    #[test]
+    fn an_unlisted_crate_still_inherits_what_it_passes_on() {
+        let (tests, gaps) = select(
+            &[
+                (
+                    "root/Cargo.toml",
+                    "[workspace]\nmembers = ['core']\n[workspace.dependencies]\ncore1 = { path = 'core' }\n",
+                ),
+                ("root/core/Cargo.toml", CORE),
+                (
+                    "root/helper/Cargo.toml",
+                    "[package]\nname = 'helper'\n[dependencies]\ncore1.workspace = true\n",
+                ),
+                (
+                    "app/Cargo.toml",
+                    "[package]\nname = 'app'\n[dependencies]\nhelper = { path = '../root/helper' }\n",
+                ),
+            ],
+            &[
+                "root/core/src/lib.rs",
+                "root/helper/src/main.rs",
+                "root/helper/tests/never.rs",
+                "app/src/main.rs",
+                "app/tests/run.rs",
+            ],
+            "root/core/src/lib.rs",
+        );
+        assert_eq!(tests, ["app/tests/run.rs"]);
         assert!(gaps.is_empty(), "{gaps:?}");
     }
 
