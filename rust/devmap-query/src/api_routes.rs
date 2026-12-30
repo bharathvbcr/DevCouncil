@@ -389,6 +389,14 @@ fn patterns() -> &'static SitePatterns {
     })
 }
 
+/// Whether a call of `url` with `verb` reaches the route `route_path` of
+/// `route_verb`. A withheld URL matches no route.
+pub fn site_calls_route(url: &str, verb: &str, route_path: &str, route_verb: &str) -> bool {
+    !devmap_extract::route_sites::site_url_is_withheld(url)
+        && paths_match(route_path, url)
+        && verbs_compatible(route_verb, verb)
+}
+
 #[derive(Debug, Clone)]
 struct Site {
     path: String,
@@ -401,9 +409,7 @@ struct Site {
 
 impl Site {
     fn calls(&self, row: &RouteRow) -> bool {
-        !devmap_extract::route_sites::site_url_is_withheld(&self.url)
-            && paths_match(&row.path, &self.url)
-            && verbs_compatible(&row.verb, &self.verb)
+        site_calls_route(&self.url, &self.verb, &row.path, &row.verb)
     }
 
     fn to_json(&self) -> Value {
@@ -942,7 +948,7 @@ fn handler_span(line_count: usize, handler: &Value) -> Option<(usize, usize)> {
 /// read as missing from the handler. A handler in a secret file is answered
 /// the same way: its keys are read from the source by pattern, which also
 /// matches inside a string.
-fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
+pub fn handler_return_keys(text: &str, handler: &Value) -> Option<Vec<String>> {
     let chunk = handler_text(text, handler)?;
     let pat = patterns();
     let mut keys: BTreeSet<String> = BTreeSet::new();

@@ -763,6 +763,42 @@ fn a_client_or_handler_past_the_file_limit_is_still_compared() {
     assert_eq!(report["route_contracts"][0]["handler_file"], "service.py");
 }
 
+/// `web.ts` reads a field that the handler never returned. A change answers for
+/// what it does: an edit around the field passes, one more client of it blocks.
+#[test]
+fn a_field_that_was_already_missing_does_not_block() {
+    let repo = ScratchRepo::new("already-missing");
+    let verdict = |what: &str| {
+        repo.commit(what);
+        repo.build();
+        let report = json_report(&repo, &["breaking-check", "--base", "HEAD~1"]);
+        assert_eq!(
+            report["degraded"],
+            serde_json::json!([]),
+            "{what}: {report}"
+        );
+        report["verdict"].as_str().unwrap().to_string()
+    };
+    write(&repo, "app.py", &flask_app("{'name': 1}"));
+    write(&repo, "web.ts", &web_client("age"));
+    write(&repo, "list.ts", &web_client("name"));
+    repo.commit("base");
+    write(&repo, "app.py", &flask_app("{'name': 1, 'note': 3}"));
+    assert_eq!(verdict("the handler"), "pass");
+    write(&repo, "list.ts", &web_client("name + 1"));
+    assert_eq!(verdict("a client that reads another field"), "pass");
+    write(&repo, "web.ts", &web_client("age + 1"));
+    assert_eq!(verdict("the client that reads it"), "pass");
+    write(&repo, "app.py", &flask_app("{'name': 1}"));
+    write(&repo, "web.ts", &web_client("age + 2"));
+    assert_eq!(verdict("that client and the handler"), "pass");
+    fs::remove_file(repo.root.join("web.ts")).unwrap();
+    write(&repo, "ui/web.ts", &web_client("age"));
+    assert_eq!(verdict("a move of that client"), "pass");
+    write(&repo, "more.ts", &web_client("age"));
+    assert_eq!(verdict("a new client that reads it"), "blocking");
+}
+
 /// The change takes a key out of the response and leaves the client that reads
 /// it as it was. That is no proven break, and never a pass.
 #[test]

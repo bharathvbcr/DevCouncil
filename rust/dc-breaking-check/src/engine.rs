@@ -535,14 +535,20 @@ fn check_range_source(
         // Taken before the scan, so that an edit made during it is not missed.
         let on_disk_before = on_disk();
         let before = |path: &str| {
-            let Some(cf) = changed_files.iter().find(|cf| cf.path == path) else {
-                return Ok(None);
-            };
-            if cf.status == FileStatus::Added {
+            let changed = changed_files.iter().find(|cf| cf.path == path);
+            if changed.is_some_and(|cf| cf.status == FileStatus::Added) {
                 return Ok(None);
             }
-            let path = cf.old_path.as_deref().unwrap_or(&cf.path);
-            let Some(source) = show_file_at_rev(repo_root, &base_sha, path)? else {
+            let path = changed
+                .and_then(|cf| cf.old_path.as_deref())
+                .unwrap_or(path);
+            let source = show_file_at_rev(repo_root, &base_sha, path)?;
+            // A file that the range changes and does not add was there. Any other
+            // one can be a file that git does not hold.
+            if changed.is_some() && source.is_none() {
+                anyhow::bail!("the earlier version is not readable text");
+            }
+            let Some(source) = source else {
                 return Ok(None);
             };
             let (decls, _) =

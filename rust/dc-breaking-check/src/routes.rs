@@ -6,10 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use devmap_extract::route_sites::{scan_file, ScannedRouteSiteRow};
 use devmap_extract::secret::is_secret_path;
 use devmap_query::api_routes::{
-    api_impact_over, graph_has_routes, handler_text, route_map_for_change, shape_check_over,
-    ScanBudget,
+    api_impact_over, graph_has_routes, handler_return_keys, handler_text, route_map_for_change,
+    shape_check_over, site_calls_route, ScanBudget,
 };
 use devmap_query::{Cancel, StackedStore};
 use devmap_store::Store;
@@ -67,7 +68,7 @@ impl RouteCheck {
     }
 }
 
-/// A changed file as it was before the change.
+/// A file as it was before the change.
 pub struct FileBefore {
     pub path: String,
     pub source: String,
@@ -78,8 +79,8 @@ pub struct FileBefore {
 #[derive(Clone, Copy)]
 pub struct ChangedFiles<'a> {
     pub paths: &'a BTreeSet<String>,
-    /// A changed file before the change, by its present path. `None` for a file
-    /// that did not exist.
+    /// A file before the change, by its present path. `None` for a file that did
+    /// not exist.
     pub before: &'a dyn Fn(&str) -> anyhow::Result<Option<FileBefore>>,
 }
 
@@ -167,7 +168,7 @@ fn evaluate_route_contracts_over_graph(
     // it no longer returns.
     let mut concerned: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
     let mut unproven = BTreeSet::new();
-    let mut edits = HandlerEdits::new(repo_root, changed);
+    let mut versions = Versions::new(repo_root, changed, &budget.cancel);
     let mut findings = Vec::new();
     // One check per route, in the order of the map.
     let rows = mapped["routes"].as_array().into_iter().flatten();
@@ -227,17 +228,27 @@ fn evaluate_route_contracts_over_graph(
             .flat_map(|client| client["accessed_keys"].as_array().into_iter().flatten())
             .filter_map(Value::as_str)
             .collect();
-        let mut unsure = edits.of(&handlers).keys_in_doubt(&read);
+        let edit = versions.edit_of(&handlers);
+        let mut unsure = edit.keys_in_doubt(&read);
 
-        // A changed client that reads a key no handler writes out is a break,
-        // unless the handler writes none out or mentions the key elsewhere.
+        // A client that starts to read a key no handler writes out is a break,
+        // unless the handler writes none out or mentions the key elsewhere. A
+        // changed client that read it before is one too when the handler wrote it
+        // then. Every other key was missing before the change.
         let mut missing_in_handler: Vec<String> = Vec::new();
-        if check["verdict"] == "mismatch" && consumer_touched {
+        if check["verdict"] == "mismatch" {
             let writes_keys_out = row["handler_keys"] != json!([]);
-            let mentioned = edits.words_of(&handlers);
+            let mentioned = versions.words_of(&handlers);
             let missing = check["missing_in_handler"].as_array().into_iter().flatten();
             for key in missing.filter_map(Value::as_str) {
-                if writes_keys_out && !mentioned.contains(key) {
+                let readers = readers_of(row, key);
+                let route = (row["path"].as_str().unwrap_or(""), verb.as_str());
+                let starts = versions.reading_starts(key, &readers, route, handler_touched);
+                let changed_reader = readers.iter().any(|path| changed_files.contains(*path));
+                if starts == Some(false) && !(changed_reader && edit.wrote_out.contains(key)) {
+                    continue;
+                }
+                if starts.is_some() && writes_keys_out && !mentioned.contains(key) {
                     unsure.remove(key);
                     missing_in_handler.push(key.to_string());
                 } else {
@@ -272,6 +283,8 @@ fn evaluate_route_contracts_over_graph(
         }
     }
 
+    // A stopped check holds the files it reached, not all of them.
+    budget.cancel.check()?;
     findings
         .sort_by(|a, b| (!a.blocking, &a.route, &a.verb).cmp(&(!b.blocking, &b.route, &b.verb)));
     let left_out = |file: &&str| unsearched.contains(*file);
@@ -280,6 +293,18 @@ fn evaluate_route_contracts_over_graph(
         unsearched: concerned.into_iter().filter(left_out).count(),
         unproven,
     }))
+}
+
+/// The files that read `key` from the route of `row`.
+fn readers_of<'a>(row: &'a Value, key: &str) -> BTreeSet<&'a str> {
+    let clients = row["consumers"].as_array().into_iter().flatten();
+    clients
+        .filter(|client| {
+            let mut keys = client["accessed_keys"].as_array().into_iter().flatten();
+            keys.any(|read| read == key)
+        })
+        .filter_map(|client| client["path"].as_str())
+        .collect()
 }
 
 /// Stands for the fields of a handler whose change could not be read.
@@ -293,6 +318,8 @@ struct HandlerEdit {
     /// The words of the handlers now, when one of them has no earlier version:
     /// it is new, or it was moved or renamed.
     appeared: Option<BTreeSet<String>>,
+    /// The keys that the changed handlers wrote out before.
+    wrote_out: BTreeSet<String>,
     unreadable: bool,
 }
 
@@ -317,22 +344,78 @@ impl HandlerEdit {
     }
 }
 
-/// Reads handlers as they are and as they were, each file once.
-struct HandlerEdits<'a> {
+/// Reads files as they are and as they were, each one once.
+struct Versions<'a> {
     repo_root: &'a Path,
     changed: ChangedFiles<'a>,
+    cancel: &'a Cancel,
     now: BTreeMap<String, Option<String>>,
     before: BTreeMap<String, Result<Option<FileBefore>, ()>>,
+    /// The calls in a file before the change. `None` when it could not be read.
+    calls_before: BTreeMap<String, Option<Vec<ScannedRouteSiteRow>>>,
 }
 
-impl<'a> HandlerEdits<'a> {
-    fn new(repo_root: &'a Path, changed: ChangedFiles<'a>) -> Self {
+impl<'a> Versions<'a> {
+    fn new(repo_root: &'a Path, changed: ChangedFiles<'a>, cancel: &'a Cancel) -> Self {
         Self {
             repo_root,
             changed,
+            cancel,
             now: BTreeMap::new(),
             before: BTreeMap::new(),
+            calls_before: BTreeMap::new(),
         }
+    }
+
+    /// Whether more files read `key` from `route` (its path and verb) than before
+    /// the change. `readers` are those that do now, as they are in the worktree.
+    /// They are counted, because a change can move a client to another file. `None`
+    /// when it cannot be told: a file could not be read, or the files read the key
+    /// from another path and `route_can_have_moved`.
+    fn reading_starts(
+        &mut self,
+        key: &str,
+        readers: &BTreeSet<&str>,
+        route: (&str, &str),
+        route_can_have_moved: bool,
+    ) -> Option<bool> {
+        let paths = self.changed.paths.iter().map(String::as_str);
+        let others = paths.filter(|path| !readers.contains(path));
+        let others = others.filter(|path| devmap_extract::is_indexable_source(path));
+        let (mut from_route, mut from_any) = (0, 0);
+        for path in readers.iter().copied().chain(others) {
+            if from_route == readers.len() {
+                break;
+            }
+            let calls = self.calls_before(path)?.iter();
+            let reads = calls.filter(|call| call.accessed_keys.iter().any(|read| read == key));
+            let mut reads = reads.peekable();
+            from_any += usize::from(reads.peek().is_some());
+            let here = reads.any(|call| site_calls_route(&call.url, &call.verb, route.0, route.1));
+            from_route += usize::from(here);
+        }
+        if from_route == readers.len() {
+            Some(false)
+        } else if route_can_have_moved && from_any >= readers.len() {
+            None
+        } else {
+            Some(true)
+        }
+    }
+
+    fn calls_before(&mut self, path: &str) -> Option<&[ScannedRouteSiteRow]> {
+        if !self.calls_before.contains_key(path) {
+            if self.cancel.is_cancelled() {
+                return None;
+            }
+            let calls = match (self.changed.before)(path) {
+                Err(_) => None,
+                Ok(None) => Some(Vec::new()),
+                Ok(Some(file)) => Some(scan_file(&file.path, &file.source).rows),
+            };
+            self.calls_before.insert(path.to_string(), calls);
+        }
+        self.calls_before.get(path)?.as_deref()
     }
 
     /// The words of one handler. `None` when its lines are not known, as in an
@@ -354,7 +437,7 @@ impl<'a> HandlerEdits<'a> {
         words.flatten().collect()
     }
 
-    fn of(&mut self, handlers: &[&Value]) -> HandlerEdit {
+    fn edit_of(&mut self, handlers: &[&Value]) -> HandlerEdit {
         let mut edit = HandlerEdit::default();
         let now = self.words_of(handlers);
         for handler in handlers {
@@ -371,21 +454,27 @@ impl<'a> HandlerEdits<'a> {
             let before = self.before.entry(path.to_string());
             match before.or_insert_with(|| read(path).map_err(|_| ())) {
                 Err(()) => edit.unreadable = true,
-                Ok(before) => match before
-                    .as_ref()
-                    .and_then(|file| words_before(file, path, handler))
-                {
-                    Some(old) => edit.lost.extend(old.difference(&now).cloned()),
-                    None => edit.appeared = Some(now.clone()),
-                },
+                Ok(before) => {
+                    let span = before.as_ref().and_then(|file| {
+                        let span = span_before(file, path, handler)?;
+                        Some((file, handler_text(&file.source, &span)?, span))
+                    });
+                    let Some((file, text, span)) = span else {
+                        edit.appeared = Some(now.clone());
+                        continue;
+                    };
+                    edit.lost.extend(words(&text).difference(&now).cloned());
+                    let keys = handler_return_keys(&file.source, &span);
+                    edit.wrote_out.extend(keys.into_iter().flatten());
+                }
             }
         }
         edit
     }
 }
 
-/// The words of `handler`, now in the file at `path`, before the change.
-fn words_before(before: &FileBefore, path: &str, handler: &Value) -> Option<BTreeSet<String>> {
+/// The lines of `handler`, now in the file at `path`, before the change.
+fn span_before(before: &FileBefore, path: &str, handler: &Value) -> Option<Value> {
     // A qualified name spells its file, and the file can have moved.
     let id = handler["id"].as_str().unwrap_or_default();
     let name = id.strip_prefix(path).unwrap_or(id);
@@ -393,8 +482,7 @@ fn words_before(before: &FileBefore, path: &str, handler: &Value) -> Option<BTre
         let own = decl.qualified_name.as_str();
         own.strip_prefix(before.path.as_str()).unwrap_or(own) == name
     })?;
-    let span = json!({"path": before.path, "line": decl.start_line, "end_line": decl.end_line});
-    Some(words(&handler_text(&before.source, &span)?))
+    Some(json!({"path": before.path, "line": decl.start_line, "end_line": decl.end_line}))
 }
 
 fn words(text: &str) -> BTreeSet<String> {
@@ -408,6 +496,7 @@ fn words(text: &str) -> BTreeSet<String> {
 mod tests {
     use super::*;
     use crate::extract::extract_file_decls;
+    use anyhow::Context;
 
     /// A tree whose files are all in the graph, where `s.py` serves `/api/me`,
     /// and an index that holds none of them.
@@ -471,12 +560,28 @@ mod tests {
             changed: &str,
             budget: &ScanBudget,
         ) -> anyhow::Result<Option<RouteCheck>> {
-            let paths = changed.split(' ').map(str::to_string).collect();
+            self.check_with(&|_| Ok(before.to_string()), changed, budget)
+        }
+
+        /// `before` answers with the text of a changed file before the change. Every
+        /// other file was as it is.
+        fn check_with(
+            &self,
+            before: &dyn Fn(&str) -> anyhow::Result<String>,
+            changed: &str,
+            budget: &ScanBudget,
+        ) -> anyhow::Result<Option<RouteCheck>> {
+            let paths: BTreeSet<String> = changed.split(' ').map(str::to_string).collect();
             let before = |path: &str| {
+                let source = if paths.contains(path) {
+                    before(path)?
+                } else {
+                    std::fs::read_to_string(self.root.join(path))?
+                };
                 Ok(Some(FileBefore {
                     path: path.to_string(),
-                    source: before.to_string(),
-                    decls: extract_file_decls(&self.store, path, before, false).0,
+                    decls: extract_file_decls(&self.store, path, &source, false).0,
+                    source,
                 }))
             };
             let changed = ChangedFiles {
@@ -624,8 +729,8 @@ mod tests {
         assert_eq!(tree.found("z.ts", ScanBudget::default()), (0, 1));
     }
 
-    /// `b.ts` reads the missing key and did not change; the client that changed
-    /// does not read it.
+    /// `b.ts` reads the key that the handler lost and did not change; the client
+    /// that changed does not read it.
     #[test]
     fn a_changed_handler_concerns_the_unchanged_clients_that_a_limit_cut() {
         let tree = Tree::new("cut", &[("b.ts", CLIENT)]);
@@ -634,7 +739,9 @@ mod tests {
             max_files,
             ..ScanBudget::default()
         };
-        assert_eq!(tree.found("s.py z.ts", files(3)), (1, 0));
+        let whole = tree.check("s.py z.ts", &files(3)).unwrap().unwrap();
+        assert!(whole.findings.iter().all(|found| !found.blocking));
+        assert_eq!((whole.unproven, whole.unsearched), (unproven("age"), 0));
         assert_eq!(tree.found("s.py z.ts", files(2)), (0, 1));
         // The handler stays as it was, so the change breaks no other client.
         assert_eq!(tree.found("z.ts", files(2)), (0, 0));
@@ -751,6 +858,41 @@ mod tests {
         assert_eq!(check("none", "def me():\n    return build()\n"), (0, 1));
         let elsewhere = "def me():\n    return {\"name\": 1, **more(age)}\n";
         assert_eq!(check("elsewhere", elsewhere), (0, 1));
+    }
+
+    /// `z.ts` reads `age`, which `s.py` does not return. What the change has done
+    /// to that is told by both files as they were.
+    #[test]
+    fn a_changed_client_answers_only_for_the_fields_it_starts_to_read() {
+        let tree = Tree::new("reads", &[("gone.ts", ""), ("b.ts", CLIENT)]);
+        std::fs::remove_file(tree.root.join("gone.ts")).unwrap();
+        let aged = HANDLER.replace("1}", "1, \"age\": 2}");
+        let elsewhere = CLIENT.replace("/api/me", "/v1/me");
+        let other = client("name");
+        let ask = |changed: &str, handler: &str, z: Option<&str>, gone: &str| {
+            let before = |path: &str| match path {
+                "s.py" => Ok(handler.to_string()),
+                "z.ts" => z.map(str::to_string).context("git failed"),
+                _ => Ok(gone.to_string()),
+            };
+            let check = tree.check_with(&before, changed, &ScanBudget::default());
+            let check = check.unwrap().unwrap();
+            let breaks = check.findings.iter().filter(|found| found.blocking);
+            (breaks.count(), check.unproven.len())
+        };
+        // It read the field before, or a file that is gone did.
+        assert_eq!(ask("z.ts", HANDLER, Some(CLIENT), ""), (0, 0));
+        assert_eq!(ask("s.py z.ts", HANDLER, Some(CLIENT), ""), (0, 0));
+        assert_eq!(ask("gone.ts z.ts", HANDLER, Some(""), CLIENT), (0, 0));
+        // It did not, or read it from another route.
+        assert_eq!(ask("z.ts", HANDLER, Some(&other), ""), (1, 0));
+        assert_eq!(ask("z.ts", HANDLER, Some(&elsewhere), ""), (1, 0));
+        assert_eq!(ask("gone.ts z.ts", HANDLER, Some(""), &other), (1, 0));
+        // The change can have moved the route, with the field missing all along.
+        assert_eq!(ask("s.py z.ts", HANDLER, Some(&elsewhere), ""), (0, 1));
+        // The handler returned it before.
+        assert_eq!(ask("s.py z.ts", &aged, Some(CLIENT), ""), (1, 0));
+        assert_eq!(ask("z.ts", HANDLER, None, ""), (0, 1));
     }
 
     #[test]
