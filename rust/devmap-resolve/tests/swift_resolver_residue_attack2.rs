@@ -264,7 +264,6 @@ fn wrong_generic_param_shadowing_a_type_in_the_same_file_binds_nothing() {
 }
 
 #[test]
-#[ignore = "false-abstention cost, ft-915b0a03 follow-up (previously passed only via root-binding fallthrough)"]
 fn cost_generic_container_return_still_binds_the_container() {
     // LOW: record the false-abstention cost; `-> Box<T>` names the real type Box.
     let src = "struct Box<T> {\n func me() -> Box<T> { self }\n func m() {}\n}\nfunc f(b: Box<Int>) { b.me().m() }\n";

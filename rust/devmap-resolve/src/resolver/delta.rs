@@ -126,6 +126,11 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
         ext.rust_inline_modules.fingerprint(&mut h);
         ext.rust_deref_targets.fingerprint(&mut h);
         ext.rust_blanket_impl_params.fingerprint(&mut h);
+        let item_macro_names = super::call_chain::item_macro_names(ext);
+        item_macro_names.len().hash(&mut h);
+        for name in item_macro_names {
+            name.fingerprint(&mut h);
+        }
 
         // `rust_declared_method_names` and `rust_slice_impl_types`
         let mut rust_methods: BTreeSet<&str> = BTreeSet::new();
@@ -2211,6 +2216,32 @@ mod tests {
             serde_json::to_string(&cold_result.unresolved).unwrap(),
             "delta-resolved unresolved ledger must match cold resolve_all bit-for-bit"
         );
+    }
+
+    /// A method an item-level macro declares decides how other files' chains
+    /// resolve, so an edit that adds one is an edit to a table every file reads.
+    #[test]
+    fn a_method_added_in_an_item_macro_is_not_an_isolated_edit() {
+        let source = |macro_body: &str| {
+            extract(
+                "b.rs",
+                &format!("pub struct B;\nimpl B {{ cfg_x! {{ {macro_body} }} }}\n"),
+            )
+        };
+        let before = source("");
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(std::slice::from_ref(&before));
+        let same = resolver.update_extractions_delta(
+            std::slice::from_ref(&before),
+            std::slice::from_ref(&before),
+            &[],
+        );
+        assert!(matches!(same, DeltaIndexOutcome::Applied { .. }));
+        let after = source("pub fn hidden(&self) -> &Self { self }");
+        assert!(matches!(
+            resolver.update_extractions_delta(&[after], &[before], &[]),
+            DeltaIndexOutcome::FallbackRequired(_)
+        ));
     }
 
     /// A cold resolve is refused when the whole tree charges more than its

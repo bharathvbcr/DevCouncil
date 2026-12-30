@@ -156,6 +156,7 @@ impl Resolver {
         self.uppercase_local_names.clear();
         self.rust_deref_targets.clear();
         self.rust_blanket_methods.clear();
+        self.rust_item_macro_names.clear();
         self.cpp_index.clear();
         self.csharp_index.clear();
         self.php_index.clear();
@@ -958,6 +959,14 @@ impl Resolver {
                     }
                 })
                 .or_insert_with(|| Some(target.clone()));
+        }
+        if family == LangFamily::Rust {
+            for name in super::call_chain::item_macro_names(ext) {
+                self.rust_item_macro_names
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(ext.file_path.clone());
+            }
         }
         if !ext.rust_blanket_impl_params.is_empty() {
             for sym in ext

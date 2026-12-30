@@ -2995,7 +2995,7 @@ impl Resolver {
             })
     }
 
-    fn rust_external_import_module(&self, file: &str, name: &str) -> Option<&str> {
+    pub(super) fn rust_external_import_module(&self, file: &str, name: &str) -> Option<&str> {
         self.external_imports
             .get(file)?
             .get(name)

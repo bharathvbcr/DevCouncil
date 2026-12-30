@@ -1,3 +1,4 @@
+use super::call_chain::{HopValue, ReceiverHops};
 use super::inference::InferenceFrame;
 use super::*;
 
@@ -209,8 +210,20 @@ impl Resolver {
                 )
             }),
         ))?;
-        let outcome = self.receiver_type_outcome_unchecked(file, scope, name, binding)?;
-        match outcome {
+        let outcome = self.receiver_type_outcome_unchecked(file, scope, name, binding);
+        if !matches!(outcome, Some(ChainReceiverOutcome::Resolved(_))) && name.contains(['.', '('])
+        {
+            // The text read as fields and called functions did not come out:
+            // read it as a chain. See [`super::call_chain`].
+            if let Some(ty) = self
+                .family_of_file(file)
+                .and_then(|family| ReceiverHops::parse(family, name))
+                .and_then(|chain| self.chain_receiver_type(file, scope, &chain, binding, None))
+            {
+                return Some(ChainReceiverOutcome::Resolved(ty));
+            }
+        }
+        match outcome? {
             ChainReceiverOutcome::Resolved(ty) => {
                 if self.family_of_file(file) == Some(LangFamily::Swift) {
                     self.resolve_swift_type_alias(file, scope, &ty)
@@ -1020,6 +1033,9 @@ impl Resolver {
     ) -> ChainReceiverOutcome {
         if let Some(unwrapped) = self.rust_call_or_chain_nominal_type(file, scope, expr, binding) {
             return ChainReceiverOutcome::Resolved(unwrapped);
+        }
+        if let Some(value) = self.rust_call_value_type(file, scope, expr) {
+            return ChainReceiverOutcome::Resolved(value);
         }
         let inner = expr.strip_suffix('?').unwrap_or(expr);
         if let Some(raw) = self.rust_eval_expr_raw_type(file, scope, inner, binding, 0) {
@@ -1860,6 +1876,20 @@ impl Resolver {
         base_type: &str,
         method: &str,
     ) -> Option<String> {
+        self.rust_method_reading(file, scope, base_type, method)
+            .map(|reading| reading.raw)
+    }
+
+    /// [`Self::rust_method_raw_return_type`] with the place its text is written
+    /// in: the method's own file, or `file` for a `Self` that stands for
+    /// `base_type`.
+    pub(super) fn rust_method_reading(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        base_type: &str,
+        method: &str,
+    ) -> Option<HopValue> {
         let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
         let mut current_type = bare_base.to_string();
         let mut callee_hit = None;
@@ -1907,20 +1937,37 @@ impl Resolver {
                 bare_base.to_string(),
             ))
         })?;
-        let written = self.return_types.get(&(callee_file, callee))?.trim();
+        let written = self
+            .return_types
+            .get(&(callee_file.clone(), callee.clone()))?
+            .trim();
         if written.is_empty() {
             return None;
         }
-        Some(devmap_extract::rustsig::substitute_self(
-            written,
-            &owner_name,
-        ))
+        // `Self` is the type the method was called on, path and all: the bare
+        // name of `&mut dfa::regex::Builder` can mean several types.
+        let owner = if owner_name == bare_base {
+            base_type
+        } else {
+            &owner_name
+        };
+        let substituted = devmap_extract::rustsig::substitute_self(written, owner);
+        Some(if substituted == written {
+            HopValue::at(&callee_file, Some(&callee), substituted)
+        } else {
+            HopValue::at(file, scope, substituted)
+        })
     }
 
     /// Raw written declared type of `field` on Rust type `owner` (following
     /// `Deref` targets), preserving container wrappers like `Result`, `Option`,
     /// and `Vec`.
-    fn rust_field_raw_type_through(&self, file: &str, owner: &str, field: &str) -> Option<String> {
+    pub(super) fn rust_field_raw_type_through(
+        &self,
+        file: &str,
+        owner: &str,
+        field: &str,
+    ) -> Option<String> {
         let mut current = owner.to_string();
         for _ in 0..=Self::RUST_DEREF_HOPS {
             if let Some(raw) = self.declared_slot(file, &current, field).or_else(|| {
@@ -2341,16 +2388,19 @@ impl Resolver {
             {
                 // Keep `strip_outer_generic_args` strict: container wrappers
                 // like `Result`, `Option`, `Vec` never implicitly unwrap to `T`.
-                let base_type =
-                    Self::admissible_nominal_type_for(Some(LangFamily::Rust), &prefix_raw)?;
-                if let Some(field_raw) = self.rust_field_raw_type_through(file, &base_type, member)
+                if let Some(field_raw) =
+                    Self::admissible_nominal_type_for(Some(LangFamily::Rust), &prefix_raw).and_then(
+                        |base_type| self.rust_field_raw_type_through(file, &base_type, member),
+                    )
                 {
                     return Some(field_raw);
                 }
                 if is_tuple_index {
                     return None;
                 }
-                return self.rust_method_raw_return_type(file, scope, &base_type, member);
+                return self
+                    .rust_called_member(&HopValue::at(file, scope, prefix_raw), member)
+                    .map(|reading| reading.raw);
             }
 
             if is_tuple_index {
@@ -3178,7 +3228,7 @@ impl Resolver {
     /// TypeScript builder methods whose written return type is `this` or an
     /// indexed parameterized nominal type (`ZodNullable<this>`,
     /// `ZodFunction<Args, Out>`).
-    fn ts_fluent_method_return_nominal_type(
+    pub(super) fn ts_fluent_method_return_nominal_type(
         &self,
         file: &str,
         scope: Option<&str>,

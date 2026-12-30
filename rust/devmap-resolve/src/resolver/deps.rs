@@ -360,6 +360,7 @@ pub(super) enum TableId {
     StructuralTypes = 157,
     StructuralAliasesByName = 158,
     TsExportGraph = 159,
+    RustItemMacroNames = 160,
 }
 
 /// Bitmask bounding per-key dependency bucket IDs to a 28-bit space

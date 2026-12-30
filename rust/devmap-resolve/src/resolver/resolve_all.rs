@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::call_chain::CallChains;
 use super::ts_chain_types::TsChainMember;
 use super::*;
 
@@ -2053,6 +2054,8 @@ impl Resolver {
             Default::default()
         };
 
+        let call_chains = CallChains::new(ext, family);
+
         // The Go type evaluator's per-file tables; `None` for a file
         // with no extracted Go facts, which leaves its calls to the
         // name-based ladder below.
@@ -2480,23 +2483,46 @@ impl Resolver {
                 } else {
                     match call_result {
                         Some(result_type) => result_type,
-                        None => match self.receiver_type_outcome(
-                            &ext.file_path,
-                            call.caller_symbol.as_deref(),
-                            recv,
-                            site_binding,
-                        ) {
-                            Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => Some(ty),
-                            Some(
-                                hop @ receiver_types::ChainReceiverOutcome::UninferredHop { .. },
-                            ) => {
-                                chain_outcome = Some(hop);
-                                None
+                        None => {
+                            let outcome = self.call_receiver_outcome(
+                                ext,
+                                call,
+                                recv,
+                                site_binding,
+                                &call_chains,
+                            );
+                            match outcome {
+                                Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => {
+                                    Some(ty)
+                                }
+                                unread => {
+                                    chain_outcome = unread;
+                                    None
+                                }
                             }
-                            None => None,
-                        },
+                        }
                     }
                 };
+                if family == LangFamily::Rust
+                    && matches!(
+                        chain_outcome,
+                        Some(receiver_types::ChainReceiverOutcome::UninferredHop { .. })
+                    )
+                {
+                    if let Some((target_file, target_symbol)) = self.rust_method_of_untyped_chain(
+                        ext,
+                        call,
+                        recv,
+                        site_binding,
+                        &call_chains,
+                    ) {
+                        resolution = Some(Arc::new(Resolution::UniqueGlobal {
+                            target_symbol,
+                            target_file,
+                            family,
+                        }));
+                    }
+                }
                 if let Some(class_type) = resolved_receiver
                     .filter(|_| family.admits(family))
                     .and_then(|ty| {
@@ -4869,6 +4895,7 @@ impl Resolver {
                 family,
                 reference,
                 go_index.as_ref(),
+                &call_chains,
                 &mut go_ref_unresolved,
             ) {
                 edges.push(edge);

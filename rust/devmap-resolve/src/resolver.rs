@@ -1095,6 +1095,11 @@ pub struct Resolver {
     /// (`T.describe` for `impl<T: Display> Describe for T`), as `(file,
     /// identity)`. See `Extraction::rust_blanket_impl_params`.
     rust_blanket_methods: TrackedMap<String, Vec<(String, String)>>,
+    /// Name → the files where an item-level macro (`cfg_net! { fn io(&self) .. }`)
+    /// holds something written `name(..)`. Such a macro's items are not
+    /// extracted, so a method it declares shows only here. See
+    /// [`call_chain::item_macro_names`].
+    rust_item_macro_names: TrackedMap<String, Vec<String>>,
     /// Slash-separated components in the deepest path this resolver indexed.
     ///
     /// The module ladders in [`Self::resolve_import_path`] walk a specifier
@@ -1400,6 +1405,7 @@ impl Resolver {
             uppercase_local_names: TrackedSet::new(TableId::UppercaseLocalNames),
             rust_deref_targets: TrackedMap::new(TableId::RustDerefTargets),
             rust_blanket_methods: TrackedMap::new(TableId::RustBlanketMethods),
+            rust_item_macro_names: TrackedMap::new(TableId::RustItemMacroNames),
             max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
             rust_slice_impl_types: TrackedValue::new(TableId::RustSliceImplTypes, BTreeSet::new()),
             rust_local_bindings: TrackedMap::new(TableId::RustLocalBindings),
@@ -1568,6 +1574,7 @@ impl Resolver {
         self.uppercase_local_names.write_fingerprints(&mut out);
         self.rust_deref_targets.write_fingerprints(&mut out);
         self.rust_blanket_methods.write_fingerprints(&mut out);
+        self.rust_item_macro_names.write_fingerprints(&mut out);
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
         self.rust_slice_impl_types.write_debug_fingerprint(&mut out);
@@ -1715,6 +1722,7 @@ mod ts_chain_types;
 mod ts_export_graph;
 mod ts_mapping;
 
+mod call_chain;
 mod receiver_types;
 
 mod unresolved;
