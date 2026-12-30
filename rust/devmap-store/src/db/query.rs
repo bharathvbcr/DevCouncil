@@ -45,6 +45,10 @@ pub(super) fn analysis_excerpt(status_json: &str, head: &[u8], tail: &[u8]) -> O
     Some(excerpt)
 }
 
+fn without_edge_ids(edges: Vec<(i64, StoredEdge)>) -> Vec<StoredEdge> {
+    edges.into_iter().map(|(_, edge)| edge).collect()
+}
+
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
         if query.trim().is_empty() || limit == 0 {
@@ -1820,14 +1824,14 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
-        Self::edges_for_symbols_in(
+        Ok(without_edge_ids(Self::edges_for_symbols_in(
             &snapshot,
             gen,
             &[symbol],
             SymbolEdgeSide::Either,
             min_confidence,
             None,
-        )
+        )?))
     }
 
     /// Live edges in `generation` incident to any symbol in `symbols` on
@@ -1842,6 +1846,31 @@ impl Store {
         min_confidence: f32,
         edge_kind_filter: Option<&str>,
     ) -> Result<Vec<StoredEdge>> {
+        Ok(without_edge_ids(
+            self.numbered_edges_for_symbols_in_generation(
+                generation,
+                symbols,
+                side,
+                min_confidence,
+                edge_kind_filter,
+            )?,
+        ))
+    }
+
+    /// [`Self::edges_for_symbols_in_generation`] with each edge's `edge_id`.
+    ///
+    /// Two edges can agree in every column a [`StoredEdge`] has (a function that
+    /// names a type twice refers to it twice), so a caller that puts the answers
+    /// of several reads together can tell a repeated row from a repeated read
+    /// only by this number.
+    pub fn numbered_edges_for_symbols_in_generation(
+        &self,
+        generation: u32,
+        symbols: &[&str],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+        edge_kind_filter: Option<&str>,
+    ) -> Result<Vec<(i64, StoredEdge)>> {
         let min_confidence = checked_min_confidence(min_confidence)?;
         if symbols.is_empty() {
             return Ok(Vec::new());
@@ -1878,14 +1907,14 @@ impl Store {
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(Vec::new());
         };
-        Self::edges_for_symbol_ids_in(
+        Ok(without_edge_ids(Self::edges_for_symbol_ids_in(
             &snapshot,
             generation,
             symbol_ids,
             side,
             min_confidence,
             edge_kind_filter,
-        )
+        )?))
     }
 
     /// Live edges in `generation` whose `source_file_id` and/or
@@ -1906,7 +1935,7 @@ impl Store {
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(Vec::new());
         };
-        Self::edges_for_indexed_ids_in(
+        Ok(without_edge_ids(Self::edges_for_indexed_ids_in(
             &snapshot,
             generation,
             file_ids,
@@ -1915,7 +1944,7 @@ impl Store {
             "target_file_id",
             min_confidence,
             None,
-        )
+        )?))
     }
 
     /// All `(id, path)` entries in `paths`, for fast path/module start
@@ -2192,7 +2221,7 @@ impl Store {
         side: SymbolEdgeSide,
         min_confidence: f32,
         edge_kind_filter: Option<&str>,
-    ) -> Result<Vec<StoredEdge>> {
+    ) -> Result<Vec<(i64, StoredEdge)>> {
         const CHUNK: usize = 400;
         let mut symbol_ids: Vec<i64> = Vec::with_capacity(symbols.len());
         for chunk in symbols.chunks(CHUNK) {
@@ -2235,7 +2264,7 @@ impl Store {
         side: SymbolEdgeSide,
         min_confidence: f32,
         edge_kind_filter: Option<&str>,
-    ) -> Result<Vec<StoredEdge>> {
+    ) -> Result<Vec<(i64, StoredEdge)>> {
         Self::edges_for_indexed_ids_in(
             snapshot,
             gen,
@@ -2258,7 +2287,7 @@ impl Store {
         target_col: &str,
         min_confidence: f32,
         edge_kind_filter: Option<&str>,
-    ) -> Result<Vec<StoredEdge>> {
+    ) -> Result<Vec<(i64, StoredEdge)>> {
         const CHUNK: usize = 900;
         let is_latest = snapshot
             .query_row("SELECT MAX(id) FROM generations", [], |r| {
@@ -2272,7 +2301,7 @@ impl Store {
         };
         let dedup_needed = matches!(side, SymbolEdgeSide::Either);
         let mut seen_edge_ids = std::collections::HashSet::<i64>::new();
-        let mut out: Vec<StoredEdge> = Vec::new();
+        let mut out: Vec<(i64, StoredEdge)> = Vec::new();
         for &col in columns {
             for chunk in ids.chunks(CHUNK) {
                 let first_id_param = if edge_kind_filter.is_some() { 4 } else { 3 };
@@ -2319,20 +2348,23 @@ impl Store {
                     if dedup_needed && !seen_edge_ids.insert(edge_id) {
                         continue;
                     }
-                    out.push(StoredEdge {
-                        source_file: row.get(1)?,
-                        target_file: row.get(2)?,
-                        source_symbol: row.get(3)?,
-                        target_symbol: row.get(4)?,
-                        edge_kind: row.get(5)?,
-                        confidence: row.get(6)?,
-                        resolution: row.get(7)?,
-                    });
+                    out.push((
+                        edge_id,
+                        StoredEdge {
+                            source_file: row.get(1)?,
+                            target_file: row.get(2)?,
+                            source_symbol: row.get(3)?,
+                            target_symbol: row.get(4)?,
+                            edge_kind: row.get(5)?,
+                            confidence: row.get(6)?,
+                            resolution: row.get(7)?,
+                        },
+                    ));
                 }
             }
         }
         // Canonical `edge_read_order` matching `GenerationEdges`.
-        out.sort_by(|left, right| {
+        out.sort_by(|(_, left), (_, right)| {
             f64::from(right.confidence)
                 .total_cmp(&f64::from(left.confidence))
                 .then_with(|| left.source_file.cmp(&right.source_file))

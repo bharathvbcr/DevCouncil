@@ -13,7 +13,7 @@
 //! `TRAVERSAL_MAX_NODES` where node-cap priority order could diverge) falls
 //! back cleanly to `Store::generation_edges_with_id`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use devmap_analyze::model::AnalysisDisclosure;
 use devmap_store::{ColdEdgeReadiness, GenerationEdges, StoredEdge, SymbolEdgeSide};
@@ -109,7 +109,11 @@ impl<'a> StoreQueryEngine<'a> {
         else {
             return Ok(None);
         };
-        let index = GenerationEdges::from_stored_subgraph(generation, &edges, analysis)?;
+        let index = GenerationEdges::from_stored_subgraph(
+            generation,
+            &merge_edges([edges, Vec::new(), Vec::new()]),
+            analysis,
+        )?;
         Ok(Some(ColdImpactSubgraph {
             index,
             starts,
@@ -165,7 +169,7 @@ impl<'a> StoreQueryEngine<'a> {
         // If any definition has no edges on one side, `traverse_walked_inner`
         // checks the opposite side at floor 0.0 to distinguish a leaf from an
         // unindexed symbol (which calls `suggest_symbols_from_edges`).
-        let mut extra_edges: Vec<StoredEdge> = Vec::new();
+        let mut extra_edges: Vec<(i64, StoredEdge)> = Vec::new();
         for (i, &def_id) in def_ids.iter().enumerate() {
             let missing_in = inbound_starts[i].is_empty();
             let missing_out = outbound_starts[i].is_empty();
@@ -193,7 +197,7 @@ impl<'a> StoreQueryEngine<'a> {
                     .chain(opp_in.iter())
                     .map(|(s, _)| s.as_str())
                     .collect();
-                extra_edges.extend(self.store.edges_for_symbols_in_generation(
+                extra_edges.extend(self.store.numbered_edges_for_symbols_in_generation(
                     generation,
                     &syms,
                     SymbolEdgeSide::Either,
@@ -208,7 +212,7 @@ impl<'a> StoreQueryEngine<'a> {
                     return Ok(None);
                 }
                 let syms: Vec<&str> = opp_out.iter().map(|(s, _)| s.as_str()).collect();
-                extra_edges.extend(self.store.edges_for_symbols_in_generation(
+                extra_edges.extend(self.store.numbered_edges_for_symbols_in_generation(
                     generation,
                     &syms,
                     SymbolEdgeSide::Outbound,
@@ -223,7 +227,7 @@ impl<'a> StoreQueryEngine<'a> {
                     return Ok(None);
                 }
                 let syms: Vec<&str> = opp_in.iter().map(|(s, _)| s.as_str()).collect();
-                extra_edges.extend(self.store.edges_for_symbols_in_generation(
+                extra_edges.extend(self.store.numbered_edges_for_symbols_in_generation(
                     generation,
                     &syms,
                     SymbolEdgeSide::Inbound,
@@ -268,7 +272,7 @@ impl<'a> StoreQueryEngine<'a> {
             return Ok(None);
         };
 
-        let merged = merge_dedup_edges(in_edges, out_edges, extra_edges);
+        let merged = merge_edges([in_edges, out_edges, extra_edges]);
         let index = GenerationEdges::from_stored_subgraph(generation, &merged, analysis)?;
         Ok(Some(ColdExploreSubgraph {
             index,
@@ -487,7 +491,7 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
         apply_reverse_traversal_filter: bool,
-    ) -> anyhow::Result<Option<Vec<StoredEdge>>> {
+    ) -> anyhow::Result<Option<Vec<(i64, StoredEdge)>>> {
         let side = if reverse {
             SymbolEdgeSide::Inbound
         } else {
@@ -502,8 +506,7 @@ impl<'a> StoreQueryEngine<'a> {
         }
 
         let mut frontier: Vec<String> = visited.iter().cloned().collect();
-        let mut collected: Vec<StoredEdge> = Vec::new();
-        let mut seen_keys: HashSet<EdgeDedupKey> = HashSet::new();
+        let mut collected: Vec<(i64, StoredEdge)> = Vec::new();
 
         for depth in 0..=max_depth {
             self.cancel.check()?;
@@ -511,7 +514,7 @@ impl<'a> StoreQueryEngine<'a> {
                 break;
             }
             let frontier_refs: Vec<&str> = frontier.iter().map(String::as_str).collect();
-            let batch = self.store.edges_for_symbols_in_generation(
+            let batch = self.store.numbered_edges_for_symbols_in_generation(
                 generation,
                 &frontier_refs,
                 side,
@@ -520,7 +523,7 @@ impl<'a> StoreQueryEngine<'a> {
             )?;
 
             let mut next_frontier: BTreeSet<String> = BTreeSet::new();
-            for edge in batch {
+            for (_, edge) in &batch {
                 let follow = if depth < max_depth {
                     if apply_reverse_traversal_filter && reverse {
                         !is_reverse_excluded(&edge.target_symbol, &edge.edge_kind)
@@ -543,11 +546,10 @@ impl<'a> StoreQueryEngine<'a> {
                         }
                     }
                 }
-                let key = EdgeDedupKey::from_edge(&edge);
-                if seen_keys.insert(key) {
-                    collected.push(edge);
-                }
             }
+            // A node is in one frontier, and every edge read for it ends there,
+            // so no two hops read the same edge.
+            collected.extend(batch);
             if depth < max_depth {
                 visited.extend(next_frontier.iter().cloned());
                 frontier = next_frontier.into_iter().collect();
@@ -593,44 +595,16 @@ fn is_symbol_node_id(id: &str) -> bool {
             ))
 }
 
-#[derive(Hash, PartialEq, Eq)]
-struct EdgeDedupKey {
-    source_file: String,
-    target_file: String,
-    source_symbol: String,
-    target_symbol: String,
-    edge_kind: String,
-    confidence_bits: u32,
-    resolution: Option<String>,
-}
-
-impl EdgeDedupKey {
-    fn from_edge(edge: &StoredEdge) -> Self {
-        Self {
-            source_file: edge.source_file.clone(),
-            target_file: edge.target_file.clone(),
-            source_symbol: edge.source_symbol.clone(),
-            target_symbol: edge.target_symbol.clone(),
-            edge_kind: edge.edge_kind.clone(),
-            confidence_bits: edge.confidence.to_bits(),
-            resolution: edge.resolution.clone(),
-        }
-    }
-}
-
-fn merge_dedup_edges(
-    a: Vec<StoredEdge>,
-    b: Vec<StoredEdge>,
-    c: Vec<StoredEdge>,
-) -> Vec<StoredEdge> {
-    let mut seen: HashMap<EdgeDedupKey, ()> = HashMap::with_capacity(a.len() + b.len() + c.len());
-    let mut out = Vec::with_capacity(a.len() + b.len() + c.len());
-    for edge in a.into_iter().chain(b).chain(c) {
-        if seen.insert(EdgeDedupKey::from_edge(&edge), ()).is_none() {
-            out.push(edge);
-        }
-    }
-    out
+/// One edge read by two of the walks is one edge; two edges that agree in every
+/// column are two, as they are in the decoded snapshot.
+fn merge_edges(parts: [Vec<(i64, StoredEdge)>; 3]) -> Vec<StoredEdge> {
+    let mut seen: HashSet<i64> = HashSet::new();
+    parts
+        .into_iter()
+        .flatten()
+        .filter(|(edge_id, _)| seen.insert(*edge_id))
+        .map(|(_, edge)| edge)
+        .collect()
 }
 
 fn sort_stored_edges_read_order(edges: &mut [StoredEdge]) {
