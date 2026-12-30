@@ -22,6 +22,7 @@ export const COMPETITION_DIR = path.join(REPO_ROOT, "benchmarks", "results", "co
 
 const VALID_UNITS = new Set(["s", "ms", "B_instr"]);
 const VALID_PRIMARY_STATS = new Set(["min", "median"]);
+const VALID_CORPUS_TIERS = new Set(["small", "large"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export const PRE_GATE_V022_DISCLAIMER =
@@ -424,6 +425,17 @@ export function validateManifest(manifest, sourceLabel = "manifest") {
   }
   if (!VALID_PRIMARY_STATS.has(m.primary_statistic)) {
     throw new Error(`${sourceLabel}: primary_statistic must be "min" or "median"`);
+  }
+  if (m.corpus_tier !== undefined && !VALID_CORPUS_TIERS.has(m.corpus_tier)) {
+    throw new Error(`${sourceLabel}: corpus_tier must be "small" or "large" (got ${JSON.stringify(m.corpus_tier)})`);
+  }
+  if (
+    m.devmap_store_schema !== undefined &&
+    (!Number.isInteger(m.devmap_store_schema) || m.devmap_store_schema < 1)
+  ) {
+    throw new Error(
+      `${sourceLabel}: devmap_store_schema must be an integer >= 1 (got ${JSON.stringify(m.devmap_store_schema)})`
+    );
   }
   if (!m.tools || typeof m.tools !== "object" || Array.isArray(m.tools) || Object.keys(m.tools).length === 0) {
     throw new Error(`${sourceLabel}: tools must be a non-empty object`);
@@ -1143,9 +1155,34 @@ const STAGES = [
   { key: "mcp_search", label: "Warm MCP search", digits: 1 },
 ];
 
-/** Newest run written by benchmarks/peer_stages.py. */
+function isLargePeerStagesRun(run) {
+  return Boolean(run && (run.corpus_tier === "large" || run.run_id.endsWith("-peer-stages-large")));
+}
+
+/** Newest small-tier run written by benchmarks/peer_stages.py. */
+export function findSmallPeerStagesRun(runs) {
+  return (
+    runs.find(
+      (r) =>
+        r.corpus_tier === "small" ||
+        (r.corpus_tier === undefined && r.run_id.endsWith("-peer-stages"))
+    ) ?? null
+  );
+}
+
+/**
+ * Newest large-tier run written by benchmarks/peer_stages.py, falling back to
+ * 20261224-parity-refresh when no large peer_stages run is present.
+ */
+export function findLargePeerStagesRun(runs) {
+  const largePeer = runs.find((r) => isLargePeerStagesRun(r)) ?? null;
+  if (largePeer) return largePeer;
+  return runs.find((r) => r.run_id === "20261224-parity-refresh") ?? null;
+}
+
+/** Newest small-tier run written by benchmarks/peer_stages.py. */
 function findPeerStagesRun(runs) {
-  return runs.find((r) => r.run_id.endsWith("-peer-stages")) ?? null;
+  return findSmallPeerStagesRun(runs);
 }
 
 /** An accuracy run counts only if every oracle names the indexer binary it came from. */
@@ -1211,11 +1248,58 @@ function peerStagesHeadline(run, relCompBase) {
       .filter((m) => m.corpus === corpus && m.stage === "cold" && typeof m.store_mib === "number")
       .map((m) => ({ tool: m.tool, value: m.store_mib }))
   );
+  const stageParts = STAGES.map((s) => {
+    const win = lowest(s.key);
+    return win ? `${s.label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())}: ${win}` : null;
+  }).filter(Boolean);
+  const isLarge = isLargePeerStagesRun(run);
+  const fileCounts = run.corpora
+    .map((c) => c.files)
+    .filter((f) => typeof f === "number" && f > 0);
+  const largeMeta =
+    isLarge && fileCounts.length > 0
+      ? `${fileCounts.map((f) => f.toLocaleString("en-US")).join("/")} files, `
+      : "";
+  const tierPrefix = isLarge ? " (large-repo)" : "";
+  const storePart = smallest ? ` Smallest store: ${smallest}.` : "";
   return (
-    `**${run.run_date}: ${Object.keys(run.tools).length} local tools on ${names.map((n) => `\`${n}\``).join(", ")} ` +
-    `(min of ${run.repeat_count} interleaved repetitions).** Lowest time by number of repositories: ` +
-    STAGES.map((s) => `${s.label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())}: ${lowest(s.key)}`).join("; ") +
-    `. Smallest store: ${smallest}. Raw data: ${rawLinksMarkdown(relCompBase, run)}.`
+    `**${run.run_date}${tierPrefix}: ${Object.keys(run.tools).length} local tools on ${names.map((n) => `\`${n}\``).join(", ")} ` +
+    `(${largeMeta}min of ${run.repeat_count} interleaved repetitions).** Lowest time by number of repositories: ` +
+    `${stageParts.join("; ")}.${storePart} Raw data: ${rawLinksMarkdown(relCompBase, run)}.`
+  );
+}
+
+function largeFallbackHeadline(run, relCompBase) {
+  const corpus = run.corpora[0];
+  const corpusName = corpus?.name ?? "large repo";
+  const fileLabel = typeof corpus?.files === "number" ? `${corpus.files.toLocaleString("en-US")} files` : "large corpus";
+  const measuredTools = new Set(run.metrics.map((m) => m.tool));
+  const totalTools = Object.keys(run.tools).length;
+  const stageLeader = (stage) => {
+    const ranked = run.metrics
+      .filter((m) => m.corpus === corpusName && m.stage === stage)
+      .sort((a, b) => a.min - b.min);
+    if (ranked.length === 0) return null;
+    const top = ranked[0];
+    const unit = top.unit;
+    const digits = unit === "ms" ? 1 : 2;
+    return `${plainLabel(top.tool)} (${top.min.toFixed(digits)} ${unit})`;
+  };
+  const smallestStore = run.metrics
+    .filter((m) => m.corpus === corpusName && m.stage === "cold" && typeof m.store_mib === "number")
+    .sort((a, b) => a.store_mib - b.store_mib)[0];
+  const parts = [
+    stageLeader("cold") && `cold index: ${stageLeader("cold")}`,
+    stageLeader("edit") && `one-file edit: ${stageLeader("edit")}`,
+    stageLeader("query_search") && `CLI symbol search: ${stageLeader("query_search")}`,
+  ].filter(Boolean);
+  const storePart = smallestStore
+    ? ` Smallest store: ${plainLabel(smallestStore.tool)} (${Math.round(smallestStore.store_mib)} MiB).`
+    : "";
+  return (
+    `**${run.run_date} (large-repo fallback): ${measuredTools.size} of ${totalTools} local tools measured on \`${corpusName}\` ` +
+    `(${fileLabel}, min of ${run.repeat_count} interleaved repetitions).** Fastest: ${parts.join("; ")}.${storePart} ` +
+    `Raw data: ${rawLinksMarkdown(relCompBase, run)}.`
   );
 }
 
@@ -1233,19 +1317,24 @@ function accuracyHeadline(accuracyRun, relCompBase) {
   );
 }
 
-/** Headline bullets for the newest peer runs; empty when neither is committed. */
+/** Headline bullets for the newest small-tier, large-tier, and accuracy peer runs. */
 function peerHeadlines(runs, latestAccuracy, relCompBase) {
-  const stages = findPeerStagesRun(runs);
+  const smallStages = findSmallPeerStagesRun(runs);
+  const largeStages = findLargePeerStagesRun(runs);
+  const largeLine =
+    largeStages && largeStages !== smallStages
+      ? isLargePeerStagesRun(largeStages)
+        ? peerStagesHeadline(largeStages, relCompBase)
+        : largeFallbackHeadline(largeStages, relCompBase)
+      : null;
   return [
-    stages && peerStagesHeadline(stages, relCompBase),
+    smallStages && peerStagesHeadline(smallStages, relCompBase),
+    largeLine,
     latestAccuracy && accuracyHeadline(latestAccuracy, relCompBase),
   ].filter(Boolean);
 }
 
-/** Render the per-repository stage tables of the newest peer_stages.py run. */
-export function renderPeerStagesBlock(runs, relCompBase = "../../benchmarks/results/competition") {
-  const run = findPeerStagesRun(runs);
-  if (!run) return "No peer stage run committed yet.";
+function renderSinglePeerStagesRun(run, relCompBase) {
   const lines = [
     `Session: \`${run.session_id}\` (${run.run_date}, ${run.host}). Each cell is the min of ${run.repeat_count} interleaved repetitions, with median and max in brackets. "—" means unverified or not applicable; the report says which. Raw data: ${rawLinksMarkdown(relCompBase, run)}.`,
   ];
@@ -1269,6 +1358,22 @@ export function renderPeerStagesBlock(runs, relCompBase = "../../benchmarks/resu
   }
   if (run.notes?.length) lines.push("", ...run.notes.map((note) => `- ${note}`));
   return lines.join("\n");
+}
+
+/** Render the per-repository stage tables of the newest small-tier and large-tier peer_stages.py runs. */
+export function renderPeerStagesBlock(runs, relCompBase = "../../benchmarks/results/competition") {
+  const smallRun = findSmallPeerStagesRun(runs);
+  const largeRun = findLargePeerStagesRun(runs);
+  const largePeerRun = largeRun && isLargePeerStagesRun(largeRun) && largeRun !== smallRun ? largeRun : null;
+  if (!smallRun && !largePeerRun) return "No peer stage run committed yet.";
+  const sections = [];
+  if (smallRun) sections.push(renderSinglePeerStagesRun(smallRun, relCompBase));
+  if (largePeerRun) {
+    sections.push(
+      `### Large-repository suite (\`${largePeerRun.session_id}\`)\n\n${renderSinglePeerStagesRun(largePeerRun, relCompBase)}`
+    );
+  }
+  return sections.join("\n\n");
 }
 
 const STAGE_UNIT = { cold: "s", refresh: "s", edit: "ms", query_search: "ms", callers: "ms", mcp_search: "ms" };

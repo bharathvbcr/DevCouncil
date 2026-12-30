@@ -33,7 +33,15 @@ else:
 """
 
 
-def _run(tmp: Path, stale: bool, never_forgets: bool = False) -> Path:
+def _run(
+    tmp: Path,
+    stale: bool,
+    never_forgets: bool = False,
+    *,
+    extra_args: list[str] | None = None,
+    tool_version: str = "1",
+    tool_key: str = "faketool",
+) -> Path:
     repo = tmp / "src"
     repo.mkdir()
     (repo / "a.py").write_text("def alpha():\n    return 1\n")
@@ -48,16 +56,17 @@ def _run(tmp: Path, stale: bool, never_forgets: bool = False) -> Path:
     index = ["{binary}", "index", "{root}", "{state}"]
     config = {
         "title": "t", "notes": ["n"],
-        "tools": {"faketool": {"binary": str(tool), "label": "Fake", "version": "1", "interface": "CLI"}},
-        "custom_peers": {"faketool": {"binary": str(tool), "build": index, "build_cold": index,
-                                      "search": ["{binary}", "search", "{root}", "{state}", "{query}"]}},
+        "tools": {tool_key: {"binary": str(tool), "label": "Fake", "version": tool_version, "interface": "CLI"}},
+        "custom_peers": {tool_key: {"binary": str(tool), "build": index, "build_cold": index,
+                                    "search": ["{binary}", "search", "{root}", "{state}", "{query}"]}},
         "repositories": [{"name": "r", "path": str(repo), "revision": head, "language": "python", "files": 1,
                           "probe_file": "a.py", "query_file": "a.py", "query_symbol": "alpha"}],
     }
     path = tmp / "config.json"
     path.write_text(json.dumps(config))
     out = tmp / "out"
-    ps.main(["--config", str(path), "--out", str(out), "--reps", "2", "--run-id", "t", "--max-busy", "1.0"])
+    ps.main(["--config", str(path), "--out", str(out), "--reps", "2", "--run-id", "t", "--max-busy", "1.0",
+             *(extra_args or [])])
     return out
 
 
@@ -162,6 +171,53 @@ class PeerStagesTests(unittest.TestCase):
                 child.kill()
                 child.wait()
             self.assertGreater(rss.peak_kib, 40 * 1024)
+
+    def test_extract_devmap_store_schema(self) -> None:
+        self.assertEqual(
+            ps.extract_devmap_store_schema(
+                "devmap 0.2.5 (store schema 48, code graph schema 2, extract schema 159, build abcdef123456)"
+            ),
+            48,
+        )
+        self.assertIsNone(ps.extract_devmap_store_schema("devmap 0.2.5"))
+        self.assertIsNone(ps.extract_devmap_store_schema(""))
+
+    def test_corpus_tier_and_devmap_store_schema_written_to_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = _run(
+                Path(tmp),
+                stale=False,
+                extra_args=["--corpus-tier", "large"],
+                tool_version="devmap 0.2.5 (store schema 48, code graph schema 2, build abcdef123456)",
+            )
+            summary = json.loads((out / "summary.json").read_text())
+            provenance = json.loads((out / "provenance.json").read_text())
+            self.assertEqual(summary["corpus_tier"], "large")
+            self.assertEqual(provenance["settings"]["corpus_tier"], "large")
+            self.assertNotIn("devmap_store_schema", summary)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = _run(Path(tmp), stale=False)
+            summary = json.loads((out / "summary.json").read_text())
+            self.assertNotIn("corpus_tier", summary)
+            self.assertNotIn("devmap_store_schema", summary)
+
+    def test_devmap_store_schema_extracted_from_devmap_tool_entry(self) -> None:
+        self.assertEqual(
+            ps.resolve_devmap_store_schema(
+                {"devmap": {"version": "devmap 0.2.5 (store schema 48, build 1234567890ab)"}},
+                {},
+            ),
+            48,
+        )
+        self.assertEqual(
+            ps.resolve_devmap_store_schema(
+                {"devmap": {"version": "0.2.5"}},
+                {"devmap": {"*": {"version": "devmap 0.2.5 (store schema 48, build 1234567890ab)"}}},
+            ),
+            48,
+        )
+        self.assertIsNone(ps.resolve_devmap_store_schema({"codegraph": {"version": "1.6.7"}}, {}))
 
 
 if __name__ == "__main__":

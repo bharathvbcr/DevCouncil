@@ -1,0 +1,222 @@
+{
+  "harness_commit": "464a545aac8fd954abc03c930d2f5bf8d12d5607",
+  "harness_sha256": "aaa9f61fec9a440e9a00aea78815556fde2c885259defb706748518afec4735e",
+  "settings": {
+    "reps": 1,
+    "timeout_s": 600.0,
+    "max_busy": 0.25,
+    "corpus_tier": "large"
+  },
+  "binaries": {
+    "devmap": {
+      "*": {
+        "path": "/app/DevCouncil/rust/target/release/devmap",
+        "version": "devmap 0.2.5 (store schema 48, code graph schema 2, extract schema 159, stack lease format 3, resolution reuse epoch 51, build 464a545aac8f-dirty)",
+        "sha256": "ef37b05f9ca858744aefb80659d1d979905765347901adbcd9b5a09d8a5858d1",
+        "size_bytes": 114034800,
+        "mtime": "2026-12-30T03:47:44.496423+00:00"
+      }
+    },
+    "codegraph": {
+      "*": {
+        "path": "/tmp/peers/npm/codegraph/node_modules/@colbymchenry/codegraph/npm-shim.js",
+        "version": "1.6.7",
+        "sha256": "e888db479d999529005bfeea18b9a631f720b528624c6fa7ae735001f956392d",
+        "size_bytes": 13602,
+        "mtime": "2026-12-30T03:39:12.637995+00:00"
+      }
+    },
+    "cbm": {
+      "*": {
+        "path": "/tmp/peers/cbm/codebase-memory-mcp",
+        "version": "codebase-memory-mcp 0.13.0",
+        "sha256": "5de0b8c9dcf511fe1960c5f42f1b06f3bb9426a3a1beb5e7b3c7bb12567b090e",
+        "size_bytes": 351650656,
+        "mtime": "2026-12-09T19:10:30+00:00"
+      }
+    },
+    "gitnexus": {
+      "*": {
+        "path": "/tmp/peers/npm/gitnexus/node_modules/gitnexus/dist/cli/index.js",
+        "version": "1.6.12",
+        "sha256": "e2c96d62b26a1898e536457377f7b73c539b080c7e8c316869ffc6a790003eb4",
+        "size_bytes": 23948,
+        "mtime": "2026-12-30T03:39:39.335932+00:00"
+      }
+    },
+    "graphify": {
+      "*": {
+        "path": "/tmp/peers/venv/graphify/bin/graphify",
+        "version": "graphify 0.9.133",
+        "sha256": "e8e3d6a559838d4add8635b2ebb0dc69a6c92afd32e41d49b18fe79c929ee002",
+        "size_bytes": 236,
+        "mtime": "2026-12-30T03:45:39.438201+00:00"
+      }
+    },
+    "gortex": {
+      "*": {
+        "path": "/tmp/peers/gortex/gortex",
+        "version": "gortex v0.64.14+9c9e5c224",
+        "sha256": "61aeb0a7a50b86208b00512b93642ad7e9bc0f3ed7a0e1c17429606271a6e75a",
+        "size_bytes": 339284408,
+        "mtime": "2026-12-15T10:04:33+00:00"
+      }
+    },
+    "serena": {
+      "*": {
+        "path": "/tmp/peers/venv/serena/bin/serena",
+        "version": "Serena 2.1.0",
+        "sha256": "6e4cebaa0907121a8d8ce340f5b71d993b1b0b5fa6a492a47f5cbcfde98434a4",
+        "size_bytes": 237,
+        "mtime": "2026-12-30T03:48:20.366737+00:00"
+      }
+    },
+    "aider": {
+      "*": {
+        "path": "/tmp/peers/venv/aider/bin/aider",
+        "version": "aider 0.86.2",
+        "sha256": "165a2588c6147fdc347a24e4d0b684848779496bc11dcfc4841529c628ae0fc9",
+        "size_bytes": 226,
+        "mtime": "2026-12-30T03:47:47.577286+00:00"
+      }
+    },
+    "codeql": {
+      "*": {
+        "path": "/tmp/peers/codeql-bundle/codeql/codeql",
+        "version": "CodeQL command-line toolchain release 2.27.7.",
+        "sha256": "4cc0b30cb027a9e162bb7b2ae71a8de688ba5cb71b06fa46e5903d538e5e119c",
+        "size_bytes": 6680,
+        "mtime": "1980-01-01T00:00:00+00:00"
+      }
+    },
+    "semgrep": {
+      "*": {
+        "path": "/tmp/peers/venv/semgrep/bin/semgrep",
+        "version": "1.190.0",
+        "sha256": "9d2142fcc74d8193ad8a710a4d6e0c4dc99af717c993012d8deb5ceeea0c906d",
+        "size_bytes": 252,
+        "mtime": "2026-12-30T03:46:25.094267+00:00"
+      }
+    },
+    "scip": {
+      "python": {
+        "path": "/tmp/peers/npm/scip-python/node_modules/@sourcegraph/scip-python/index.js",
+        "version": "0.6.8",
+        "sha256": "ce60dd39157c8f52d8f9de8f060743e1135b697c52253de65521a19b84e19d2a",
+        "size_bytes": 1464,
+        "mtime": "2026-12-30T03:39:55.193067+00:00"
+      },
+      "go": {
+        "path": "/tmp/peers/bin/scip-go",
+        "version": "0.2.10",
+        "sha256": "55165c7afaeb62086938ad237683327a784d3af65e8b2ebb3ebe3af9cd7a97ea",
+        "size_bytes": 18804384,
+        "mtime": "2026-12-30T03:45:07.198425+00:00"
+      },
+      "rust": {
+        "path": "/opt/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin/rust-analyzer",
+        "version": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)",
+        "sha256": "c47529e20870ce4f3c972d97e429e5ce9afb4849e2e0de3b1dc9587b7a80988a",
+        "size_bytes": 43367760,
+        "mtime": "2026-12-30T03:50:10.921791+00:00"
+      },
+      "typescript": {
+        "path": "/tmp/peers/npm/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js",
+        "version": "0.6.2",
+        "sha256": "93af70e01acafc98d85aa31bf522b6f2fa1a39a482e8356826223245b7c9dc07",
+        "size_bytes": 10171,
+        "mtime": "2026-12-30T03:40:02.941617+00:00"
+      }
+    }
+  },
+  "schedule": [
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 0,
+      "tool": "devmap",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 1,
+      "tool": "codegraph",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 2,
+      "tool": "cbm",
+      "quiet": true,
+      "cpu_busy_before": 0.002
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 3,
+      "tool": "gitnexus",
+      "quiet": true,
+      "cpu_busy_before": 0.015
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 4,
+      "tool": "graphify",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 5,
+      "tool": "gortex",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 6,
+      "tool": "serena",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 7,
+      "tool": "aider",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 8,
+      "tool": "codeql",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 9,
+      "tool": "semgrep",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    },
+    {
+      "repo": "DevCouncil",
+      "rep": 0,
+      "position": 10,
+      "tool": "scip",
+      "quiet": true,
+      "cpu_busy_before": 0.0
+    }
+  ]
+}

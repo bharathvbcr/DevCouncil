@@ -1,0 +1,586 @@
+[
+  {
+    "repo": "DevCouncil",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 73285.10516899951,
+    "verified": true,
+    "peak_rss_mib": 1353.4,
+    "store_mib": 400.77
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 166.1401779992957,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": 77.18579700031114,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "error": "failed cell: DevCouncil-devmap-r0-callers; see 00004-DevCouncil-devmap-r0-callers.stderr"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": 13.951167999948666,
+    "verified": true,
+    "calls_ms": [
+      13.951167999948666,
+      13.879269999961252,
+      13.418673000160197,
+      14.44757799981744,
+      14.635731000453234
+    ]
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 10931.878231000155,
+    "verified": true,
+    "restore_check_error": "DevMap search resolution is not Available",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 11027.90569300032,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 89456.25353600008,
+    "verified": true,
+    "peak_rss_mib": 3445.5,
+    "store_mib": 390.16
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 2832.420149000427,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 273.6846649995641,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 263.9883980000377,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 4.9337629998262855,
+    "verified": true,
+    "calls_ms": [
+      6.601097999919148,
+      5.093208999824128,
+      4.895711999779451,
+      4.9337629998262855,
+      4.549494999992021
+    ]
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 16111.257238999315,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 15340.762048000215,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 97774.48224700039,
+    "verified": true,
+    "peak_rss_mib": 1705.2,
+    "store_mib": 547.93
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 24987.874580000607,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2385.2937890005705,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2465.425217000302,
+    "verified": true,
+    "first_query_ms": 2425.797913000679
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 16.085887999906845,
+    "verified": true,
+    "calls_ms": [
+      15.952826000102505,
+      16.200850999666727,
+      16.05477199973393,
+      16.308803999891097,
+      16.085887999906845
+    ]
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 92264.08438599991,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 90734.64692200013,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 568201.622013,
+    "verified": true,
+    "peak_rss_mib": 5496.5,
+    "store_mib": 987.41
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 8303.723545000139,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "unrecognized gitnexus search response; native output retained"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "error": "unrecognized gitnexus callers response; native output retained"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "unrecognized gitnexus search response; native output retained"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 346329.875081,
+    "verified": false,
+    "error": "failed cell: DevCouncil-gitnexus-r0-check-edit; see 00033-DevCouncil-gitnexus-r0-check-edit.stderr",
+    "restore_check_error": "failed cell: DevCouncil-gitnexus-r0-check-restore; see 00035-DevCouncil-gitnexus-r0-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 7280.311870999867,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 244014.4120189998,
+    "verified": true,
+    "peak_rss_mib": 2932.7,
+    "store_mib": 252.82
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 172851.67362800075,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": 10748.231342000508,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 10739.372557000024,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 169272.066128,
+    "verified": true,
+    "restore_check_error": "failed cell: DevCouncil-graphify-r0-check-restore; see 00043-DevCouncil-graphify-r0-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 171781.1318719996,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 600007.5889749996,
+    "verified": false,
+    "error": "exit -15; see 00049-DevCouncil-gortex-r0-cold.stderr",
+    "peak_rss_mib": 4349.5,
+    "store_mib": 3067.02
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": 7690.724185998988,
+    "verified": false,
+    "error": "exit 1; see 00051-DevCouncil-serena-r0-cold.stderr",
+    "peak_rss_mib": 110.6,
+    "store_mib": 0.02
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 230524.37505200034,
+    "verified": true,
+    "peak_rss_mib": 2116.5,
+    "store_mib": 69.53
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "refresh",
+    "wall_ms": 31715.653557999758,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 28663.49832099877,
+    "verified": true,
+    "peak_rss_mib": 443.8,
+    "store_mib": 13.11
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "query_search",
+    "wall_ms": 41155.08952599885,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "callers",
+    "wall_ms": 50097.15912499996,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "edit",
+    "wall_ms": 27201.676344999214,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "restore",
+    "wall_ms": 27951.308257001074,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "query_search",
+    "wall_ms": 6431.418985001073,
+    "verified": true
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 51924.79562800145,
+    "verified": true,
+    "peak_rss_mib": 842.6,
+    "store_mib": 7.72
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 49190.34412499968,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "DevCouncil",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 48740.58675699962,
+    "verified": true
+  }
+]

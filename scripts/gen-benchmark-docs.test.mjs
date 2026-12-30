@@ -16,6 +16,7 @@ import {
   hasVerifiedOracle,
   loadRunManifest,
   renderComparisonSummaryBlock,
+  renderDevmapReadmeBlock,
   renderNoiseGatedLatencyBlock,
   renderPeerStagesBlock,
   renderReadmeSummaryBlock,
@@ -26,6 +27,8 @@ import {
   run,
   validateComparisonClaims,
   validateManifest,
+  findLargePeerStagesRun,
+  findSmallPeerStagesRun,
 } from "./gen-benchmark-docs.mjs";
 
 function makeValidManifest(overrides = {}) {
@@ -558,5 +561,69 @@ describe("validateComparisonClaims", () => {
         { line: 3, rule: "superseded-accuracy-verdict" },
       ]
     );
+  });
+});
+
+describe("dual-tier peer_stages discovery and headlines", () => {
+  it("validates optional corpus_tier and devmap_store_schema while keeping legacy manifests valid", () => {
+    const small = makeValidManifest({ corpus_tier: "small", devmap_store_schema: 48 });
+    assert.deepEqual(validateManifest(small), small);
+    const large = makeValidManifest({ corpus_tier: "large", devmap_store_schema: 48 });
+    assert.deepEqual(validateManifest(large), large);
+    assert.throws(() => validateManifest(makeValidManifest({ corpus_tier: "medium" })), /corpus_tier/);
+    assert.throws(() => validateManifest(makeValidManifest({ devmap_store_schema: 0 })), /devmap_store_schema/);
+    assert.throws(() => validateManifest(makeValidManifest({ devmap_store_schema: "48" })), /devmap_store_schema/);
+  });
+
+  it("discovers newest small-tier and large-tier peer_stages runs and falls back to 20261224-parity-refresh", () => {
+    const allRuns = discoverRuns(COMPETITION_DIR);
+    const smallOnlyRuns = allRuns.filter(
+      (r) => r.corpus_tier !== "large" && !r.run_id.endsWith("-peer-stages-large")
+    );
+    const small = findSmallPeerStagesRun(smallOnlyRuns);
+    const fallbackLarge = findLargePeerStagesRun(smallOnlyRuns);
+    assert.ok(small, "expected a small-tier peer_stages run");
+    assert.equal(fallbackLarge?.run_id, "20261224-parity-refresh");
+
+    const syntheticLarge = makeValidManifest({
+      run_id: "20261230-peer-stages-large",
+      run_date: "2026-12-30",
+      session_id: "20261230-peer-stages-large",
+      corpus_tier: "large",
+      devmap_store_schema: 48,
+      corpora: [{ name: "DevCouncil", commit: "abcdef12", files: 5000 }],
+      tools: {
+        devmap: { label: "DevMap", version: "devmap 0.2.5 (store schema 48, build abcdef12)" },
+        codegraph: { label: "CodeGraph", version: "1.6.7" },
+      },
+      metrics: [
+        { corpus: "DevCouncil", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 20.1, median: 20.5, max: 21.0, store_mib: 410, peak_rss_mib: 1600 },
+        { corpus: "DevCouncil", stage: "cold", tool: "codegraph", unit: "s", n: 2, min: 35.0, median: 35.5, max: 36.0, store_mib: 320, peak_rss_mib: 3400 },
+        { corpus: "DevCouncil", stage: "edit", tool: "devmap", unit: "ms", n: 2, min: 4500, median: 4600, max: 4700 },
+        { corpus: "DevCouncil", stage: "edit", tool: "codegraph", unit: "ms", n: 2, min: 750, median: 760, max: 770 },
+      ],
+    });
+    const withLarge = [syntheticLarge, ...smallOnlyRuns];
+    assert.equal(findLargePeerStagesRun(withLarge)?.run_id, "20261230-peer-stages-large");
+
+    const readmeFallback = renderReadmeSummaryBlock(smallOnlyRuns, "benchmarks/results/competition");
+    assert.match(readmeFallback, /20261224-parity-refresh/);
+    assert.match(readmeFallback, /DevCouncil/);
+
+    const readmeBoth = renderReadmeSummaryBlock(withLarge, "benchmarks/results/competition");
+    assert.match(readmeBoth, /20261230-peer-stages-large/);
+    assert.match(readmeBoth, new RegExp(small.run_id));
+
+    const compBoth = renderComparisonSummaryBlock(withLarge, "../../benchmarks/results/competition");
+    assert.match(compBoth, /20261230-peer-stages-large/);
+    assert.match(compBoth, new RegExp(small.run_id));
+
+    const devmapReadmeBoth = renderDevmapReadmeBlock(withLarge, "../../benchmarks/results/competition");
+    assert.match(devmapReadmeBoth, /20261230-peer-stages-large/);
+    assert.match(devmapReadmeBoth, new RegExp(small.run_id));
+
+    const stagesBlock = renderPeerStagesBlock(withLarge, "../../benchmarks/results/competition");
+    assert.match(stagesBlock, /20261230-peer-stages-large/);
+    assert.match(stagesBlock, new RegExp(small.session_id));
   });
 });

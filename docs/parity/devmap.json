@@ -144,34 +144,43 @@
       "tool_id": "devmap",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "0.61 s to 3.31 s cold, 0.04 s to 0.05 s unchanged refresh, 278 ms to 2.16 s after a one-file edit on click, zap, ripgrep and zod (min of 3 interleaved runs) (measured before store schema 48); ahead of DevMap in this run: edit: Gortex (zod)",
+      "summary": "Store schema 48: 0.96 s to 3.98 s cold, 0.05 s to 0.06 s unchanged refresh, 473.6 ms to 2.80 s after a one-file edit on click, zap, ripgrep and zod (min of 2 interleaved runs; ahead of DevMap: edit: Gortex on zod); on 5,192-file DevCouncil (600 s timeout): 73.29 s cold, 0.17 s unchanged refresh, 10.93 s one-file edit (ahead of DevMap: cold: Python-only CodeQL and SCIP)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-25",
+      "verified_date": "2026-12-30",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+      "source_ref": "benchmarks/results/competition/20261230-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261230-peer-stages/summary.json",
+      "additional_manifest_refs": [
+        "benchmarks/results/competition/20261230-peer-stages-large/summary.json"
+      ]
     },
     {
       "tool_id": "devmap",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "CLI symbol search 34 ms to 42 ms; CLI callers 38 ms to 55 ms; warm MCP search 2.3 ms to 5.0 ms, on click, zap, ripgrep and zod (min of 3 interleaved runs) (measured before store schema 48); ahead of DevMap in this run: warm MCP search: CodeGraph (click, ripgrep, zod); Graphify (all four)",
+      "summary": "Store schema 48: CLI symbol search 39.0 ms to 51.7 ms, CLI callers 45.4 ms to 70.2 ms, warm MCP search 2.7 ms to 3.3 ms on click, zap, ripgrep and zod (min of 2 interleaved runs; ahead of DevMap: warm MCP search: CodeGraph on ripgrep); on 5,192-file DevCouncil: CLI symbol search 77.2 ms, warm MCP search 14.0 ms (ahead of DevMap: CodeGraph 4.9 ms), CLI callers unverified",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-25",
+      "verified_date": "2026-12-30",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+      "source_ref": "benchmarks/results/competition/20261230-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261230-peer-stages/summary.json",
+      "additional_manifest_refs": [
+        "benchmarks/results/competition/20261230-peer-stages-large/summary.json"
+      ]
     },
     {
       "tool_id": "devmap",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "8.2 MiB to 30.3 MiB on click, zap, ripgrep and zod (174 to 748 files) (measured before store schema 48); ahead of DevMap in this run: CodeGraph (click, zap); Graphify (all four); Serena (click, zod); Aider repo-map (all four); GitHub CodeQL (click); Sourcegraph/SCIP indexers (click, zod); codebase-memory-mcp (zod)",
+      "summary": "Store schema 48: 8.12 MiB to 27.06 MiB on click, zap, ripgrep and zod (174 to 748 files; ahead of DevMap: CodeGraph on click/zap, Graphify on all four, Aider repo-map on all four, GitHub CodeQL on click, SCIP on click/zod); 400.77 MiB on 5,192-file DevCouncil (ahead of DevMap: CodeGraph 390.16 MiB, Graphify 252.82 MiB, Aider repo-map 69.53 MiB, Python-only CodeQL 13.11 MiB and SCIP 7.72 MiB)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-25",
+      "verified_date": "2026-12-30",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261225-peer-stages/summary.json"
+      "source_ref": "benchmarks/results/competition/20261230-peer-stages/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261230-peer-stages/summary.json",
+      "additional_manifest_refs": [
+        "benchmarks/results/competition/20261230-peer-stages-large/summary.json"
+      ]
     },
     {
       "tool_id": "devmap",
@@ -187,12 +196,15 @@
       "tool_id": "devmap",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native devmap binary; 1,754 MiB cold peak RSS on DevCouncil (4,955 files, measured before store schema 48), rising with repository size: the previous store layout took 52 MiB on an 846-file fixture",
+      "summary": "Single native devmap binary (store schema 48); 1,353.4 MiB cold peak RSS on 5,192-file DevCouncil and 102.2 MiB to 215.6 MiB cold peak RSS on click, zap, ripgrep and zod (174 to 748 files)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-24",
+      "verified_date": "2026-12-30",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
+      "source_ref": "benchmarks/results/competition/20261230-peer-stages-large/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261230-peer-stages-large/summary.json",
+      "additional_manifest_refs": [
+        "benchmarks/results/competition/20261230-peer-stages/summary.json"
+      ]
     },
     {
       "tool_id": "devmap",

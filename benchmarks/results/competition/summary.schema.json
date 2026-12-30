@@ -67,6 +67,16 @@
       "type": "string",
       "enum": ["min", "median"]
     },
+    "corpus_tier": {
+      "type": "string",
+      "enum": ["small", "large"],
+      "description": "Optional corpus size tier for split peer benchmark suites."
+    },
+    "devmap_store_schema": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional DevMap store schema version recorded when DevMap is measured."
+    },
     "tools": {
       "type": "object",
       "minProperties": 1,

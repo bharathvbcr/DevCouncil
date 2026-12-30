@@ -1,0 +1,155 @@
+[
+  {
+    "corpus": "DevCouncil",
+    "stage": "callers",
+    "tool": "devmap",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "unverified",
+    "reason": "failed cell: DevCouncil-devmap-r0-callers; see 00004-DevCouncil-devmap-r0-callers.stderr"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "callers",
+    "tool": "gitnexus",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "unverified",
+    "reason": "unrecognized gitnexus callers response; native output retained"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "callers",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "callers",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "no CLI caller query"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "cold",
+    "tool": "gortex",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "unverified",
+    "reason": "exit -15; see 00049-DevCouncil-gortex-r0-cold.stderr"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "cold",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "cold",
+    "tool": "serena",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "unverified",
+    "reason": "exit 1; see 00051-DevCouncil-serena-r0-cold.stderr"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "edit",
+    "tool": "gitnexus",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "unverified",
+    "reason": "failed cell: DevCouncil-gitnexus-r0-check-edit; see 00033-DevCouncil-gitnexus-r0-check-edit.stderr"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "edit",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "mcp_search",
+    "tool": "codeql",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "mcp_search",
+    "tool": "gitnexus",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "unverified",
+    "reason": "unrecognized gitnexus search response; native output retained"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "mcp_search",
+    "tool": "graphify",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "unverified",
+    "reason": "MCP stdout closed before matching response"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "mcp_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "mcp_search",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "query_search",
+    "tool": "gitnexus",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "unverified",
+    "reason": "unrecognized gitnexus search response; native output retained"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "query_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "DevCouncil",
+    "stage": "refresh",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 1,
+    "status": "not_applicable",
+    "reason": "no index step"
+  }
+]

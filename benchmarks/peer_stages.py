@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import statistics
@@ -60,6 +61,33 @@ FULL_REBUILD = {"codeql", "scip"}
 # These answer from a resident daemon, whose first caller query can include starting a
 # language server. That query asks about another function and is reported apart.
 DAEMONS = {"cbm", "gortex"}
+CORPUS_TIERS = ("small", "large")
+STORE_SCHEMA_RE = re.compile(r"\bstore schema (\d+)\b", re.IGNORECASE)
+
+
+def extract_devmap_store_schema(version: str | None) -> int | None:
+    """Parse integer store schema version from a DevMap --version banner."""
+    if not isinstance(version, str):
+        return None
+    match = STORE_SCHEMA_RE.search(version)
+    return int(match.group(1)) if match else None
+
+
+def resolve_devmap_store_schema(tools: dict[str, dict], binaries_seen: dict[str, dict]) -> int | None:
+    """Extract DevMap's store schema from its tool version or probed binary version."""
+    devmap_tool = tools.get("devmap")
+    if isinstance(devmap_tool, dict):
+        parsed = extract_devmap_store_schema(devmap_tool.get("version"))
+        if parsed is not None:
+            return parsed
+    devmap_bins = binaries_seen.get("devmap")
+    if isinstance(devmap_bins, dict):
+        for identity in devmap_bins.values():
+            if isinstance(identity, dict):
+                parsed = extract_devmap_store_schema(identity.get("version"))
+                if parsed is not None:
+                    return parsed
+    return None
 
 
 def rotated_orders(tools: list[str], reps: int) -> list[list[str]]:
@@ -411,6 +439,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--max-busy", type=float, default=0.10, help="wait before each cycle until the CPU is this idle")
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--corpus-tier", choices=CORPUS_TIERS, default=None,
+                        help="optional corpus size tier recorded in summary.json (small or large)")
     args = parser.parse_args(argv)
     config = json.loads(args.config.read_text())
     out = args.out.resolve()
@@ -455,7 +485,10 @@ def main(argv: list[str] | None = None) -> int:
             "harness_commit": subprocess.run(["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], capture_output=True,
                                              text=True, check=True).stdout.strip(),
             "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            "settings": {"reps": args.reps, "timeout_s": args.timeout, "max_busy": args.max_busy},
+            "settings": {
+                "reps": args.reps, "timeout_s": args.timeout, "max_busy": args.max_busy,
+                **({"corpus_tier": args.corpus_tier} if args.corpus_tier is not None else {}),
+            },
             "binaries": binaries_seen, "schedule": schedule})
     metrics, unverified = summarize(samples, args.reps)
     stale = sorted({f"{tools[s['tool']]['label']} on {s['repo']}" for s in samples if s.get("stale_after_restore")})
@@ -481,6 +514,11 @@ def main(argv: list[str] | None = None) -> int:
         "corpora": [{"name": r["name"], "commit": r["revision"], "files": r["files"]} for r in config["repositories"]],
         "metrics": metrics, "notes": config["notes"],
     }
+    if args.corpus_tier is not None:
+        summary["corpus_tier"] = args.corpus_tier
+    devmap_store_schema = resolve_devmap_store_schema(tools, binaries_seen)
+    if devmap_store_schema is not None:
+        summary["devmap_store_schema"] = devmap_store_schema
     save(out / "summary.json", summary)
     save(out / "unverified.json", unverified)
     (out / "REPORT.md").write_text(render_report(summary, unverified))

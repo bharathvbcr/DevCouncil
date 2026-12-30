@@ -1,0 +1,446 @@
+{
+  "schema_version": 1,
+  "run_id": "20261230-peer-stages-large",
+  "run_date": "2026-12-30",
+  "session_id": "20261230-peer-stages-large",
+  "title": "Interleaved stage timings for eleven local code-map tools (large-repo tier, store schema 48)",
+  "report_path": "REPORT.md",
+  "raw_paths": [
+    "provenance.json",
+    "samples.json"
+  ],
+  "host": "Linux 6.18.65 x86_64, 4 cores, 7.8 GiB RAM",
+  "repeat_count": 1,
+  "interleaved": true,
+  "primary_statistic": "min",
+  "corpus_tier": "large",
+  "devmap_store_schema": 48,
+  "tools": {
+    "devmap": {
+      "label": "DevMap",
+      "version": "devmap 0.2.5 (store schema 48, code graph schema 2, extract schema 159, stack lease format 3, resolution reuse epoch 51, build 464a545aac8f-dirty)",
+      "interface": "CLI + MCP",
+      "sha256": "ef37b05f9ca858744aefb80659d1d979905765347901adbcd9b5a09d8a5858d1"
+    },
+    "codegraph": {
+      "label": "CodeGraph",
+      "version": "1.6.7",
+      "interface": "CLI + MCP",
+      "sha256": "e888db479d999529005bfeea18b9a631f720b528624c6fa7ae735001f956392d"
+    },
+    "cbm": {
+      "label": "codebase-memory-mcp",
+      "version": "codebase-memory-mcp 0.13.0",
+      "interface": "CLI + MCP, resident daemon",
+      "sha256": "5de0b8c9dcf511fe1960c5f42f1b06f3bb9426a3a1beb5e7b3c7bb12567b090e"
+    },
+    "gitnexus": {
+      "label": "GitNexus",
+      "version": "1.6.12",
+      "interface": "CLI + MCP",
+      "sha256": "e2c96d62b26a1898e536457377f7b73c539b080c7e8c316869ffc6a790003eb4"
+    },
+    "graphify": {
+      "label": "Graphify",
+      "version": "graphify 0.9.133",
+      "interface": "CLI + MCP (--code-only --no-cluster)",
+      "sha256": "e8e3d6a559838d4add8635b2ebb0dc69a6c92afd32e41d49b18fe79c929ee002"
+    },
+    "gortex": {
+      "label": "Gortex",
+      "version": "gortex v0.64.14+9c9e5c224",
+      "interface": "CLI + MCP, resident daemon",
+      "sha256": "61aeb0a7a50b86208b00512b93642ad7e9bc0f3ed7a0e1c17429606271a6e75a"
+    },
+    "serena": {
+      "label": "Serena",
+      "version": "Serena 2.1.0",
+      "interface": "MCP (language server)",
+      "sha256": "6e4cebaa0907121a8d8ce340f5b71d993b1b0b5fa6a492a47f5cbcfde98434a4"
+    },
+    "aider": {
+      "label": "Aider repo-map",
+      "version": "aider 0.86.2",
+      "interface": "CLI (--show-repo-map)",
+      "sha256": "165a2588c6147fdc347a24e4d0b684848779496bc11dcfc4841529c628ae0fc9"
+    },
+    "codeql": {
+      "label": "GitHub CodeQL",
+      "version": "CodeQL command-line toolchain release 2.27.7.",
+      "interface": "CLI",
+      "sha256": "4cc0b30cb027a9e162bb7b2ae71a8de688ba5cb71b06fa46e5903d538e5e119c"
+    },
+    "semgrep": {
+      "label": "Semgrep",
+      "version": "1.190.0",
+      "interface": "CLI",
+      "sha256": "9d2142fcc74d8193ad8a710a4d6e0c4dc99af717c993012d8deb5ceeea0c906d"
+    },
+    "scip": {
+      "label": "Sourcegraph/SCIP indexers",
+      "version": "scip-python 0.6.8, scip-go 0.2.10, scip-typescript 0.6.2, rust-analyzer 1.100.0",
+      "interface": "CLI index, read by this repository's decoder"
+    }
+  },
+  "corpora": [
+    {
+      "name": "DevCouncil",
+      "commit": "464a545aac8fd954abc03c930d2f5bf8d12d5607",
+      "files": 5192
+    }
+  ],
+  "metrics": [
+    {
+      "corpus": "DevCouncil",
+      "stage": "callers",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 1,
+      "min": 2465.4252,
+      "median": 2465.4252,
+      "max": 2465.4252
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "callers",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 1,
+      "min": 263.9884,
+      "median": 263.9884,
+      "max": 263.9884
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "callers",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 1,
+      "min": 50097.1591,
+      "median": 50097.1591,
+      "max": 50097.1591
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "callers",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 1,
+      "min": 10739.3726,
+      "median": 10739.3726,
+      "max": 10739.3726
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "aider",
+      "unit": "s",
+      "n": 1,
+      "min": 230.5244,
+      "median": 230.5244,
+      "max": 230.5244,
+      "peak_rss_mib": 2116.5,
+      "store_mib": 69.53
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 1,
+      "min": 97.7745,
+      "median": 97.7745,
+      "max": 97.7745,
+      "peak_rss_mib": 1705.2,
+      "store_mib": 547.93
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 1,
+      "min": 89.4563,
+      "median": 89.4563,
+      "max": 89.4563,
+      "peak_rss_mib": 3445.5,
+      "store_mib": 390.16
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "codeql",
+      "unit": "s",
+      "n": 1,
+      "min": 28.6635,
+      "median": 28.6635,
+      "max": 28.6635,
+      "peak_rss_mib": 443.8,
+      "store_mib": 13.11
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 1,
+      "min": 73.2851,
+      "median": 73.2851,
+      "max": 73.2851,
+      "peak_rss_mib": 1353.4,
+      "store_mib": 400.77
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 1,
+      "min": 568.2016,
+      "median": 568.2016,
+      "max": 568.2016,
+      "peak_rss_mib": 5496.5,
+      "store_mib": 987.41
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 1,
+      "min": 244.0144,
+      "median": 244.0144,
+      "max": 244.0144,
+      "peak_rss_mib": 2932.7,
+      "store_mib": 252.82
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "scip",
+      "unit": "s",
+      "n": 1,
+      "min": 51.9248,
+      "median": 51.9248,
+      "max": 51.9248,
+      "peak_rss_mib": 842.6,
+      "store_mib": 7.72
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 1,
+      "min": 92264.0844,
+      "median": 92264.0844,
+      "max": 92264.0844
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 1,
+      "min": 16111.2572,
+      "median": 16111.2572,
+      "max": 16111.2572
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 1,
+      "min": 27201.6763,
+      "median": 27201.6763,
+      "max": 27201.6763
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 1,
+      "min": 10931.8782,
+      "median": 10931.8782,
+      "max": 10931.8782
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 1,
+      "min": 169272.0661,
+      "median": 169272.0661,
+      "max": 169272.0661
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "scip",
+      "unit": "ms",
+      "n": 1,
+      "min": 49190.3441,
+      "median": 49190.3441,
+      "max": 49190.3441
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "mcp_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 1,
+      "min": 16.0859,
+      "median": 16.0859,
+      "max": 16.0859
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "mcp_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 1,
+      "min": 4.9338,
+      "median": 4.9338,
+      "max": 4.9338
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "mcp_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 1,
+      "min": 13.9512,
+      "median": 13.9512,
+      "max": 13.9512
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 1,
+      "min": 2385.2938,
+      "median": 2385.2938,
+      "max": 2385.2938
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 1,
+      "min": 273.6847,
+      "median": 273.6847,
+      "max": 273.6847
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "codeql",
+      "unit": "ms",
+      "n": 1,
+      "min": 41155.0895,
+      "median": 41155.0895,
+      "max": 41155.0895
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 1,
+      "min": 77.1858,
+      "median": 77.1858,
+      "max": 77.1858
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 1,
+      "min": 10748.2313,
+      "median": 10748.2313,
+      "max": 10748.2313
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "semgrep",
+      "unit": "ms",
+      "n": 1,
+      "min": 6431.419,
+      "median": 6431.419,
+      "max": 6431.419
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "aider",
+      "unit": "s",
+      "n": 1,
+      "min": 31.7157,
+      "median": 31.7157,
+      "max": 31.7157
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 1,
+      "min": 24.9879,
+      "median": 24.9879,
+      "max": 24.9879
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 1,
+      "min": 2.8324,
+      "median": 2.8324,
+      "max": 2.8324
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 1,
+      "min": 0.1661,
+      "median": 0.1661,
+      "max": 0.1661
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 1,
+      "min": 8.3037,
+      "median": 8.3037,
+      "max": 8.3037
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 1,
+      "min": 172.8517,
+      "median": 172.8517,
+      "max": 172.8517
+    }
+  ],
+  "notes": [
+    "Large-repository tier on DevCouncil (multi-language repository with Rust, Go, TypeScript, and Python sources) using a 600 s per-step timeout.",
+    "codebase-memory-mcp and Gortex ran with their resident daemon already started, as both document. Its start-up is in no timing. Every other tool starts a new process for each command.",
+    "Edit time is the re-index after one function is added to one file; it counts only if the tool then finds that function. A caller query counts only if it returns a true caller.",
+    "SCIP (scip-python) and CodeQL (--language=python) extract the repository's Python sources; all multi-language graph tools index the full repository."
+  ]
+}

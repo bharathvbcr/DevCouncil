@@ -217,6 +217,7 @@ test("validation cross-checks manifest_ref version and run_date against summary.
         c.source_ref = "benchmarks/results/competition/20261201-sample/REPORT.md";
         c.source_type = "public_doc";
         delete c.manifest_ref;
+        delete c.additional_manifest_refs;
       }
     }
 
@@ -703,6 +704,7 @@ test("a verified cell needs a measured result from a verified oracle in the run 
         c.source_ref = `${rel}/REPORT.md`;
         c.source_type = "public_doc";
         delete c.manifest_ref;
+        delete c.additional_manifest_refs;
       }
     }
     const cell = data.cells.find((c) => c.tool_id === "codebase-memory-mcp" && c.dimension_id === "symbol_reference_accuracy");
@@ -781,4 +783,143 @@ test("validation reads accuracy-harness manifests and refuses the SCIP run witho
   );
   assert.equal(relevant.length, 1);
   assert.match(relevant[0], /20261218-scip-accuracy.*indexer digest/);
+});
+
+test("extractManifestStoreSchema reads devmap_store_schema and falls back to legacy version banners", () => {
+  assert.equal(typeof parity.extractManifestStoreSchema, "function");
+  assert.equal(parity.extractManifestStoreSchema({ devmap_store_schema: 48 }), 48);
+  assert.equal(
+    parity.extractManifestStoreSchema({
+      tools: {
+        devmap: {
+          version: "devmap 0.2.5 (store schema 47, code graph schema 2, build fd3b27d13984)",
+        },
+      },
+    }),
+    47
+  );
+  assert.equal(parity.extractManifestStoreSchema({ tools: { devmap: { version: "0.2.5" } } }), null);
+});
+
+test("validateParityMatrix detects DevMap store schema drift and missing large-repo evidence", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "devmap-schema-gate-"));
+  try {
+    // Write protocols/schema-versions/v1.json pinned to store schema 48
+    const schemaPath = path.join(tmpDir, "protocols/schema-versions/v1.json");
+    fs.mkdirSync(path.dirname(schemaPath), { recursive: true });
+    fs.writeFileSync(
+      schemaPath,
+      JSON.stringify({
+        devmap_store: { current_schema_version: 48, min_reader_schema_version: 48 },
+        dc_store: { schema_version: 12, workbench_schema: 20 },
+      }),
+      "utf8"
+    );
+
+    const smallRunDir = path.join(tmpDir, "benchmarks/results/competition/20261230-peer-stages");
+    const largeRunDir = path.join(tmpDir, "benchmarks/results/competition/20261230-peer-stages-large");
+    fs.mkdirSync(smallRunDir, { recursive: true });
+    fs.mkdirSync(largeRunDir, { recursive: true });
+    fs.writeFileSync(path.join(smallRunDir, "REPORT.md"), "# small\n");
+    fs.writeFileSync(path.join(largeRunDir, "REPORT.md"), "# large\n");
+
+    const writeManifest = (dir, overrides) => {
+      const base = {
+        schema_version: 1,
+        run_id: path.basename(dir),
+        run_date: "2026-12-30",
+        session_id: path.basename(dir),
+        title: "test",
+        report_path: "REPORT.md",
+        raw_paths: ["provenance.json"],
+        repeat_count: 2,
+        interleaved: true,
+        primary_statistic: "min",
+        tools: {
+          devmap: {
+            label: "DevMap",
+            version: "devmap 0.2.5 (store schema 48, build abcdef123456)",
+          },
+        },
+        corpora: [{ name: "click", commit: "1234567", files: 179 }],
+        metrics: [
+          { corpus: "click", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 0.8, median: 0.85, max: 0.9, store_mib: 11.0, peak_rss_mib: 130.0 },
+          { corpus: "click", stage: "query_search", tool: "devmap", unit: "ms", n: 2, min: 35, median: 36, max: 37 },
+        ],
+        ...overrides,
+      };
+      fs.writeFileSync(path.join(dir, "summary.json"), JSON.stringify(base, null, 2));
+    };
+
+    // Start with a valid data copy where all non-devmap cells are public_doc so tmpDir only needs our manifests
+    const data = cloneCheckedIn();
+    data.updated_date = "2026-12-30";
+    for (const c of data.cells) {
+      if (c.status === "verified" && c.source_type === "reproduced_run") {
+        if (c.tool_id === "devmap" && ["index_build_incremental_time", "query_latency", "store_size", "install_footprint"].includes(c.dimension_id)) {
+          c.verified_date = "2026-12-30";
+          c.pinned_version = "0.2.5";
+          c.source_ref = "benchmarks/results/competition/20261230-peer-stages/REPORT.md";
+          c.manifest_ref = "benchmarks/results/competition/20261230-peer-stages/summary.json";
+          delete c.additional_manifest_refs;
+        } else {
+          c.source_type = "public_doc";
+          c.source_ref = "https://example.com/doc";
+          delete c.manifest_ref;
+        }
+      }
+    }
+
+    // 1. Legacy schema 47 manifest triggers schema drift error AND missing large-repo coverage error
+    writeManifest(smallRunDir, {
+      tools: {
+        devmap: { label: "DevMap", version: "devmap 0.2.5 (store schema 47, build abcdef123456)" },
+      },
+    });
+    const driftErrors = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.ok(
+      driftErrors.some((e) => /store schema drift.*47.*48/i.test(e)),
+      `expected schema drift error, got: ${driftErrors.join(" | ")}`
+    );
+    assert.ok(
+      driftErrors.some((e) => /index_build_incremental_time.*large-repository/i.test(e)),
+      `expected large-repo coverage error for index_build_incremental_time, got: ${driftErrors.join(" | ")}`
+    );
+    assert.ok(
+      driftErrors.some((e) => /store_size.*large-repository/i.test(e)),
+      `expected large-repo coverage error for store_size, got: ${driftErrors.join(" | ")}`
+    );
+    assert.ok(
+      driftErrors.some((e) => /install_footprint.*large-repository/i.test(e)),
+      `expected large-repo coverage error for install_footprint, got: ${driftErrors.join(" | ")}`
+    );
+
+    // 2. Schema-48 small + large manifests with additional_manifest_refs pass cleanly
+    writeManifest(smallRunDir, {
+      corpus_tier: "small",
+      devmap_store_schema: 48,
+    });
+    writeManifest(largeRunDir, {
+      corpus_tier: "large",
+      devmap_store_schema: 48,
+      corpora: [{ name: "DevCouncil", commit: "abcdef12", files: 5000 }],
+      metrics: [
+        { corpus: "DevCouncil", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 22.0, median: 22.5, max: 23.0, store_mib: 410.0, peak_rss_mib: 1650.0 },
+        { corpus: "DevCouncil", stage: "query_search", tool: "devmap", unit: "ms", n: 2, min: 60, median: 62, max: 64 },
+      ],
+    });
+    for (const c of data.cells) {
+      if (c.tool_id === "devmap" && ["index_build_incremental_time", "store_size"].includes(c.dimension_id)) {
+        c.additional_manifest_refs = ["benchmarks/results/competition/20261230-peer-stages-large/summary.json"];
+      }
+      if (c.tool_id === "devmap" && c.dimension_id === "install_footprint") {
+        c.source_ref = "benchmarks/results/competition/20261230-peer-stages-large/REPORT.md";
+        c.manifest_ref = "benchmarks/results/competition/20261230-peer-stages-large/summary.json";
+      }
+    }
+    const cleanErrors = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.deepEqual(cleanErrors, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

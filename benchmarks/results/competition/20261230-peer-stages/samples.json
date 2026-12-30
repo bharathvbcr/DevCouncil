@@ -1,0 +1,5432 @@
+[
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 1291.1984999991546,
+    "verified": true,
+    "peak_rss_mib": 123.5,
+    "store_mib": 10.77
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 48.92464700060373,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": 42.170247999820276,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": 46.62458900020283,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": 2.777668998533045,
+    "verified": true,
+    "calls_ms": [
+      2.777668998533045,
+      2.8600949990504887,
+      2.605124000183423,
+      2.6511899995966814,
+      3.0297859993879683
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 485.6236630002968,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 549.4333560000086,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 4665.467755999998,
+    "verified": true,
+    "peak_rss_mib": 329.9,
+    "store_mib": 7.96
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 802.8082310011087,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 274.95691100011754,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 287.558848000117,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 3.719390000696876,
+    "verified": true,
+    "calls_ms": [
+      4.8318509998352965,
+      3.9815079999243608,
+      3.719390000696876,
+      3.6180949991830857,
+      3.4505280000303173
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 1790.0625330003095,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 1832.345828999678,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 7909.5613770005,
+    "verified": true,
+    "peak_rss_mib": 189.8,
+    "store_mib": 18.8
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 5863.05898899991,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2384.758886999407,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2354.937026000698,
+    "verified": true,
+    "first_query_ms": 2470.8039950000966
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 15.025734001028468,
+    "verified": true,
+    "calls_ms": [
+      14.904370998920058,
+      15.025734001028468,
+      14.960185000745696,
+      15.035616999739432,
+      15.155267999944044
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 8358.893043001444,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 8416.685510999741,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 29524.981809001474,
+    "verified": true,
+    "peak_rss_mib": 983.5,
+    "store_mib": 37.22
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 6589.65088199875,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": 950.861965000513,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": 919.7234990006109,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": 104.12311300024157,
+    "verified": true,
+    "calls_ms": [
+      113.60635599885427,
+      99.29203000137932,
+      108.88273000091431,
+      102.90513700056181,
+      104.12311300024157
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 15207.39594099905,
+    "verified": true,
+    "stale_after_restore": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 6735.21658700156,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 6110.016384000119,
+    "verified": true,
+    "peak_rss_mib": 221.6,
+    "store_mib": 6.61
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 1087.286943999061,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": 788.3867480013578,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 800.9471099994698,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 4884.699444999569,
+    "verified": true,
+    "restore_check_error": "failed cell: click-graphify-r0-check-restore; see 00043-click-graphify-r0-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 4688.292620001448,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 6351.294452999355,
+    "verified": true,
+    "peak_rss_mib": 526.0,
+    "store_mib": 50.27
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "refresh",
+    "wall_ms": 186.93201599853637,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "query_search",
+    "wall_ms": 267.0628480009327,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "callers",
+    "wall_ms": 164.5094279992918,
+    "verified": true,
+    "first_query_ms": 159.3049120001524
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "mcp_search",
+    "wall_ms": 8.57070599886356,
+    "verified": true,
+    "calls_ms": [
+      8.57070599886356,
+      7.76199099891528,
+      7.750262000627117,
+      10.624808001011843,
+      8.741937001104816
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "edit",
+    "wall_ms": 572.2658260001481,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "restore",
+    "wall_ms": 512.5107639996713,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": 3059.971721999318,
+    "verified": false,
+    "error": "exit 1; see 00059-click-serena-r0-cold.stderr",
+    "peak_rss_mib": 110.3,
+    "store_mib": 0.02
+  },
+  {
+    "repo": "click",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 8061.134907999076,
+    "verified": true,
+    "peak_rss_mib": 287.2,
+    "store_mib": 0.37
+  },
+  {
+    "repo": "click",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "refresh",
+    "wall_ms": 6962.184656998943,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 16207.087529999626,
+    "verified": true,
+    "peak_rss_mib": 360.1,
+    "store_mib": 6.48
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "query_search",
+    "wall_ms": 11010.013592000178,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "callers",
+    "wall_ms": 15244.04482600039,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "edit",
+    "wall_ms": 14836.324548999983,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "restore",
+    "wall_ms": 17413.61096199944,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "query_search",
+    "wall_ms": 3199.931948000085,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 22426.216685000327,
+    "verified": true,
+    "peak_rss_mib": 563.7,
+    "store_mib": 4.4
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 23844.903322999016,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 21715.702601000885,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 6228.219610999076,
+    "verified": true,
+    "peak_rss_mib": 221.2,
+    "store_mib": 6.61
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 1137.7949439993245,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": 758.7245199993049,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": 750.9249550003005,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 4896.762696998849,
+    "verified": true,
+    "restore_check_error": "failed cell: click-graphify-r1-check-restore; see 00084-click-graphify-r1-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 4783.46966600111,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 23822.496754000895,
+    "verified": true,
+    "peak_rss_mib": 1035.9,
+    "store_mib": 37.22
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 6846.410136000486,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 964.6559650009294,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 963.9806060004048,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 103.98433500085957,
+    "verified": true,
+    "calls_ms": [
+      119.95808599931479,
+      103.98433500085957,
+      108.41717800030892,
+      103.48830399925646,
+      99.52195100049721
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 15190.271629000563,
+    "verified": true,
+    "stale_after_restore": true
+  },
+  {
+    "repo": "click",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 6553.468971998882,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 7587.809787999504,
+    "verified": true,
+    "peak_rss_mib": 186.0,
+    "store_mib": 18.8
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 5583.526042000813,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2362.710078999953,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2334.2944710002484,
+    "verified": true,
+    "first_query_ms": 2387.267042999156
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 15.031865001219558,
+    "verified": true,
+    "calls_ms": [
+      14.980764000938507,
+      15.031865001219558,
+      29.50038999915705,
+      15.135748000830063,
+      14.991244001066661
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 7900.6134049996035,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 8140.437295000083,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 3888.725214999795,
+    "verified": true,
+    "peak_rss_mib": 329.5,
+    "store_mib": 7.96
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 762.379678999423,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": 254.2191800002911,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": 274.4569839996984,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": 3.217705001588911,
+    "verified": true,
+    "calls_ms": [
+      4.3613319994619815,
+      3.881107999404776,
+      3.217705001588911,
+      3.080665999732446,
+      3.0985479988885345
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 1598.9866970012372,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 1547.5187070005632,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 1255.2608440000768,
+    "verified": true,
+    "peak_rss_mib": 114.8,
+    "store_mib": 10.77
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 50.25760100033949,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": 42.60156499913137,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 46.996637000120245,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": 2.7437100015959004,
+    "verified": true,
+    "calls_ms": [
+      3.0604280000261497,
+      2.717527999266167,
+      2.745354999206029,
+      2.7437100015959004,
+      2.4689770016266266
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 473.5854910013586,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 513.0910659991059,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 21812.33840299865,
+    "verified": true,
+    "peak_rss_mib": 561.2,
+    "store_mib": 4.4
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "edit",
+    "wall_ms": 21383.873771999788,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "restore",
+    "wall_ms": 24469.295077000424,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "query_search",
+    "wall_ms": 3537.9465949990845,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "click",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 16728.986707999866,
+    "verified": true,
+    "peak_rss_mib": 359.5,
+    "store_mib": 6.48
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "query_search",
+    "wall_ms": 11430.430438998883,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "callers",
+    "wall_ms": 15773.737892001009,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "edit",
+    "wall_ms": 17030.53156199894,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "restore",
+    "wall_ms": 15586.215933999483,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "aider",
+    "rep": 1,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 8018.873806000556,
+    "verified": true,
+    "peak_rss_mib": 285.8,
+    "store_mib": 0.37
+  },
+  {
+    "repo": "click",
+    "tool": "aider",
+    "rep": 1,
+    "position": 8,
+    "stage": "refresh",
+    "wall_ms": 6943.844364999677,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": 3175.6225829994946,
+    "verified": false,
+    "error": "exit 1; see 00138-click-serena-r1-cold.stderr",
+    "peak_rss_mib": 109.9,
+    "store_mib": 0.02
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 6408.186722999744,
+    "verified": true,
+    "peak_rss_mib": 511.2,
+    "store_mib": 50.34
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "refresh",
+    "wall_ms": 192.97238400031347,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": 284.0437950017076,
+    "verified": true
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": 146.44878000035533,
+    "verified": true,
+    "first_query_ms": 162.34421400076826
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": 8.759209998970618,
+    "verified": true,
+    "calls_ms": [
+      8.353550001629628,
+      9.25217200165207,
+      8.759209998970618,
+      7.854196001062519,
+      8.812857999146217
+    ]
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 581.2616479997814,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "click",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 524.1448420001689,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 960.6461240000499,
+    "verified": true,
+    "peak_rss_mib": 102.2,
+    "store_mib": 8.12
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 47.365039001306286,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": 40.995219998876564,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": 45.3619140007504,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": 3.041659001610242,
+    "verified": true,
+    "calls_ms": [
+      3.2868280013644835,
+      2.8997659992455738,
+      3.038454000488855,
+      3.2564989996899385,
+      3.041659001610242
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 722.8912739992666,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 796.3348119992588,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 2803.1714690005174,
+    "verified": true,
+    "peak_rss_mib": 334.6,
+    "store_mib": 7.29
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 747.1580999990692,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 272.9373059992213,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 276.95327299989003,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 3.9953579998837085,
+    "verified": true,
+    "calls_ms": [
+      5.691768001270248,
+      4.557270000077551,
+      3.648246000011568,
+      3.9953579998837085,
+      3.198826998414006
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 1508.8485810010752,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 1486.9626439995045,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 6995.026807000613,
+    "verified": true,
+    "peak_rss_mib": 161.0,
+    "store_mib": 12.79
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 5354.778068998712,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2491.1335229990073,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2467.8761069990287,
+    "verified": true,
+    "first_query_ms": 2371.712058000412
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 15.886224999121623,
+    "verified": true,
+    "calls_ms": [
+      17.603281999981846,
+      15.143554999667685,
+      17.042357998434454,
+      15.886224999121623,
+      15.022400999441743
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 7040.630003000842,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 6925.527889001387,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 25255.176663000384,
+    "verified": true,
+    "peak_rss_mib": 1007.9,
+    "store_mib": 36.19
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 6723.907916999451,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": 978.7574620004307,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": 983.7141880016134,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": 110.04611499993189,
+    "verified": true,
+    "calls_ms": [
+      114.44964799920854,
+      99.02322999914759,
+      106.00245299974631,
+      110.04611499993189,
+      114.08402100096282
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 17735.39373499989,
+    "verified": true,
+    "stale_after_restore": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 6619.480326000485,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 2779.4851359994937,
+    "verified": true,
+    "peak_rss_mib": 151.7,
+    "store_mib": 5.94
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 1039.6773289994599,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": 617.1677860002092,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 606.1697289987933,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 3332.7057269998477,
+    "verified": true,
+    "restore_check_error": "failed cell: zap-graphify-r0-check-restore; see 00197-zap-graphify-r0-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 3357.7987059998122,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 24760.64840700019,
+    "verified": true,
+    "peak_rss_mib": 632.0,
+    "store_mib": 157.54
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "refresh",
+    "wall_ms": 235.13378400093643,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "query_search",
+    "wall_ms": 293.4061420000944,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "callers",
+    "wall_ms": 150.35192700088373,
+    "verified": true,
+    "first_query_ms": 152.8237939983228
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "mcp_search",
+    "wall_ms": 21.74003999971319,
+    "verified": true,
+    "calls_ms": [
+      30.075381000642665,
+      22.026294998795493,
+      21.74003999971319,
+      21.399212999313022,
+      21.536491000006208
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "edit",
+    "wall_ms": 1097.8224909995333,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "restore",
+    "wall_ms": 806.0442990008596,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": 2527.41289199912,
+    "verified": false,
+    "error": "exit 1; see 00213-zap-serena-r0-cold.stderr",
+    "peak_rss_mib": 86.7,
+    "store_mib": 0.04
+  },
+  {
+    "repo": "zap",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 8333.698188000199,
+    "verified": true,
+    "peak_rss_mib": 283.4,
+    "store_mib": 0.53
+  },
+  {
+    "repo": "zap",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "refresh",
+    "wall_ms": 6872.63875699864,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 45046.39795900039,
+    "verified": true,
+    "peak_rss_mib": 1003.4,
+    "store_mib": 10.11
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "query_search",
+    "wall_ms": 23898.849732999224,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "callers",
+    "wall_ms": 25286.128478001046,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "edit",
+    "wall_ms": 29575.387175000287,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "restore",
+    "wall_ms": 30658.76439800013,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "query_search",
+    "wall_ms": 3189.73563200052,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 21097.074885999973,
+    "verified": true,
+    "peak_rss_mib": 279.0,
+    "store_mib": 130.36
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 2416.475800000626,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 589.6043359989562,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 2760.500578999199,
+    "verified": true,
+    "peak_rss_mib": 152.7,
+    "store_mib": 5.94
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 1077.9274769993208,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": 633.1923170000664,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": 608.4193650003726,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 3330.081603000508,
+    "verified": true,
+    "restore_check_error": "failed cell: zap-graphify-r1-check-restore; see 00238-zap-graphify-r1-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 3434.48665699907,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 24339.785717000268,
+    "verified": true,
+    "peak_rss_mib": 1037.3,
+    "store_mib": 36.19
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 6652.361227999791,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 980.4863829995156,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 974.9546959992585,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 110.57568499927584,
+    "verified": true,
+    "calls_ms": [
+      127.55605799975456,
+      110.57568499927584,
+      113.09967799934384,
+      102.45054900042305,
+      99.4026650005253
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 19619.592089000434,
+    "verified": true,
+    "stale_after_restore": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 6953.53957000043,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 7908.674439000606,
+    "verified": true,
+    "peak_rss_mib": 163.0,
+    "store_mib": 12.79
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 5453.775645999485,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2363.9431149986194,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2466.7719030003354,
+    "verified": true,
+    "first_query_ms": 2451.9186519992218
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 15.219224000247777,
+    "verified": true,
+    "calls_ms": [
+      15.219224000247777,
+      15.353163998952368,
+      15.003604001321946,
+      15.167259000008926,
+      15.243047000694787
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 7658.502881000459,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 7122.962863000794,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 2925.949459000549,
+    "verified": true,
+    "peak_rss_mib": 339.9,
+    "store_mib": 7.29
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 763.6176830001205,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": 265.83521499924245,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": 257.44123900039995,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": 3.8438129995483905,
+    "verified": true,
+    "calls_ms": [
+      5.468356001074426,
+      4.299041000194848,
+      3.8438129995483905,
+      3.7490290014829952,
+      3.561219000403071
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 1500.82935699902,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 1428.4547170009319,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 1052.1336960009648,
+    "verified": true,
+    "peak_rss_mib": 98.9,
+    "store_mib": 8.12
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 46.99150499982352,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": 38.979667999228695,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 45.62611900109914,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": 3.183930000886903,
+    "verified": true,
+    "calls_ms": [
+      3.32786900071369,
+      4.434450998815009,
+      3.1269619994418463,
+      3.183930000886903,
+      2.991156999996747
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 744.9751759995706,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 710.8564620011748,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 21120.314448999125,
+    "verified": true,
+    "peak_rss_mib": 275.7,
+    "store_mib": 130.36
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "edit",
+    "wall_ms": 2444.1773429989553,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "restore",
+    "wall_ms": 595.3363059998082,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "query_search",
+    "wall_ms": 3243.973255999663,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zap",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 36565.240436999375,
+    "verified": true,
+    "peak_rss_mib": 1038.9,
+    "store_mib": 10.19
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "query_search",
+    "wall_ms": 6501.732748001814,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "callers",
+    "wall_ms": 7145.993533000365,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "edit",
+    "wall_ms": 30329.337802000737,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "restore",
+    "wall_ms": 29829.305862000183,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "aider",
+    "rep": 1,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 8587.179547999767,
+    "verified": true,
+    "peak_rss_mib": 282.6,
+    "store_mib": 0.52
+  },
+  {
+    "repo": "zap",
+    "tool": "aider",
+    "rep": 1,
+    "position": 8,
+    "stage": "refresh",
+    "wall_ms": 6841.6977130000305,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": 2548.54363099912,
+    "verified": false,
+    "error": "exit 1; see 00292-zap-serena-r1-cold.stderr",
+    "peak_rss_mib": 90.5,
+    "store_mib": 0.04
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 24211.908932998995,
+    "verified": true,
+    "peak_rss_mib": 606.8,
+    "store_mib": 157.64
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "refresh",
+    "wall_ms": 211.2067960006243,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": 324.0973470001336,
+    "verified": true
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": 157.8609320004034,
+    "verified": true,
+    "first_query_ms": 154.19256099994527
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": 22.764696999729495,
+    "verified": true,
+    "calls_ms": [
+      22.60684099928767,
+      22.764696999729495,
+      26.077698999870336,
+      25.777804999961518,
+      22.089717000199016
+    ]
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 1106.7536680002377,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zap",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 822.6674170000479,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 2376.472375999583,
+    "verified": true,
+    "peak_rss_mib": 175.6,
+    "store_mib": 15.8
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 51.1490059998323,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": 44.926996999492985,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": 57.28853499931574,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": 3.4489680001570377,
+    "verified": true,
+    "calls_ms": [
+      3.7352899998950306,
+      3.4489680001570377,
+      3.530281999701401,
+      3.316805999929784,
+      3.33779299944581
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 1765.3473529990151,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 1707.7170650009066,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 5537.778646001243,
+    "verified": true,
+    "peak_rss_mib": 551.6,
+    "store_mib": 16.68
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 774.9097930009157,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 261.1171649987227,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 285.81016899988754,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 3.7702429999626474,
+    "verified": true,
+    "calls_ms": [
+      5.349449998902855,
+      4.446320999704767,
+      3.7702429999626474,
+      3.66933599980257,
+      3.740916999959154
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 2834.9198830001114,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 2891.3913880005566,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 9226.007245999426,
+    "verified": true,
+    "peak_rss_mib": 215.5,
+    "store_mib": 26.49
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 6138.766422000117,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2367.035281999051,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2412.24483500082,
+    "verified": true,
+    "first_query_ms": 2384.304944000178
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 15.868767999563715,
+    "verified": true,
+    "calls_ms": [
+      16.020066001146915,
+      14.999765999164083,
+      15.868767999563715,
+      15.254952999384841,
+      15.969018999385298
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 9641.701135000403,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 10471.762077999301,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 35628.66275700071,
+    "verified": true,
+    "peak_rss_mib": 1033.8,
+    "store_mib": 52.88
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 6658.027368001058,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": 974.9114209989784,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": 977.037280001241,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": 107.72461200031103,
+    "verified": true,
+    "calls_ms": [
+      107.72461200031103,
+      103.99142699861841,
+      108.62715199982631,
+      106.61608400005207,
+      108.14931299864838
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 23854.580634999365,
+    "verified": true,
+    "stale_after_restore": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 6720.636562999061,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 4506.083514999773,
+    "verified": true,
+    "peak_rss_mib": 289.8,
+    "store_mib": 9.16
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 1238.4881460002362,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": 895.0480700004846,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 862.1898709989182,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 4933.967898001356,
+    "verified": true,
+    "restore_check_error": "failed cell: ripgrep-graphify-r0-check-restore; see 00351-ripgrep-graphify-r0-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 4743.039386999953,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 13947.087197000656,
+    "verified": true,
+    "peak_rss_mib": 794.8,
+    "store_mib": 105.7
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "refresh",
+    "wall_ms": 199.95804999962274,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "query_search",
+    "wall_ms": 267.4615300002188,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "callers",
+    "wall_ms": 164.16979399946285,
+    "verified": true,
+    "first_query_ms": 486.06423099954554
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "mcp_search",
+    "wall_ms": 16.947744999924907,
+    "verified": true,
+    "calls_ms": [
+      13.482637999914004,
+      13.177290999010438,
+      16.947744999924907,
+      22.910958001375548,
+      18.496705999496044
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "edit",
+    "wall_ms": 4111.437493000267,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "restore",
+    "wall_ms": 3250.2003489989875,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": 18777.219178999076,
+    "verified": true,
+    "peak_rss_mib": 904.9,
+    "store_mib": 127.8
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "refresh",
+    "wall_ms": 4177.374898999915,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI symbol search"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "mcp_search",
+    "wall_ms": 316.16797400056385,
+    "verified": true,
+    "calls_ms": [
+      316.16797400056385,
+      331.78005700028734,
+      317.2628459997213,
+      300.50723499880405,
+      268.88870699986
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "edit",
+    "wall_ms": 4348.537373998624,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "restore",
+    "wall_ms": 4319.431818999874,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 10244.165370000701,
+    "verified": true,
+    "peak_rss_mib": 305.4,
+    "store_mib": 0.76
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "refresh",
+    "wall_ms": 7146.09066400044,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 204453.55135899992,
+    "verified": true,
+    "peak_rss_mib": 1807.9,
+    "store_mib": 96.77
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "query_search",
+    "wall_ms": 107820.02953899973,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "error": "codeql query run failed"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "edit",
+    "wall_ms": 179714.11606299988,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "restore",
+    "wall_ms": 168799.57269300031,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "query_search",
+    "wall_ms": 5032.987619999403,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 32775.82109800096,
+    "verified": true,
+    "peak_rss_mib": 1193.7,
+    "store_mib": 127.75
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 21261.35356499981,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 20861.668262999956,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 4671.257398998932,
+    "verified": true,
+    "peak_rss_mib": 283.6,
+    "store_mib": 9.16
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 1145.4409359994315,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": 815.6013449988677,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": 808.9503679984773,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 4681.965828000102,
+    "verified": true,
+    "restore_check_error": "failed cell: ripgrep-graphify-r1-check-restore; see 00394-ripgrep-graphify-r1-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 4576.959039999565,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 34755.45618199976,
+    "verified": true,
+    "peak_rss_mib": 1210.0,
+    "store_mib": 52.88
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 6292.019425000035,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 960.9702769994328,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 954.5852909996029,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 93.07234799962316,
+    "verified": true,
+    "calls_ms": [
+      102.45340099936584,
+      93.07234799962316,
+      89.19200099990121,
+      93.21643600014795,
+      91.87827500136336
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 22150.01826000116,
+    "verified": true,
+    "stale_after_restore": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 6428.656869000406,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 8533.905926000443,
+    "verified": true,
+    "peak_rss_mib": 208.0,
+    "store_mib": 26.56
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 5819.6299739993265,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2359.8567110002477,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2468.6185119990114,
+    "verified": true,
+    "first_query_ms": 2306.7320419995667
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 17.362266000418458,
+    "verified": true,
+    "calls_ms": [
+      27.919447999011027,
+      28.609624001546763,
+      14.599755000745063,
+      17.362266000418458,
+      14.731463999851258
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 9545.683451000514,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 9038.521791999301,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 6397.751102000257,
+    "verified": true,
+    "peak_rss_mib": 550.2,
+    "store_mib": 16.68
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 754.3543720003072,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": 241.38747100005276,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": 280.47516100014036,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": 3.1773919999977807,
+    "verified": true,
+    "calls_ms": [
+      3.9096250002330635,
+      3.580123000574531,
+      2.993414000229677,
+      3.0422540003200993,
+      3.1773919999977807
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 2419.976085999224,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 2554.3084219989396,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 2240.4535629993916,
+    "verified": true,
+    "peak_rss_mib": 178.5,
+    "store_mib": 15.8
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 50.66708600134007,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": 42.75313899961475,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 51.36978600057773,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": 3.318451001177891,
+    "verified": true,
+    "calls_ms": [
+      3.6826539999310626,
+      3.318451001177891,
+      3.336335999847506,
+      3.0331699999806006,
+      3.1643999991501914
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 1650.8050840002397,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 1641.6579209999327,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 29263.19754599899,
+    "verified": true,
+    "peak_rss_mib": 1192.9,
+    "store_mib": 127.75
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "edit",
+    "wall_ms": 21319.257987999663,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "restore",
+    "wall_ms": 21376.82806399971,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "query_search",
+    "wall_ms": 3274.1026150015387,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 172968.32487899883,
+    "verified": true,
+    "peak_rss_mib": 1802.9,
+    "store_mib": 96.77
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "query_search",
+    "wall_ms": 43993.677223001214,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "error": "codeql query run failed"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "edit",
+    "wall_ms": 170231.17272999842,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "restore",
+    "wall_ms": 172031.35859099892,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "aider",
+    "rep": 1,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 12851.510225998936,
+    "verified": true,
+    "peak_rss_mib": 296.2,
+    "store_mib": 0.76
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "aider",
+    "rep": 1,
+    "position": 8,
+    "stage": "refresh",
+    "wall_ms": 6786.371932999828,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": 13928.250228998877,
+    "verified": true,
+    "peak_rss_mib": 771.0,
+    "store_mib": 127.56
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "refresh",
+    "wall_ms": 3949.0858239987574,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI symbol search"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "mcp_search",
+    "wall_ms": 308.15369600168196,
+    "verified": true,
+    "calls_ms": [
+      300.42138299904764,
+      360.5621689985128,
+      313.33805800022674,
+      308.15369600168196,
+      288.89616100059357
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "edit",
+    "wall_ms": 4053.834983998968,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "restore",
+    "wall_ms": 4061.0394989998895,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 10522.043460001441,
+    "verified": true,
+    "peak_rss_mib": 807.6,
+    "store_mib": 105.77
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "refresh",
+    "wall_ms": 207.73629599898413,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": 276.9884919998731,
+    "verified": true
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": 153.42427500036138,
+    "verified": true,
+    "first_query_ms": 196.6057820009155
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": 17.531621999296476,
+    "verified": true,
+    "calls_ms": [
+      14.253630999519373,
+      16.509003000464872,
+      17.531621999296476,
+      31.386343000121997,
+      19.6388520016626
+    ]
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 4415.914530000009,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "ripgrep",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 4069.706710999526,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 3984.4060840005113,
+    "verified": true,
+    "peak_rss_mib": 215.6,
+    "store_mib": 27.06
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 60.825758999271784,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": 52.81231300068612,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": 70.9864619984728,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": 3.3203510010935133,
+    "verified": true,
+    "calls_ms": [
+      3.390235000551911,
+      3.3203510010935133,
+      3.3850800009531667,
+      3.0211089997465024,
+      3.263919999881182
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 2795.732198999758,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 0,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 2764.323429999422,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 12625.533882999662,
+    "verified": true,
+    "peak_rss_mib": 778.8,
+    "store_mib": 43.86
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 826.0132699997484,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 259.20645100086404,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 251.8576189995656,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 3.6172149993944913,
+    "verified": true,
+    "calls_ms": [
+      4.674650999731966,
+      3.9099599998735357,
+      3.4334199990553316,
+      3.5272879995318362,
+      3.6172149993944913
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 4765.66793100028,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 0,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 3191.7670069997257,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 9565.152650999153,
+    "verified": true,
+    "peak_rss_mib": 210.2,
+    "store_mib": 27.57
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 5537.7612539996335,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2407.2237119999045,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2303.9296610004385,
+    "verified": false,
+    "first_query_ms": 2369.3362859994522,
+    "error": "no true caller returned: []"
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 14.978765000705607,
+    "verified": true,
+    "calls_ms": [
+      15.189163999821176,
+      14.978765000705607,
+      28.7351220013079,
+      14.583690999643295,
+      14.114019999396987
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 9811.773231998814,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 0,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 10842.5085150011,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 58699.15484699959,
+    "verified": true,
+    "peak_rss_mib": 1374.1,
+    "store_mib": 120.73
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 6467.48833699894,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": 979.1629100000137,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": 960.5119139996532,
+    "verified": false,
+    "error": "no true caller returned: []"
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": 116.30069700004242,
+    "verified": true,
+    "calls_ms": [
+      121.04073399859772,
+      116.30069700004242,
+      117.95875799907662,
+      114.67999699925713,
+      101.10486399935326
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 25314.541372999884,
+    "verified": true,
+    "stale_after_restore": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 0,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 6352.886750000835,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 13905.83176600012,
+    "verified": true,
+    "peak_rss_mib": 369.8,
+    "store_mib": 5.26
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 8313.3142759998,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "failed cell: zod-graphify-r0-search; see 00504-zod-graphify-r0-search.stderr"
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 1032.3957890013844,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 11314.708759999121,
+    "verified": true,
+    "restore_check_error": "failed cell: zod-graphify-r0-check-restore; see 00509-zod-graphify-r0-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 0,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 11107.874868999716,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 22838.76621899981,
+    "verified": true,
+    "peak_rss_mib": 1147.8,
+    "store_mib": 188.22
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "refresh",
+    "wall_ms": 334.1104760002054,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "query_search",
+    "wall_ms": 275.6896270002471,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "callers",
+    "wall_ms": 133.22848300049372,
+    "verified": false,
+    "first_query_ms": 144.24981699994532,
+    "error": "no true caller returned: []"
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "mcp_search",
+    "wall_ms": 10.486227000001236,
+    "verified": true,
+    "calls_ms": [
+      10.551274001045385,
+      10.247647998767206,
+      10.486227000001236,
+      10.105059000125038,
+      25.346484000692726
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "edit",
+    "wall_ms": 2008.3765460003633,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 0,
+    "position": 5,
+    "stage": "restore",
+    "wall_ms": 1603.397208999013,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": 18314.015634001407,
+    "verified": true,
+    "peak_rss_mib": 1591.1,
+    "store_mib": 50.53
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "refresh",
+    "wall_ms": 5061.4745170005335,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI symbol search"
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "mcp_search",
+    "wall_ms": 636.7857060013193,
+    "verified": true,
+    "calls_ms": [
+      723.6117900010868,
+      636.7857060013193,
+      1041.1963040005503,
+      618.6606329993083,
+      600.8971089995612
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "edit",
+    "wall_ms": 5823.697973999515,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 0,
+    "position": 6,
+    "stage": "restore",
+    "wall_ms": 5973.719071000232,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 19892.164711000078,
+    "verified": true,
+    "peak_rss_mib": 306.7,
+    "store_mib": 1.37
+  },
+  {
+    "repo": "zod",
+    "tool": "aider",
+    "rep": 0,
+    "position": 7,
+    "stage": "refresh",
+    "wall_ms": 7455.504997000389,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 52680.53450700063,
+    "verified": true,
+    "peak_rss_mib": 877.1,
+    "store_mib": 38.69
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "query_search",
+    "wall_ms": 40487.574159998985,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "callers",
+    "wall_ms": 153776.85226499854,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "edit",
+    "wall_ms": 51480.717564998486,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 0,
+    "position": 8,
+    "stage": "restore",
+    "wall_ms": 49378.19024199962,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "query_search",
+    "wall_ms": 3726.739351001015,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 0,
+    "position": 9,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 27141.60997699946,
+    "verified": true,
+    "peak_rss_mib": 945.8,
+    "store_mib": 16.73
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 25844.154520998927,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 0,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 25697.742881000522,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "cold",
+    "wall_ms": 13896.814785999595,
+    "verified": true,
+    "peak_rss_mib": 373.7,
+    "store_mib": 5.26
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "refresh",
+    "wall_ms": 8256.173941999805,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "failed cell: zod-graphify-r1-search; see 00548-zod-graphify-r1-search.stderr"
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "callers",
+    "wall_ms": 1035.7881290001387,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "error": "MCP stdout closed before matching response"
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "edit",
+    "wall_ms": 11128.010975000507,
+    "verified": true,
+    "restore_check_error": "failed cell: zod-graphify-r1-check-restore; see 00553-zod-graphify-r1-check-restore.stderr",
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "graphify",
+    "rep": 1,
+    "position": 0,
+    "stage": "restore",
+    "wall_ms": 13011.70539099985,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "cold",
+    "wall_ms": 55378.84673000008,
+    "verified": true,
+    "peak_rss_mib": 1349.8,
+    "store_mib": 120.73
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "refresh",
+    "wall_ms": 6444.98868699884,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "query_search",
+    "wall_ms": 947.3218319999432,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "callers",
+    "wall_ms": 1010.8777690002171,
+    "verified": false,
+    "error": "no true caller returned: []"
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "mcp_search",
+    "wall_ms": 99.17800200128113,
+    "verified": true,
+    "calls_ms": [
+      113.58495199965546,
+      102.36976300075185,
+      97.6461170012044,
+      99.17800200128113,
+      96.6199560007226
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "edit",
+    "wall_ms": 25025.205518000803,
+    "verified": true,
+    "stale_after_restore": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gitnexus",
+    "rep": 1,
+    "position": 1,
+    "stage": "restore",
+    "wall_ms": 6409.959959999469,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "cold",
+    "wall_ms": 9798.53970899967,
+    "verified": true,
+    "peak_rss_mib": 210.3,
+    "store_mib": 27.62
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "refresh",
+    "wall_ms": 5830.573679000736,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "query_search",
+    "wall_ms": 2333.16713000022,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "callers",
+    "wall_ms": 2253.3283619995927,
+    "verified": false,
+    "first_query_ms": 2273.179963000075,
+    "error": "no true caller returned: []"
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "mcp_search",
+    "wall_ms": 14.838682000117842,
+    "verified": true,
+    "calls_ms": [
+      14.930351000657538,
+      28.0595069998526,
+      14.838682000117842,
+      14.369673999681254,
+      14.431142999455915
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "edit",
+    "wall_ms": 9610.067626999808,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "cbm",
+    "rep": 1,
+    "position": 2,
+    "stage": "restore",
+    "wall_ms": 11060.461156999736,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "cold",
+    "wall_ms": 10179.987055998936,
+    "verified": true,
+    "peak_rss_mib": 765.8,
+    "store_mib": 43.86
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "refresh",
+    "wall_ms": 806.7739729995083,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "query_search",
+    "wall_ms": 246.9665319986234,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "callers",
+    "wall_ms": 252.93141799920704,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "mcp_search",
+    "wall_ms": 3.5198309997213073,
+    "verified": true,
+    "calls_ms": [
+      4.571280000163824,
+      4.055106001032982,
+      3.31778199870314,
+      3.2801839988678694,
+      3.5198309997213073
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "edit",
+    "wall_ms": 4790.391462000116,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "codegraph",
+    "rep": 1,
+    "position": 3,
+    "stage": "restore",
+    "wall_ms": 3502.3315779999393,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "cold",
+    "wall_ms": 4066.294897998887,
+    "verified": true,
+    "peak_rss_mib": 214.8,
+    "store_mib": 27.06
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "refresh",
+    "wall_ms": 60.6025260003662,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "query_search",
+    "wall_ms": 51.677110999662546,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "callers",
+    "wall_ms": 70.18191900169768,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "mcp_search",
+    "wall_ms": 3.2531010001548566,
+    "verified": true,
+    "calls_ms": [
+      3.6947720000171103,
+      3.2531010001548566,
+      3.2383969992224593,
+      3.3428950009692926,
+      3.210158000001684
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "edit",
+    "wall_ms": 3029.7536340003717,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "devmap",
+    "rep": 1,
+    "position": 4,
+    "stage": "restore",
+    "wall_ms": 2836.5999999987253,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "cold",
+    "wall_ms": 25471.576509999068,
+    "verified": true,
+    "peak_rss_mib": 944.4,
+    "store_mib": 16.73
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "an index format with no query command"
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "edit",
+    "wall_ms": 27897.553741999218,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "scip",
+    "rep": 1,
+    "position": 5,
+    "stage": "restore",
+    "wall_ms": 25528.373347000525,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "cold",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step",
+    "peak_rss_mib": 0.0,
+    "store_mib": 0.0
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "refresh",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "query_search",
+    "wall_ms": 3441.018157000144,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zod",
+    "tool": "semgrep",
+    "rep": 1,
+    "position": 6,
+    "stage": "edit",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no index step"
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "cold",
+    "wall_ms": 50276.91919100107,
+    "verified": true,
+    "peak_rss_mib": 813.1,
+    "store_mib": 38.69
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "query_search",
+    "wall_ms": 10673.734454998339,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "callers",
+    "wall_ms": 65874.32055099998,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "mcp_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no MCP symbol search"
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "edit",
+    "wall_ms": 50729.93116100042,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "codeql",
+    "rep": 1,
+    "position": 7,
+    "stage": "restore",
+    "wall_ms": 50265.33523100079,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "aider",
+    "rep": 1,
+    "position": 8,
+    "stage": "cold",
+    "wall_ms": 20547.02807400099,
+    "verified": true,
+    "peak_rss_mib": 309.1,
+    "store_mib": 1.37
+  },
+  {
+    "repo": "zod",
+    "tool": "aider",
+    "rep": 1,
+    "position": 8,
+    "stage": "refresh",
+    "wall_ms": 7950.857851999899,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "cold",
+    "wall_ms": 17355.03541000071,
+    "verified": true,
+    "peak_rss_mib": 1511.2,
+    "store_mib": 50.53
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "refresh",
+    "wall_ms": 4895.670512998549,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "query_search",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI symbol search"
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "callers",
+    "wall_ms": null,
+    "verified": false,
+    "not_applicable": "no CLI caller query"
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "mcp_search",
+    "wall_ms": 710.4704100001982,
+    "verified": true,
+    "calls_ms": [
+      918.6759589993017,
+      710.4704100001982,
+      1108.8324189986452,
+      680.7946569988417,
+      682.6969319990894
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "edit",
+    "wall_ms": 6420.463036000001,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "serena",
+    "rep": 1,
+    "position": 9,
+    "stage": "restore",
+    "wall_ms": 6167.06012800023,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "cold",
+    "wall_ms": 21097.214060000624,
+    "verified": true,
+    "peak_rss_mib": 1150.0,
+    "store_mib": 187.72
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "refresh",
+    "wall_ms": 352.0525629992335,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "query_search",
+    "wall_ms": 279.87775699875783,
+    "verified": true
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "callers",
+    "wall_ms": 129.91127900022548,
+    "verified": false,
+    "first_query_ms": 143.11089100010577,
+    "error": "no true caller returned: []"
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "mcp_search",
+    "wall_ms": 10.964659999444848,
+    "verified": true,
+    "calls_ms": [
+      12.162193001131527,
+      11.216048998903716,
+      10.964659999444848,
+      10.488932999578537,
+      10.52119800078799
+    ]
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "edit",
+    "wall_ms": 1933.95907500053,
+    "verified": true,
+    "stale_after_restore": false
+  },
+  {
+    "repo": "zod",
+    "tool": "gortex",
+    "rep": 1,
+    "position": 10,
+    "stage": "restore",
+    "wall_ms": 1518.017669000983,
+    "verified": true
+  }
+]

@@ -14,6 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readSchemaVersions } from "./check-docs-drift.mjs";
 import { loadRunManifest, replaceGeneratedBlock } from "./gen-benchmark-docs.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -74,6 +75,25 @@ export const REQUIRED_DIMENSIONS = [
   "install_footprint",
   "embeddability",
 ];
+
+export const DEVMAP_SCHEMA_SENSITIVE_DIMENSIONS = [
+  "index_build_incremental_time",
+  "query_latency",
+  "store_size",
+  "install_footprint",
+];
+
+export const DEVMAP_SCALE_SENSITIVE_DIMENSIONS = [
+  "index_build_incremental_time",
+  "store_size",
+  "install_footprint",
+];
+
+export const LARGE_REPO_MIN_FILES = 1000;
+
+const DEVMAP_SCHEMA_SENSITIVE_SET = new Set(DEVMAP_SCHEMA_SENSITIVE_DIMENSIONS);
+const DEVMAP_SCALE_SENSITIVE_SET = new Set(DEVMAP_SCALE_SENSITIVE_DIMENSIONS);
+const STORE_SCHEMA_RE = /\bstore schema (\d+)\b/i;
 
 const VALID_CATEGORIES = new Set(["internal", "competitor"]);
 const VALID_PEER_GROUPS = new Set(PEER_GROUPS);
@@ -507,6 +527,45 @@ const DIMENSION_METRICS = {
 };
 
 /**
+ * Extracts DevMap's store schema version from a manifest, preferring the
+ * structured `devmap_store_schema` field and falling back to parsing
+ * `store schema <N>` from `tools.devmap.version` for legacy manifests.
+ *
+ * @param {Record<string, any> | null | undefined} manifest
+ * @returns {number | null}
+ */
+export function extractManifestStoreSchema(manifest) {
+  if (!manifest || typeof manifest !== "object") return null;
+  if (Number.isInteger(manifest.devmap_store_schema) && manifest.devmap_store_schema >= 1) {
+    return manifest.devmap_store_schema;
+  }
+  const version = manifest.tools?.devmap?.version;
+  if (typeof version === "string") {
+    const m = STORE_SCHEMA_RE.exec(version);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
+/**
+ * Returns true if a manifest represents large-repository benchmark evidence
+ * (explicit `corpus_tier === "large"` or any corpus with >= LARGE_REPO_MIN_FILES files).
+ *
+ * @param {Record<string, any> | null | undefined} manifest
+ * @returns {boolean}
+ */
+export function isLargeRepoManifest(manifest) {
+  if (!manifest || typeof manifest !== "object") return false;
+  if (manifest.corpus_tier === "large") return true;
+  if (Array.isArray(manifest.corpora)) {
+    return manifest.corpora.some(
+      (c) => c && typeof c === "object" && typeof c.files === "number" && c.files >= LARGE_REPO_MIN_FILES
+    );
+  }
+  return false;
+}
+
+/**
  * Explains why a run does not back a cell, or returns null when it does.
  * Naming a tool in a manifest is not a result: a run lists the tools it failed to measure too.
  *
@@ -548,6 +607,17 @@ export function validateParityMatrix(data, options = {}) {
   const maxAgeDays = options.maxAgeDays ?? DEFAULT_STALENESS_DAYS;
   const failOnStale = Boolean(options.failOnStale);
   const errors = [];
+
+  let expectedStoreSchema =
+    Number.isInteger(options.expectedStoreSchema) && options.expectedStoreSchema >= 1
+      ? options.expectedStoreSchema
+      : null;
+  if (expectedStoreSchema === null && repoRoot) {
+    const schemaManifestPath = path.join(repoRoot, "protocols", "schema-versions", "v1.json");
+    if (fs.existsSync(schemaManifestPath)) {
+      expectedStoreSchema = readSchemaVersions(repoRoot).devmapStoreCurrent;
+    }
+  }
 
   if (typeof maxAgeDays !== "number" || !Number.isFinite(maxAgeDays) || maxAgeDays < 0) {
     errors.push(`options: "maxAgeDays" must be a non-negative finite number, got ${JSON.stringify(maxAgeDays)}`);
@@ -732,6 +802,9 @@ export function validateParityMatrix(data, options = {}) {
         if (c.manifest_ref !== undefined) {
           errors.push(`${prefix}: unverified cell must not declare "manifest_ref"`);
         }
+        if (c.additional_manifest_refs !== undefined) {
+          errors.push(`${prefix}: unverified cell must not declare "additional_manifest_refs"`);
+        }
         if (typeof c.verification_path !== "string" || !VALID_VERIFICATION_PATHS.has(c.verification_path)) {
           errors.push(
             `${prefix}: unverified cell is missing or has invalid "verification_path" (expected one of ${VERIFICATION_PATHS.join(", ")}, got ${JSON.stringify(c.verification_path)})`
@@ -768,55 +841,103 @@ export function validateParityMatrix(data, options = {}) {
         errors.push(`${prefix}: verified cell has ${sourceErr}`);
       }
 
+      const loadedCellManifests = [];
+      const validateSingleManifestRef = (refValue, fieldName, checkDate) => {
+        const { error: manifestPathErr, absPath } = validateRepoRelativePath(
+          refValue,
+          fieldName,
+          repoRoot
+        );
+        if (manifestPathErr) {
+          errors.push(`${prefix}: verified cell has ${manifestPathErr}`);
+          return;
+        }
+        if (!absPath) return;
+        const loaded = loadManifestReadOnly(absPath, manifestCache);
+        if (loaded.error) {
+          errors.push(`${prefix}: invalid "${fieldName}" (${refValue}): ${loaded.error}`);
+          return;
+        }
+        if (!loaded.manifest) return;
+        const manifest = loaded.manifest;
+        loadedCellManifests.push({ ref: refValue, manifest });
+        if (checkDate && isValidIsoDate(c.verified_date) && c.verified_date !== manifest.run_date) {
+          errors.push(
+            `${prefix}: "verified_date" (${c.verified_date}) does not match manifest run_date (${manifest.run_date}) in ${refValue}`
+          );
+        }
+        const toolInfo = findManifestTool(manifest, toolId, toolLabel);
+        const hasVersion = toolInfo && typeof toolInfo.version === "string" && toolInfo.version.trim().length > 0;
+        const hasSha256 = toolInfo && typeof toolInfo.sha256 === "string" && toolInfo.sha256.trim().length > 0;
+        if (!toolInfo || (!hasVersion && !(manifest.format === "accuracy_harness" && hasSha256))) {
+          errors.push(
+            `${prefix}: tool "${toolId}" not found with a version in manifest ${refValue}`
+          );
+        } else if (
+          hasVersion &&
+          typeof c.pinned_version === "string" &&
+          isValidPinnedVersion(c.pinned_version) &&
+          !matchesManifestVersion(c.pinned_version, toolInfo.version)
+        ) {
+          errors.push(
+            `${prefix}: "pinned_version" (${c.pinned_version}) does not match manifest tool version (${toolInfo.version}) in ${refValue}`
+          );
+        }
+        const toolKey = Object.keys(manifest.tools).find((key) => manifest.tools[key] === toolInfo);
+        const gap = toolKey === undefined ? null : missingEvidence(manifest, toolKey, dimId);
+        if (gap) {
+          errors.push(`${prefix}: ${refValue} ${gap}`);
+        }
+        if (
+          expectedStoreSchema !== null &&
+          toolId === "devmap" &&
+          DEVMAP_SCHEMA_SENSITIVE_SET.has(dimId)
+        ) {
+          const manifestSchema = extractManifestStoreSchema(manifest);
+          if (manifestSchema === null) {
+            errors.push(
+              `${prefix}: ${refValue} does not record a DevMap store schema version (expected ${expectedStoreSchema})`
+            );
+          } else if (manifestSchema !== expectedStoreSchema) {
+            errors.push(
+              `${prefix}: store schema drift in ${refValue} (recorded store schema ${manifestSchema}, live protocols/schema-versions/v1.json is ${expectedStoreSchema})`
+            );
+          }
+        }
+      };
+
       if (c.source_type === "reproduced_run" && c.manifest_ref === undefined) {
         errors.push(`${prefix}: verified "reproduced_run" cell is missing required "manifest_ref"`);
       } else if (c.manifest_ref !== undefined) {
         if (c.source_type !== "reproduced_run") {
           errors.push(`${prefix}: "manifest_ref" is only allowed when "source_type" is "reproduced_run"`);
         } else {
-          const { error: manifestPathErr, absPath } = validateRepoRelativePath(
-            c.manifest_ref,
-            "manifest_ref",
-            repoRoot
-          );
-          if (manifestPathErr) {
-            errors.push(`${prefix}: verified cell has ${manifestPathErr}`);
-          } else if (absPath) {
-            const loaded = loadManifestReadOnly(absPath, manifestCache);
-            if (loaded.error) {
-              errors.push(`${prefix}: invalid "manifest_ref" (${c.manifest_ref}): ${loaded.error}`);
-            } else if (loaded.manifest) {
-              const manifest = loaded.manifest;
-              if (isValidIsoDate(c.verified_date) && c.verified_date !== manifest.run_date) {
-                errors.push(
-                  `${prefix}: "verified_date" (${c.verified_date}) does not match manifest run_date (${manifest.run_date}) in ${c.manifest_ref}`
-                );
-              }
-              const toolInfo = findManifestTool(manifest, toolId, toolLabel);
-              const hasVersion = toolInfo && typeof toolInfo.version === "string" && toolInfo.version.trim().length > 0;
-              const hasSha256 = toolInfo && typeof toolInfo.sha256 === "string" && toolInfo.sha256.trim().length > 0;
-              if (!toolInfo || (!hasVersion && !(manifest.format === "accuracy_harness" && hasSha256))) {
-                errors.push(
-                  `${prefix}: tool "${toolId}" not found with a version in manifest ${c.manifest_ref}`
-                );
-              } else if (
-                hasVersion &&
-                typeof c.pinned_version === "string" &&
-                isValidPinnedVersion(c.pinned_version) &&
-                !matchesManifestVersion(c.pinned_version, toolInfo.version)
-              ) {
-                errors.push(
-                  `${prefix}: "pinned_version" (${c.pinned_version}) does not match manifest tool version (${toolInfo.version}) in ${c.manifest_ref}`
-                );
-              }
-              const toolKey = Object.keys(manifest.tools).find((key) => manifest.tools[key] === toolInfo);
-              const gap = toolKey === undefined ? null : missingEvidence(manifest, toolKey, dimId);
-              if (gap) {
-                errors.push(`${prefix}: ${c.manifest_ref} ${gap}`);
-              }
-            }
+          validateSingleManifestRef(c.manifest_ref, "manifest_ref", true);
+        }
+      }
+
+      if (c.additional_manifest_refs !== undefined) {
+        if (c.source_type !== "reproduced_run") {
+          errors.push(`${prefix}: "additional_manifest_refs" is only allowed when "source_type" is "reproduced_run"`);
+        } else if (!Array.isArray(c.additional_manifest_refs) || c.additional_manifest_refs.length === 0) {
+          errors.push(`${prefix}: "additional_manifest_refs" must be a non-empty array of repo-relative paths`);
+        } else {
+          for (const extraRef of c.additional_manifest_refs) {
+            validateSingleManifestRef(extraRef, "additional_manifest_refs", false);
           }
         }
+      }
+
+      if (
+        toolId === "devmap" &&
+        c.source_type === "reproduced_run" &&
+        DEVMAP_SCALE_SENSITIVE_SET.has(dimId) &&
+        loadedCellManifests.length > 0 &&
+        !loadedCellManifests.some(({ manifest }) => isLargeRepoManifest(manifest))
+      ) {
+        errors.push(
+          `${prefix}: scale-sensitive DevMap dimension "${dimId}" must include large-repository evidence (corpus_tier "large" or corpus with >= ${LARGE_REPO_MIN_FILES} files)`
+        );
       }
     }
   }

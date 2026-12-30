@@ -1,0 +1,461 @@
+[
+  {
+    "corpus": "click",
+    "stage": "callers",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "click",
+    "stage": "callers",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no CLI caller query"
+  },
+  {
+    "corpus": "click",
+    "stage": "cold",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "click",
+    "stage": "cold",
+    "tool": "serena",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "exit 1; see 00059-click-serena-r0-cold.stderr"
+  },
+  {
+    "corpus": "click",
+    "stage": "edit",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "click",
+    "stage": "mcp_search",
+    "tool": "codeql",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "click",
+    "stage": "mcp_search",
+    "tool": "graphify",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "MCP stdout closed before matching response"
+  },
+  {
+    "corpus": "click",
+    "stage": "mcp_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "click",
+    "stage": "mcp_search",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "click",
+    "stage": "query_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "click",
+    "stage": "refresh",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "callers",
+    "tool": "codeql",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "codeql query run failed"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "callers",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "callers",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no CLI caller query"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "callers",
+    "tool": "serena",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no CLI caller query"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "cold",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "edit",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "mcp_search",
+    "tool": "codeql",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "mcp_search",
+    "tool": "graphify",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "MCP stdout closed before matching response"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "mcp_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "mcp_search",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "query_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "query_search",
+    "tool": "serena",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no CLI symbol search"
+  },
+  {
+    "corpus": "ripgrep",
+    "stage": "refresh",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "zap",
+    "stage": "callers",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "zap",
+    "stage": "callers",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no CLI caller query"
+  },
+  {
+    "corpus": "zap",
+    "stage": "cold",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "zap",
+    "stage": "cold",
+    "tool": "serena",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "exit 1; see 00213-zap-serena-r0-cold.stderr"
+  },
+  {
+    "corpus": "zap",
+    "stage": "edit",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "zap",
+    "stage": "mcp_search",
+    "tool": "codeql",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "zap",
+    "stage": "mcp_search",
+    "tool": "graphify",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "MCP stdout closed before matching response"
+  },
+  {
+    "corpus": "zap",
+    "stage": "mcp_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "zap",
+    "stage": "mcp_search",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "zap",
+    "stage": "query_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "zap",
+    "stage": "refresh",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "zod",
+    "stage": "callers",
+    "tool": "cbm",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "no true caller returned: []"
+  },
+  {
+    "corpus": "zod",
+    "stage": "callers",
+    "tool": "gitnexus",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "no true caller returned: []"
+  },
+  {
+    "corpus": "zod",
+    "stage": "callers",
+    "tool": "gortex",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "no true caller returned: []"
+  },
+  {
+    "corpus": "zod",
+    "stage": "callers",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "zod",
+    "stage": "callers",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no CLI caller query"
+  },
+  {
+    "corpus": "zod",
+    "stage": "callers",
+    "tool": "serena",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no CLI caller query"
+  },
+  {
+    "corpus": "zod",
+    "stage": "cold",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "zod",
+    "stage": "edit",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  },
+  {
+    "corpus": "zod",
+    "stage": "mcp_search",
+    "tool": "codeql",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "zod",
+    "stage": "mcp_search",
+    "tool": "graphify",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "MCP stdout closed before matching response"
+  },
+  {
+    "corpus": "zod",
+    "stage": "mcp_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "zod",
+    "stage": "mcp_search",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no MCP symbol search"
+  },
+  {
+    "corpus": "zod",
+    "stage": "query_search",
+    "tool": "graphify",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "unverified",
+    "reason": "failed cell: zod-graphify-r0-search; see 00504-zod-graphify-r0-search.stderr"
+  },
+  {
+    "corpus": "zod",
+    "stage": "query_search",
+    "tool": "scip",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "an index format with no query command"
+  },
+  {
+    "corpus": "zod",
+    "stage": "query_search",
+    "tool": "serena",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no CLI symbol search"
+  },
+  {
+    "corpus": "zod",
+    "stage": "refresh",
+    "tool": "semgrep",
+    "verified_reps": 0,
+    "reps": 2,
+    "status": "not_applicable",
+    "reason": "no index step"
+  }
+]
