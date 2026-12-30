@@ -5265,10 +5265,8 @@ impl Store {
                     )?;
                     if has_prev_intel {
                         tx.execute(
-                            "INSERT INTO generation_god_nodes
-                             (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
-                             SELECT ?1, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span
-                               FROM generation_god_nodes WHERE generation_id = ?2",
+                            "INSERT INTO god_node_lists (generation_id, list_id)
+                             SELECT ?1, list_id FROM god_node_lists WHERE generation_id = ?2",
                             params![gen_id, prev],
                         )?;
                         tx.execute(
@@ -5415,18 +5413,32 @@ impl Store {
                         )
                     }
                 };
-                {
-                    let mut insert_god = tx.prepare(
-                        "INSERT INTO generation_god_nodes
-                     (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                if !precomputed.god_nodes.is_empty() {
+                    tx.execute(
+                        "INSERT INTO god_node_lists (generation_id, list_id) VALUES (?1, ?1)",
+                        params![gen_id],
                     )?;
-                    for node in &precomputed.god_nodes {
+                    let mut god_symbols = TextIds::open(&tx, SYMBOL_TEXTS)?;
+                    if precomputed.god_nodes.len() > 256 {
+                        god_symbols.load(&tx)?;
+                    }
+                    god_symbols.intern_all(
+                        &tx,
+                        precomputed.god_nodes.iter().map(|node| node.id.as_str()),
+                    )?;
+                    let mut insert_god = tx.prepare(
+                        "INSERT INTO god_node_reports
+                         (list_id, ordinal, file_id, symbol_id, degree, fan_in, fan_out, body_nodes, byte_span)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )?;
+                    for (ordinal, node) in precomputed.god_nodes.iter().enumerate() {
                         let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &node.path)?;
+                        let symbol_id = god_symbols.id(&node.id)?;
                         insert_god.execute(params![
                             gen_id,
+                            i64::try_from(ordinal).unwrap_or(i64::MAX),
                             i64::from(file_id),
-                            node.id,
+                            symbol_id,
                             i64::from(node.degree),
                             i64::from(node.fan_in),
                             i64::from(node.fan_out),

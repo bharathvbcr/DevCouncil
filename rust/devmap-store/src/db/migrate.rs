@@ -23,7 +23,8 @@ use crate::schema::{
     V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES, V47_LEDGER_SWAP,
     V47_LEDGER_TABLES, V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP,
     V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL,
-    V48_DEAD_SWAP, V48_TABLES, VALIDITY_RANGE_TABLES,
+    V48_DEAD_SWAP, V48_TABLES, V49_GOD_NODES_BACKFILL, V49_GOD_NODES_SWAP, V49_TABLES,
+    VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -606,7 +607,11 @@ impl Store {
     /// The v44 rung: create precomputed graph-intelligence summary tables
     /// ([`MIGRATION_V43_TO_V44`]).
     fn migrate_to_v44(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V43_TO_V44)?;
+        if Self::relation_is_table(conn, "god_node_reports")? {
+            conn.execute_batch(&without_indexes_on_views(MIGRATION_V43_TO_V44))?;
+        } else {
+            conn.execute_batch(MIGRATION_V43_TO_V44)?;
+        }
         Ok(())
     }
 
@@ -712,6 +717,37 @@ impl Store {
         Self::drop_dead_lists_before(conn, newest)
     }
 
+    /// The god-node half of the v49 rung: lists held once per distinct snapshot
+    /// with symbol IDs interned through `symbol_texts` ([`V49_TABLES`]).
+    ///
+    /// Guarded on the shape and counted on both sides like the v48 rung: the
+    /// god-node rows of every generation, by generation.
+    fn share_god_nodes(conn: &Connection) -> Result<()> {
+        conn.execute_batch(V49_TABLES)?;
+        if !Self::relation_is_table(conn, "generation_god_nodes")? {
+            return Ok(());
+        }
+        let god_rows = || -> Result<Vec<(i64, i64)>> {
+            conn.prepare(
+                "SELECT generation_id, COUNT(*) FROM generation_god_nodes
+                  GROUP BY generation_id ORDER BY generation_id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        };
+        let before = god_rows()?;
+        conn.execute_batch(V49_GOD_NODES_BACKFILL)?;
+        conn.execute_batch(V49_GOD_NODES_SWAP)?;
+        let after = god_rows()?;
+        if before != after {
+            return Err(refusal(format!(
+                "moving `generation_god_nodes` to schema 49 changed its rows per generation: \
+                 {before:?} before, {after:?} after; the store has been left unmigrated"
+            )));
+        }
+        Ok(())
+    }
+
     /// Take the dead-symbol list out of the analysis document of every
     /// generation before `newest`.
     ///
@@ -735,7 +771,8 @@ impl Store {
     }
 
     /// The v49 rung: `payload_nodes.is_test_scoped` ([`MIGRATION_V48_TO_V49`]),
-    /// read out of the stored extractions.
+    /// read out of the stored extractions, and the god-node lists each held once
+    /// ([`Self::share_god_nodes`]).
     ///
     /// An extraction that cannot be read does not stop the upgrade, but it says
     /// nothing about its symbols either, so it is named on stderr.
@@ -746,7 +783,7 @@ impl Store {
         if let Some(unread) = Self::backfill_test_scopes(conn)? {
             eprintln!("devmap-store: {unread}");
         }
-        Ok(())
+        Self::share_god_nodes(conn)
     }
 
     /// Set `payload_nodes.is_test_scoped` from every stored extraction, one at

@@ -77,6 +77,28 @@ END;
 macro_rules! v49_to_v48 {
     () => {
         "
+        CREATE TABLE generation_god_nodes_v48 (
+            generation_id INTEGER NOT NULL,
+            file_id       INTEGER NOT NULL,
+            id            TEXT NOT NULL,
+            degree        INTEGER NOT NULL,
+            fan_in        INTEGER NOT NULL,
+            fan_out       INTEGER NOT NULL,
+            body_nodes    INTEGER,
+            byte_span     INTEGER
+        );
+        INSERT INTO generation_god_nodes_v48
+            (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
+        SELECT generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span
+          FROM generation_god_nodes;
+        DROP VIEW generation_god_nodes;
+        ALTER TABLE generation_god_nodes_v48 RENAME TO generation_god_nodes;
+        CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_rank
+            ON generation_god_nodes(generation_id, degree DESC);
+        CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_file
+            ON generation_god_nodes(generation_id, file_id);
+        DROP TABLE god_node_reports;
+        DROP TABLE god_node_lists;
         ALTER TABLE payload_nodes DROP COLUMN is_test_scoped;
         PRAGMA user_version = 48;
 "
@@ -282,7 +304,9 @@ PRAGMA user_version = 45;
     };
 }
 
-/// Undo `Store::migrate_to_v49`.
+/// Undo `Store::migrate_to_v49`: materialise `generation_god_nodes` back into
+/// the v48 table and indexes, drop `god_node_reports` and `god_node_lists`, and
+/// drop `payload_nodes.is_test_scoped`.
 #[allow(dead_code)]
 pub const REDUCE_V49_TO_V48: &str = v49_to_v48!();
 

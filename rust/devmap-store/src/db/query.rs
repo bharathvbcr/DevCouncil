@@ -3589,7 +3589,7 @@ impl Store {
         }))
     }
 
-    /// Read ranked `god_nodes` from v44 `generation_god_nodes` in O(k).
+    /// Read ranked `god_nodes` from v49 `god_node_lists` / `god_node_reports` in O(k).
     ///
     /// Returns `(nodes, total_matching)` where `total_matching` is the exact
     /// pre-limit count (repo-wide when `scope` is `None`, or under `scope`
@@ -3604,6 +3604,16 @@ impl Store {
     ) -> Result<(Vec<GodNode>, usize)> {
         let conn = lock_conn(&self.conn)?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok((Vec::new(), 0));
+        };
+        let Some(list_id): Option<i64> = snapshot
+            .query_row(
+                "SELECT list_id FROM god_node_lists WHERE generation_id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
             return Ok((Vec::new(), 0));
         };
         let limit_sql = match limit {
@@ -3647,27 +3657,29 @@ impl Store {
             let total: i64 = snapshot.query_row(
                 "SELECT COUNT(*)
                    FROM paths p
-                   JOIN generation_god_nodes g
-                     ON g.generation_id = ?1 AND g.file_id = p.id
+                   JOIN god_node_reports g
+                     ON g.list_id = ?1 AND g.file_id = p.id
                   WHERE (p.path = ?2 OR (p.path >= ?3 AND p.path < ?4))",
-                params![generation, trimmed, prefix_slash, prefix_upper],
+                params![list_id, trimmed, prefix_slash, prefix_upper],
                 |row| row.get(0),
             )?;
             if total <= 0 || limit == Some(0) {
                 return Ok((Vec::new(), total.max(0) as usize));
             }
             let sql = format!(
-                "SELECT g.id, g.degree, g.fan_in, g.fan_out, g.body_nodes, g.byte_span
+                "SELECT s.text, g.degree, g.fan_in, g.fan_out, g.body_nodes, g.byte_span
                    FROM paths p
-                   JOIN generation_god_nodes g
-                     ON g.generation_id = ?1 AND g.file_id = p.id
+                   JOIN god_node_reports g
+                     ON g.list_id = ?1 AND g.file_id = p.id
+                   JOIN symbol_texts s
+                     ON s.id = g.symbol_id
                   WHERE (p.path = ?2 OR (p.path >= ?3 AND p.path < ?4))
-                  ORDER BY g.degree DESC, g.id ASC{limit_sql}"
+                  ORDER BY g.ordinal ASC{limit_sql}"
             );
             let mut stmt = snapshot.prepare(&sql)?;
             let rows = stmt
                 .query_map(
-                    params![generation, trimmed, prefix_slash, prefix_upper],
+                    params![list_id, trimmed, prefix_slash, prefix_upper],
                     map_row,
                 )?
                 .collect::<Result<Vec<_>>>()?;
@@ -3687,14 +3699,16 @@ impl Store {
                 return Ok((Vec::new(), total.max(0) as usize));
             }
             let sql = format!(
-                "SELECT id, degree, fan_in, fan_out, body_nodes, byte_span
-                   FROM generation_god_nodes
-                  WHERE generation_id = ?1
-                  ORDER BY degree DESC, id ASC{limit_sql}"
+                "SELECT s.text, g.degree, g.fan_in, g.fan_out, g.body_nodes, g.byte_span
+                   FROM god_node_reports g
+                   JOIN symbol_texts s
+                     ON s.id = g.symbol_id
+                  WHERE g.list_id = ?1
+                  ORDER BY g.ordinal ASC{limit_sql}"
             );
             let mut stmt = snapshot.prepare(&sql)?;
             let rows = stmt
-                .query_map(params![generation], map_row)?
+                .query_map(params![list_id], map_row)?
                 .collect::<Result<Vec<_>>>()?;
             Ok((rows, total as usize))
         }

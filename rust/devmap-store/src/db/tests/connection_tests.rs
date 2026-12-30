@@ -1851,14 +1851,10 @@ mod tests {
         assert!(helper.is_test_scoped);
     }
 
-    // Reduce v49 -> v48 by dropping `is_test_scoped` and stamping user_version = 48.
     {
         let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
-        conn.execute_batch(
-            "ALTER TABLE payload_nodes DROP COLUMN is_test_scoped;
-             PRAGMA user_version = 48;",
-        )
-        .expect("reduce to v48");
+        conn.execute_batch(v45_shape::REDUCE_V49_TO_V48)
+            .expect("reduce to v48");
     }
 
     // Re-open as writer: migrates v48 -> v49 and backfills `is_test_scoped` from extraction_json.
@@ -1899,12 +1895,10 @@ mod tests {
     drop(migrated);
     {
         let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite corrupt");
-        conn.execute_batch(
-            "UPDATE file_payloads SET extraction_json = X'deadbeef';
-             ALTER TABLE payload_nodes DROP COLUMN is_test_scoped;
-             PRAGMA user_version = 48;",
-        )
-        .expect("corrupt payload and reduce to v48");
+        conn.execute_batch(v45_shape::REDUCE_V49_TO_V48)
+            .expect("reduce to v48");
+        conn.execute("UPDATE file_payloads SET extraction_json = X'deadbeef'", [])
+            .expect("damage the payload");
     }
     let recovered = Store::open(&db_path).expect("v48->v49 must tolerate corrupt extraction_json");
     let (sizes_after, _) = recovered

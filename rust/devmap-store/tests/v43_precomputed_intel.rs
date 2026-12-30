@@ -255,22 +255,24 @@ fn v42_store_migrates_cleanly_to_v43() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(user_ver, 49);
-    for table in [
-        "generation_intel_meta",
-        "generation_god_nodes",
-        "generation_import_cycles",
-        "generation_file_coupling",
+    for (kind, name) in [
+        ("table", "generation_intel_meta"),
+        ("table", "god_node_lists"),
+        ("table", "god_node_reports"),
+        ("view", "generation_god_nodes"),
+        ("table", "generation_import_cycles"),
+        ("table", "generation_file_coupling"),
     ] {
         let exists: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [table],
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = ?1 AND name = ?2",
+                [kind, name],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(
             exists, 1,
-            "table {table} must exist after v43->v44 migration"
+            "{kind} {name} must exist after v43->v49 migration"
         );
     }
 }
