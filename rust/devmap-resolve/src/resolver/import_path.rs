@@ -66,7 +66,7 @@ impl Resolver {
             format!("{}/{}/__init__.py", dir, py_path),
         ]);
         let mut seen = BTreeSet::new();
-        files.retain(|cand| self.file_symbols.contains_key(cand) && seen.insert(cand.clone()));
+        files.retain(|cand| self.file_symbols_contains(cand) && seen.insert(cand.clone()));
         files
     }
 
@@ -93,7 +93,7 @@ impl Resolver {
             let source_sibling = |this: &Self| {
                 Self::nodenext_source_siblings(&base)
                     .into_iter()
-                    .find(|candidate| this.file_symbols.contains_key(candidate))
+                    .find(|candidate| this.file_symbols_contains(candidate))
             };
             let from_ts = matches!(lang, "typescript" | "tsx");
             if from_ts {
@@ -102,7 +102,7 @@ impl Resolver {
                 }
             }
             for cand in Self::js_module_candidates(&base) {
-                if self.file_symbols.contains_key(&cand) {
+                if self.file_symbols_contains(&cand) {
                     return Some(ResolvedImportTarget::exact(cand));
                 }
             }
@@ -130,13 +130,13 @@ impl Resolver {
                 }
                 for base in bases {
                     for cand in Self::js_module_candidates(&base) {
-                        if self.file_symbols.contains_key(&cand) {
+                        if self.file_symbols_contains(&cand) {
                             return Some(ResolvedImportTarget::exact(cand));
                         }
                     }
                     if let Some(found) = Self::nodenext_source_siblings(&base)
                         .into_iter()
-                        .find(|candidate| self.file_symbols.contains_key(candidate))
+                        .find(|candidate| self.file_symbols_contains(candidate))
                     {
                         return Some(ResolvedImportTarget::exact(found));
                     }
@@ -188,7 +188,7 @@ impl Resolver {
             let mut probe = dir.clone();
             loop {
                 if let Some(candidate) = Self::normalize_rel(&probe, clean_spec) {
-                    if self.file_symbols.contains_key(&candidate) {
+                    if self.file_symbols_contains(&candidate) {
                         return Some(ResolvedImportTarget::exact(candidate));
                     }
                 }
@@ -225,7 +225,7 @@ impl Resolver {
                 };
                 return candidates
                     .into_iter()
-                    .find(|cand| self.file_symbols.contains_key(cand))
+                    .find(|cand| self.file_symbols_contains(cand))
                     .map(ResolvedImportTarget::exact);
             }
             if let Some(found) = self
@@ -244,14 +244,13 @@ impl Resolver {
         if lang == "rust" {
             if clean_spec == "self" {
                 return self
-                    .file_symbols
-                    .contains_key(current_file)
+                    .file_symbols_contains(current_file)
                     .then(|| ResolvedImportTarget::exact(current_file.to_string()));
             }
             if clean_spec == "crate" {
                 let roots = self.rust_module_graph.crate_roots_of(current_file);
                 if let Some(first) = roots.into_iter().next() {
-                    if self.file_symbols.contains_key(&first) {
+                    if self.file_symbols_contains(&first) {
                         return Some(ResolvedImportTarget::exact(first));
                     }
                 }
@@ -264,7 +263,7 @@ impl Resolver {
             if clean_spec == "super" {
                 let parents = self.rust_module_graph.parent_files_of(current_file);
                 if parents.len() == 1 {
-                    if self.file_symbols.contains_key(&parents[0]) {
+                    if self.file_symbols_contains(&parents[0]) {
                         return Some(ResolvedImportTarget::exact(parents[0].clone()));
                     }
                 } else if parents.is_empty() {
@@ -279,7 +278,7 @@ impl Resolver {
                             format!("{module_dir}/lib.rs"),
                             format!("{module_dir}/main.rs"),
                         ] {
-                            if self.file_symbols.contains_key(&candidate) {
+                            if self.file_symbols_contains(&candidate) {
                                 return Some(ResolvedImportTarget::exact(candidate));
                             }
                         }
@@ -297,9 +296,7 @@ impl Resolver {
                     .rust_module_graph
                     .resolve_crate_path(current_file, &parts)
                     .into_iter()
-                    .filter(|(file, inline)| {
-                        inline.is_empty() && self.file_symbols.contains_key(file)
-                    })
+                    .filter(|(file, inline)| inline.is_empty() && self.file_symbols_contains(file))
                     .map(|(file, _)| file)
                     .collect();
                 graph_files.sort();
@@ -314,7 +311,7 @@ impl Resolver {
                         Self::rel_join(&root, &format!("{rust_path}/mod.rs")),
                     ];
                     for cand in &candidates {
-                        if self.file_symbols.contains_key(cand)
+                        if self.file_symbols_contains(cand)
                             && !self
                                 .rust_module_graph
                                 .is_owned_by_disjoint_crate(current_file, cand)
@@ -356,7 +353,7 @@ impl Resolver {
                         .resolve_rel_path(current_file, hops, &probe)
                         .into_iter()
                         .filter(|(file, inline)| {
-                            inline.is_empty() && self.file_symbols.contains_key(file)
+                            inline.is_empty() && self.file_symbols_contains(file)
                         })
                         .map(|(file, _)| file)
                         .collect();
@@ -387,7 +384,7 @@ impl Resolver {
                     };
                     for candidate in [base.clone(), format!("{base}.rs"), format!("{base}/mod.rs")]
                     {
-                        if self.file_symbols.contains_key(&candidate) {
+                        if self.file_symbols_contains(&candidate) {
                             return Some(ResolvedImportTarget::exact(candidate));
                         }
                     }
@@ -412,7 +409,7 @@ impl Resolver {
                         .rust_module_graph
                         .resolve_from_crate_root_file(&lib_file, &parts)
                         .filter(|(file, inline)| {
-                            inline.is_empty() && self.file_symbols.contains_key(file)
+                            inline.is_empty() && self.file_symbols_contains(file)
                         })
                     {
                         return Some(ResolvedImportTarget::exact(file));
@@ -422,14 +419,14 @@ impl Resolver {
                         Self::rel_join(&root, &format!("{module_path}.rs")),
                         Self::rel_join(&root, &format!("{module_path}/mod.rs")),
                     ] {
-                        if self.file_symbols.contains_key(&candidate) {
+                        if self.file_symbols_contains(&candidate) {
                             return Some(ResolvedImportTarget::exact(candidate));
                         }
                     }
                     parts.pop();
                 }
                 for candidate in [lib_file, Self::rel_join(&root, "main.rs")] {
-                    if self.file_symbols.contains_key(&candidate) {
+                    if self.file_symbols_contains(&candidate) {
                         return Some(ResolvedImportTarget::exact(candidate));
                     }
                 }
@@ -520,7 +517,7 @@ impl Resolver {
                 }
             }
             for candidate in &candidates {
-                if self.file_symbols.contains_key(candidate) {
+                if self.file_symbols_contains(candidate) {
                     return Some(ResolvedImportTarget::exact(candidate.clone()));
                 }
             }
@@ -679,7 +676,7 @@ impl Resolver {
             }
             for ext in rule.extensions {
                 let candidate = format!("{base}{ext}");
-                if self.file_symbols.contains_key(&candidate) {
+                if self.file_symbols_contains(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -692,7 +689,7 @@ impl Resolver {
             if !leaf.is_empty() && !has_ps_ext {
                 for entry_ext in [".psm1", ".psd1"] {
                     let candidate = format!("{base}/{leaf}{entry_ext}");
-                    if self.file_symbols.contains_key(&candidate) {
+                    if self.file_symbols_contains(&candidate) {
                         return Some(candidate);
                     }
                 }

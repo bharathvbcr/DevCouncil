@@ -95,19 +95,8 @@ fn counted_over_held(daemon: &Daemon, root: &Path, db: &Path) -> f64 {
         total += bytes;
         println!("PART {name:16} {:>10} KiB", bytes >> 10);
     };
-    let sources = entry
-        .extractions
-        .iter()
-        .filter(|e| e.source_code.is_some())
-        .count();
-    println!(
-        "files {} with source text {sources}",
-        entry.extractions.len()
-    );
-    part("extractions", freed_by(entry.extractions));
     part("resolver", freed_by(entry.resolver));
-    part("resolution", freed_by(entry.resolution));
-    part("reused files", freed_by(entry.reused_files));
+    part("resolution_state", freed_by(entry.resolution_state));
     part("analysis", freed_by(entry.analysis));
     part("architecture", freed_by(entry.architecture));
     part("graph intel", freed_by(entry.precomputed_intel));

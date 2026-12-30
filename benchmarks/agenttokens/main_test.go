@@ -395,53 +395,30 @@ func TestRegradeAnswersAppliesTheCurrentKeyToRecordedAnswers(t *testing.T) {
 	}
 }
 
-func TestArmGEnablesContextPackAndComparesAgainstVAndF(t *testing.T) {
-	if !treated(ArmG) || !plugin(ArmG) || !agentBuild(ArmG) || !contextPackEnabled(ArmG) {
-		t.Fatalf("ArmG must be treated+plugin+agentBuild+contextPackEnabled")
-	}
-	if contextPackEnabled(ArmV) || contextPackEnabled(ArmF) || contextPackEnabled(ArmR) {
-		t.Fatalf("only ArmG should enable DEVMAP_EXP_CONTEXT_PACK")
-	}
-	cfg := defaultConfig()
-	cfg.bench = t.TempDir()
-	cfg.agentBin = filepath.Join(cfg.bench, "fake-devmap")
-	if err := os.WriteFile(cfg.agentBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	hasExp := func(env []string) bool {
-		for _, kv := range env {
-			if kv == "DEVMAP_EXP_CONTEXT_PACK=1" {
-				return true
-			}
+// Two arms with the same setup measure noise and report it as an effect, as arm
+// G did once the context packer it switched on was removed.
+func TestNoTwoArmsHaveTheSameSetup(t *testing.T) {
+	type setup struct{ treated, plugin, agentBuild, retrieval bool }
+	seen := map[setup]string{}
+	for _, arm := range strings.Split(AllArms, "") {
+		s := setup{treated(arm), plugin(arm), agentBuild(arm), retrievalArm(arm)}
+		if other, ok := seen[s]; ok {
+			t.Errorf("arms %s and %s have the same setup %+v", other, arm, s)
 		}
-		return false
+		seen[s] = arm
 	}
-	envG, err := cfg.armEnv(ArmG, t.TempDir(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+	for _, c := range comparisons {
+		if !strings.Contains(AllArms, c[0]) || !strings.Contains(AllArms, c[1]) {
+			t.Errorf("comparison %s/%s names an arm that does not exist", c[0], c[1])
+		}
 	}
-	if !hasExp(envG) {
-		t.Fatalf("ArmG env missing DEVMAP_EXP_CONTEXT_PACK=1: %v", envG)
-	}
-	envF, err := cfg.armEnv(ArmF, t.TempDir(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hasExp(envF) {
-		t.Fatalf("ArmF env must not set DEVMAP_EXP_CONTEXT_PACK=1: %v", envF)
-	}
+}
 
-	rows := []Row{
-		row("t1", ArmV, 1, true, 1000, 0.10),
-		row("t1", ArmF, 1, true, 800, 0.08),
-		row("t1", ArmG, 1, true, 600, 0.06),
-	}
-	s := summarize("exp-cp", rows)
-	if _, ok := s.Estimates["all G/V tokens"]; !ok {
-		t.Fatalf("expected all G/V tokens estimate in %+v", s.Estimates)
-	}
-	if _, ok := s.Estimates["all G/F tokens"]; !ok {
-		t.Fatalf("expected all G/F tokens estimate in %+v", s.Estimates)
+func TestAnArmThatDoesNotExistIsRefused(t *testing.T) {
+	for arms, ok := range map[string]bool{"": true, AllArms: true, "VF": true, "V, F": true, "VFG": false, "vf": false} {
+		if err := (&config{arms: arms}).checkArms(); (err == nil) != ok {
+			t.Errorf("-arms %q: err = %v, want ok = %t", arms, err, ok)
+		}
 	}
 }
 

@@ -165,7 +165,7 @@ const MAX_CALL_SCAN: usize = 64 * 1024;
 /// early, and `in_string_literal` keeps quoted text out of that structure. A
 /// call whose closing paren is not found within `MAX_CALL_SCAN` reads as
 /// unfinished.
-fn call_arguments(source: &str, after: usize) -> Option<(&str, usize)> {
+pub fn call_arguments(source: &str, after: usize) -> Option<(&str, usize)> {
     let rest = source.get(after..)?;
     let mut depth = 0i32;
     let mut quote: Option<char> = None;

@@ -446,11 +446,13 @@ fn call_sites(extraction: &Extraction) -> Vec<&str> {
     names
 }
 
-/// A Fallback page names `onclick` and `url()` without publishing a call edge.
+/// A Fallback page names `onclick` without publishing a call edge, while CSS
+/// declarations emit no call sites.
 ///
 /// The fabrication rule (`mutation_fuzz`) requires `calls` to be empty on
-/// Fallback, Failed, and Skipped. The ledger still needs the site, so it
-/// rides on a Call reference, including through `for_durable_store`.
+/// Fallback, Failed, and Skipped. HTML event handlers still ride on a Call
+/// reference, while CSS value functions (`url()`, `rgb()`, `calc()`,
+/// `linear-gradient()`) are not calls.
 #[test]
 fn a_pattern_recovered_page_names_call_sites_without_call_edges() {
     let html = extract_file(
@@ -472,18 +474,20 @@ fn a_pattern_recovered_page_names_call_sites_without_call_edges() {
     );
     assert_eq!(call_sites(&html), ["kept"]);
 
-    let css = extract_file("site.css", ".a { background: url(\"x.png\"); }\n");
+    let css = extract_file(
+        "site.css",
+        ".a { --ink: red; color: var(--ink); background: url(\"x.png\"), linear-gradient(red, rgb(0, 0, 0)); width: calc(100% - 1rem); }\n",
+    );
     assert!(css.calls.is_empty(), "{:?}", css.calls);
     assert!(
-        call_sites(&css).contains(&"url"),
-        "url() is a call-shaped site: {:?}",
+        call_sites(&css).is_empty(),
+        "CSS declarations must emit zero call sites: {:?}",
         call_sites(&css)
     );
     let durable_css = css.for_durable_store();
     assert!(
-        call_sites(&durable_css).contains(&"url"),
-        "for a call-blind Fallback language like css, the Call reference is \
-         the only copy of the site, so the durable payload has to keep it: {:?}",
+        call_sites(&durable_css).is_empty(),
+        "durable CSS payload must also emit zero call sites: {:?}",
         call_sites(&durable_css)
     );
 
@@ -501,9 +505,10 @@ fn a_pattern_recovered_page_names_call_sites_without_call_edges() {
 /// A NUL byte does not become a call edge.
 ///
 /// A grammar refuses the file, because some scanners do not terminate on it.
-/// A markup file has no such grammar. The byte must not drop a real `url()`
-/// or `onclick` that sits beside it, and it must not publish that site as a
-/// call edge either: the outcome is still Fallback.
+/// A markup file has no such grammar. The byte must not drop a real `onclick`
+/// that sits beside it, and it must not publish that site as a call edge
+/// either: the outcome is still Fallback. CSS declarations emit zero call sites
+/// with or without a NUL byte.
 #[test]
 fn a_nul_byte_publishes_no_call_edge() {
     let rust = extract_file("main.rs", "fn kept() {}\0\n");
@@ -527,8 +532,90 @@ fn a_nul_byte_publishes_no_call_edge() {
     let css = extract_file("site.css", ".a { background: url(\"x.png\"); }\n\0");
     assert!(css.calls.is_empty(), "{:?}", css.calls);
     assert!(
-        call_sites(&css).contains(&"url"),
-        "a NUL later in the file must not drop url(): {:?}",
+        call_sites(&css).is_empty(),
+        "CSS declarations must emit zero call sites even with a NUL byte: {:?}",
         call_sites(&css)
     );
+}
+
+/// Long CSS declarations above `MAX_SELECTOR_BYTES` and at-rules such as
+/// `@import` / `@custom-variant` must still extract `var(--x)` selector uses
+/// without emitting any call sites.
+#[test]
+fn long_css_declarations_and_at_rules_emit_no_call_sites() {
+    let padding = "0 1px 2px rgb(0, 0, 0), ".repeat(300);
+    let source = format!(
+        "@import url(\"tokens.css\");\n\
+         @custom-variant dark (&:where(.dark, .dark *));\n\
+         .card {{\n\
+           --card-shadow: rgba(0, 0, 0, 0.2);\n\
+           box-shadow: {padding} 0 0 1px var(--card-shadow);\n\
+         }}\n"
+    );
+    let css = extract_file("tokens.css", &source);
+    assert!(css.calls.is_empty(), "{:?}", css.calls);
+    assert!(
+        call_sites(&css).is_empty(),
+        "long CSS declarations and at-rules must emit zero call sites: {:?}",
+        call_sites(&css)
+    );
+    assert!(
+        css.references
+            .iter()
+            .any(|r| r.kind == ReferenceKind::Selector && r.name == "--card-shadow"),
+        "long CSS declarations must still extract var(--card-shadow): {:?}",
+        css.references
+    );
+}
+
+/// An event handler is the one text in markup still scanned for calls. The
+/// scan's edge cases used to be held by `url(...)` in a stylesheet.
+#[test]
+fn an_event_handler_scan_survives_hostile_text_and_stops_at_its_cap() {
+    use devmap_extract::model::{ParseOutcome, MAX_CALL_BLIND_SITES};
+
+    let page =
+        |body: &str| extract_file("page.html", &format!("<html><body>{body}</body></html>\n"));
+    for (what, body, callee) in [
+        (
+            "unclosed call",
+            "<b onclick=\"kept(\">x</b>".to_string(),
+            "kept",
+        ),
+        (
+            "non-ASCII callee",
+            "<b onclick=\"名前()\">x</b>".to_string(),
+            "名前",
+        ),
+        (
+            "NUL and an emoji before it",
+            "<b title=\"\0😀\" onclick=\"kept()\">x</b>".to_string(),
+            "kept",
+        ),
+    ] {
+        assert_eq!(call_sites(&page(&body)), [callee], "{what}");
+    }
+
+    let handlers = |count: usize| page(&"<b onclick=\"handler()\">x</b>\n".repeat(count));
+    let recorded = |extraction: &Extraction| {
+        extraction
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Call && r.name == "handler")
+            .count()
+    };
+    let full = handlers(MAX_CALL_BLIND_SITES);
+    assert_eq!(recorded(&full), MAX_CALL_BLIND_SITES);
+    let cut = handlers(MAX_CALL_BLIND_SITES + 1);
+    assert_eq!(recorded(&cut), MAX_CALL_BLIND_SITES);
+    for (extraction, dropped) in [(&full, false), (&cut, true)] {
+        let ParseOutcome::Fallback { reason } = &extraction.parse_outcome else {
+            panic!("{:?}", extraction.parse_outcome);
+        };
+        assert_eq!(
+            reason.contains("1 call site(s) dropped"),
+            dropped,
+            "{reason}"
+        );
+    }
 }

@@ -649,3 +649,129 @@ pub fn call_hidden_dog(h: &HiddenDog) {\n\
         "cross-crate trait-impl method on private struct must not bind; got {from_hidden_dog:?}"
     );
 }
+
+/// The `Contains` edges of a resolution, as `(source file, source, target)`.
+#[cfg(feature = "parse")]
+fn contains_edges(edges: &[ResolvedEdge]) -> Vec<(&str, &str, &str)> {
+    edges
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::Contains)
+        .map(|e| {
+            (
+                e.source_file.as_str(),
+                e.source_symbol.as_str(),
+                e.target_symbol.as_str(),
+            )
+        })
+        .collect()
+}
+
+/// The `Contains` edges whose source is neither their file nor a symbol the
+/// index holds for it.
+#[cfg(feature = "parse")]
+fn dangling_contains_sources<'a>(
+    resolver: &Resolver,
+    edges: &'a [ResolvedEdge],
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    contains_edges(edges)
+        .into_iter()
+        .filter(|(file, source, _)| {
+            source != file
+                && !resolver
+                    .symbol_index_get(source)
+                    .into_iter()
+                    .flatten()
+                    .any(|(path, ..)| resolver.resolve_path(*path) == *file)
+        })
+        .collect()
+}
+
+#[cfg(feature = "parse")]
+fn index_and_resolve(extractions: &[Extraction]) -> (Resolver, ResolutionResult) {
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(extractions);
+    let result = resolver
+        .resolve_all(extractions)
+        .expect("resolution budget");
+    (resolver, result)
+}
+
+/// A Go method may stand in another file than its receiver type. The file
+/// contains it; no type of that file does, and the edge the declaring file
+/// has for its own method stays.
+#[test]
+#[cfg(feature = "parse")]
+fn a_go_split_file_method_is_contained_by_its_file_alone() {
+    let extractions = [
+        extract_file(
+            "policy/file.go",
+            "package policy\n\ntype FileGate struct{}\n\nfunc (g *FileGate) Check() bool { return true }\n",
+        ),
+        extract_file(
+            "policy/host_path.go",
+            "package policy\n\nfunc (g *FileGate) EvaluateHostPath() bool { return g.Check() }\n",
+        ),
+    ];
+    let (resolver, result) = index_and_resolve(&extractions);
+    let contains = contains_edges(&result.edges);
+    let into = |target: &str| -> Vec<&str> {
+        contains
+            .iter()
+            .filter(|(_, _, t)| *t == target)
+            .map(|(_, source, _)| *source)
+            .collect()
+    };
+    assert_eq!(
+        into("policy/host_path.go::FileGate.EvaluateHostPath"),
+        ["policy/host_path.go"]
+    );
+    assert_eq!(
+        into("policy/file.go::FileGate.Check"),
+        ["policy/file.go", "policy/file.go::FileGate"]
+    );
+    assert_eq!(dangling_contains_sources(&resolver, &result.edges), []);
+}
+
+/// The same for a Rust `impl` of a type a sibling file declares, by an
+/// imported name and by a path, and of a type no file declares.
+#[test]
+#[cfg(feature = "parse")]
+fn a_rust_impl_of_a_type_from_elsewhere_adds_no_parent() {
+    let extractions = [
+        extract_file(
+            "src/lib.rs",
+            "mod imported;\nmod crate_path;\nmod ext;\npub struct Engine;\nimpl Engine { pub fn own(&self) {} }\n",
+        ),
+        extract_file(
+            "src/imported.rs",
+            "use super::Engine;\nimpl Engine {\n    pub fn run(&self) {}\n}\n",
+        ),
+        extract_file(
+            "src/crate_path.rs",
+            "impl crate::Engine {\n    pub fn stop(&self) {}\n}\n",
+        ),
+        extract_file(
+            "src/ext.rs",
+            "impl ExternalWidget {\n    pub fn render(&self) {}\n}\n",
+        ),
+    ];
+    let (resolver, result) = index_and_resolve(&extractions);
+    let contains = contains_edges(&result.edges);
+    for (file, method) in [
+        ("src/imported.rs", ".run"),
+        ("src/crate_path.rs", ".stop"),
+        ("src/ext.rs", ".render"),
+    ] {
+        let sources: Vec<&str> = contains
+            .iter()
+            .filter(|(_, _, target)| target.starts_with(file) && target.ends_with(method))
+            .map(|(_, source, _)| *source)
+            .collect();
+        assert_eq!(sources, [file], "{contains:?}");
+    }
+    assert!(
+        contains.contains(&("src/lib.rs", "src/lib.rs::Engine", "src/lib.rs::Engine.own")),
+        "{contains:?}"
+    );
+    assert_eq!(dangling_contains_sources(&resolver, &result.edges), []);
+}

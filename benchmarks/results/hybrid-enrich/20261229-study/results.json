@@ -1,0 +1,643 @@
+{
+  "completed_utc": "2026-12-30T04:12:02.121139+00:00",
+  "devmap_bin": "rust/target/release/devmap",
+  "devmap_sha256": "90bddfe947aeb71da5b43ca4e6c1ecffe7c026e455d5a38014eb220522838749",
+  "four_repo_suite": {
+    "blast": {
+      "baseline": [],
+      "hybrid_enrich": []
+    },
+    "did_not_run_repos": {
+      "click": {
+        "blast_cases": 10,
+        "expected_path": "/tmp/accuracy-corpus/click",
+        "reason": "missing_corpus",
+        "status": "did_not_run",
+        "suspects_cases": 5
+      },
+      "ripgrep": {
+        "blast_cases": 10,
+        "expected_path": "/tmp/accuracy-corpus/ripgrep",
+        "reason": "missing_corpus",
+        "status": "did_not_run",
+        "suspects_cases": 5
+      },
+      "swift-argument-parser": {
+        "blast_cases": 10,
+        "expected_path": "/tmp/accuracy-corpus/swift-argument-parser",
+        "reason": "missing_corpus",
+        "status": "did_not_run",
+        "suspects_cases": 5
+      },
+      "zod": {
+        "blast_cases": 10,
+        "expected_path": "/tmp/accuracy-corpus/zod",
+        "reason": "missing_corpus",
+        "status": "did_not_run",
+        "suspects_cases": 5
+      }
+    },
+    "status": "did_not_run",
+    "suspects": {
+      "baseline": [],
+      "hybrid_enrich": []
+    }
+  },
+  "repeats": 3,
+  "schema_version": 1,
+  "scip_oracle": {
+    "baseline": [
+      {
+        "build": {
+          "exceeded_90s": false,
+          "lsp": null,
+          "rc": 0,
+          "scip": null,
+          "stderr_tail": "",
+          "wall_s": 70.8503
+        },
+        "by_stratum": {
+          "direct": {
+            "capped_answers": 0,
+            "expected": 35,
+            "f1": 0.49253731343283585,
+            "precision": 0.3333333333333333,
+            "recall": 0.9428571428571428,
+            "returned": 99,
+            "symbols": 26,
+            "true_positives": 33,
+            "unverified_cells": 0
+          },
+          "interface": {
+            "capped_answers": 0,
+            "expected": 2,
+            "f1": 0.6666666666666666,
+            "precision": 0.5,
+            "recall": 1.0,
+            "returned": 4,
+            "symbols": 1,
+            "true_positives": 2,
+            "unverified_cells": 0
+          },
+          "namesake": {
+            "capped_answers": 0,
+            "expected": 1,
+            "f1": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "returned": 14,
+            "symbols": 1,
+            "true_positives": 0,
+            "unverified_cells": 0
+          }
+        },
+        "capped_answers": 0,
+        "median_query_wall_s": 0.2731,
+        "overall": {
+          "expected": 38,
+          "f1": 0.49645390070921985,
+          "precision": 0.33980582524271846,
+          "recall": 0.9210526315789473,
+          "returned": 103,
+          "true_positives": 35
+        },
+        "repeat": 1,
+        "unverified_cells": 0
+      },
+      {
+        "build": {
+          "exceeded_90s": false,
+          "lsp": null,
+          "rc": 0,
+          "scip": null,
+          "stderr_tail": "",
+          "wall_s": 70.8503
+        },
+        "by_stratum": {
+          "direct": {
+            "capped_answers": 0,
+            "expected": 35,
+            "f1": 0.49253731343283585,
+            "precision": 0.3333333333333333,
+            "recall": 0.9428571428571428,
+            "returned": 99,
+            "symbols": 26,
+            "true_positives": 33,
+            "unverified_cells": 0
+          },
+          "interface": {
+            "capped_answers": 0,
+            "expected": 2,
+            "f1": 0.6666666666666666,
+            "precision": 0.5,
+            "recall": 1.0,
+            "returned": 4,
+            "symbols": 1,
+            "true_positives": 2,
+            "unverified_cells": 0
+          },
+          "namesake": {
+            "capped_answers": 0,
+            "expected": 1,
+            "f1": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "returned": 14,
+            "symbols": 1,
+            "true_positives": 0,
+            "unverified_cells": 0
+          }
+        },
+        "capped_answers": 0,
+        "median_query_wall_s": 0.2721,
+        "overall": {
+          "expected": 38,
+          "f1": 0.49645390070921985,
+          "precision": 0.33980582524271846,
+          "recall": 0.9210526315789473,
+          "returned": 103,
+          "true_positives": 35
+        },
+        "repeat": 2,
+        "unverified_cells": 0
+      },
+      {
+        "build": {
+          "exceeded_90s": false,
+          "lsp": null,
+          "rc": 0,
+          "scip": null,
+          "stderr_tail": "",
+          "wall_s": 70.8503
+        },
+        "by_stratum": {
+          "direct": {
+            "capped_answers": 0,
+            "expected": 35,
+            "f1": 0.49253731343283585,
+            "precision": 0.3333333333333333,
+            "recall": 0.9428571428571428,
+            "returned": 99,
+            "symbols": 26,
+            "true_positives": 33,
+            "unverified_cells": 0
+          },
+          "interface": {
+            "capped_answers": 0,
+            "expected": 2,
+            "f1": 0.6666666666666666,
+            "precision": 0.5,
+            "recall": 1.0,
+            "returned": 4,
+            "symbols": 1,
+            "true_positives": 2,
+            "unverified_cells": 0
+          },
+          "namesake": {
+            "capped_answers": 0,
+            "expected": 1,
+            "f1": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "returned": 14,
+            "symbols": 1,
+            "true_positives": 0,
+            "unverified_cells": 0
+          }
+        },
+        "capped_answers": 0,
+        "median_query_wall_s": 0.2717,
+        "overall": {
+          "expected": 38,
+          "f1": 0.49645390070921985,
+          "precision": 0.33980582524271846,
+          "recall": 0.9210526315789473,
+          "returned": 103,
+          "true_positives": 35
+        },
+        "repeat": 3,
+        "unverified_cells": 0
+      }
+    ],
+    "hybrid_enrich": [
+      {
+        "build": {
+          "exceeded_90s": true,
+          "lsp": {
+            "edges_added": 301,
+            "reused_edges": 0,
+            "reused_files": 0,
+            "reused_sites": 0,
+            "servers": [
+              {
+                "binary": "typescript-language-server",
+                "did_not_run": "missing_binary",
+                "edges_added": 0,
+                "files_considered": 90,
+                "files_finished": 0,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 0,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": null
+              },
+              {
+                "binary": "pyright-langserver",
+                "did_not_run": "missing_binary",
+                "edges_added": 0,
+                "files_considered": 118,
+                "files_finished": 0,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 0,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": null
+              },
+              {
+                "binary": "rust-analyzer",
+                "did_not_run": "timed_out",
+                "edges_added": 301,
+                "files_considered": 1175,
+                "files_finished": 256,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 4597,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)"
+              }
+            ],
+            "sites_left_unresolved": 633830,
+            "sites_resolved": 301,
+            "skipped_languages": [
+              {
+                "files": 3,
+                "language": "cpp",
+                "sites": 3
+              },
+              {
+                "files": 458,
+                "language": "go",
+                "sites": 4038
+              },
+              {
+                "files": 2,
+                "language": "html",
+                "sites": 2
+              }
+            ]
+          },
+          "rc": 0,
+          "scip": {
+            "edges_added": 0,
+            "elapsed_ms": 12,
+            "eligible_sites": 165809,
+            "indexes": [],
+            "sites_left_unresolved": 634131,
+            "sites_not_examined": 165809,
+            "sites_resolved": 0
+          },
+          "stderr_tail": " undecodable and 4597 as outside the repository; 0 site(s) had no position and 0 file(s) no in-repository URI\nlsp: cpp skipped (no configured server) \u2014 3 file(s), 3 unresolved site(s)\nlsp: go skipped (no configured server) \u2014 458 file(s), 4038 unresolved site(s)\nlsp: html skipped (no configured server) \u2014 2 file(s), 2 unresolved site(s)\nlsp: 301 site(s) resolved, 633830 left in the unresolved ledger",
+          "wall_s": 112.3604
+        },
+        "by_stratum": {
+          "direct": {
+            "capped_answers": 0,
+            "expected": 35,
+            "f1": 0.49253731343283585,
+            "precision": 0.3333333333333333,
+            "recall": 0.9428571428571428,
+            "returned": 99,
+            "symbols": 26,
+            "true_positives": 33,
+            "unverified_cells": 0
+          },
+          "interface": {
+            "capped_answers": 0,
+            "expected": 2,
+            "f1": 0.6666666666666666,
+            "precision": 0.5,
+            "recall": 1.0,
+            "returned": 4,
+            "symbols": 1,
+            "true_positives": 2,
+            "unverified_cells": 0
+          },
+          "namesake": {
+            "capped_answers": 0,
+            "expected": 1,
+            "f1": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "returned": 14,
+            "symbols": 1,
+            "true_positives": 0,
+            "unverified_cells": 0
+          }
+        },
+        "capped_answers": 0,
+        "median_query_wall_s": 0.2736,
+        "overall": {
+          "expected": 38,
+          "f1": 0.49645390070921985,
+          "precision": 0.33980582524271846,
+          "recall": 0.9210526315789473,
+          "returned": 103,
+          "true_positives": 35
+        },
+        "repeat": 1,
+        "unverified_cells": 0
+      },
+      {
+        "build": {
+          "exceeded_90s": true,
+          "lsp": {
+            "edges_added": 301,
+            "reused_edges": 0,
+            "reused_files": 0,
+            "reused_sites": 0,
+            "servers": [
+              {
+                "binary": "typescript-language-server",
+                "did_not_run": "missing_binary",
+                "edges_added": 0,
+                "files_considered": 90,
+                "files_finished": 0,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 0,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": null
+              },
+              {
+                "binary": "pyright-langserver",
+                "did_not_run": "missing_binary",
+                "edges_added": 0,
+                "files_considered": 118,
+                "files_finished": 0,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 0,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": null
+              },
+              {
+                "binary": "rust-analyzer",
+                "did_not_run": "timed_out",
+                "edges_added": 301,
+                "files_considered": 1175,
+                "files_finished": 256,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 4597,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)"
+              }
+            ],
+            "sites_left_unresolved": 633830,
+            "sites_resolved": 301,
+            "skipped_languages": [
+              {
+                "files": 3,
+                "language": "cpp",
+                "sites": 3
+              },
+              {
+                "files": 458,
+                "language": "go",
+                "sites": 4038
+              },
+              {
+                "files": 2,
+                "language": "html",
+                "sites": 2
+              }
+            ]
+          },
+          "rc": 0,
+          "scip": {
+            "edges_added": 0,
+            "elapsed_ms": 12,
+            "eligible_sites": 165809,
+            "indexes": [],
+            "sites_left_unresolved": 634131,
+            "sites_not_examined": 165809,
+            "sites_resolved": 0
+          },
+          "stderr_tail": " undecodable and 4597 as outside the repository; 0 site(s) had no position and 0 file(s) no in-repository URI\nlsp: cpp skipped (no configured server) \u2014 3 file(s), 3 unresolved site(s)\nlsp: go skipped (no configured server) \u2014 458 file(s), 4038 unresolved site(s)\nlsp: html skipped (no configured server) \u2014 2 file(s), 2 unresolved site(s)\nlsp: 301 site(s) resolved, 633830 left in the unresolved ledger",
+          "wall_s": 112.3604
+        },
+        "by_stratum": {
+          "direct": {
+            "capped_answers": 0,
+            "expected": 35,
+            "f1": 0.49253731343283585,
+            "precision": 0.3333333333333333,
+            "recall": 0.9428571428571428,
+            "returned": 99,
+            "symbols": 26,
+            "true_positives": 33,
+            "unverified_cells": 0
+          },
+          "interface": {
+            "capped_answers": 0,
+            "expected": 2,
+            "f1": 0.6666666666666666,
+            "precision": 0.5,
+            "recall": 1.0,
+            "returned": 4,
+            "symbols": 1,
+            "true_positives": 2,
+            "unverified_cells": 0
+          },
+          "namesake": {
+            "capped_answers": 0,
+            "expected": 1,
+            "f1": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "returned": 14,
+            "symbols": 1,
+            "true_positives": 0,
+            "unverified_cells": 0
+          }
+        },
+        "capped_answers": 0,
+        "median_query_wall_s": 0.2708,
+        "overall": {
+          "expected": 38,
+          "f1": 0.49645390070921985,
+          "precision": 0.33980582524271846,
+          "recall": 0.9210526315789473,
+          "returned": 103,
+          "true_positives": 35
+        },
+        "repeat": 2,
+        "unverified_cells": 0
+      },
+      {
+        "build": {
+          "exceeded_90s": true,
+          "lsp": {
+            "edges_added": 301,
+            "reused_edges": 0,
+            "reused_files": 0,
+            "reused_sites": 0,
+            "servers": [
+              {
+                "binary": "typescript-language-server",
+                "did_not_run": "missing_binary",
+                "edges_added": 0,
+                "files_considered": 90,
+                "files_finished": 0,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 0,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": null
+              },
+              {
+                "binary": "pyright-langserver",
+                "did_not_run": "missing_binary",
+                "edges_added": 0,
+                "files_considered": 118,
+                "files_finished": 0,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 0,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": null
+              },
+              {
+                "binary": "rust-analyzer",
+                "did_not_run": "timed_out",
+                "edges_added": 301,
+                "files_considered": 1175,
+                "files_finished": 256,
+                "files_unaddressable": 0,
+                "locations_outside_repo": 4597,
+                "locations_undecodable": 0,
+                "ran": false,
+                "sites_without_position": 0,
+                "stderr_bytes_not_shown": null,
+                "stderr_tail": null,
+                "stderr_tail_incomplete": null,
+                "version": "rust-analyzer 1.100.0 (0ef1bc3 2026-11-09)"
+              }
+            ],
+            "sites_left_unresolved": 633830,
+            "sites_resolved": 301,
+            "skipped_languages": [
+              {
+                "files": 3,
+                "language": "cpp",
+                "sites": 3
+              },
+              {
+                "files": 458,
+                "language": "go",
+                "sites": 4038
+              },
+              {
+                "files": 2,
+                "language": "html",
+                "sites": 2
+              }
+            ]
+          },
+          "rc": 0,
+          "scip": {
+            "edges_added": 0,
+            "elapsed_ms": 12,
+            "eligible_sites": 165809,
+            "indexes": [],
+            "sites_left_unresolved": 634131,
+            "sites_not_examined": 165809,
+            "sites_resolved": 0
+          },
+          "stderr_tail": " undecodable and 4597 as outside the repository; 0 site(s) had no position and 0 file(s) no in-repository URI\nlsp: cpp skipped (no configured server) \u2014 3 file(s), 3 unresolved site(s)\nlsp: go skipped (no configured server) \u2014 458 file(s), 4038 unresolved site(s)\nlsp: html skipped (no configured server) \u2014 2 file(s), 2 unresolved site(s)\nlsp: 301 site(s) resolved, 633830 left in the unresolved ledger",
+          "wall_s": 112.3604
+        },
+        "by_stratum": {
+          "direct": {
+            "capped_answers": 0,
+            "expected": 35,
+            "f1": 0.49253731343283585,
+            "precision": 0.3333333333333333,
+            "recall": 0.9428571428571428,
+            "returned": 99,
+            "symbols": 26,
+            "true_positives": 33,
+            "unverified_cells": 0
+          },
+          "interface": {
+            "capped_answers": 0,
+            "expected": 2,
+            "f1": 0.6666666666666666,
+            "precision": 0.5,
+            "recall": 1.0,
+            "returned": 4,
+            "symbols": 1,
+            "true_positives": 2,
+            "unverified_cells": 0
+          },
+          "namesake": {
+            "capped_answers": 0,
+            "expected": 1,
+            "f1": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "returned": 14,
+            "symbols": 1,
+            "true_positives": 0,
+            "unverified_cells": 0
+          }
+        },
+        "capped_answers": 0,
+        "median_query_wall_s": 0.2782,
+        "overall": {
+          "expected": 38,
+          "f1": 0.49645390070921985,
+          "precision": 0.33980582524271846,
+          "recall": 0.9210526315789473,
+          "returned": 103,
+          "true_positives": 35
+        },
+        "repeat": 3,
+        "unverified_cells": 0
+      }
+    ]
+  },
+  "started_utc": "2026-12-30T04:08:12.254308+00:00"
+}

@@ -2250,8 +2250,8 @@
           },
           "budget_ms": {
             "default": 15000,
-            "description": "Wall-clock planning budget in milliseconds (1 to 300000, default 15000). Daemon IPC and MCP calls remain capped by the 30s daemon query timeout; standalone CLI invocations support the full budget range.",
-            "maximum": 300000,
+            "description": "Wall-clock planning budget in milliseconds (1 to 25000, default 15000). A larger value is refused, because this server stops a call after 30 seconds; `devmap merge-queue-plan --budget-ms` accepts up to 300000.",
+            "maximum": 25000,
             "minimum": 1,
             "type": "integer"
           },

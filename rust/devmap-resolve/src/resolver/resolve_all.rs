@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+use super::call_chain::CallChains;
 use super::ts_chain_types::TsChainMember;
 use super::*;
+use devmap_extract::par_try_map_largest_first;
 
 /// Identity of the resolver rules that produced a resolution.
 ///
@@ -307,7 +309,34 @@ use super::*;
 /// the function below it, and in Rust `a::b::foo(a::b)` no longer hides the
 /// argument's unresolved row in one. Stored Python edges and Rust unresolved rows
 /// of such files are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "52";
+///
+/// 53: a step of a call chain that cannot be typed no longer answers with the
+/// type of the chain's first value, and more steps are typed (Rust above all,
+/// some Python, JS/TS and Swift). A Rust function's generic return type is read
+/// by its path. C, C++, Objective-C, CUDA and PowerShell names of the standard
+/// library are `Builtin` unless the repository declares them, and more DOM names
+/// are `HostGlobal`. SQL routines bind without regard to letter case and by the
+/// schema a call names; a bare SQL builtin is the builtin in every file, and two
+/// routines that differ only in case leave a call open. No SQL call binds to a
+/// trigger. A PowerShell call binds without regard to letter case, and a cmdlet
+/// name the repository declares in any case is not `Builtin`. The saved resolver
+/// snapshot gains a table. A Go file reached only
+/// through a build-variant call counts as wired. Stored edges, unresolved rows
+/// and dead verdicts of these languages are stale.
+///
+/// 53 also covers const object fields: a `ReferenceKind::Name` read of a static
+/// key of a module-level `const` object literal or `StyleSheet.create({...})`
+/// resolves to its `SymbolKind::Field` symbol (`SameFile` or `ImportScoped`, and
+/// `ReceiverType` for `this.key` in a method of the object), while a `Call` on a data field continues to abstain. Stored JS/TS/TSX edges and
+/// unresolved rows of such files are stale.
+///
+/// Under the same number: a split-file method's `Contains` edge no longer names
+/// a parent type its own file does not declare, so stored `Contains` edges are
+/// stale. The index tables are keyed by interned ids, and a receiver, declared
+/// or poisoned type is read by its file, scope and name instead of by one string
+/// joined from them, so the dependency buckets recorded for those tables name
+/// something else.
+pub const RESOLUTION_REUSE_EPOCH: &str = "53";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -748,10 +777,32 @@ impl ResolutionStateSnapshot {
     pub fn into_resolution_result(self, resolver: &Resolver) -> ResolutionResult {
         ResolutionResult {
             edges: self.edges,
-            receiver_types: resolver.receiver_types.as_untracked().clone(),
+            receiver_types: resolver.materialize_receiver_types(),
             reexport_chains: resolver.reexport_chains.as_untracked().clone(),
             unresolved: self.unresolved,
         }
+    }
+
+    /// Temporarily move `edges` and `unresolved` out of this snapshot into a
+    /// [`ResolutionResult`] without cloning, to be moved back via
+    /// [`Self::restore_from_resolution_result`].
+    ///
+    /// Leaves `receiver_types` and `reexport_chains` empty because storage and
+    /// analysis passes do not read them.
+    pub fn take_resolution_result(&mut self) -> ResolutionResult {
+        ResolutionResult {
+            edges: std::mem::take(&mut self.edges),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: std::mem::take(&mut self.unresolved),
+        }
+    }
+
+    /// Move `edges` and `unresolved` back from a [`ResolutionResult`] created
+    /// by [`Self::take_resolution_result`].
+    pub fn restore_from_resolution_result(&mut self, result: ResolutionResult) {
+        self.edges = result.edges;
+        self.unresolved = result.unresolved;
     }
 }
 
@@ -975,6 +1026,13 @@ struct StreamPassConfig {
     chunk_size: usize,
 }
 
+fn file_resolution_weight(ext: &Extraction) -> usize {
+    ext.symbols
+        .len()
+        .saturating_add(ext.calls.len())
+        .saturating_add(ext.references.len())
+}
+
 impl Resolver {
     pub fn resolve_all(
         &self,
@@ -1061,6 +1119,10 @@ impl Resolver {
     ///
     /// Uses pre-collected [`SeamIndexState`] for cross-language seam edges and
     /// emits per-file contract edges while each chunk is resident.
+    ///
+    /// Under the strict pass the next chunk is loaded while the current one
+    /// resolves, so two chunks are resident at once. The degrade pass loads
+    /// after resolving.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_all_streaming_from_chunks_with_limits_reusing<F>(
         &self,
@@ -1119,7 +1181,7 @@ impl Resolver {
     where
         F: FnMut(usize, usize) -> Result<Vec<Extraction>, String>,
     {
-        let global_candidates = Mutex::new(GlobalCandidateCache {
+        let global_candidates = RwLock::new(GlobalCandidateCache {
             degrade,
             ..Default::default()
         });
@@ -1134,46 +1196,82 @@ impl Resolver {
         let mut contract_edges: Vec<ResolvedEdge> = Vec::new();
         self.emit_contract_edges(&[], &mut contract_edges);
 
-        let mut offset = 0usize;
-        while offset < total_files {
-            let count = (total_files - offset).min(chunk_size);
-            let chunk_exts = load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
-            if chunk_exts.is_empty() {
-                break;
-            }
-            offset += chunk_exts.len();
-
-            self.emit_contract_edges_for_files(&chunk_exts, &mut contract_edges);
-
-            let resolve_one =
-                |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
-                    if let Some(cached) = reused.get(&ext.file_path) {
-                        if cached.content_hash == ext.content_hash
-                            && self.dependencies_match(&cached.index_deps)
-                        {
-                            return Ok(None);
-                        }
+        let resolve_one =
+            |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
+                if let Some(cached) = reused.get(&ext.file_path) {
+                    if cached.content_hash == ext.content_hash
+                        && self.dependencies_match(&cached.index_deps)
+                    {
+                        return Ok(None);
                     }
-                    self.resolve_single_file(ext, limits, &global_candidates)
-                        .map(Some)
-                };
-            let chunk_res: Vec<Option<FileResolution>> = if degrade {
-                chunk_exts
+                }
+                self.resolve_single_file(ext, limits, &global_candidates)
+                    .map(Some)
+            };
+
+        let mut offset = 0usize;
+        let mut current_chunk = if offset < total_files {
+            let count = (total_files - offset).min(chunk_size);
+            let loaded = load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
+            offset += loaded.len();
+            loaded
+        } else {
+            Vec::new()
+        };
+
+        while !current_chunk.is_empty() {
+            self.emit_contract_edges_for_files(&current_chunk, &mut contract_edges);
+
+            let (chunk_res, next_chunk) = if degrade {
+                let res = current_chunk
                     .iter()
-                    .map(resolve_one)
-                    .collect::<Result<Vec<_>, _>>()?
+                    .map(&resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let next = if offset < total_files {
+                    let count = (total_files - offset).min(chunk_size);
+                    let loaded =
+                        load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
+                    offset += loaded.len();
+                    loaded
+                } else {
+                    Vec::new()
+                };
+                (res, next)
+            } else if offset < total_files {
+                let next_count = (total_files - offset).min(chunk_size);
+                let next_offset = offset;
+                // `in_place_scope` keeps the loader on this thread, so it need
+                // not be `Send`, and spawns the resolve on the caller's rayon
+                // pool rather than the global one.
+                let mut res_result = None;
+                let next_result = rayon::in_place_scope(|s| {
+                    s.spawn(|_| {
+                        res_result = Some(par_try_map_largest_first(
+                            &current_chunk,
+                            file_resolution_weight,
+                            |_, ext| resolve_one(ext),
+                        ));
+                    });
+                    load_chunk(next_offset, next_count).map_err(StreamedResolutionError::Sink)
+                });
+                let res = res_result.expect("a scope returns only after its spawned work")?;
+                let next = next_result?;
+                offset += next.len();
+                (res, next)
             } else {
-                chunk_exts
-                    .par_iter()
-                    .map(resolve_one)
-                    .collect::<Result<Vec<_>, _>>()?
+                let res =
+                    par_try_map_largest_first(&current_chunk, file_resolution_weight, |_, ext| {
+                        resolve_one(ext)
+                    })?;
+                (res, Vec::new())
             };
 
             chunks_processed += 1;
-            max_chunk_files = max_chunk_files.max(chunk_exts.len());
+            max_chunk_files = max_chunk_files.max(current_chunk.len());
 
-            let mut chunk_outputs: Vec<ChunkFileOutput<'_>> = Vec::with_capacity(chunk_exts.len());
-            for (ext, per) in chunk_exts.iter().zip(chunk_res) {
+            let mut chunk_outputs: Vec<ChunkFileOutput<'_>> =
+                Vec::with_capacity(current_chunk.len());
+            for (ext, per) in current_chunk.iter().zip(chunk_res) {
                 match per {
                     None => {
                         if let Some(cached) = reused.get(&ext.file_path) {
@@ -1241,13 +1339,14 @@ impl Resolver {
             sink.accept_chunk(chunk_outputs)
                 .map_err(StreamedResolutionError::Sink)?;
             // In parallel: a chunk's extractions are many small allocations, and
-            // the next chunk waits for them to be freed.
-            chunk_exts.into_par_iter().for_each(drop);
+            // freeing them before advancing keeps at most two chunks resident.
+            current_chunk.into_par_iter().for_each(drop);
+            current_chunk = next_chunk;
         }
 
         let budget = {
             let cache = global_candidates
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ResolutionBudgetUsage {
                 visits: cache.visits,
@@ -1297,7 +1396,7 @@ impl Resolver {
             budget,
             post_pass_edges,
             inert_values: self.inert_values.as_untracked().clone(),
-            receiver_types: self.receiver_types.as_untracked().clone(),
+            receiver_types: self.materialize_receiver_types(),
             reexport_chains: self.reexport_chains.as_untracked().clone(),
         })
     }
@@ -1358,7 +1457,7 @@ impl Resolver {
             degrade,
             chunk_size,
         } = config;
-        let global_candidates = Mutex::new(GlobalCandidateCache {
+        let global_candidates = RwLock::new(GlobalCandidateCache {
             degrade,
             ..Default::default()
         });
@@ -1386,8 +1485,8 @@ impl Resolver {
         //
         // Sound because `resolve_single_file` reads only `self` — the symbol
         // and type indexes, both immutable and fully built before this point —
-        // and writes only its own file's output. `par_iter().map().collect()`
-        // into a chunk `Vec` preserves input order, and iterating
+        // and writes only its own file's output. `par_try_map_largest_first`
+        // returns a chunk's results in input order, and iterating
         // `extractions.chunks(chunk_size)` in order preserves exact corpus
         // ordering across chunks. Under `LimitPolicy::Degrade` serial retry,
         // the caller installs a 1-thread Rayon pool so `global_candidates` is
@@ -1425,10 +1524,9 @@ impl Resolver {
                     .map(resolve_one)
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                chunk_exts
-                    .par_iter()
-                    .map(resolve_one)
-                    .collect::<Result<Vec<_>, _>>()?
+                par_try_map_largest_first(chunk_exts, file_resolution_weight, |_, ext| {
+                    resolve_one(ext)
+                })?
             };
 
             chunks_processed += 1;
@@ -1506,7 +1604,7 @@ impl Resolver {
 
         let budget = {
             let cache = global_candidates
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ResolutionBudgetUsage {
                 visits: cache.visits,
@@ -1571,7 +1669,7 @@ impl Resolver {
             budget,
             post_pass_edges,
             inert_values: self.inert_values.as_untracked().clone(),
-            receiver_types: self.receiver_types.as_untracked().clone(),
+            receiver_types: self.materialize_receiver_types(),
             reexport_chains: self.reexport_chains.as_untracked().clone(),
         })
     }
@@ -1587,7 +1685,7 @@ impl Resolver {
         meta: &mut ResolutionMetaSnapshot,
         limits: ResolutionLimits,
     ) -> Result<DeltaResolutionPatch, ResolutionLimitError> {
-        let global_candidates = Mutex::new(GlobalCandidateCache {
+        let global_candidates = RwLock::new(GlobalCandidateCache {
             degrade: false,
             ..Default::default()
         });
@@ -1602,7 +1700,7 @@ impl Resolver {
 
         let delta_budget = {
             let cache = global_candidates
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ResolutionBudgetUsage {
                 visits: cache.visits,
@@ -1686,7 +1784,7 @@ impl Resolver {
             removed_or_target,
             new_edges,
             new_unresolved,
-            receiver_types: self.receiver_types.as_untracked().clone(),
+            receiver_types: self.materialize_receiver_types(),
             reexport_chains: self.reexport_chains.as_untracked().clone(),
             usage: meta.usage,
         })
@@ -1706,7 +1804,7 @@ impl Resolver {
         prior_state: &mut ResolutionStateSnapshot,
         limits: ResolutionLimits,
     ) -> Result<ResolutionBudgetUsage, ResolutionLimitError> {
-        let global_candidates = Mutex::new(GlobalCandidateCache {
+        let global_candidates = RwLock::new(GlobalCandidateCache {
             degrade: false,
             ..Default::default()
         });
@@ -1721,7 +1819,7 @@ impl Resolver {
 
         let delta_budget = {
             let cache = global_candidates
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ResolutionBudgetUsage {
                 visits: cache.visits,
@@ -1838,7 +1936,7 @@ impl Resolver {
         &self,
         ext: &Extraction,
         limits: ResolutionLimits,
-        global_candidates: &Mutex<GlobalCandidateCache>,
+        global_candidates: &RwLock<GlobalCandidateCache>,
     ) -> Result<FileResolution, ResolutionLimitError> {
         let dep_guard = deps::DepRecordGuard::push();
         let _glob_memo = super::glob_memo::GlobMemoGuard::open();
@@ -1865,7 +1963,17 @@ impl Resolver {
 
         // Lexical containment. The file owns every symbol declared in it —
         // including nested methods — and a type additionally owns its own
-        // methods, which is exactly the frozen baseline's `contains` shape.
+        // methods. A method of a type another file declares (a Go receiver
+        // method, a Rust `impl` block) names a parent this file does not have:
+        // only the file contains it. The edge from the type is left out rather
+        // than written under the declaring file, because the store groups,
+        // compares and replaces edges by source file, so an edit of this file
+        // would leave the old row there.
+        let local_symbols: std::collections::HashSet<&str> = ext
+            .symbols
+            .iter()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
         for sym in &ext.symbols {
             if sym.kind == SymbolKind::File {
                 continue;
@@ -1890,18 +1998,20 @@ impl Resolver {
                 .as_deref()
                 .filter(|parent| *parent != ext.file_path)
             {
-                edges.push(ResolvedEdge::resolved(
-                    ext.file_path.clone(),
-                    ext.file_path.clone(),
-                    parent.to_string(),
-                    sym.qualified_name.clone(),
-                    EdgeKind::Contains,
-                    Arc::new(Resolution::SameFile {
-                        target_symbol: sym.qualified_name.clone(),
-                        target_file: ext.file_path.clone(),
-                    }),
-                    None,
-                ));
+                if local_symbols.contains(parent) {
+                    edges.push(ResolvedEdge::resolved(
+                        ext.file_path.clone(),
+                        ext.file_path.clone(),
+                        parent.to_string(),
+                        sym.qualified_name.clone(),
+                        EdgeKind::Contains,
+                        Arc::new(Resolution::SameFile {
+                            target_symbol: sym.qualified_name.clone(),
+                            target_file: ext.file_path.clone(),
+                        }),
+                        None,
+                    ));
+                }
             }
         }
 
@@ -2053,6 +2163,8 @@ impl Resolver {
             Default::default()
         };
 
+        let call_chains = CallChains::new(ext, family);
+
         // The Go type evaluator's per-file tables; `None` for a file
         // with no extracted Go facts, which leaves its calls to the
         // name-based ladder below.
@@ -2125,9 +2237,9 @@ impl Resolver {
                     &call.callee_name,
                     binding,
                 ) {
-                    let key = (family, class_type.clone(), "invoke".to_string());
-                    if let Some((target_f, target_symbol)) =
-                        self.type_methods.get(&key).and_then(|hits| {
+                    if let Some((target_f, target_symbol)) = self
+                        .type_methods_get(family, &class_type, "invoke")
+                        .and_then(|hits| {
                             self.type_method_target(
                                 &ext.file_path,
                                 &class_type,
@@ -2166,9 +2278,9 @@ impl Resolver {
                         receiver,
                         binding,
                     ) {
-                        let key = (family, class_type.clone(), call.callee_name.clone());
-                        if let Some((target_f, target_symbol)) =
-                            self.type_methods.get(&key).and_then(|hits| {
+                        if let Some((target_f, target_symbol)) = self
+                            .type_methods_get(family, &class_type, &call.callee_name)
+                            .and_then(|hits| {
                                 self.type_method_target(
                                     &ext.file_path,
                                     &class_type,
@@ -2198,13 +2310,21 @@ impl Resolver {
             // outer-function or closure-local binding.
             let mut local_binding_miss = false;
             if call.receiver_expr.is_none() && resolution.is_none() {
-                if let Some(target_symbol) = self.local_extracted_callee(
-                    &ext.file_path,
-                    family,
-                    &ext.language,
-                    call.caller_symbol.as_deref(),
-                    &call.callee_name,
-                ) {
+                // SQL nests no routine in another, so all this could answer there
+                // is the caller itself, by spelling: a `lower` that wraps the
+                // builtin would call itself. Its rungs are below.
+                let nested = (family != LangFamily::Sql)
+                    .then(|| {
+                        self.local_extracted_callee(
+                            &ext.file_path,
+                            family,
+                            &ext.language,
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        )
+                    })
+                    .flatten();
+                if let Some(target_symbol) = nested {
                     resolution = Some(Arc::new(Resolution::SameFile {
                         target_symbol,
                         target_file: ext.file_path.clone(),
@@ -2266,6 +2386,7 @@ impl Resolver {
             // declares, derefs to, inherits and is blanket-supplied no
             // member of this name (set by the typed-receiver rung).
             let mut rust_member_miss = false;
+            let mut chain_outcome: Option<receiver_types::ChainReceiverOutcome> = None;
             let mut rust_derived_clone = false;
             let mut typed_member_absent = false;
             // A Rust call the receiver's wrapper answers itself
@@ -2456,39 +2577,91 @@ impl Resolver {
                 let is_go_import = go_index
                     .as_ref()
                     .is_some_and(|index| self.go_receiver_is_import(&ext.file_path, index, call));
-                if let Some(class_type) = if is_type_qualifier_chain
+                let resolved_receiver = if is_type_qualifier_chain
                     || is_go_import
                     || ts_member != TsChainMember::NotDecided
                     || resolution.is_some()
                 {
                     None
                 } else if let Some(chain) = receiver_chain {
-                    self.resolve_structured_receiver_chain(
+                    match self.resolve_structured_receiver_chain(
                         &ext.file_path,
                         call.caller_symbol.as_deref(),
                         chain,
                         site_binding,
-                    )
+                    ) {
+                        Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => Some(ty),
+                        Some(hop @ receiver_types::ChainReceiverOutcome::UninferredHop { .. }) => {
+                            chain_outcome = Some(hop);
+                            None
+                        }
+                        None => None,
+                    }
                 } else {
                     match call_result {
                         Some(result_type) => result_type,
-                        None => self.receiver_type_for(
-                            &ext.file_path,
-                            call.caller_symbol.as_deref(),
-                            recv,
-                            site_binding,
-                        ),
+                        None => {
+                            let outcome = self.call_receiver_outcome(
+                                ext,
+                                call,
+                                recv,
+                                site_binding,
+                                &call_chains,
+                            );
+                            match outcome {
+                                Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => {
+                                    Some(ty)
+                                }
+                                unread => {
+                                    chain_outcome = unread;
+                                    None
+                                }
+                            }
+                        }
+                    }
+                };
+                if family == LangFamily::Rust
+                    && matches!(
+                        chain_outcome,
+                        Some(receiver_types::ChainReceiverOutcome::UninferredHop { .. })
+                    )
+                {
+                    if let Some((target_file, target_symbol)) = self.rust_method_of_untyped_chain(
+                        ext,
+                        call,
+                        recv,
+                        site_binding,
+                        &call_chains,
+                    ) {
+                        resolution = Some(Arc::new(Resolution::UniqueGlobal {
+                            target_symbol,
+                            target_file,
+                            family,
+                        }));
                     }
                 }
-                .filter(|_| family.admits(family))
-                .and_then(|ty| {
-                    self.rust_generic_receiver_type(
-                        &ext.file_path,
-                        family,
-                        call.caller_symbol.as_deref(),
-                        ty,
-                    )
-                }) {
+                if let Some(class_type) = resolved_receiver
+                    .filter(|_| family.admits(family))
+                    .filter(|ty| {
+                        family != LangFamily::Rust
+                            || site_binding.is_some()
+                            || !self.rust_receiver_is_module_of(
+                                &ext.file_path,
+                                recv,
+                                ty,
+                                &call.callee_name,
+                                Site::of(call.span.start_byte),
+                            )
+                    })
+                    .and_then(|ty| {
+                        self.rust_generic_receiver_type(
+                            &ext.file_path,
+                            family,
+                            call.caller_symbol.as_deref(),
+                            ty,
+                        )
+                    })
+                {
                     // Python names its class: the file's own `class`
                     // statement, else the import that bound it. A flat
                     // `type_methods` hit in another file's namesake is
@@ -2530,7 +2703,6 @@ impl Resolver {
                             php_namespace::PhpVerdict::PassThrough => {}
                         }
                     }
-                    let key = (family, class_type.clone(), call.callee_name.clone());
                     let own = self
                         .receiver_method_through_deref(
                             ext,
@@ -2552,7 +2724,7 @@ impl Resolver {
                             family,
                             LangFamily::Swift | LangFamily::Rust | LangFamily::JsTs
                         )
-                        && !self.type_methods.contains_key(&key))
+                        && !self.type_methods_contains(family, &class_type, &call.callee_name))
                     .then(|| {
                         self.inherited_method(family, &class_type, &call.callee_name)
                             .map(|(file, symbol, _)| (file, symbol))
@@ -2575,7 +2747,7 @@ impl Resolver {
                     let blanket = (family == LangFamily::Rust
                         && own.is_none()
                         && inherited.is_none()
-                        && !self.type_methods.contains_key(&key))
+                        && !self.type_methods_contains(family, &class_type, &call.callee_name))
                     .then(|| {
                         self.rust_blanket_method(
                             &ext.file_path,
@@ -2603,7 +2775,7 @@ impl Resolver {
                         && own.is_none()
                         && inherited.is_none()
                         && blanket.is_none()
-                        && !self.type_methods.contains_key(&key)
+                        && !self.type_methods_contains(family, &class_type, &call.callee_name)
                         && self.declares_type(family, &class_type)
                         && !self.rust_type_is_external_in_caller(
                             &ext.file_path,
@@ -2631,7 +2803,9 @@ impl Resolver {
                         }));
                     }
                     if let Some(((target_f, target_symbol), receiver_type)) = own
-                        .map(|(target, receiver_type)| (target.clone(), receiver_type))
+                        .map(|((f, s), receiver_type)| {
+                            ((f.to_string(), s.to_string()), receiver_type)
+                        })
                         .or_else(|| {
                             inherited.map(|(file, symbol)| ((file, symbol), class_type.clone()))
                         })
@@ -2792,20 +2966,26 @@ impl Resolver {
             // literal can be.
             if resolution.is_none() && family == LangFamily::Rust {
                 if let Some(recv) = call.receiver_expr.as_deref() {
-                    let mut answers: Vec<(&(String, String), &str)> = Vec::new();
+                    let mut answers: Vec<((&str, &str), &str)> = Vec::new();
                     for candidate in Self::rust_literal_types(recv) {
-                        let key = (family, candidate.to_string(), call.callee_name.clone());
-                        for hit in self.type_methods.get(&key).into_iter().flatten() {
-                            answers.push((hit, candidate));
+                        for (path_id, sym_id) in self
+                            .type_methods_get(family, candidate, &call.callee_name)
+                            .into_iter()
+                            .flatten()
+                        {
+                            answers.push((
+                                (self.resolve_path(*path_id), self.resolve_str(*sym_id)),
+                                candidate,
+                            ));
                         }
                     }
                     answers.sort();
                     answers.dedup_by(|a, b| a.0 == b.0);
                     if let [((target_f, target_symbol), receiver_type)] = answers.as_slice() {
                         resolution = Some(Arc::new(Resolution::ReceiverType {
-                            target_symbol: target_symbol.clone(),
-                            target_file: target_f.clone(),
-                            receiver_type: receiver_type.to_string(),
+                            target_symbol: (*target_symbol).to_string(),
+                            target_file: (*target_f).to_string(),
+                            receiver_type: (*receiver_type).to_string(),
                         }));
                     } else if answers.is_empty() && !Self::rust_literal_types(recv).is_empty() {
                         // No impl for the primitive itself: a blanket
@@ -3013,7 +3193,10 @@ impl Resolver {
                     // namespace object is not callable, so the call can
                     // only mean that value.
                     let target_sym = if target_sym == "*" && family == LangFamily::JsTs {
-                        self.default_exports.get(target_f).unwrap_or(target_sym)
+                        self.default_exports
+                            .get(target_f)
+                            .map(String::as_str)
+                            .unwrap_or(target_sym)
                     } else {
                         target_sym
                     };
@@ -3123,6 +3306,7 @@ impl Resolver {
                             recv,
                             &call.callee_name,
                             use_at,
+                            false,
                         ) {
                             jsobjects::ObjectMember::Absent => {
                                 match self.structural_member_target(
@@ -3489,22 +3673,48 @@ impl Resolver {
             // with one class the name occurs once, so the count test
             // passes. A `self.`/`this.` receiver keeps reaching methods,
             // because there the receiver *is* the declaring type.
+            let sql_schema_call = family == LangFamily::Sql && call.receiver_expr.is_some();
+            // What the two bare-name rungs look a SQL or PowerShell callee up
+            // as: the folded name, and for a SQL call that writes its schema
+            // only the routines that schema can hold.
+            let folded_key = resolution
+                .is_none()
+                .then(|| {
+                    self.folded_call_key(family, &call.callee_name, call.receiver_expr.as_deref())
+                })
+                .flatten();
             if resolution.is_none()
-                && call
+                && (call
                     .receiver_expr
                     .as_deref()
                     .is_none_or(Self::receiver_is_self)
+                    || sql_schema_call)
             {
-                if call.receiver_expr.is_none() {
+                if call.receiver_expr.is_none() || sql_schema_call {
                     if ext.language != "java" {
-                        if let Some(target_symbol) = self
-                            .lexical_call_target(
+                        let declared_in_scope = |name: &str| {
+                            self.lexical_call_target(
                                 &ext.file_path,
                                 family,
                                 &ext.language,
                                 call.caller_symbol.as_deref(),
-                                &call.callee_name,
+                                name,
                             )
+                        };
+                        // A bare SQL builtin name is the builtin whatever this
+                        // file declares, as the global rung answers for any other
+                        // file: the system catalog is searched first.
+                        let in_scope = if family == LangFamily::Sql
+                            && !sql_schema_call
+                            && self.names_a_builtin(family, &call.callee_name)
+                        {
+                            None
+                        } else if family == LangFamily::Sql {
+                            folded_key.as_deref().and_then(declared_in_scope)
+                        } else {
+                            declared_in_scope(folded_key.as_deref().unwrap_or(&call.callee_name))
+                        };
+                        if let Some(target_symbol) = in_scope
                             .or_else(|| {
                                 // Two declarations of the name in this file,
                                 // in different modules: the scope walk names
@@ -3827,8 +4037,9 @@ impl Resolver {
                                     continue;
                                 }
                             }
-                            let key = (family, type_name.to_string(), call.callee_name.clone());
-                            if let Some(hits) = self.type_methods.get(&key) {
+                            if let Some(hits) =
+                                self.type_methods_get(family, type_name, &call.callee_name)
+                            {
                                 if let Some((target_f, target_symbol)) = self.type_method_target(
                                     &ext.file_path,
                                     type_name,
@@ -4246,33 +4457,41 @@ impl Resolver {
                 resolution = Some(Arc::new(self.java_bare_call_resolution(ext, call)));
             }
             if resolution.is_none()
-                && call.receiver_expr.is_none()
-                && !self.bare_name_has_other_evidence(
-                    &ext.file_path,
-                    family,
-                    &call.callee_name,
-                    call.caller_symbol.as_deref(),
-                )
+                && (call.receiver_expr.is_none() || folded_key.is_some())
+                && (sql_schema_call
+                    || !self.bare_name_has_other_evidence(
+                        &ext.file_path,
+                        family,
+                        &call.callee_name,
+                        call.caller_symbol.as_deref(),
+                    ))
             {
                 let in_type = self.call_is_inside_a_type(
                     &ext.file_path,
                     family,
                     call.caller_symbol.as_deref(),
                 );
-                let candidates = match local_candidates.get(&(call.callee_name.as_str(), in_type)) {
-                    Some(candidates) => Arc::clone(candidates),
-                    None => {
-                        let candidates = self.global_candidates(
-                            global_candidates,
-                            &ext.file_path,
-                            family,
-                            &call.callee_name,
-                            in_type,
-                            limits,
-                        )?;
-                        local_candidates
-                            .insert((&call.callee_name, in_type), Arc::clone(&candidates));
-                        candidates
+                let look_up = |name: &str| {
+                    self.global_candidates(
+                        global_candidates,
+                        &ext.file_path,
+                        family,
+                        name,
+                        in_type,
+                        limits,
+                    )
+                };
+                let candidates = if let Some(key) = &folded_key {
+                    look_up(key)?
+                } else {
+                    match local_candidates.get(&(call.callee_name.as_str(), in_type)) {
+                        Some(candidates) => Arc::clone(candidates),
+                        None => {
+                            let candidates = look_up(&call.callee_name)?;
+                            local_candidates
+                                .insert((&call.callee_name, in_type), Arc::clone(&candidates));
+                            candidates
+                        }
                     }
                 };
                 if let Some(cap) = candidates.cap.as_ref().filter(|cap| !cap.looked_up) {
@@ -4563,6 +4782,13 @@ impl Resolver {
                                         &call.callee_name,
                                     )
                                 })
+                                .or_else(|| {
+                                    chain_outcome.as_ref().and_then(|outcome| {
+                                        call.receiver_expr.as_deref().and_then(|recv| {
+                                            outcome.format_reason(recv, &call.callee_name)
+                                        })
+                                    })
+                                })
                                 .unwrap_or_else(|| {
                                     format!(
                                         "no resolution ladder rung matched {:?} in {} family {:?}",
@@ -4588,19 +4814,17 @@ impl Resolver {
             let Some(error_type) = conversion.receiver_expr.as_deref() else {
                 continue;
             };
-            let key = (
-                family,
-                error_type.to_string(),
-                conversion.callee_name.clone(),
-            );
-            let Some((target_f, target_sym)) = self.type_methods.get(&key).and_then(|hits| {
-                self.type_method_target(
-                    &ext.file_path,
-                    error_type,
-                    hits,
-                    Site::of(conversion.span.start_byte),
-                )
-            }) else {
+            let Some((target_f, target_sym)) = self
+                .type_methods_get(family, error_type, &conversion.callee_name)
+                .and_then(|hits| {
+                    self.type_method_target(
+                        &ext.file_path,
+                        error_type,
+                        hits,
+                        Site::of(conversion.span.start_byte),
+                    )
+                })
+            else {
                 continue;
             };
             let caller_sym = conversion
@@ -4805,6 +5029,7 @@ impl Resolver {
                 family,
                 reference,
                 go_index.as_ref(),
+                &call_chains,
                 &mut go_ref_unresolved,
             ) {
                 edges.push(edge);

@@ -94,10 +94,10 @@ impl Resolver {
             return 0;
         };
         let mut shapes = 0usize;
-        if self.file_symbols.contains_key(&format!("{joined}.rs")) {
+        if self.file_symbols_contains(&format!("{joined}.rs")) {
             shapes += 1;
         }
-        if self.file_symbols.contains_key(&format!("{joined}/mod.rs")) {
+        if self.file_symbols_contains(&format!("{joined}/mod.rs")) {
             shapes += 1;
         }
         shapes
@@ -137,7 +137,7 @@ impl Resolver {
     }
 
     pub(super) fn consider_indexed(&self, found: &mut Vec<String>, candidate: String) {
-        if self.file_symbols.contains_key(&candidate) {
+        if self.file_symbols_contains(&candidate) {
             found.push(candidate);
         }
     }
@@ -256,7 +256,7 @@ impl Resolver {
             .map(|s| s.inline_chain_at(site.pos))
             .unwrap_or_default();
         if path == "self" {
-            if self.file_symbols.contains_key(file) {
+            if self.file_symbols_contains(file) {
                 found.push((file.to_string(), Vec::new()));
             }
             return found;
@@ -271,7 +271,7 @@ impl Resolver {
                 .rust_module_graph
                 .resolve_rel_path(file, 1, &[])
                 .into_iter()
-                .filter(|(f, _)| self.file_symbols.contains_key(f))
+                .filter(|(f, _)| self.file_symbols_contains(f))
                 .collect();
             if !graph_hits.is_empty() {
                 return graph_hits;
@@ -290,7 +290,7 @@ impl Resolver {
                 .rust_module_graph
                 .resolve_crate_path(file, &segs)
                 .into_iter()
-                .filter(|(f, _)| self.file_symbols.contains_key(f))
+                .filter(|(f, _)| self.file_symbols_contains(f))
                 .collect();
             if !graph_hits.is_empty() {
                 return graph_hits;
@@ -325,7 +325,7 @@ impl Resolver {
                     .rust_module_graph
                     .resolve_self_path_from(file, effective_chain, &segs)
                     .into_iter()
-                    .filter(|(f, _)| self.file_symbols.contains_key(f))
+                    .filter(|(f, _)| self.file_symbols_contains(f))
                     .collect();
                 if !scoped_hits.is_empty() {
                     return scoped_hits;
@@ -343,7 +343,7 @@ impl Resolver {
                 .rust_module_graph
                 .resolve_self_path(file, &segs)
                 .into_iter()
-                .filter(|(f, _)| self.file_symbols.contains_key(f))
+                .filter(|(f, _)| self.file_symbols_contains(f))
                 .collect();
             if !graph_hits.is_empty() {
                 return graph_hits;
@@ -379,7 +379,7 @@ impl Resolver {
                 .rust_module_graph
                 .resolve_rel_path(file, hops, &segs)
                 .into_iter()
-                .filter(|(f, _)| self.file_symbols.contains_key(f))
+                .filter(|(f, _)| self.file_symbols_contains(f))
                 .collect();
             if !graph_hits.is_empty() {
                 return graph_hits;
@@ -407,7 +407,7 @@ impl Resolver {
                     if let Some((f, inline)) = self
                         .rust_module_graph
                         .resolve_from_crate_root_file(&lib_file, &segs)
-                        .filter(|(f, _)| self.file_symbols.contains_key(f))
+                        .filter(|(f, _)| self.file_symbols_contains(f))
                     {
                         return vec![(f, inline)];
                     }
@@ -433,7 +433,7 @@ impl Resolver {
                     .rust_module_graph
                     .resolve_self_path(file, &[path])
                     .into_iter()
-                    .filter(|(f, _)| self.file_symbols.contains_key(f))
+                    .filter(|(f, _)| self.file_symbols_contains(f))
                     .collect();
                 if !graph_hits.is_empty() {
                     return graph_hits;
@@ -759,9 +759,7 @@ impl Resolver {
                 (type_file, type_name_resolved)
             }
         };
-        let hits =
-            self.type_methods
-                .get(&(LangFamily::Rust, home.1.clone(), callee.to_string()))?;
+        let hits = self.type_methods_get(LangFamily::Rust, &home.1, callee)?;
         let (target_file, target_symbol) = if self.rung_enabled(super::RUST_TYPE_PATH_RUNG) {
             let site_scope_id = self
                 .rust_site_scope
@@ -775,11 +773,20 @@ impl Resolver {
                 }
             }
         } else {
-            let mut matched: Vec<&(String, String)> =
-                hits.iter().filter(|(path, _)| path == &home.0).collect();
+            let mut matched: Vec<(String, String)> = hits
+                .iter()
+                .filter(|&&(path, _)| self.resolve_path(path) == home.0)
+                .map(|&(p, s)| {
+                    (
+                        self.resolve_path(p).to_string(),
+                        self.resolve_str(s).to_string(),
+                    )
+                })
+                .collect();
             matched.sort();
             matched.dedup();
-            let (tf, ts) = Self::one_cfg_identity(&matched)?;
+            let refs: Vec<&(String, String)> = matched.iter().collect();
+            let (tf, ts) = Self::one_cfg_identity(&refs)?;
             (tf.clone(), ts.clone())
         };
         if let RustVisResult::Hidden { reason } = self.rust_home_and_member_visible_at(

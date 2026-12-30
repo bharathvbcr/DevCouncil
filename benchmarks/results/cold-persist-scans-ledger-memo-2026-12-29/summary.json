@@ -1,0 +1,101 @@
+{
+  "binaries": {
+    "a": {
+      "path": "/tmp/devmap-baseline",
+      "sha256": "13e7f99734a5ec7a696ad184c2aeb8f6b48decae51aa5090205f7fb5da421322"
+    },
+    "b": {
+      "path": "/tmp/devmap-patched",
+      "sha256": "0bc54f21a398846fd186e150b828b483e0d97ab9260bc9d991991b6561532194"
+    }
+  },
+  "corpus": "/tmp/gitpulse-ff8eefbd2",
+  "index": null,
+  "rounds": 2,
+  "schedule": [
+    [
+      "a",
+      "b"
+    ],
+    [
+      "b",
+      "a"
+    ]
+  ],
+  "built": {
+    "files": 6133,
+    "symbols": 189712,
+    "edges": 758653,
+    "unresolved_calls": 1495362
+  },
+  "arms": {
+    "a": {
+      "wall_s": {
+        "n": 2,
+        "min": 180.12802709900097,
+        "median": 181.6720566010008,
+        "max": 183.21608610300063
+      },
+      "persist_write_s": {
+        "n": 2,
+        "min": 47.128853356,
+        "median": 48.46342314,
+        "max": 49.797992924
+      },
+      "persist_unresolved_s": {
+        "n": 2,
+        "min": 14.239790437,
+        "median": 14.471263297,
+        "max": 14.702736157
+      },
+      "persist_commit_s": {
+        "n": 2,
+        "min": 0.48248353499999996,
+        "median": 0.48756866899999995,
+        "max": 0.492653803
+      },
+      "store_bytes": {
+        "n": 2,
+        "min": 768753664,
+        "median": 768753664.0,
+        "max": 768753664
+      }
+    },
+    "b": {
+      "wall_s": {
+        "n": 2,
+        "min": 173.9219596970006,
+        "median": 177.42895902600003,
+        "max": 180.93595835499946
+      },
+      "persist_write_s": {
+        "n": 2,
+        "min": 46.39083074,
+        "median": 48.8801262095,
+        "max": 51.369421679
+      },
+      "persist_unresolved_s": {
+        "n": 2,
+        "min": 12.267656093,
+        "median": 13.2822229465,
+        "max": 14.296789799999999
+      },
+      "persist_commit_s": {
+        "n": 2,
+        "min": 0.491899591,
+        "median": 0.494570891,
+        "max": 0.497242191
+      },
+      "store_bytes": {
+        "n": 2,
+        "min": 768753664,
+        "median": 768753664.0,
+        "max": 768753664
+      }
+    }
+  },
+  "load_1m_range": [
+    0.8154296875,
+    1.90869140625
+  ]
+}

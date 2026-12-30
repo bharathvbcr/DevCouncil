@@ -3,6 +3,7 @@ use devmap_extract::languages::{capabilities_for_language, Capability};
 use devmap_extract::model::*;
 use devmap_resolve::interned::{EdgeRef, ResolutionView, UnresolvedClassRef, UnresolvedRef};
 use devmap_resolve::model::*;
+use devmap_resolve::resolver::GoVariantDeclarations;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -96,7 +97,7 @@ fn parent_dir(path: &str) -> &str {
 }
 
 /// Go package identity of an extraction: `(directory, package clause)`.
-fn go_package_key(ext: &Extraction) -> Option<(&str, &str)> {
+pub(crate) fn go_package_key(ext: &Extraction) -> Option<(&str, &str)> {
     if ext.language != "go" {
         return None;
     }
@@ -375,8 +376,7 @@ fn go_exported_interface_specs(extractions: &[Extraction]) -> HashMap<(&str, usi
 /// variant — it is a package that does not compile, or an extraction bug, and
 /// either way it is not evidence that the symbol is alive.
 fn go_build_variant_identities(extractions: &[Extraction]) -> HashSet<(&str, &str, String)> {
-    // (package key, identity) -> (files seen, files carrying a constraint)
-    let mut seen: HashMap<(&str, &str, String), (usize, usize)> = HashMap::new();
+    let mut seen: HashMap<(&str, &str, String), GoVariantDeclarations<'_>> = HashMap::new();
     for ext in extractions {
         let Some((dir, package)) = go_package_key(ext) else {
             continue;
@@ -392,13 +392,13 @@ fn go_build_variant_identities(extractions: &[Extraction]) -> HashSet<(&str, &st
             if !in_this_file.insert(identity.clone()) {
                 continue;
             }
-            let entry = seen.entry((dir, package, identity)).or_insert((0, 0));
-            entry.0 += 1;
-            entry.1 += usize::from(ext.go_build_constrained);
+            seen.entry((dir, package, identity))
+                .or_default()
+                .declare(&ext.file_path, ext.go_build_constrained);
         }
     }
     seen.into_iter()
-        .filter(|(_, (files, constrained))| *files >= 2 && files == constrained)
+        .filter(|(_, declared)| declared.are_variants())
         .map(|(key, _)| key)
         .collect()
 }
@@ -1867,15 +1867,39 @@ fn external_supertype_of<'e>(
     None
 }
 
-/// Why an uncalled method that would otherwise be confident is unconfirmed:
-/// something outside the call graph dispatches to it by name.
+/// Every variable that owns a method or a field: a `const` holding an object
+/// literal. Collected once, because a table of ten thousand keys would otherwise
+/// search its file's symbols ten thousand times.
+fn variables_with_members(extractions: &[Extraction]) -> HashSet<&str> {
+    extractions
+        .iter()
+        .flat_map(|ext| {
+            let owners: HashSet<&str> = ext
+                .symbols
+                .iter()
+                .filter(|sym| matches!(sym.kind, SymbolKind::Method | SymbolKind::Field))
+                .filter_map(|sym| sym.parent_symbol.as_deref())
+                .collect();
+            ext.symbols
+                .iter()
+                .filter(|sym| sym.kind == SymbolKind::Variable)
+                .map(|sym| sym.qualified_name.as_str())
+                .filter(move |name| owners.contains(name))
+        })
+        .collect()
+}
+
+/// Why an uncalled member that would otherwise be confident is unconfirmed:
+/// something outside the call graph reaches it by name.
 ///
 /// * **`object_literal_member`** — a TypeScript/JavaScript method declared in
 ///   an object literal (`{ startState() {…}, token() {…} }`,
 ///   `components={{ pre() {…} }}`) is reached through the object, by key, by
 ///   whatever the object is handed to. The extractor parents it on the file,
 ///   or on the module-level `const` that holds the object (`parser.startState`),
-///   never on a class, which is how it is told from a class method.
+///   never on a class, which is how it is told from a class method. A data key
+///   of such a `const` (`LABELS.a`) is read the same way: `LABELS[key]`,
+///   `Object.values(LABELS)` and `{ ...LABELS }` name no key.
 /// * **`external_supertype`** — a method on a class whose supertype chain
 ///   reaches a type the corpus does not declare, in a language where an
 ///   override is not marked.
@@ -1888,21 +1912,32 @@ fn unconfirmed_dispatch_reason(
     identity: &str,
     supertypes: &HashMap<(&str, &str), Vec<(&str, &str)>>,
     external: &HashMap<(&str, &str), &str>,
+    variables_with_members: &HashSet<&str>,
 ) -> Option<String> {
     let language = ext.code_language();
     if sym.kind == SymbolKind::Module && matches!(language, "typescript" | "tsx" | "javascript") {
         return Some(NAMESPACE_READ_UNEXTRACTED.to_string());
     }
+    let owned_by_a_variable = sym
+        .parent_symbol
+        .as_deref()
+        .is_some_and(|parent| variables_with_members.contains(parent));
+    if sym.kind == SymbolKind::Field && owned_by_a_variable {
+        return Some(format!(
+            "{OBJECT_LITERAL_MEMBER}: a key of an object literal, read through the object by a \
+             computed key, a spread or whatever the object is passed to — no read names it, which \
+             is not evidence nothing reads it"
+        ));
+    }
     if sym.kind != SymbolKind::Method || !overrides_without_keyword(language) {
         return None;
     }
     if matches!(language, "typescript" | "tsx" | "javascript")
-        && sym.parent_symbol.as_deref().is_none_or(|parent| {
-            parent == ext.file_path
-                || ext.symbols.iter().any(|owner| {
-                    owner.qualified_name == parent && owner.kind == SymbolKind::Variable
-                })
-        })
+        && (sym
+            .parent_symbol
+            .as_deref()
+            .is_none_or(|parent| parent == ext.file_path)
+            || owned_by_a_variable)
     {
         return Some(format!(
             "{OBJECT_LITERAL_MEMBER}: a method of an object literal, reached through the object \
@@ -5044,6 +5079,7 @@ fn analyze_liveness_inner<R: ResolutionView>(
     let scopes = manifest_scopes(extractions);
     let supertypes = supertypes_by_type(resolution);
     let external_bases = external_supertypes(extractions, &supertypes);
+    let variables_with_members = variables_with_members(extractions);
 
     // Confirmed/unreferenced non-exempt dead symbols (outside call-blind files
     // and excluding caller-uncertain 0.4-tier reports) and their published
@@ -5153,7 +5189,14 @@ fn analyze_liveness_inner<R: ResolutionView>(
 
             let dispatch_reason = (!is_exported && unspared)
                 .then(|| {
-                    unconfirmed_dispatch_reason(ext, sym, &identity, &supertypes, &external_bases)
+                    unconfirmed_dispatch_reason(
+                        ext,
+                        sym,
+                        &identity,
+                        &supertypes,
+                        &external_bases,
+                        &variables_with_members,
+                    )
                 })
                 .flatten();
 
@@ -5431,6 +5474,7 @@ fn analyze_liveness_inner<R: ResolutionView>(
                             &cand.identity,
                             &supertypes,
                             &external_bases,
+                            &variables_with_members,
                         )
                     })
                     .flatten();
@@ -6113,6 +6157,118 @@ mod tests {
                 .iter()
                 .all(|(_, verdict)| *verdict == PartialRegionVerdict::Charged),
             "{verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn sqlite_trigger_schema_paired_with_clean_sql_keeps_index_ready() {
+        let clean = devmap_extract::extract_file(
+            "sql/clean.sql",
+            "CREATE TABLE clean_items (id INTEGER PRIMARY KEY);\n",
+        );
+        assert_eq!(clean.parse_outcome, ParseOutcome::Clean);
+
+        let trigger_schema = devmap_extract::extract_file(
+            "sql/schema.sql",
+            "\
+CREATE TABLE work_items (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL CHECK(json_valid(body))
+);
+CREATE VIRTUAL TABLE work_items_fts USING fts5(title, description);
+CREATE TRIGGER work_items_insert AFTER INSERT ON work_items BEGIN
+    INSERT INTO work_items_fts(rowid,title,description) VALUES(new.rowid,new.title,new.description);
+END;
+CREATE TRIGGER work_items_update AFTER UPDATE OF body ON work_items
+WHEN old.title IS NOT new.title BEGIN
+    INSERT INTO work_items_fts(rowid,title,description) VALUES(new.rowid,new.title,new.description);
+END;
+",
+        );
+        let verdicts = partial_region_verdicts(&trigger_schema);
+        assert!(
+            verdicts
+                .iter()
+                .all(|(_, verdict)| *verdict != PartialRegionVerdict::Charged),
+            "SQLite trigger schema must have 0 charged partial_parse regions: {verdicts:?}"
+        );
+        let coverage = extraction_coverage(&[clean, trigger_schema]);
+        assert_eq!(
+            coverage.partial_parse_files, 0,
+            "expected 0 charged SQL partial_parse files: {coverage:?}"
+        );
+        assert!(
+            coverage.degraded_reason().is_none(),
+            "pairing a clean SQL file with a SQLite trigger schema must keep index_state ready, got: {:?}",
+            coverage.degraded_reason()
+        );
+    }
+
+    #[test]
+    fn devcouncil_workbench_sql_files_recover_triggers_and_eliminate_charged_gaps() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut extractions = Vec::new();
+        for relative in [
+            "dc-store/src/workbench/attention.sql",
+            "dc-store/src/workbench/automation.sql",
+            "dc-store/src/workbench/decisions.sql",
+            "dc-store/src/workbench/enhancements.sql",
+            "dc-store/src/workbench/notifications.sql",
+            "dc-store/src/workbench/runs.sql",
+            "dc-store/src/workbench/schema.sql",
+            "tools/fanout.sql",
+        ] {
+            let path = root.join(relative);
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            extractions.push(devmap_extract::extract_file(relative, &source));
+        }
+
+        let runs = extractions
+            .iter()
+            .find(|e| e.file_path == "dc-store/src/workbench/runs.sql")
+            .unwrap();
+        let schema = extractions
+            .iter()
+            .find(|e| e.file_path == "dc-store/src/workbench/schema.sql")
+            .unwrap();
+
+        assert!(
+            runs.symbols.iter().any(|s| {
+                s.name == "work_run_inputs_immutable" && s.kind == SymbolKind::Function
+            }),
+            "runs.sql must recover work_run_inputs_immutable as Function"
+        );
+        for trigger in ["work_items_insert", "work_items_update"] {
+            assert!(
+                schema
+                    .symbols
+                    .iter()
+                    .any(|s| s.name == trigger && s.kind == SymbolKind::Function),
+                "schema.sql must recover {trigger} as Function"
+            );
+        }
+
+        for ext in [runs, schema] {
+            let verdicts = partial_region_verdicts(ext);
+            assert!(
+                verdicts
+                    .iter()
+                    .all(|(_, v)| *v != PartialRegionVerdict::Charged),
+                "{} must have 0 charged partial_parse regions, got: {verdicts:?}",
+                ext.file_path
+            );
+        }
+
+        let charged_files: Vec<&str> = extractions
+            .iter()
+            .filter(|ext| partial_parse_charged(ext))
+            .map(|ext| ext.file_path.as_str())
+            .collect();
+        assert_eq!(
+            charged_files,
+            vec!["tools/fanout.sql"],
+            "only index-only tools/fanout.sql may remain charged across DevCouncil SQL files"
         );
     }
 

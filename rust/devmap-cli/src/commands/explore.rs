@@ -4,8 +4,8 @@ use crate::cli::Cli;
 use crate::commands::BlastCursorArgs;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
-    emit_blast_radius, emit_daemon_answer, emit_scope, emit_text_footer, emit_truncation,
-    emit_unavailable, emit_walk_incomplete, open_for_read, ReadStore, TextFooter,
+    emit_blast_radius, emit_completeness_footer, emit_daemon_answer, emit_scope, emit_truncation,
+    emit_unavailable, emit_walk_incomplete, open_for_one_question, ReadStore,
     WIDEN_LIMIT_OR_BUDGET,
 };
 
@@ -80,7 +80,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Rejected(err) => return Err(err),
         DaemonQueryOutcome::Fallback => {}
     }
-    let store = open_for_read(cli)?;
+    let store = open_for_one_question(cli)?;
     let report = store.engine().explore_filtered_with_cursor(
         query,
         *limit,
@@ -220,10 +220,7 @@ fn emit_explore(
         report.budget.blast_radius
     );
     emit_blast_radius(&report.blast_radius, verbose);
-    emit_text_footer(
-        &TextFooter::freshness_and_lane(Some(&report.definitions.source_freshness), store),
-        verbose,
-    )
+    emit_completeness_footer(report, store, verbose)
 }
 
 #[cfg(test)]

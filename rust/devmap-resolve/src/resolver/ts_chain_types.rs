@@ -55,7 +55,7 @@ impl Resolver {
             return TsChainMember::Found { file, symbol };
         }
         let hits = self.ts_members_named(&name, member, fields);
-        let reached_by_name = !hits.is_empty() && hits.iter().all(|(hit, _)| *hit != declared_in);
+        let reached_by_name = !hits.is_empty() && hits.iter().all(|&(hit, _)| hit != declared_in);
         if reached_by_name {
             TsChainMember::OnlyOnNamesake
         } else {
@@ -64,24 +64,30 @@ impl Resolver {
     }
 
     /// Every member of this name on any type of this name, in any file.
-    fn ts_members_named(&self, name: &str, member: &str, fields: bool) -> Vec<&TypeDecl> {
-        let key = (LangFamily::JsTs, name.to_string(), member.to_string());
-        let methods = self.type_methods.get(&key).into_iter().flatten();
-        let fields = fields.then(|| self.type_fields.get(&key)).flatten();
-        methods.chain(fields.into_iter().flatten()).collect()
+    fn ts_members_named(&self, name: &str, member: &str, fields: bool) -> Vec<(&str, &str)> {
+        let methods = self
+            .type_methods_get(LangFamily::JsTs, name, member)
+            .into_iter()
+            .flatten();
+        let fields = fields
+            .then(|| self.type_fields_get(LangFamily::JsTs, name, member))
+            .flatten();
+        methods
+            .chain(fields.into_iter().flatten())
+            .map(|&(p, s)| (self.resolve_path(p), self.resolve_str(s)))
+            .collect()
     }
 
     /// The files declaring a class or interface called `name`.
     fn ts_type_files(&self, name: &str) -> BTreeSet<&str> {
-        self.symbol_index
-            .get(name)
+        self.symbol_index_get(name)
             .into_iter()
             .flatten()
             .filter(|(_, kind, family, _)| {
                 *family == LangFamily::JsTs
                     && matches!(kind, SymbolKind::Class | SymbolKind::Interface)
             })
-            .map(|(path, ..)| path.as_str())
+            .map(|&(path, ..)| self.resolve_path(path))
             .collect()
     }
 
@@ -90,22 +96,19 @@ impl Resolver {
     /// both import and declare a top-level name, so a nested class of the
     /// imported name does not take the import's place.
     fn ts_type_decl(&self, file: &str, written: &str) -> Option<TypeDecl> {
-        let imported = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(written));
+        let imported = self.import_bindings_get(file, written);
         let Some((target, original)) = imported else {
             return (!self.names_a_non_local_import(file, written)
                 && self.ts_type_files(written).contains(file))
             .then(|| (written.to_string(), file.to_string()));
         };
-        let name = match original.as_str() {
+        let name = match original {
             "" | "*" => return None,
             "default" => written,
             original => original,
         };
-        if self.ts_type_files(name).contains(target.as_str()) {
-            return Some((name.to_string(), target.clone()));
+        if self.ts_type_files(name).contains(target) {
+            return Some((name.to_string(), target.to_string()));
         }
         let (declared_in, symbol) = self.ts_export_graph_resolve_member(target, name)?;
         let name = symbol.rsplit(['.', ':']).next()?.to_string();
@@ -241,7 +244,7 @@ impl Resolver {
                     self.ts_members_named(&name, member, fields)
                         .into_iter()
                         .filter(|(hit, _)| *hit == file)
-                        .cloned(),
+                        .map(|(f, s)| (f.to_string(), s.to_string())),
                 );
                 // `supertypes` joins namesakes' bases under one name; the ones
                 // this file cannot name are the other declaration's.

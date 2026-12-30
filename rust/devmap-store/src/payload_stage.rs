@@ -73,6 +73,7 @@ struct PreparedNode {
     body_structural: Option<i64>,
     body_nodes: Option<i64>,
     body_sketch: Option<Vec<u8>>,
+    is_test_scoped: i32,
     ask_name: String,
     ask_qname: String,
     ask_doc: String,
@@ -219,6 +220,7 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
             body_structural: sym.body_signature.map(|s| s.structural as i64),
             body_nodes: sym.body_signature.map(|s| i64::from(s.nodes)),
             body_sketch: encode_sketch(sym.body_signature.and_then(|s| s.sketch)),
+            is_test_scoped: sym.is_test_scoped as i32,
             ask_name,
             ask_qname,
             ask_doc,
@@ -437,6 +439,7 @@ impl PayloadStagingDb {
                  body_structural INTEGER,
                  body_nodes INTEGER,
                  body_sketch BLOB,
+                 is_test_scoped INTEGER NOT NULL,
                  ask_name TEXT NOT NULL,
                  ask_qname TEXT NOT NULL,
                  ask_doc TEXT NOT NULL,
@@ -586,8 +589,8 @@ impl PayloadStagingDb {
                 "INSERT INTO staged_nodes
                     (ord, ord_in_file, name, qualified_name, kind, span_start, span_end,
                      is_exported, body_exact, body_structural, body_nodes, body_sketch,
-                     ask_name, ask_qname, ask_doc, ask_body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                     is_test_scoped, ask_name, ask_qname, ask_doc, ask_body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?;
             let mut ins_block = tx.prepare_cached(
                 "INSERT INTO staged_clone_blocks
@@ -649,6 +652,7 @@ impl PayloadStagingDb {
                         node.body_structural,
                         node.body_nodes,
                         node.body_sketch,
+                        node.is_test_scoped,
                         node.ask_name,
                         node.ask_qname,
                         node.ask_doc,

@@ -1764,6 +1764,16 @@ print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.l
             ],
         )
 
+    def test_the_experimental_arm_is_refused_for_a_new_run(self) -> None:
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            ra.main(["--include-experimental-arms"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("DEVMAP_EXP_SUSPECTS_FUSION", err.getvalue())
+
     def test_skipped_lsp_arm_is_reported_as_not_run(self) -> None:
         run = Path(ra.__file__).resolve().parents[1] / "results/accuracy/20261222-exp-receiver-suspects-fusion"
         rows = [
