@@ -1895,7 +1895,7 @@ mod tests {
     assert!(!prod_cand.is_test_scoped);
     assert!(helper_cand.is_test_scoped);
 
-    // Corrupt extraction_json on a v48 store must fall back safely to is_test_scoped = 0.
+    // A document nothing can read leaves the flag at 0 and is counted, not passed over.
     drop(migrated);
     {
         let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite corrupt");
@@ -1914,6 +1914,16 @@ mod tests {
         sizes_after.iter().all(|r| !r.is_test_scoped),
         "corrupt extraction_json must default is_test_scoped safely to false"
     );
+    {
+        let conn = lock_conn(&recovered.conn).unwrap();
+        let unread = Store::backfill_test_scopes(&conn)
+            .expect("backfill over a damaged document")
+            .expect("the damaged document is reported");
+        assert_eq!(
+            (unread.total, unread.paths.as_slice()),
+            (1, &["src/lib.rs".to_string()][..])
+        );
+    }
     drop(recovered);
     let _ = std::fs::remove_dir_all(&dir);
 }

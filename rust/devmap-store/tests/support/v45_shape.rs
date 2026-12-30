@@ -74,6 +74,15 @@ BEGIN
 END;
 ";
 
+macro_rules! v49_to_v48 {
+    () => {
+        "
+        ALTER TABLE payload_nodes DROP COLUMN is_test_scoped;
+        PRAGMA user_version = 48;
+"
+    };
+}
+
 macro_rules! v48_to_v47 {
     () => {
         "
@@ -273,6 +282,10 @@ PRAGMA user_version = 45;
     };
 }
 
+/// Undo `Store::migrate_to_v49`.
+#[allow(dead_code)]
+pub const REDUCE_V49_TO_V48: &str = v49_to_v48!();
+
 /// Undo `Store::migrate_to_v48`, except for the attribution buckets: SQL cannot
 /// open a compressed run, so the v47 table stays empty, as it is in a store that
 /// has none.
@@ -284,6 +297,6 @@ pub const REDUCE_V48_TO_V47: &str = v48_to_v47!();
 #[allow(dead_code)]
 pub const REDUCE_V47_TO_V45: &str = v47_to_v45!();
 
-/// Both of the above, for a store at the current schema.
+/// All of the above, for a store at the current schema.
 #[allow(dead_code)]
-pub const REDUCE_TO_V45: &str = concat!(v48_to_v47!(), v47_to_v45!());
+pub const REDUCE_TO_V45: &str = concat!(v49_to_v48!(), v48_to_v47!(), v47_to_v45!());

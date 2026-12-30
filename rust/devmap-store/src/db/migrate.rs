@@ -29,6 +29,32 @@ use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
 use std::path::Path;
 
+/// The stored extractions the v49 rung could not read, one path per payload.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UnreadTestScopes {
+    pub(super) total: usize,
+    pub(super) paths: Vec<String>,
+}
+
+impl std::fmt::Display for UnreadTestScopes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const NAMED: usize = 5;
+        let count = self.paths.len();
+        write!(
+            f,
+            "{count} of {} stored extractions could not be read, so test code in these files \
+             counts as production code in `clones` and `bloat` until `devmap build --full` \
+             extracts them again: {}",
+            self.total,
+            self.paths[..count.min(NAMED)].join(", ")
+        )?;
+        if count > NAMED {
+            write!(f, " and {} more", count - NAMED)?;
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     pub(super) fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
@@ -708,69 +734,81 @@ impl Store {
         Ok(())
     }
 
-    /// The v49 rung: add `payload_nodes.is_test_scoped` ([`MIGRATION_V48_TO_V49`])
-    /// and backfill `is_test_scoped = 1` from stored `file_payloads.extraction_json`
-    /// one payload at a time so migration keeps memory bounded.
+    /// The v49 rung: `payload_nodes.is_test_scoped` ([`MIGRATION_V48_TO_V49`]),
+    /// read out of the stored extractions.
     ///
-    /// Pre-v49 stores with stripped or corrupt `extraction_json` payloads fall
-    /// back safely to `is_test_scoped = 0` without failing store open.
+    /// An extraction that cannot be read does not stop the upgrade, but it says
+    /// nothing about its symbols either, so it is named on stderr.
     fn migrate_to_v49(conn: &Connection) -> Result<()> {
-        use crate::payload_codec::decode_value;
+        if !Self::has_column(conn, "payload_nodes", "is_test_scoped")? {
+            conn.execute_batch(MIGRATION_V48_TO_V49)?;
+        }
+        if let Some(unread) = Self::backfill_test_scopes(conn)? {
+            eprintln!("devmap-store: {unread}");
+        }
+        Ok(())
+    }
 
+    /// Set `payload_nodes.is_test_scoped` from every stored extraction, one at
+    /// a time so the migration holds one document and not the store's.
+    ///
+    /// `None` when every document was read. The payload of one that was not
+    /// gives up its digest: a payload is reused by that digest, so an unchanged
+    /// file extracted again would land on the damaged row and keep its answer.
+    pub(super) fn backfill_test_scopes(conn: &Connection) -> Result<Option<UnreadTestScopes>> {
         #[derive(serde::Deserialize)]
-        struct PayloadTestScopes {
-            #[serde(default)]
-            symbols: Vec<PayloadSymbolTestScope>,
+        struct TestScopes {
+            symbols: Vec<TestScope>,
         }
         #[derive(serde::Deserialize)]
-        struct PayloadSymbolTestScope {
+        struct TestScope {
             #[serde(default)]
             is_test_scoped: bool,
         }
 
-        if !Self::has_column(conn, "payload_nodes", "is_test_scoped")? {
-            conn.execute_batch(MIGRATION_V48_TO_V49)?;
-        }
-
-        let payload_ids: Vec<i64> = {
-            let mut stmt =
-                conn.prepare("SELECT payload_id FROM file_payloads ORDER BY payload_id")?;
-            let rows = stmt.query_map([], |row| row.get(0))?;
-            rows.collect::<Result<Vec<_>>>()?
-        };
-
-        let mut payload_stmt =
-            conn.prepare("SELECT extraction_json FROM file_payloads WHERE payload_id = ?1")?;
-        let mut update_stmt = conn.prepare(
-            "UPDATE payload_nodes
-                SET is_test_scoped = 1
+        let payload_ids: Vec<i64> = conn
+            .prepare("SELECT payload_id FROM file_payloads ORDER BY payload_id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        let mut read = conn.prepare(
+            "SELECT fp.extraction_json, pa.path
+               FROM file_payloads fp JOIN paths pa ON pa.id = fp.file_id
+              WHERE fp.payload_id = ?1",
+        )?;
+        let mut mark = conn.prepare(
+            "UPDATE payload_nodes SET is_test_scoped = 1
               WHERE payload_id = ?1 AND ord_in_file = ?2",
         )?;
-
-        for payload_id in payload_ids {
-            let json_text: Option<String> = payload_stmt
-                .query_row(params![payload_id], |row| {
-                    Ok(
-                        decode_value(row.get_ref(0)?, "file_payloads.extraction_json")
-                            .ok()
-                            .map(|cow| cow.into_owned()),
-                    )
-                })
-                .optional()?
-                .flatten();
-            let Some(json_text) = json_text else {
+        // Not empty, which the digest backfill of every writer open looks for,
+        // and not 16 bytes, which every digest is.
+        let mut disown = conn.prepare(
+            "UPDATE file_payloads SET payload_digest = CAST('unread ' || payload_id AS BLOB)
+              WHERE payload_id = ?1",
+        )?;
+        let mut unread: Vec<String> = Vec::new();
+        for payload_id in &payload_ids {
+            let (scopes, path) = read.query_row(params![payload_id], |row| {
+                let path: String = row.get(1)?;
+                let scopes = crate::payload_codec::decode_value(row.get_ref(0)?, &path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<TestScopes>(&text).ok());
+                Ok((scopes, path))
+            })?;
+            let Some(scopes) = scopes else {
+                disown.execute(params![payload_id])?;
+                unread.push(path);
                 continue;
             };
-            let Ok(parsed) = serde_json::from_str::<PayloadTestScopes>(&json_text) else {
-                continue;
-            };
-            for (ord_in_file, sym) in parsed.symbols.into_iter().enumerate() {
-                if sym.is_test_scoped {
-                    update_stmt.execute(params![payload_id, ord_in_file as i64])?;
+            for (ord_in_file, symbol) in scopes.symbols.iter().enumerate() {
+                if symbol.is_test_scoped {
+                    mark.execute(params![payload_id, ord_in_file as i64])?;
                 }
             }
         }
-        Ok(())
+        Ok((!unread.is_empty()).then_some(UnreadTestScopes {
+            total: payload_ids.len(),
+            paths: unread,
+        }))
     }
 
     /// Populate `ask_body_fts` for every stored payload, reading one file at a
