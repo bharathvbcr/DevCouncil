@@ -868,9 +868,24 @@ impl Resolver {
                 })
                 .clone();
             self.scope_children
-                .entry((ext.file_path.clone(), parent, sym.name.clone()))
+                .entry((ext.file_path.clone(), parent.clone(), sym.name.clone()))
                 .or_default()
                 .push((sym.kind, Arc::clone(&identity)));
+            if family == LangFamily::Sql && sym.kind == SymbolKind::Function {
+                let lower = sym.name.to_ascii_lowercase();
+                if lower != sym.name {
+                    self.symbol_index.entry(lower.clone()).or_default().push((
+                        ext.file_path.clone(),
+                        sym.kind,
+                        family,
+                        Arc::clone(&identity),
+                    ));
+                    self.scope_children
+                        .entry((ext.file_path.clone(), parent, lower))
+                        .or_default()
+                        .push((sym.kind, Arc::clone(&identity)));
+                }
+            }
             if matches!(sym.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule) {
                 let declaring = self.selector_symbols.entry(sym.name.clone()).or_default();
                 if !declaring.iter().any(|known| known.file == ext.file_path) {

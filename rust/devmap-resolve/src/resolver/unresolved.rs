@@ -160,6 +160,9 @@ impl Resolver {
                         ))
                 })
                 .filter(|(kind, _)| !(for_a_call && Self::is_kotlin_member_property(family, *kind)))
+                .filter(|(kind, _)| {
+                    !(for_a_call && family == LangFamily::Sql && *kind != SymbolKind::Function)
+                })
                 // The right-hand side of `typealias T = pkg.T` names another
                 // declaration, never the alias it sits in.
                 .filter(|(kind, identity)| {

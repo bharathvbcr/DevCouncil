@@ -679,6 +679,10 @@ impl Resolver {
                     family,
                     LangFamily::Rust | LangFamily::Python | LangFamily::JsTs
                 ))
+            // SQL tables, views, types (`Struct`) and schemas (`Module`) are
+            // never invoked as routines; only `Function` (functions,
+            // procedures, triggers) can be called.
+            || (family == LangFamily::Sql && kind != SymbolKind::Function)
     }
 
     /// Whether a symbol of `kind` in `family` is a member the language reaches
