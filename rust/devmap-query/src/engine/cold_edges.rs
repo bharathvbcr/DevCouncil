@@ -82,9 +82,8 @@ impl<'a> StoreQueryEngine<'a> {
             if !is_symbol {
                 return Ok(None);
             }
-            let opposite_starts = self
-                .resolve_starts_from_store(generation, target, false, 0.0, &paths)
-                .unwrap_or_default();
+            let opposite_starts =
+                self.opposite_starts_from_store(generation, target, false, &paths)?;
             if opposite_starts.is_empty() {
                 return Ok(None);
             }
@@ -180,14 +179,12 @@ impl<'a> StoreQueryEngine<'a> {
                 let opp_out = if min_confidence == 0.0 {
                     Vec::new()
                 } else {
-                    self.resolve_starts_from_store(generation, def_id, false, 0.0, &paths)
-                        .unwrap_or_default()
+                    self.opposite_starts_from_store(generation, def_id, false, &paths)?
                 };
                 let opp_in = if min_confidence == 0.0 {
                     Vec::new()
                 } else {
-                    self.resolve_starts_from_store(generation, def_id, true, 0.0, &paths)
-                        .unwrap_or_default()
+                    self.opposite_starts_from_store(generation, def_id, true, &paths)?
                 };
                 if opp_out.is_empty() || opp_in.is_empty() {
                     return Ok(None);
@@ -205,9 +202,7 @@ impl<'a> StoreQueryEngine<'a> {
                     None,
                 )?);
             } else if missing_in && min_confidence > 0.0 {
-                let opp_out = self
-                    .resolve_starts_from_store(generation, def_id, false, 0.0, &paths)
-                    .unwrap_or_default();
+                let opp_out = self.opposite_starts_from_store(generation, def_id, false, &paths)?;
                 if opp_out.is_empty() {
                     return Ok(None);
                 }
@@ -220,9 +215,7 @@ impl<'a> StoreQueryEngine<'a> {
                     None,
                 )?);
             } else if missing_out && min_confidence > 0.0 {
-                let opp_in = self
-                    .resolve_starts_from_store(generation, def_id, true, 0.0, &paths)
-                    .unwrap_or_default();
+                let opp_in = self.opposite_starts_from_store(generation, def_id, true, &paths)?;
                 if opp_in.is_empty() {
                     return Ok(None);
                 }
@@ -291,6 +284,43 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         paths: &[(i64, String)],
     ) -> anyhow::Result<Vec<(String, String)>> {
+        let (starts, check_ambiguity) =
+            self.starts_from_store(generation, target, reverse, min_confidence, paths)?;
+        if check_ambiguity {
+            refuse_ambiguous(target, &starts)?;
+        }
+        Ok(starts)
+    }
+
+    /// The starts on the other side of a target that has none on the side asked
+    /// about, at any confidence. Empty when the name is ambiguous there: the
+    /// caller then reads the decoded edges, which word that refusal. A store
+    /// error or a cancelled query is returned, not taken for "none".
+    fn opposite_starts_from_store(
+        &self,
+        generation: u32,
+        target: &str,
+        reverse: bool,
+        paths: &[(i64, String)],
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let (starts, check_ambiguity) =
+            self.starts_from_store(generation, target, reverse, 0.0, paths)?;
+        if check_ambiguity && refuse_ambiguous(target, &starts).is_err() {
+            return Ok(Vec::new());
+        }
+        Ok(starts)
+    }
+
+    /// Every start `target` names, and whether several must be refused.
+    fn starts_from_store(
+        &self,
+        generation: u32,
+        target: &str,
+        reverse: bool,
+        min_confidence: f32,
+        paths: &[(i64, String)],
+    ) -> anyhow::Result<(Vec<(String, String)>, bool)> {
+        self.cancel.check()?;
         let side = if reverse {
             SymbolEdgeSide::Inbound
         } else {
@@ -470,10 +500,7 @@ impl<'a> StoreQueryEngine<'a> {
 
         let check_ambiguity =
             symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_));
-        if check_ambiguity {
-            refuse_ambiguous(target, &starts)?;
-        }
-        Ok(starts)
+        Ok((starts, check_ambiguity))
     }
 
     /// Expand a bounded BFS frontier from `seed_symbols` for `0..=max_depth`

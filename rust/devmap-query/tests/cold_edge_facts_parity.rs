@@ -592,3 +592,59 @@ fn ask_answers_the_same_by_index_and_decoded_in_a_scope_and_at_the_node_cap() {
     compare_every_way(&db_path, &hub);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A row that cannot be read is a refusal. Taken for "no edges on that side", it
+/// sent the query to decode the whole snapshot and answer as if nothing was wrong.
+#[test]
+fn an_unreadable_edge_row_is_reported_and_not_worked_around() {
+    let (dir, db_path) = build_store("unreadable", &[build_corpus()]);
+    let (leaf, unsure) = ("src/api.py::api_entry", "src/alt.py::alt_caller");
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    // Nothing leads to either of them, not even the file that holds it.
+    raw.execute(
+        "DELETE FROM edge_facts
+          WHERE target_id IN (SELECT id FROM symbol_texts WHERE text IN (?1, ?2))",
+        [leaf, unsure],
+    )
+    .unwrap();
+    let changed = raw
+        .execute(
+            "UPDATE edge_facts
+                SET edge_kind = CAST(edge_kind AS BLOB),
+                    confidence = CASE source_id WHEN unsure.id THEN 0.9 ELSE confidence END,
+                    resolution = CASE source_id WHEN unsure.id THEN 'UniqueGlobal' ELSE resolution END
+               FROM (SELECT id FROM symbol_texts WHERE text = ?2) AS unsure
+              WHERE source_id IN (SELECT id FROM symbol_texts WHERE text IN (?1, ?2))",
+            [leaf, unsure],
+        )
+        .unwrap();
+    assert!(changed >= 2, "{changed}");
+    drop(raw);
+
+    let refused = |what: &str, ask: &dyn Fn(&StoreQueryEngine) -> anyhow::Result<()>| {
+        let store = Store::open_read_only(&db_path).unwrap();
+        let answer = ask(&StoreQueryEngine::new(&store));
+        assert!(
+            answer.is_err() && store.edge_snapshot_decode_calls() == 0,
+            "{what}: {:?} after {} decodes",
+            answer.map_err(|error| error.to_string()),
+            store.edge_snapshot_decode_calls()
+        );
+    };
+    // Impact finds nothing that leads here, so it looks at what this calls.
+    refused("impact", &|engine| {
+        engine
+            .impact(Request {
+                query: leaf.to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            })
+            .map(drop)
+    });
+    // Nothing on either side at this floor, so explore looks below it.
+    refused("explore", &|engine| {
+        engine.explore(unsure, 5, 4_000, 1.0, 3).map(drop)
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
