@@ -908,6 +908,53 @@ fn an_analysis_verdict_rewritten_by_another_connection_is_read_again() {
     );
 }
 
+/// `PRAGMA data_version` and `total_changes` are one connection's own numbers. Two
+/// handles that share their decoded caches can hold equal ones on either side of
+/// a commit, so a verdict one of them read must not answer for the other.
+#[test]
+fn a_sibling_handle_does_not_answer_from_a_verdict_read_before_a_commit() {
+    let dir = TestTempDir::new("fts_wm_sibling_verdicts");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    foreign_unrelated_write(&db_path);
+    let stamp_of = |store: &Store| {
+        let conn = lock_conn(&store.conn).expect("connection");
+        Store::connection_stamp(&conn).expect("stamp")
+    };
+
+    let first = Store::open_read_only(&db_path).expect("open first");
+    assert_eq!(degraded(&first, &db_path), None, "control: still whole");
+    assert!(matches!(
+        first.latest_analysis_status().expect("read"),
+        Some(AnalysisStatus::Ok)
+    ));
+    let before = stamp_of(&first);
+
+    foreign_partial_loss(&db_path);
+    Connection::open(&db_path)
+        .expect("raw open")
+        .execute(
+            "UPDATE generations SET analysis_json =
+                 json_set(analysis_json, '$.status', json('{\"Partial\":{\"reason\":\"cut\"}}'))",
+            [],
+        )
+        .expect("rewrite the verdict");
+
+    let mut second = Store::open_read_only(&db_path).expect("open second");
+    second.share_caches_from(&first);
+    assert_eq!(
+        stamp_of(&second),
+        before,
+        "the case under test: equal stamps on either side of a commit"
+    );
+    let verdict = second.latest_analysis_status().expect("read");
+    let reason = degraded(&second, &db_path);
+    assert!(
+        matches!(verdict, Some(AnalysisStatus::Partial { .. }))
+            && names_a_partial_loss(reason.as_deref()),
+        "analysis: {verdict:?}; index: {reason:?}"
+    );
+}
+
 /// How many times `ask` counted the whole generation through the index.
 fn counts_during(ask: impl FnOnce()) -> usize {
     use super::generation::FTS_REACHABLE_COUNTS;
@@ -1066,7 +1113,7 @@ fn a_held_count_is_never_what_a_stamp_is_written_from() {
             .expect("partial loss");
         let stamp = Store::connection_stamp(&conn).expect("stamp");
         let whole = usize::try_from(symbols).expect("count");
-        *store.caches.fts_reachable.lock().expect("memo") = Some(Keyed::new(gen_id, stamp, whole));
+        *store.fts_reachable.lock().expect("memo") = Some(Keyed::new(gen_id, stamp, whole));
     }
     let reason = degraded(&store, &db_path);
     assert!(names_a_partial_loss(reason.as_deref()), "{reason:?}");

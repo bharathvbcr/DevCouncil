@@ -1332,16 +1332,18 @@ impl<T> SingleflightCache<T> {
 /// Process-local per-generation caches shared across sibling [`Store`] handles
 /// opened on the same store file (e.g., within `StoreLru` or `DaemonReaderPool`).
 ///
-/// Connection-local `ConnectionStamp` caches (`generation_checks` and
-/// `store_health_cache`) remain private to each `Store`.
+/// Everything here is keyed by the generation id alone, because the rows it was
+/// decoded from do not change while the generation stands. A memo that a commit
+/// ends is keyed by one connection's own counters ([`ConnectionStamp`]), which
+/// mean nothing to another connection, so those (`generation_checks`,
+/// `store_health_cache`, `fts_reachable`, `generation_analysis_status`) stay
+/// private to each `Store`.
 pub struct SharedGenerationCaches {
     edge_index: SingleflightCache<GenerationEdges>,
     summary_snapshot: SingleflightCache<crate::summary_snapshot::GenerationSummarySnapshot>,
     scoped_attribution_cache: SingleflightCache<crate::scoped_attribution::ScopedAttributionIndex>,
     docstrings_cache: SingleflightCache<std::collections::HashMap<String, String>>,
     generation_counts: Mutex<Option<(u32, usize, usize)>>,
-    fts_reachable: Mutex<Option<Keyed<usize>>>,
-    generation_analysis_status: Mutex<Option<Keyed<AnalysisStatus, i64>>>,
     source_freshness_cache: Mutex<Option<CachedSourceFreshness>>,
     source_freshness_watcher_live: std::sync::atomic::AtomicBool,
     lazy_walk: Mutex<LazyWalk>,
@@ -1355,8 +1357,6 @@ impl SharedGenerationCaches {
             scoped_attribution_cache: SingleflightCache::new(),
             docstrings_cache: SingleflightCache::new(),
             generation_counts: Mutex::new(None),
-            fts_reachable: Mutex::new(None),
-            generation_analysis_status: Mutex::new(None),
             source_freshness_cache: Mutex::new(None),
             source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
@@ -1364,9 +1364,6 @@ impl SharedGenerationCaches {
     }
 
     pub(crate) fn clear_after_repair(&self) {
-        if let Ok(mut cache) = self.fts_reachable.lock() {
-            *cache = None;
-        }
         if let Ok(mut cache) = self.generation_counts.lock() {
             *cache = None;
         }
@@ -1374,9 +1371,6 @@ impl SharedGenerationCaches {
         self.summary_snapshot.clear();
         self.scoped_attribution_cache.clear();
         self.docstrings_cache.clear();
-        if let Ok(mut cache) = self.generation_analysis_status.lock() {
-            *cache = None;
-        }
     }
 }
 
@@ -1450,6 +1444,34 @@ pub struct Store {
     /// Pooled sibling handles opened on the same store file attach to one shared
     /// container via [`Store::share_caches_from`] or [`Store::attach_shared_caches`].
     caches: std::sync::Arc<SharedGenerationCaches>,
+    /// Symbols reachable through the full-text index, for a handle that cannot
+    /// stamp the store: read-only, or in memory.
+    ///
+    /// The count is a join over every symbol of the generation, 6.5 ms warm and
+    /// 74 ms cold on this repository's 15,034, against a `status` that otherwise
+    /// costs ~3 ms. A handle that can stamp does not consult this: it counts, and
+    /// the watermark it then leaves on disk answers for the unchanged store. So a
+    /// held count can never be what a watermark is written from.
+    ///
+    /// Unlike `generation_counts` this is not immutable: index damage can arrive
+    /// under a standing generation, from another process. It is therefore keyed
+    /// the way `generation_checks` is, by generation *and* [`ConnectionStamp`],
+    /// and bounded in age by [`GENERATION_CHECK_MAX_AGE`].
+    fts_reachable: Mutex<Option<Keyed<usize>>>,
+    /// The analysis status of the generation last asked about.
+    ///
+    /// Reading it means going to the summary blob, which on the ScholarLM corpus
+    /// is milliseconds, and `devmap status` asks for it on every call. A health
+    /// verdict, so a commit by another connection ends it, as it ends the rest of
+    /// them (see `generation_checks`): `store_health` reads the row afresh after
+    /// one, and the two must not disagree about one store.
+    ///
+    /// This handle's own writes do not end it, so the key is the `data_version`
+    /// alone. A daemon asks on every drain, just after writing its queue, and no
+    /// method of [`Store`] rewrites the status of a generation that stands: a save
+    /// writes it under a new id, and a repair, which can replace the file, clears
+    /// this.
+    generation_analysis_status: Mutex<Option<Keyed<AnalysisStatus, i64>>>,
     /// Whole-generation reads `status` makes on every call.
     ///
     /// Scans of the generation's rows (`generation_files` for the payload

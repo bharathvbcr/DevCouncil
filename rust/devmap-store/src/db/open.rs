@@ -369,6 +369,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             caches: std::sync::Arc::new(SharedGenerationCaches::new()),
+            fts_reachable: Mutex::new(None),
+            generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
@@ -653,6 +655,8 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             caches: std::sync::Arc::new(SharedGenerationCaches::new()),
+            fts_reachable: Mutex::new(None),
+            generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
@@ -1661,6 +1665,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             caches: std::sync::Arc::new(SharedGenerationCaches::new()),
+            fts_reachable: Mutex::new(None),
+            generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
@@ -1688,6 +1694,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             caches: std::sync::Arc::new(SharedGenerationCaches::new()),
+            fts_reachable: Mutex::new(None),
+            generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
             store_health_cache: Mutex::new(None),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),

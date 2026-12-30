@@ -2071,8 +2071,7 @@ impl Store {
         let memo = if can_refresh_watermark {
             None
         } else {
-            self.caches
-                .fts_reachable
+            self.fts_reachable
                 .lock()
                 .ok()
                 .and_then(|held| Keyed::holds(&held, generation, stamp).copied())
@@ -2098,7 +2097,7 @@ impl Store {
                     Err(error) => return unreadable(error),
                 };
                 if !can_refresh_watermark {
-                    if let Ok(mut held) = self.caches.fts_reachable.lock() {
+                    if let Ok(mut held) = self.fts_reachable.lock() {
                         *held = Some(Keyed::new(generation, stamp, reachable));
                     }
                 }
@@ -2415,7 +2414,7 @@ impl Store {
         let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
             return Ok(None);
         };
-        if let Ok(held) = self.caches.generation_analysis_status.lock() {
+        if let Ok(held) = self.generation_analysis_status.lock() {
             if let Some(status) = Keyed::holds(&held, generation, stamp.data_version) {
                 return Ok(Some(status.clone()));
             }
@@ -2455,7 +2454,7 @@ impl Store {
                 "stored generation analysis status is invalid: {error}"
             ))
         })?;
-        if let Ok(mut held) = self.caches.generation_analysis_status.lock() {
+        if let Ok(mut held) = self.generation_analysis_status.lock() {
             *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
         }
         Ok(Some(status))
@@ -3066,8 +3065,9 @@ generation {latest}; run `devmap status` to re-verify",
 
     /// Attach this store to an existing [`SharedGenerationCaches`] container.
     ///
-    /// Connection-local `ConnectionStamp` caches (`generation_checks` and
-    /// `store_health_cache`) remain private to this handle.
+    /// Both handles must have the same file open: a container is keyed by
+    /// generation id, which says nothing about which file it was read from.
+    /// Memos keyed by a `ConnectionStamp` remain private to this handle.
     pub fn attach_shared_caches(&mut self, shared: std::sync::Arc<SharedGenerationCaches>) {
         self.caches = shared;
     }
@@ -3659,7 +3659,7 @@ generation {latest}; run `devmap status` to re-verify",
             if let Some((status_json, resolver_epoch, rate_json)) = meta_row {
                 let analysis_status = serde_json::from_str::<AnalysisStatus>(&status_json).ok();
                 if let Some(status) = &analysis_status {
-                    if let Ok(mut held) = self.caches.generation_analysis_status.lock() {
+                    if let Ok(mut held) = self.generation_analysis_status.lock() {
                         *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
                     }
                 }
@@ -3692,7 +3692,7 @@ generation {latest}; run `devmap status` to re-verify",
         };
         let parsed = parse_analysis_status_fields(&raw);
         if let Some(status) = &parsed.analysis_status {
-            if let Ok(mut held) = self.caches.generation_analysis_status.lock() {
+            if let Ok(mut held) = self.generation_analysis_status.lock() {
                 *held = Some(Keyed::new(generation, stamp.data_version, status.clone()));
             }
         }
