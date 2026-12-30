@@ -904,8 +904,9 @@ impl Store {
                 tx.prepare_cached(
                     "INSERT INTO payload_nodes
                         (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                         span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                         span_end, is_exported, body_exact, body_structural, body_nodes,
+                         body_sketch, is_test_scoped)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?
                 .execute(params![
                     payload_id,
@@ -927,6 +928,7 @@ impl Store {
                     sym.body_signature.map(|s| s.structural as i64),
                     sym.body_signature.map(|s| i64::from(s.nodes)),
                     sketch_blob,
+                    sym.is_test_scoped as i32,
                 ])?;
             }
             // Splitting the text into search words is most of the cost of these rows.
@@ -1545,9 +1547,7 @@ impl Store {
                 self.withhold_fts_vouch();
             }
         }
-        if let Ok(mut cache) = self.docstrings_cache.lock() {
-            *cache = None;
-        }
+        self.caches.docstrings_cache.clear();
         spent.attribute_residual(write_started.elapsed().as_secs_f64());
         Ok((gen_id, spent))
     }
@@ -1847,6 +1847,14 @@ impl Store {
         // Files this generation holds: the carried ones, then each fresh
         // extraction as the loop below reaches it.
         let mut member_files: std::collections::HashSet<u32> = carry_file_ids.clone();
+        // In-memory totals accumulated as fresh files are written. On cold and
+        // full-rewrite builds (`prev_gen.is_none() || full_rewrite`), no files
+        // are carried forward, so these equal the generation's exact symbol and
+        // distinct-language counts without re-scanning `generation_nodes` or
+        // `generation_files`.
+        let mut fresh_symbols: i64 = 0;
+        let mut fresh_languages: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         // The extractions that get fresh rows, in iteration order.
         //
@@ -1883,6 +1891,8 @@ impl Store {
                 &open_rows,
                 &mut path_ids,
                 &mut member_files,
+                &mut fresh_symbols,
+                &mut fresh_languages,
                 &mut symbols,
                 &mut values,
                 spent,
@@ -2013,6 +2023,11 @@ impl Store {
                         {
                             let _charge = charge(&mut spent.file_rows);
                             member_files.insert(file_id);
+                            fresh_symbols +=
+                                i64::try_from(extraction.symbols.len()).unwrap_or(i64::MAX);
+                            if !fresh_languages.contains(&extraction.language) {
+                                fresh_languages.insert(extraction.language.clone());
+                            }
                             match open_rows.get(&file_id) {
                                 Some((_, open_payload)) if *open_payload == payload_id => {}
                                 existing => {
@@ -3619,6 +3634,9 @@ impl Store {
                     let mut inserted = 0usize;
                     let mut reason_scratch = String::new();
                     let mut digest_scratch = String::new();
+                    let mut by_reason: std::collections::HashMap<std::rc::Rc<str>, i64> =
+                        std::collections::HashMap::with_capacity(text_id_of.len());
+                    let mut class_memo: Vec<((*const u8, usize), i64)> = Vec::new();
                     let mut write_chunk = |chunk: &[UnresolvedReference]| -> Result<()> {
                         use std::fmt::Write as _;
                         let mut chunk_source_ids: Vec<u32> = Vec::with_capacity(chunk.len());
@@ -3637,20 +3655,41 @@ impl Store {
                             };
                             seen_file_ids.insert(file_id);
                             chunk_source_ids.push(file_id);
-                            reason_scratch.clear();
-                            match unresolved.resolution.as_ref() {
+                            let reason_id = match unresolved.resolution.as_ref() {
                                 devmap_resolve::model::Resolution::Unresolved { reason } => {
-                                    let _ = write!(
-                                        reason_scratch,
-                                        "Unresolved {{ reason: {reason:?} }}"
-                                    );
+                                    if let Some(&id) = by_reason.get(reason.as_str()) {
+                                        id
+                                    } else {
+                                        reason_scratch.clear();
+                                        let _ = write!(
+                                            reason_scratch,
+                                            "Unresolved {{ reason: {reason:?} }}"
+                                        );
+                                        let id = text_id(&reason_scratch, "reason", path)?;
+                                        by_reason.insert(std::rc::Rc::from(reason.as_str()), id);
+                                        id
+                                    }
                                 }
                                 other => {
+                                    reason_scratch.clear();
                                     let _ = write!(reason_scratch, "{other:?}");
+                                    text_id(&reason_scratch, "reason", path)?
                                 }
-                            }
-                            chunk_reason_ids.push(text_id(&reason_scratch, "reason", path)?);
-                            chunk_class_ids.push(text_id(unresolved.class.label(), "class", path)?);
+                            };
+                            chunk_reason_ids.push(reason_id);
+
+                            let label = unresolved.class.label();
+                            let class_key = (label.as_ptr(), label.len());
+                            let class_id =
+                                match class_memo.iter().find(|(seen, _)| *seen == class_key) {
+                                    Some((_, id)) => *id,
+                                    None => {
+                                        let id = text_id(label, "class", path)?;
+                                        class_memo.push((class_key, id));
+                                        id
+                                    }
+                                };
+                            chunk_class_ids.push(class_id);
                             absorb_unresolved_digest(
                                 &mut fresh_unresolved_digests,
                                 file_id,
@@ -4338,12 +4377,17 @@ impl Store {
         // A build is therefore never observable without its history entry, and
         // a rolled-back generation leaves no phantom row behind.
         let history_charge = charge(&mut spent.history);
-        let symbols: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM generation_nodes WHERE generation_id = ?1",
-            params![gen_id],
-            |row| row.get(0),
-        )?;
-        let edges: i64 = if used_scoped_edge_digests {
+        let whole_tree_build = prev_gen.is_none() || full_rewrite;
+        let symbols: i64 = if whole_tree_build {
+            fresh_symbols
+        } else {
+            tx.query_row(
+                "SELECT COUNT(*) FROM generation_nodes WHERE generation_id = ?1",
+                params![gen_id],
+                |row| row.get(0),
+            )?
+        };
+        let edges: i64 = if used_scoped_edge_digests || whole_tree_build {
             i64::from(edge_ord)
         } else {
             tx.query_row(
@@ -4353,11 +4397,15 @@ impl Store {
                 |row| row.get(0),
             )?
         };
-        let files: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM generation_files WHERE generation_id = ?1",
-            params![gen_id],
-            |row| row.get(0),
-        )?;
+        let files: i64 = if whole_tree_build {
+            i64::try_from(member_files.len()).unwrap_or(i64::MAX)
+        } else {
+            tx.query_row(
+                "SELECT COUNT(*) FROM generation_files WHERE generation_id = ?1",
+                params![gen_id],
+                |row| row.get(0),
+            )?
+        };
         // "Confident" and "ambiguous" are the two tiers a reader acts on:
         // an exempt symbol is one liveness could not rule out, so counting it
         // as confidently dead is exactly the dishonesty D6 removed.
@@ -4389,11 +4437,15 @@ impl Store {
         // so `devmap history` showed the repository shedding eleven languages
         // and repairing every parse failure on each incremental build, then
         // regaining both on the next cold one.
-        let languages_covered: i64 = tx.query_row(
-            "SELECT COUNT(DISTINCT language) FROM generation_files WHERE generation_id = ?1",
-            params![gen_id],
-            |row| row.get(0),
-        )?;
+        let languages_covered: i64 = if whole_tree_build {
+            i64::try_from(fresh_languages.len()).unwrap_or(i64::MAX)
+        } else {
+            tx.query_row(
+                "SELECT COUNT(DISTINCT language) FROM generation_files WHERE generation_id = ?1",
+                params![gen_id],
+                |row| row.get(0),
+            )?
+        };
         // K5 / Optimization: Eliminate O(N) full-view JSON deserialization.
         // On whole-tree builds, count canonical failures directly from in-memory extractions.
         // On incremental builds, track delta from prev_gen's build_history plus modified/deleted files.
@@ -4800,12 +4852,36 @@ impl Store {
             drop(edge_snapshot_charge);
 
             let _summary_charge = charge(&mut spent.history);
-            let unconverted_payloads: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM file_payloads
-                  WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL",
-                [],
-                |row| row.get(0),
-            )?;
+            // Current schema 48 writers always store compressed BLOB frames and
+            // non-NULL `entry_wiring_json`. Skip the full `file_payloads` scan
+            // on cold builds (`prev_gen.is_none()`) and whenever `prev_gen`
+            // already recorded `payload_encoding_clean == 1`, keeping the SQL
+            // scan for legacy upgrades or stores with unconverted payloads.
+            let prev_payload_encoding_clean = match prev_gen {
+                None => true,
+                Some(prev_id) => {
+                    tx.query_row(
+                        "SELECT payload_encoding_clean
+                           FROM generation_status_summary
+                          WHERE generation_id = ?1",
+                        params![prev_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                        == Some(1)
+                }
+            };
+            let payload_encoding_clean: i64 = if prev_payload_encoding_clean {
+                1
+            } else {
+                let unconverted_payloads: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM file_payloads
+                      WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL",
+                    [],
+                    |row| row.get(0),
+                )?;
+                i64::from(unconverted_payloads == 0)
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO generation_status_summary
                  (generation_id, node_count, edge_count, edge_confidence_mismatches, payload_encoding_clean)
@@ -4815,7 +4891,7 @@ impl Store {
                     symbols,
                     edges,
                     i64::try_from(snapshot_confidence_mismatches).unwrap_or(i64::MAX),
-                    i64::from(unconverted_payloads == 0),
+                    payload_encoding_clean,
                 ],
             )?;
 
@@ -5189,10 +5265,8 @@ impl Store {
                     )?;
                     if has_prev_intel {
                         tx.execute(
-                            "INSERT INTO generation_god_nodes
-                             (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
-                             SELECT ?1, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span
-                               FROM generation_god_nodes WHERE generation_id = ?2",
+                            "INSERT INTO god_node_lists (generation_id, list_id)
+                             SELECT ?1, list_id FROM god_node_lists WHERE generation_id = ?2",
                             params![gen_id, prev],
                         )?;
                         tx.execute(
@@ -5245,6 +5319,7 @@ impl Store {
                                         span_end: symbol.span.end_byte,
                                         is_exported: symbol.is_exported,
                                         body_nodes: symbol.body_signature.map(|sig| sig.nodes),
+                                        is_test_scoped: symbol.is_test_scoped,
                                     });
                                 }
                             }
@@ -5253,7 +5328,7 @@ impl Store {
                             let mut records = Vec::new();
                             let mut stmt = tx.prepare(
                             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
-                                    n.is_exported, n.body_nodes
+                                    n.is_exported, n.body_nodes, n.is_test_scoped
                                FROM file_rows r
                                JOIN payload_nodes n ON n.payload_id = r.payload_id
                                JOIN paths p ON p.id = r.file_id
@@ -5280,6 +5355,7 @@ impl Store {
                                     crate::db::checked_span(&path, &name, start, end)?;
                                 let is_exported: i64 = row.get(6)?;
                                 let body_nodes: Option<i64> = row.get(7)?;
+                                let is_test_scoped: i64 = row.get(8)?;
                                 records.push(devmap_analyze::SymbolSizeRecord {
                                     file_path: path,
                                     symbol_name: name,
@@ -5289,6 +5365,7 @@ impl Store {
                                     span_end,
                                     is_exported: is_exported != 0,
                                     body_nodes: body_nodes.and_then(|v| u32::try_from(v).ok()),
+                                    is_test_scoped: is_test_scoped != 0,
                                 });
                             }
                             records
@@ -5336,18 +5413,38 @@ impl Store {
                         )
                     }
                 };
-                {
-                    let mut insert_god = tx.prepare(
-                        "INSERT INTO generation_god_nodes
-                     (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                if !precomputed.god_nodes.is_empty() {
+                    tx.execute(
+                        "INSERT INTO god_node_lists (generation_id, list_id) VALUES (?1, ?1)",
+                        params![gen_id],
                     )?;
-                    for node in &precomputed.god_nodes {
+                    let mut god_symbols = TextIds::open(&tx, SYMBOL_TEXTS)?;
+                    if precomputed.god_nodes.len() > 256 {
+                        god_symbols.load(&tx)?;
+                    }
+                    god_symbols.intern_all(
+                        &tx,
+                        precomputed.god_nodes.iter().map(|node| node.id.as_str()),
+                    )?;
+                    let mut insert_god = tx.prepare(
+                        "INSERT INTO god_node_reports
+                         (list_id, ordinal, file_id, symbol_id, degree, fan_in, fan_out, body_nodes, byte_span)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )?;
+                    // Readers take the ordinal as the rank, whatever order the
+                    // caller's list was in.
+                    let mut ranked: Vec<&devmap_analyze::GodNode> =
+                        precomputed.god_nodes.iter().collect();
+                    ranked.sort_by(|a, b| b.degree.cmp(&a.degree).then_with(|| a.id.cmp(&b.id)));
+                    for (ordinal, node) in ranked.into_iter().enumerate() {
                         let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &node.path)?;
+                        let symbol_id = god_symbols.id(&node.id)?;
                         insert_god.execute(params![
                             gen_id,
+                            i64::try_from(ordinal)
+                                .map_err(|_| refusal("god-node ordinal does not fit"))?,
                             i64::from(file_id),
-                            node.id,
+                            symbol_id,
                             i64::from(node.degree),
                             i64::from(node.fan_in),
                             i64::from(node.fan_out),
@@ -5539,6 +5636,8 @@ impl Store {
         open_rows: &std::collections::HashMap<u32, (i64, i64)>,
         path_ids: &mut std::collections::HashMap<String, u32>,
         member_files: &mut std::collections::HashSet<u32>,
+        fresh_symbols: &mut i64,
+        fresh_languages: &mut std::collections::HashSet<String>,
         symbols: &mut TextIds,
         values: &mut TextIds,
         spent: &mut WriteBreakdown,
@@ -5614,7 +5713,7 @@ impl Store {
         let mut nodes_stmt = stage_conn.prepare(
             "SELECT ord, ord_in_file, name, qualified_name, kind, span_start, span_end,
                         is_exported, body_exact, body_structural, body_nodes, body_sketch,
-                        ask_name, ask_qname, ask_doc, ask_body
+                        is_test_scoped, ask_name, ask_qname, ask_doc, ask_body
                    FROM staged_nodes",
         )?;
         let mut blocks_stmt = stage_conn.prepare(
@@ -5652,10 +5751,11 @@ impl Store {
                     row.get::<_, Option<i64>>(9)?,
                     row.get::<_, Option<i64>>(10)?,
                     row.get::<_, Option<Vec<u8>>>(11)?,
-                    row.get::<_, String>(12)?,
+                    row.get::<_, i32>(12)?,
                     row.get::<_, String>(13)?,
                     row.get::<_, String>(14)?,
-                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, String>(15)?,
+                    row.get::<_, Option<String>>(16)?,
                 ),
             ))
         })?;
@@ -5879,6 +5979,7 @@ impl Store {
                     body_structural,
                     body_nodes,
                     body_sketch,
+                    is_test_scoped,
                     ask_name,
                     ask_qname,
                     ask_doc,
@@ -5892,8 +5993,9 @@ impl Store {
                         tx.prepare_cached(
                                 "INSERT INTO payload_nodes
                                     (payload_id, ord_in_file, name, qualified_name, kind, span_start,
-                                     span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                     span_end, is_exported, body_exact, body_structural, body_nodes,
+                                     body_sketch, is_test_scoped)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                             )?
                             .execute(params![
                                 payload_id,
@@ -5908,6 +6010,7 @@ impl Store {
                                 body_structural,
                                 body_nodes,
                                 body_sketch,
+                                is_test_scoped,
                             ])?;
                     }
                     fts_chunk.push((fts_rowid, name, qualified_name));
@@ -6103,6 +6206,10 @@ impl Store {
             {
                 let _charge = charge(&mut spent.file_rows);
                 member_files.insert(file_id);
+                *fresh_symbols += symbol_count;
+                if !fresh_languages.contains(&language) {
+                    fresh_languages.insert(language);
+                }
                 match open_rows.get(&file_id) {
                     Some((_, open_payload)) if *open_payload == payload_id => {}
                     existing => {
@@ -6233,6 +6340,18 @@ impl Store {
         Ok(out)
     }
 
+    /// SQL used by [`Store::latest_unresolved_class_counts`].
+    ///
+    /// Aggregates `ledger_rows` directly rather than reading the v47
+    /// `unresolved_rows` view (which joins `symbol_texts` twice and runs a
+    /// correlated `symbol_texts` subquery for `receiver` on every row).
+    #[cfg(feature = "parse")]
+    pub const LATEST_UNRESOLVED_CLASS_COUNTS_SQL: &'static str =
+        "SELECT classification_id, COUNT(*)
+           FROM ledger_rows
+          WHERE valid_to IS NULL
+          GROUP BY classification_id";
+
     /// Count live unresolved references grouped by persisted classification
     /// label (`builtin`, `host_global`, etc.) for the latest committed
     /// generation.
@@ -6241,19 +6360,25 @@ impl Store {
         &self,
     ) -> Result<std::collections::BTreeMap<String, usize>> {
         let conn = lock_conn(&self.conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT c.text, COUNT(*)
-               FROM unresolved_rows u
-               JOIN unresolved_texts c ON c.id = u.classification_id
-              WHERE u.valid_to IS NULL
-              GROUP BY c.text",
-        )?;
+        let mut stmt = conn.prepare(Self::LATEST_UNRESOLVED_CLASS_COUNTS_SQL)?;
+        let mut id_counts: Vec<(i64, i64)> = Vec::new();
         let mut rows = stmt.query([])?;
-        let mut out = std::collections::BTreeMap::new();
         while let Some(row) = rows.next()? {
-            let label: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            out.insert(label, usize::try_from(count).unwrap_or(0));
+            id_counts.push((row.get(0)?, row.get(1)?));
+        }
+        drop(rows);
+        drop(stmt);
+
+        let mut label_stmt =
+            conn.prepare_cached("SELECT text FROM unresolved_texts WHERE id = ?1")?;
+        let mut out = std::collections::BTreeMap::new();
+        for (class_id, count) in id_counts {
+            if let Some(label) = label_stmt
+                .query_row(params![class_id], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                *out.entry(label).or_insert(0) += usize::try_from(count).unwrap_or(0);
+            }
         }
         Ok(out)
     }
@@ -6430,7 +6555,7 @@ fn compare_fresh_against_prev(
           WHERE generation_id = ?1 AND file_id = ?2",
     )?;
     let mut nodes_stmt = tx.prepare_cached(
-        "SELECT name, qualified_name, kind, span_start, span_end, is_exported, body_nodes
+        "SELECT name, qualified_name, kind, span_start, span_end, is_exported, body_nodes, is_test_scoped
            FROM payload_nodes WHERE payload_id = ?1",
     )?;
 
@@ -6511,7 +6636,7 @@ fn compare_fresh_against_prev(
             dead_inputs_unchanged = false;
         }
 
-        type NodeTuple = (String, String, String, i64, i64, i64, Option<i64>);
+        type NodeTuple = (String, String, String, i64, i64, i64, Option<i64>, i64);
         let mut old_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut old_sizes: Vec<NodeTuple> = Vec::new();
         let mut old_total_nodes = 0usize;
@@ -6525,10 +6650,20 @@ fn compare_fresh_against_prev(
                 let end: i64 = row.get(4)?;
                 let is_exported: i64 = row.get(5)?;
                 let body_nodes: Option<i64> = row.get(6)?;
+                let is_test_scoped: i64 = row.get(7)?;
                 old_total_nodes += 1;
                 old_names.insert(name.clone());
                 if kind != "File" {
-                    old_sizes.push((name, qn, kind, start, end, is_exported, body_nodes));
+                    old_sizes.push((
+                        name,
+                        qn,
+                        kind,
+                        start,
+                        end,
+                        is_exported,
+                        body_nodes,
+                        is_test_scoped,
+                    ));
                 }
             }
         }
@@ -6547,6 +6682,7 @@ fn compare_fresh_against_prev(
                     sym.span.end_byte as i64,
                     i64::from(sym.is_exported),
                     sym.body_signature.map(|s| i64::from(s.nodes)),
+                    i64::from(sym.is_test_scoped),
                 ));
             }
         }

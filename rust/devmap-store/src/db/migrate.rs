@@ -17,17 +17,44 @@ use crate::schema::{
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS, V47_EDGE_BACKFILL,
-    V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES, V47_LEDGER_SWAP, V47_LEDGER_TABLES,
-    V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES,
-    V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES,
-    VALIDITY_RANGE_TABLES,
+    MIGRATION_V48_TO_V49, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
+    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
+    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS,
+    V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES, V47_LEDGER_SWAP,
+    V47_LEDGER_TABLES, V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP,
+    V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL,
+    V48_DEAD_SWAP, V48_TABLES, V49_GOD_NODES_BACKFILL, V49_GOD_NODES_INDEXES, V49_GOD_NODES_SWAP,
+    V49_TABLES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
 use std::path::Path;
+
+/// The stored extractions the v49 rung could not read, one path per payload.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UnreadTestScopes {
+    pub(super) total: usize,
+    pub(super) paths: Vec<String>,
+}
+
+impl std::fmt::Display for UnreadTestScopes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const NAMED: usize = 5;
+        let count = self.paths.len();
+        write!(
+            f,
+            "{count} of {} stored extractions could not be read, so test code in these files \
+             counts as production code in `clones` and `bloat` until `devmap build --full` \
+             extracts them again: {}",
+            self.total,
+            self.paths[..count.min(NAMED)].join(", ")
+        )?;
+        if count > NAMED {
+            write!(f, " and {} more", count - NAMED)?;
+        }
+        Ok(())
+    }
+}
 
 impl Store {
     pub(super) fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -580,7 +607,11 @@ impl Store {
     /// The v44 rung: create precomputed graph-intelligence summary tables
     /// ([`MIGRATION_V43_TO_V44`]).
     fn migrate_to_v44(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V43_TO_V44)?;
+        if Self::relation_is_table(conn, "god_node_reports")? {
+            conn.execute_batch(&without_indexes_on_views(MIGRATION_V43_TO_V44))?;
+        } else {
+            conn.execute_batch(MIGRATION_V43_TO_V44)?;
+        }
         Ok(())
     }
 
@@ -686,6 +717,37 @@ impl Store {
         Self::drop_dead_lists_before(conn, newest)
     }
 
+    /// The god-node half of the v49 rung: lists held once per distinct snapshot
+    /// with symbol IDs interned through `symbol_texts` ([`V49_TABLES`]).
+    ///
+    /// Guarded on the shape and counted on both sides like the v48 rung: the
+    /// god-node rows of every generation, by generation.
+    fn share_god_nodes(conn: &Connection) -> Result<()> {
+        conn.execute_batch(V49_TABLES)?;
+        if !Self::relation_is_table(conn, "generation_god_nodes")? {
+            return conn.execute_batch(V49_GOD_NODES_INDEXES);
+        }
+        let god_rows = || -> Result<Vec<(i64, i64)>> {
+            conn.prepare(
+                "SELECT generation_id, COUNT(*) FROM generation_god_nodes
+                  GROUP BY generation_id ORDER BY generation_id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        };
+        let before = god_rows()?;
+        conn.execute_batch(V49_GOD_NODES_BACKFILL)?;
+        conn.execute_batch(V49_GOD_NODES_SWAP)?;
+        let after = god_rows()?;
+        if before != after {
+            return Err(refusal(format!(
+                "moving `generation_god_nodes` to schema 49 changed its rows per generation: \
+                 {before:?} before, {after:?} after; the store has been left unmigrated"
+            )));
+        }
+        conn.execute_batch(V49_GOD_NODES_INDEXES)
+    }
+
     /// Take the dead-symbol list out of the analysis document of every
     /// generation before `newest`.
     ///
@@ -706,6 +768,84 @@ impl Store {
             params![newest],
         )?;
         Ok(())
+    }
+
+    /// The v49 rung: `payload_nodes.is_test_scoped` ([`MIGRATION_V48_TO_V49`]),
+    /// read out of the stored extractions, and the god-node lists each held once
+    /// ([`Self::share_god_nodes`]).
+    ///
+    /// An extraction that cannot be read does not stop the upgrade, but it says
+    /// nothing about its symbols either, so it is named on stderr.
+    fn migrate_to_v49(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "payload_nodes", "is_test_scoped")? {
+            conn.execute_batch(MIGRATION_V48_TO_V49)?;
+        }
+        if let Some(unread) = Self::backfill_test_scopes(conn)? {
+            eprintln!("devmap-store: {unread}");
+        }
+        Self::share_god_nodes(conn)
+    }
+
+    /// Set `payload_nodes.is_test_scoped` from every stored extraction, one at
+    /// a time so the migration holds one document and not the store's.
+    ///
+    /// `None` when every document was read. The payload of one that was not
+    /// gives up its digest: a payload is reused by that digest, so an unchanged
+    /// file extracted again would land on the damaged row and keep its answer.
+    pub(super) fn backfill_test_scopes(conn: &Connection) -> Result<Option<UnreadTestScopes>> {
+        #[derive(serde::Deserialize)]
+        struct TestScopes {
+            symbols: Vec<TestScope>,
+        }
+        #[derive(serde::Deserialize)]
+        struct TestScope {
+            #[serde(default)]
+            is_test_scoped: bool,
+        }
+
+        let payload_ids: Vec<i64> = conn
+            .prepare("SELECT payload_id FROM file_payloads ORDER BY payload_id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        let mut read = conn.prepare(
+            "SELECT fp.extraction_json, pa.path
+               FROM file_payloads fp JOIN paths pa ON pa.id = fp.file_id
+              WHERE fp.payload_id = ?1",
+        )?;
+        let mut mark = conn.prepare(
+            "UPDATE payload_nodes SET is_test_scoped = 1
+              WHERE payload_id = ?1 AND ord_in_file = ?2",
+        )?;
+        // Not empty, which the digest backfill of every writer open looks for,
+        // and not 16 bytes, which every digest is.
+        let mut disown = conn.prepare(
+            "UPDATE file_payloads SET payload_digest = CAST('unread ' || payload_id AS BLOB)
+              WHERE payload_id = ?1",
+        )?;
+        let mut unread: Vec<String> = Vec::new();
+        for payload_id in &payload_ids {
+            let (scopes, path) = read.query_row(params![payload_id], |row| {
+                let path: String = row.get(1)?;
+                let scopes = crate::payload_codec::decode_value(row.get_ref(0)?, &path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<TestScopes>(&text).ok());
+                Ok((scopes, path))
+            })?;
+            let Some(scopes) = scopes else {
+                disown.execute(params![payload_id])?;
+                unread.push(path);
+                continue;
+            };
+            for (ord_in_file, symbol) in scopes.symbols.iter().enumerate() {
+                if symbol.is_test_scoped {
+                    mark.execute(params![payload_id, ord_in_file as i64])?;
+                }
+            }
+        }
+        Ok((!unread.is_empty()).then_some(UnreadTestScopes {
+            total: payload_ids.len(),
+            paths: unread,
+        }))
     }
 
     /// Populate `ask_body_fts` for every stored payload, reading one file at a
@@ -1220,9 +1360,14 @@ impl Store {
                 .collect::<Result<_>>()?;
             names
         };
+        let read_only = conn.is_readonly(rusqlite::MAIN_DB)?;
         let missing: Vec<String> = declared_index_names()
             .into_iter()
-            .filter(|index| !present.contains(index))
+            .filter(|index| {
+                !present.contains(index)
+                    && !(read_only
+                        && crate::schema::OPTIONAL_READ_INDEXES.contains(&index.as_str()))
+            })
             .collect();
         if !missing.is_empty() {
             return Err(missing_declared_indexes_error(missing));
@@ -1538,6 +1683,7 @@ impl Store {
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v47(tx)?;
             Self::migrate_to_v48(tx)?;
+            Self::migrate_to_v49(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -2056,6 +2202,11 @@ impl Store {
             Self::migrate_to_v48(conn)?;
             conn.execute("PRAGMA user_version = 48", [])?;
             version = 48;
+        }
+        if version == 48 {
+            Self::migrate_to_v49(conn)?;
+            conn.execute("PRAGMA user_version = 49", [])?;
+            version = 49;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

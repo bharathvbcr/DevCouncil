@@ -74,6 +74,39 @@ BEGIN
 END;
 ";
 
+macro_rules! v49_to_v48 {
+    () => {
+        "
+        CREATE TABLE generation_god_nodes_v48 (
+            generation_id INTEGER NOT NULL,
+            file_id       INTEGER NOT NULL,
+            id            TEXT NOT NULL,
+            degree        INTEGER NOT NULL,
+            fan_in        INTEGER NOT NULL,
+            fan_out       INTEGER NOT NULL,
+            body_nodes    INTEGER,
+            byte_span     INTEGER
+        );
+        INSERT INTO generation_god_nodes_v48
+            (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
+        SELECT generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span
+          FROM generation_god_nodes;
+        DROP VIEW generation_god_nodes;
+        DROP INDEX idx_generation_god_nodes_rank;
+        DROP INDEX idx_generation_god_nodes_file;
+        ALTER TABLE generation_god_nodes_v48 RENAME TO generation_god_nodes;
+        CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_rank
+            ON generation_god_nodes(generation_id, degree DESC);
+        CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_file
+            ON generation_god_nodes(generation_id, file_id);
+        DROP TABLE god_node_reports;
+        DROP TABLE god_node_lists;
+        ALTER TABLE payload_nodes DROP COLUMN is_test_scoped;
+        PRAGMA user_version = 48;
+"
+    };
+}
+
 macro_rules! v48_to_v47 {
     () => {
         "
@@ -273,6 +306,12 @@ PRAGMA user_version = 45;
     };
 }
 
+/// Undo `Store::migrate_to_v49`: materialise `generation_god_nodes` back into
+/// the v48 table and indexes, drop `god_node_reports` and `god_node_lists`, and
+/// drop `payload_nodes.is_test_scoped`.
+#[allow(dead_code)]
+pub const REDUCE_V49_TO_V48: &str = v49_to_v48!();
+
 /// Undo `Store::migrate_to_v48`, except for the attribution buckets: SQL cannot
 /// open a compressed run, so the v47 table stays empty, as it is in a store that
 /// has none.
@@ -284,6 +323,6 @@ pub const REDUCE_V48_TO_V47: &str = v48_to_v47!();
 #[allow(dead_code)]
 pub const REDUCE_V47_TO_V45: &str = v47_to_v45!();
 
-/// Both of the above, for a store at the current schema.
+/// All of the above, for a store at the current schema.
 #[allow(dead_code)]
-pub const REDUCE_TO_V45: &str = concat!(v48_to_v47!(), v47_to_v45!());
+pub const REDUCE_TO_V45: &str = concat!(v49_to_v48!(), v48_to_v47!(), v47_to_v45!());

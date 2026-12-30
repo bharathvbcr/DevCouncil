@@ -24,23 +24,12 @@ use crate::join::{attribute, Attribution};
 use crate::rank::{rank, rank_fused, BlameRecencyInput, RankInputs, TouchedSymbol};
 use crate::{CodeGraph, SuspectReport, Unavailable, WalkCompleteness, WalkReasonCollector};
 
-/// Environment variable gating experimental multi-target ambiguity union and
-/// graph-plus-blame rank fusion in `devmap suspects`.
-pub const EXP_SUSPECTS_FUSION_ENV: &str = "DEVMAP_EXP_SUSPECTS_FUSION";
-
-/// Maximum targets unioned when `SymptomAmbiguous` is relaxed under
-/// `DEVMAP_EXP_SUSPECTS_FUSION=1`.
-pub const EXP_MAX_AMBIGUOUS_TARGETS: usize = 32;
+/// Maximum targets unioned when `SymptomAmbiguous` is recorded.
+pub const MAX_AMBIGUOUS_TARGETS: usize = 32;
 
 /// Static cones at or below this symbol count trigger symptom-file blame
-/// recency fusion under `DEVMAP_EXP_SUSPECTS_FUSION=1`.
-pub const EXP_SMALL_CONE_THRESHOLD: usize = 8;
-
-/// Returns whether `DEVMAP_EXP_SUSPECTS_FUSION=1` is enabled in the process
-/// environment.
-pub fn exp_suspects_fusion_enabled() -> bool {
-    std::env::var(EXP_SUSPECTS_FUSION_ENV).is_ok_and(|value| value == "1")
-}
+/// recency fusion via [`rank_fused`].
+pub const SMALL_CONE_THRESHOLD: usize = 8;
 
 /// How deep the dependency walk goes by default.
 ///
@@ -135,32 +124,6 @@ pub fn suspects_bounded<G: CodeGraph>(
     depth: u32,
     budget: &Budget,
 ) -> SuspectReport {
-    suspects_bounded_with_fusion(
-        program,
-        repo,
-        graph,
-        symptom,
-        since,
-        until,
-        depth,
-        budget,
-        exp_suspects_fusion_enabled(),
-    )
-}
-
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn suspects_bounded_with_fusion<G: CodeGraph>(
-    program: &std::ffi::OsStr,
-    repo: &Path,
-    graph: &G,
-    symptom: &str,
-    since: &str,
-    until: &str,
-    depth: u32,
-    budget: &Budget,
-    exp_fusion: bool,
-) -> SuspectReport {
     // One config listing per repository for the whole analysis, not one per read.
     let _config = dc_proc::config_scope();
     let mut unavailable: Vec<Unavailable> = Vec::new();
@@ -186,18 +149,18 @@ pub fn suspects_bounded_with_fusion<G: CodeGraph>(
             .cloned()
             .collect();
         let omitted = total.saturating_sub(candidates.len());
-        let caveat = Unavailable::SymptomAmbiguous {
+        unavailable.push(Unavailable::SymptomAmbiguous {
             symptom: symptom.to_string(),
             candidates,
             omitted,
-        };
-        if !exp_fusion {
-            return SuspectReport::refused(symptom.to_string(), vec![caveat]);
+        });
+        if total > MAX_AMBIGUOUS_TARGETS {
+            targets.truncate(MAX_AMBIGUOUS_TARGETS);
+            unavailable.push(Unavailable::TargetsCapped {
+                analysed: MAX_AMBIGUOUS_TARGETS,
+                matched: total,
+            });
         }
-        // Under DEVMAP_EXP_SUSPECTS_FUSION=1, record the ambiguity caveat and
-        // union bounded multi-target cones instead of aborting with zero suspects.
-        unavailable.push(caveat);
-        targets.truncate(EXP_MAX_AMBIGUOUS_TARGETS);
     }
 
     // 2. What does it depend on? Cones from several targets are unioned by
@@ -205,7 +168,17 @@ pub fn suspects_bounded_with_fusion<G: CodeGraph>(
     //    from two targets is as close as its closest route.
     let mut cone: BTreeMap<String, (String, u32)> = BTreeMap::new();
     let mut cone_completeness = WalkReasonCollector::default();
-    for target in &targets {
+    for (traced, target) in targets.iter().enumerate() {
+        // A cone is one unit of graph work and an ambiguous symptom asks for
+        // many. Once the budget is gone no blame could follow either.
+        if let Err(stop) = budget.check() {
+            unavailable.push(Unavailable::BudgetExhausted {
+                reason: stop.describe(),
+                completed: traced,
+                total: targets.len(),
+            });
+            return SuspectReport::refused(symptom.to_string(), unavailable);
+        }
         let (entries, completeness) = graph.cone(target, depth);
         cone_completeness.merge(completeness);
         for entry in entries {
@@ -219,17 +192,15 @@ pub fn suspects_bounded_with_fusion<G: CodeGraph>(
         }
     }
     if cone.is_empty() {
-        return SuspectReport::refused(
-            symptom.to_string(),
-            vec![Unavailable::GraphEmpty {
-                reason: format!(
-                    "`{symptom}` resolved to {} symbol(s) but the graph gives them no \
-                     dependencies and not even themselves, which an unbuilt or empty index \
-                     also reports",
-                    targets.len()
-                ),
-            }],
-        );
+        unavailable.push(Unavailable::GraphEmpty {
+            reason: format!(
+                "`{symptom}` resolved to {} symbol(s) but the graph gives them no \
+                 dependencies and not even themselves, which an unbuilt or empty index \
+                 also reports",
+                targets.len()
+            ),
+        });
+        return SuspectReport::refused(symptom.to_string(), unavailable);
     }
     if let WalkCompleteness::Incomplete { reason } = cone_completeness.finish() {
         unavailable.push(Unavailable::ConeIncomplete {
@@ -244,18 +215,14 @@ pub fn suspects_bounded_with_fusion<G: CodeGraph>(
     let window = match commit_window_with_program(program, repo, since, until) {
         Ok(window) => window,
         Err(HistoryRefusal::GitUnavailable { reason }) => {
-            return SuspectReport::refused(
-                symptom.to_string(),
-                vec![Unavailable::GitUnavailable { reason }],
-            )
+            unavailable.push(Unavailable::GitUnavailable { reason });
+            return SuspectReport::refused(symptom.to_string(), unavailable);
         }
         Err(other) => {
-            return SuspectReport::refused(
-                symptom.to_string(),
-                vec![Unavailable::GitUnavailable {
-                    reason: other.describe(),
-                }],
-            )
+            unavailable.push(Unavailable::GitUnavailable {
+                reason: other.describe(),
+            });
+            return SuspectReport::refused(symptom.to_string(), unavailable);
         }
     };
     if window.capped {
@@ -300,12 +267,10 @@ pub fn suspects_bounded_with_fusion<G: CodeGraph>(
     let until_oid = match blobs.commit(until) {
         Ok(oid) => oid,
         Err(refusal) => {
-            return SuspectReport::refused(
-                symptom.to_string(),
-                vec![Unavailable::GitUnavailable {
-                    reason: refusal.describe(),
-                }],
-            )
+            unavailable.push(Unavailable::GitUnavailable {
+                reason: refusal.describe(),
+            });
+            return SuspectReport::refused(symptom.to_string(), unavailable);
         }
     };
     let blamed_files = files.len().min(MAX_BLAMED_FILES);
@@ -365,24 +330,6 @@ pub fn suspects_bounded_with_fusion<G: CodeGraph>(
         // assume.
         file_blame.basis = resolved.identity.clone();
 
-        if exp_fusion && symptom_files.contains(*file) {
-            for line in &file_blame.lines {
-                if line.uncommitted || !in_window.contains(line.commit.as_str()) {
-                    continue;
-                }
-                symptom_blame
-                    .entry(line.commit.clone())
-                    .and_modify(|(author, author_time, lines)| {
-                        if line.author_time > *author_time {
-                            *author_time = line.author_time;
-                            *author = line.author.clone();
-                        }
-                        *lines = lines.saturating_add(1);
-                    })
-                    .or_insert_with(|| (line.author.clone(), line.author_time, 1));
-            }
-        }
-
         match attribute(&wanted, &spans_basis, &file_blame, &resolved.content) {
             Attribution::BasisMismatch {
                 path,
@@ -397,6 +344,23 @@ pub fn suspects_bounded_with_fusion<G: CodeGraph>(
                 continue;
             }
             Attribution::Attributed(rows) => {
+                if symptom_files.contains(*file) {
+                    for line in &file_blame.lines {
+                        if line.uncommitted || !in_window.contains(line.commit.as_str()) {
+                            continue;
+                        }
+                        symptom_blame
+                            .entry(line.commit.clone())
+                            .and_modify(|(author, author_time, lines)| {
+                                if line.author_time > *author_time {
+                                    *author_time = line.author_time;
+                                    *author = line.author.clone();
+                                }
+                                *lines = lines.saturating_add(1);
+                            })
+                            .or_insert_with(|| (line.author.clone(), line.author_time, 1));
+                    }
+                }
                 blamed_symbols += rows.len();
                 for row in rows {
                     let Some((_, distance)) = cone.get(&row.qualified_name) else {
@@ -438,9 +402,7 @@ pub fn suspects_bounded_with_fusion<G: CodeGraph>(
             touched,
         })
         .collect();
-    let ranked = if exp_fusion
-        && (cone_size <= EXP_SMALL_CONE_THRESHOLD || graph_inputs.is_empty() || was_ambiguous)
-    {
+    let ranked = if cone_size <= SMALL_CONE_THRESHOLD || graph_inputs.is_empty() || was_ambiguous {
         let blame_inputs: Vec<BlameRecencyInput> = symptom_blame
             .into_iter()
             .map(|(commit, (author, author_time, lines))| BlameRecencyInput {
@@ -681,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_symptom_refuses_by_default_and_unions_under_exp_fusion() {
+    fn ambiguous_symptom_preserves_caveat_and_unions_targets() {
         let content_a = "fn foo() {\n    let x = 1;\n}\n";
         let content_b_v1 = "fn foo() {\n    let y = 1;\n}\n";
         let content_b_v2 = "fn foo() {\n    let y = 2;\n}\n";
@@ -743,8 +705,8 @@ mod tests {
             symbols,
         };
 
-        // Default mode: hard refusal with zero candidates.
-        let default_report = super::suspects_bounded_with_fusion(
+        // Preserves ambiguity caveat AND unions bounded multi-target cones to find culprit.
+        let report = super::suspects_bounded(
             std::ffi::OsStr::new("git"),
             dir.path(),
             &graph,
@@ -753,37 +715,149 @@ mod tests {
             &head_sha,
             3,
             &crate::Budget::default(),
-            false,
         );
-        assert!(default_report.suspects.is_empty());
-        assert!(default_report
+        assert!(!report.complete);
+        assert!(report
             .unavailable
             .iter()
             .any(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })));
+        assert_eq!(report.suspects.len(), 1);
+        assert_eq!(report.suspects[0].commit, head_sha);
+    }
 
-        // Experimental fusion mode: preserves ambiguity caveat AND unions cones to find culprit.
-        let exp_report = super::suspects_bounded_with_fusion(
-            std::ffi::OsStr::new("git"),
-            dir.path(),
-            &graph,
-            "foo",
-            &base_sha,
-            &head_sha,
-            3,
-            &crate::Budget::default(),
-            true,
-        );
-        assert!(!exp_report.complete);
-        assert!(exp_report
-            .unavailable
-            .iter()
-            .any(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })));
-        assert_eq!(exp_report.suspects.len(), 1);
-        assert_eq!(exp_report.suspects[0].commit, head_sha);
+    fn graph_of(targets: Vec<String>) -> MockGraph {
+        MockGraph {
+            cones: targets
+                .iter()
+                .map(|target| {
+                    let entry = crate::ConeEntry {
+                        qualified_name: target.clone(),
+                        file_path: "a.rs".to_string(),
+                        distance: 0,
+                        confidence: 1.0,
+                    };
+                    (target.clone(), vec![entry])
+                })
+                .collect(),
+            targets,
+            symbols: BTreeMap::new(),
+        }
     }
 
     #[test]
-    fn empty_cone_fuses_symptom_file_blame_recency_only_when_exp_fusion_enabled() {
+    fn a_cancelled_budget_stops_an_ambiguous_symptom_before_it_traces_any_cone() {
+        let graph = graph_of(vec!["a.rs::one".to_string(), "a.rs::two".to_string()]);
+        let report = super::suspects_bounded(
+            std::ffi::OsStr::new("git"),
+            std::path::Path::new("."),
+            &graph,
+            "foo",
+            "HEAD",
+            "HEAD",
+            3,
+            &crate::Budget::default().with_cancel(|| true),
+        );
+        assert!(!report.complete);
+        assert_eq!(report.cone_size, 0, "no cone was traced: {report:?}");
+        assert!(report.unavailable.iter().any(|u| matches!(
+            u,
+            crate::Unavailable::BudgetExhausted {
+                completed: 0,
+                total: 2,
+                ..
+            }
+        )));
+        assert!(report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })));
+    }
+
+    #[test]
+    fn a_symptom_matching_more_targets_than_are_traced_says_how_many_were() {
+        let matched = super::MAX_AMBIGUOUS_TARGETS + 8;
+        let graph = graph_of((0..matched).map(|i| format!("a.rs::s{i:02}")).collect());
+        let (dir, base_sha, head_sha, _) =
+            init_temp_git_repo("capped", &[("a.rs", "one\n")], &[("a.rs", "two\n")]);
+        let report = super::suspects_bounded(
+            std::ffi::OsStr::new("git"),
+            dir.path(),
+            &graph,
+            "s",
+            &base_sha,
+            &head_sha,
+            3,
+            &crate::Budget::default(),
+        );
+        assert_eq!(report.cone_size, super::MAX_AMBIGUOUS_TARGETS);
+        assert!(
+            report
+                .unavailable
+                .contains(&crate::Unavailable::TargetsCapped {
+                    analysed: super::MAX_AMBIGUOUS_TARGETS,
+                    matched,
+                }),
+            "{:?}",
+            report.unavailable
+        );
+    }
+
+    #[cfg(unix)]
+    /// An ambiguous symptom whose history cannot be read, through a `git` that
+    /// fails as `script` says.
+    fn refused_for_git(script: &str, label: &str, since: Option<&str>) -> crate::SuspectReport {
+        let (dir, base_sha, head_sha, _) =
+            init_temp_git_repo(label, &[("a.rs", "one\n")], &[("a.rs", "two\n")]);
+        let program = dir.path().join("fake-git");
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\nexec git \"$@\"\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let graph = graph_of(vec!["a.rs::one".to_string(), "a.rs::two".to_string()]);
+        super::suspects_bounded(
+            program.as_os_str(),
+            dir.path(),
+            &graph,
+            "foo",
+            since.unwrap_or(&base_sha),
+            // A name rather than an id, so that each resolution asks git.
+            if since.is_some() { &head_sha } else { "HEAD" },
+            3,
+            &crate::Budget::default(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_refusal_keeps_the_caveats_recorded_before_it() {
+        for (label, script, since) in [
+            // The commit window refuses: `since` names nothing.
+            ("window", "", Some("no-such-revision")),
+            // The window reads; the second resolution of `until` refuses.
+            (
+                "until",
+                "case \"$*\" in *rev-parse*HEAD*) \
+                 if [ -e \"$0.seen\" ]; then exit 1; fi; : > \"$0.seen\";; esac",
+                None,
+            ),
+        ] {
+            let report = refused_for_git(script, label, since);
+            let has =
+                |wanted: fn(&crate::Unavailable) -> bool| report.unavailable.iter().any(wanted);
+            assert!(
+                has(|u| matches!(u, crate::Unavailable::GitUnavailable { .. })),
+                "{label}: {:?}",
+                report.unavailable
+            );
+            assert!(
+                has(|u| matches!(u, crate::Unavailable::SymptomAmbiguous { .. })),
+                "{label}: {:?}",
+                report.unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn empty_cone_fuses_symptom_file_blame_recency() {
         let v1 = "const MAGIC: i32 = 1;\nfn sym() {\n    let ok = true;\n}\n";
         let v2 = "const MAGIC: i32 = 2;\nfn sym() {\n    let ok = true;\n}\n";
         let (dir, base_sha, head_sha, blobs) =
@@ -820,8 +894,9 @@ mod tests {
             symbols,
         };
 
-        // Default mode: commit only touched MAGIC outside sym(), so zero suspects.
-        let default_report = super::suspects_bounded_with_fusion(
+        // Commit only touched MAGIC outside sym(), so distance-0 symptom-file blame
+        // recency fusion surfaces head_sha.
+        let report = super::suspects_bounded(
             std::ffi::OsStr::new("git"),
             dir.path(),
             &graph,
@@ -830,23 +905,8 @@ mod tests {
             &head_sha,
             3,
             &crate::Budget::default(),
-            false,
         );
-        assert!(default_report.suspects.is_empty());
-
-        // Experimental fusion mode: fuses symptom-file blame recency to surface head_sha.
-        let exp_report = super::suspects_bounded_with_fusion(
-            std::ffi::OsStr::new("git"),
-            dir.path(),
-            &graph,
-            "m.rs::sym",
-            &base_sha,
-            &head_sha,
-            3,
-            &crate::Budget::default(),
-            true,
-        );
-        assert_eq!(exp_report.suspects.len(), 1);
-        assert_eq!(exp_report.suspects[0].commit, head_sha);
+        assert_eq!(report.suspects.len(), 1);
+        assert_eq!(report.suspects[0].commit, head_sha);
     }
 }

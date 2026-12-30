@@ -1,5 +1,7 @@
 use crate::cli::Cli;
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{
+    emit_honesty_summary, emit_source_freshness, emit_store_answer, open_for_read,
+};
 use dc_regress::{SlicePrOptions, SlicePrReport, UnattributedReason, Unavailable};
 use devmap_query::bounded::{bounded_reason, bounded_text};
 
@@ -59,12 +61,50 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         },
     );
     sanitize_report(&mut report);
+    let store_envelope = devmap_query::HonestyEnvelope::from_store(&store)
+        .with_store_analysis_status(&store)
+        .with_store_pattern_recovered(&store);
     if cli.json {
-        emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
+        let mut json_envelope = store_envelope;
+        json_envelope.extend_summary(walk_gap_caveats(&report.unavailable));
+        let mut value = serde_json::to_value(&report)?;
+        if let Some(map) = value.as_object_mut() {
+            json_envelope.apply_to_json(map);
+        }
+        emit_store_answer(cli, &store, value)?;
     } else {
         emit_slice_pr(&report);
+        emit_honesty_summary(&store_envelope.honesty, cli.verbose);
+        emit_source_freshness(&store_envelope.source_freshness);
     }
     Ok(())
+}
+
+/// Typed caveats for the walk gaps a slice recorded, classified from each gap's
+/// own reason: a plain depth stop stays a note, and anything else, including a
+/// gap that names no reason, is a coverage gap.
+fn walk_gap_caveats(unavailable: &[Unavailable]) -> devmap_query::HonestySummary {
+    let mut summary = devmap_query::HonestySummary::default();
+    for item in unavailable {
+        let (Unavailable::ConeIncomplete { reason, .. }
+        | Unavailable::ImpactIncomplete { reason, .. }
+        | Unavailable::AffectedTestsIncomplete { reason, .. }) = item
+        else {
+            continue;
+        };
+        let classified =
+            devmap_query::HonestySummary::from_legacy_reason(reason.as_deref().unwrap_or_default());
+        if classified.is_empty() {
+            summary.push_coverage_gap(
+                devmap_query::HonestyCategory::CoverageGap,
+                None,
+                item.describe(),
+            );
+        } else {
+            summary.extend(classified);
+        }
+    }
+    summary
 }
 
 /// Sanitizes multi-line source or patch text line-by-line through
@@ -137,6 +177,20 @@ fn sanitize_report(report: &mut SlicePrReport) {
             | Unavailable::BudgetExhausted { reason, .. } => {
                 *reason = bounded_reason(reason);
             }
+            Unavailable::ConeIncomplete {
+                reason: Some(reason),
+                ..
+            }
+            | Unavailable::ImpactIncomplete {
+                reason: Some(reason),
+                ..
+            }
+            | Unavailable::AffectedTestsIncomplete {
+                reason: Some(reason),
+                ..
+            } => {
+                *reason = bounded_reason(reason);
+            }
             _ => {}
         }
     }
@@ -197,6 +251,47 @@ mod tests {
         assert!(!clean.contains('\u{202e}'), "bidi override must be escaped");
         assert!(clean.contains("\\u{1b}"));
         assert!(clean.contains("\\u{202e}"));
+    }
+
+    fn cone_gap(reason: Option<&str>) -> Unavailable {
+        Unavailable::ConeIncomplete {
+            depth: 3,
+            reached: 4,
+            reason: reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_walk_gap_that_is_not_a_depth_stop_is_not_labelled_as_one() {
+        for reason in [
+            Some("3 edge(s) omitted by the token budget"),
+            Some("the trace query failed: database is locked"),
+            None,
+        ] {
+            let summary = walk_gap_caveats(&[cone_gap(reason)]);
+            assert_eq!(summary.caveats.len(), 1, "{reason:?}: {summary:?}");
+            assert_ne!(
+                summary.caveats[0].category(),
+                devmap_query::HonestyCategory::DepthLimit,
+                "{reason:?}"
+            );
+            assert!(summary.has_warnings(), "{reason:?}");
+            let message = summary.caveats[0].message();
+            assert!(
+                reason.is_none_or(|reason| message.contains(reason)),
+                "{message}"
+            );
+            assert!(!message.is_empty(), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_depth_stop_stays_a_note() {
+        let stop = "the walk did not complete: stopped at depth 3; the result is a lower bound, \
+                    not the full blast radius";
+        let summary = walk_gap_caveats(&[cone_gap(Some(stop))]);
+        assert_eq!(summary.depth_only(), Some(3), "{summary:?}");
+        assert!(!summary.has_warnings(), "{summary:?}");
     }
 
     #[test]

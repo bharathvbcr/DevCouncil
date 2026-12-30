@@ -368,18 +368,7 @@ pub fn traverse_graph_indexed<I: GraphIndex + ?Sized>(
             if !index.admits(id) {
                 return false;
             }
-            let kind = index.edge(id).kind;
-            !reverse
-                || !(matches!(
-                    kind,
-                    devmap_extract::model::EdgeKind::Contains
-                        | devmap_extract::model::EdgeKind::Defines
-                ) || (is_symbol_node(curr)
-                    && matches!(
-                        kind,
-                        devmap_extract::model::EdgeKind::Imports
-                            | devmap_extract::model::EdgeKind::MemberOf
-                    )))
+            !reverse || !reverse_walk_skips(curr, index.edge(id).kind)
         };
         let has_admitted = neighbors.iter().any(|id| admits(*id));
         if depth >= limits.max_depth {
@@ -468,6 +457,18 @@ pub fn traverse_graph_indexed<I: GraphIndex + ?Sized>(
     }
 }
 
+/// Whether a walk toward callers leaves an edge of `kind` that ends at `node`
+/// unfollowed.
+///
+/// The one owner of the rule: [`traverse_graph_indexed`] applies it, and a
+/// caller that fetches the walk's edges a hop at a time asks it which nodes the
+/// next hop needs.
+pub fn reverse_walk_skips(node: &str, kind: devmap_extract::model::EdgeKind) -> bool {
+    use devmap_extract::model::EdgeKind;
+    matches!(kind, EdgeKind::Contains | EdgeKind::Defines)
+        || (matches!(kind, EdgeKind::Imports | EdgeKind::MemberOf) && is_symbol_node(node))
+}
+
 fn is_symbol_node(id: &str) -> bool {
     id.contains("::")
         || (id.contains('.')
@@ -500,6 +501,24 @@ fn is_symbol_node(id: &str) -> bool {
 mod tests {
     use super::*;
     use devmap_extract::model::{Confidence, EdgeKind};
+
+    /// Containment never leads to a caller; import and package edges do for a
+    /// file and not for a symbol; everything else is followed.
+    #[test]
+    fn a_walk_toward_callers_skips_structure_and_a_symbols_imports() {
+        for (kind, skipped_at_file, skipped_at_symbol) in [
+            (EdgeKind::Contains, true, true),
+            (EdgeKind::Defines, true, true),
+            (EdgeKind::Imports, false, true),
+            (EdgeKind::MemberOf, false, true),
+            (EdgeKind::Calls, false, false),
+            (EdgeKind::References, false, false),
+            (EdgeKind::Extends, false, false),
+        ] {
+            assert_eq!(reverse_walk_skips("a/b.rs", kind), skipped_at_file);
+            assert_eq!(reverse_walk_skips("a/b.rs::run", kind), skipped_at_symbol);
+        }
+    }
 
     /// `is_symbol_node` decides whether a node id names a symbol or a file, and
     /// every clause of it matters.

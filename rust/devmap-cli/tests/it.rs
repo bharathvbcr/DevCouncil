@@ -24,6 +24,7 @@ mod a_call_blind_file_names_its_hole;
 mod a_damaged_store_is_reported_and_refused;
 mod a_dead_verdict_lands_on_an_unchanged_file_under_a_narrowed_write;
 mod a_disabled_rung_marks_the_store_partial;
+mod a_document_v49_could_not_read_is_named;
 mod a_held_delta_writer_lock_holds_off_sync_delta;
 #[cfg(unix)]
 mod a_host_command_never_resolves_from_the_working_directory;
@@ -151,6 +152,7 @@ mod secret_paths_stay_out_of_answers_and_artifacts;
 mod seed_stacked_collects_bases;
 mod semantic_conflicts_cli;
 mod shipped_skills_name_only_real_devmap_surface;
+mod slice_pr_and_ast_envelopes;
 mod small_native_stack;
 mod sqlite_delta_reuse;
 mod standalone_namespace;

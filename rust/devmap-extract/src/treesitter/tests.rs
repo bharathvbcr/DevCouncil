@@ -4882,3 +4882,26 @@ fn macro_field_receivers_are_bounded() {
         );
     }
 }
+
+/// A schema object is named by the kind the linked SQL grammar gives it, and a
+/// kind the grammar does not have can never be matched.
+#[test]
+fn every_sql_declaration_kind_is_one_the_grammar_has() {
+    let (_, grammar) = grammar_for("sql").expect("the SQL grammar is linked");
+    for kind in [
+        "create_table",
+        "create_view",
+        "create_materialized_view",
+        "create_type",
+        "create_function",
+        "create_procedure",
+        "create_trigger",
+        "create_schema",
+    ] {
+        assert_eq!(
+            generic_symbol_kind(kind).is_some(),
+            grammar.id_for_node_kind(kind, true) != 0,
+            "{kind}"
+        );
+    }
+}

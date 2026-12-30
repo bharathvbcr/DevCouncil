@@ -1,0 +1,49 @@
+{
+  "corpus": "DevCouncil",
+  "edit_file": "rust/devmap-serve/src/warm_state.rs",
+  "files_indexed": 3794,
+  "rounds": 4,
+  "noise_rounds": 2,
+  "cold_build_seconds": {
+    "warm_daemon": 64.5158,
+    "uncached": 70.1691
+  },
+  "resting_warm_memory": {
+    "n": 7,
+    "min_mib": 1544.03,
+    "median_mib": 1700.61,
+    "max_mib": 1710.71,
+    "min_gib": 1.508,
+    "spread_mib": 166.68
+  },
+  "peak_warm_rss": {
+    "hwm_mib": 3210.77,
+    "hwm_gib": 3.136
+  },
+  "line_moving_edit_seconds": {
+    "warm_daemon": {
+      "n": 4,
+      "min": 2.8141,
+      "median": 2.9006,
+      "max": 3.0388,
+      "spread": 0.2247,
+      "spread_pct": 7.75
+    },
+    "uncached": {
+      "n": 4,
+      "min": 4.7104,
+      "median": 4.7517,
+      "max": 8.6949,
+      "spread": 3.9845,
+      "spread_pct": 83.85
+    },
+    "speedup_min": 1.67,
+    "speedup_median": 1.64
+  },
+  "noise_floor": {
+    "aa_diff_ms": 10.94,
+    "aa_diff_pct": 0.38,
+    "arm1_median_s": 2.8572,
+    "arm2_median_s": 2.8681
+  }
+}

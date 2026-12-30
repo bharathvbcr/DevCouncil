@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use devmap_analyze::analyze;
+use devmap_analyze::{analyze, CloneCandidate};
 use devmap_extract::extract_file;
 use devmap_query::{
     provision_stacked_worktree, ArchCheckOptions, NameQueryFilter, StackedStore, StoreQueryEngine,
@@ -410,5 +410,100 @@ fn dirty_stacked_bloat_excludes_unrecognized_kinds_of_deleted_or_modified_base_f
     assert!(
         dirty_bloat.unmeasured_symbols < clean_bloat.unmeasured_symbols,
         "deleting/editing files with unrecognized kinds must reduce unmeasured_symbols"
+    );
+}
+
+/// A `#[test]` beside a production function of the same name is told apart by
+/// its span: the production copy is reported, as a symbol and by its blocks, and
+/// the test copy is not.
+#[test]
+fn a_test_does_not_hide_the_production_function_of_the_same_name() {
+    let mut body = String::from(
+        "parse_frame(x: i32) -> i32 {\n    let mut total = x;\n    while total > 0 {\n",
+    );
+    for i in 1..=80 {
+        body.push_str(&format!(
+            "        if total % {i} == 0 {{ total += {i}; }} else {{ total += 1; }}\n"
+        ));
+    }
+    body.push_str("    }\n    total\n}\n");
+    let prod = format!("pub fn {body}");
+    // No `#[cfg(test)]`, so only the attribute on the function marks it.
+    let test = format!("mod tests {{\n#[test]\nfn {body}}}\n");
+    let prod_first = format!("{prod}{test}");
+    let test_first = format!("{test}{prod}");
+    let files = [
+        ("src/a.rs", prod_first.as_str()),
+        ("src/b.rs", test_first.as_str()),
+    ];
+    let production = [("src/a.rs", 0), ("src/b.rs", test.len())];
+
+    let check = |engine: &StoreQueryEngine, blocks: Vec<CloneCandidate>, read: &str| {
+        let clones = engine.clones(100_000, None, 0, None).unwrap();
+        let mut members: Vec<(&str, usize)> = clones
+            .groups
+            .items
+            .iter()
+            .flat_map(|group| &group.members)
+            .map(|member| (member.file_path.as_str(), member.span_start))
+            .collect();
+        members.sort_unstable();
+        assert_eq!(members, production, "{read} clones");
+
+        // The whole-function group stands for its blocks in the report, so the
+        // blocks are checked before grouping.
+        for (path, start) in production {
+            let inside = start..start + prod.len();
+            let (kept, tests): (Vec<_>, Vec<_>) = blocks
+                .iter()
+                .filter(|block| block.file_path == path)
+                .map(|block| (inside.contains(&block.span_start), block.is_test_scoped))
+                .partition(|(is_prod, _)| *is_prod);
+            assert!(!kept.is_empty() && !tests.is_empty(), "{read}: {path}");
+            assert!(
+                kept.iter().all(|(_, scoped)| !scoped),
+                "{read}: {path} hides production blocks"
+            );
+            assert!(
+                tests.iter().all(|(_, scoped)| *scoped),
+                "{read}: {path} reports test blocks"
+            );
+        }
+
+        let bloat = engine.bloat(100_000, None, None, None, false).unwrap();
+        let mut oversized: Vec<(&str, usize)> = bloat
+            .oversized_symbols
+            .items
+            .iter()
+            .map(|symbol| (symbol.file_path.as_str(), symbol.span_start))
+            .collect();
+        oversized.sort_unstable();
+        assert_eq!(oversized, production, "{read} bloat");
+    };
+
+    let (_guard, main, _lane) = setup_stacked_repo("same-name-plain", &files);
+    let store = Store::open(devmap_extract::paths::store_path(&main)).unwrap();
+    check(
+        &StoreQueryEngine::new(&store),
+        store.latest_clone_block_candidates().unwrap(),
+        "plain",
+    );
+
+    let (_guard, _main, lane) = setup_stacked_repo(
+        "same-name-stacked",
+        &[
+            ("src/a.rs", "pub fn a() {}\n"),
+            ("src/b.rs", "pub fn b() {}\n"),
+        ],
+    );
+    for (path, source) in files {
+        std::fs::write(lane.join(path), source).unwrap();
+    }
+    let mut stacked = StackedStore::open(&lane).unwrap();
+    stacked.sync_worktree().unwrap();
+    check(
+        &StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked)),
+        stacked.latest_clone_block_candidates().unwrap(),
+        "stacked",
     );
 }

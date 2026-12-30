@@ -205,7 +205,7 @@ impl Resolver {
         }
         let mut binary_targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for bin in &self.workspace_binaries {
-            if self.file_symbols.contains_key(&bin.root_file) {
+            if self.file_symbols_contains(&bin.root_file) {
                 binary_targets
                     .entry(bin.name.as_str())
                     .or_default()
@@ -266,7 +266,7 @@ impl Resolver {
         }
         let mut bundle_targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for mapping in &self.asset_bundles {
-            if self.file_symbols.contains_key(&mapping.entry_file) {
+            if self.file_symbols_contains(&mapping.entry_file) {
                 bundle_targets
                     .entry(mapping.output_path.as_str())
                     .or_default()
@@ -279,7 +279,7 @@ impl Resolver {
                 let Some(anchored) = anchor_relative_path(file_dir, asset_path) else {
                     continue;
                 };
-                let target_file: Option<&str> = if self.file_symbols.contains_key(&anchored) {
+                let target_file: Option<&str> = if self.file_symbols_contains(&anchored) {
                     Some(anchored.as_str())
                 } else if let Some(entries) = bundle_targets.get(anchored.as_str()) {
                     if entries.len() == 1 {
@@ -392,7 +392,7 @@ impl Resolver {
         // Binary name -> set of indexed workspace root files declaring it.
         let mut binary_targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for bin in &self.workspace_binaries {
-            if self.file_symbols.contains_key(&bin.root_file) {
+            if self.file_symbols_contains(&bin.root_file) {
                 binary_targets
                     .entry(bin.name.as_str())
                     .or_default()
@@ -473,7 +473,7 @@ impl Resolver {
         // Output path -> set of indexed producing source entry files.
         let mut bundle_targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for mapping in &self.asset_bundles {
-            if self.file_symbols.contains_key(&mapping.entry_file) {
+            if self.file_symbols_contains(&mapping.entry_file) {
                 bundle_targets
                     .entry(mapping.output_path.as_str())
                     .or_default()
@@ -490,7 +490,7 @@ impl Resolver {
                 let Some(anchored) = anchor_relative_path(file_dir, &site.asset_path) else {
                     continue;
                 };
-                let target_file: Option<&str> = if self.file_symbols.contains_key(&anchored) {
+                let target_file: Option<&str> = if self.file_symbols_contains(&anchored) {
                     Some(anchored.as_str())
                 } else if let Some(entries) = bundle_targets.get(anchored.as_str()) {
                     if entries.len() == 1 {

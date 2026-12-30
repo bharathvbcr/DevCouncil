@@ -885,3 +885,283 @@ fn the_ts_fixture_resolves_identically_on_one_thread_and_four() {
     };
     assert_eq!(run(1), run(4));
 }
+
+// ---------------------------------------------------------------- const object & StyleSheet fields
+
+#[test]
+fn imported_const_object_and_stylesheet_name_references_resolve_to_field_symbols() {
+    use devmap_resolve::Resolution;
+
+    let tokens = "\
+export const colors = {
+  bg: '#090D16',
+  text: '#F8FAFC',
+} as const;
+
+export const spacing = {
+  md: 12,
+} as const;
+";
+    let screen = "\
+import { StyleSheet, Text, View } from 'react-native';
+import { colors, spacing } from './theme/tokens';
+
+export default function Screen() {
+  return (
+    <View style={styles.card}>
+      <Text style={{ color: colors.text }}>Hi</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    backgroundColor: colors.bg,
+    padding: spacing.md,
+  },
+  row: {
+    flexDirection: 'row',
+  },
+});
+";
+    let result = resolve(&[("src/theme/tokens.ts", tokens), ("src/Screen.tsx", screen)]);
+    let refs: Vec<(&str, Option<&Resolution>)> = result
+        .edges
+        .iter()
+        .filter(|e| e.source_file == "src/Screen.tsx" && e.edge_kind == EdgeKind::References)
+        .map(|e| (e.target_symbol.as_str(), e.resolution.as_deref()))
+        .collect();
+
+    assert!(
+        refs.iter().any(|(t, r)| {
+            *t == "src/theme/tokens.ts::colors.text"
+                && matches!(r, Some(Resolution::ImportScoped { .. }))
+        }),
+        "expected ImportScoped References edge to colors.text, got {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|(t, r)| {
+            *t == "src/theme/tokens.ts::colors.bg"
+                && matches!(r, Some(Resolution::ImportScoped { .. }))
+        }),
+        "expected ImportScoped References edge to colors.bg, got {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|(t, r)| {
+            *t == "src/theme/tokens.ts::spacing.md"
+                && matches!(r, Some(Resolution::ImportScoped { .. }))
+        }),
+        "expected ImportScoped References edge to spacing.md, got {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|(t, r)| {
+            *t == "src/Screen.tsx::styles.card" && matches!(r, Some(Resolution::SameFile { .. }))
+        }),
+        "expected SameFile References edge to styles.card, got {refs:?}"
+    );
+}
+
+#[test]
+fn call_on_const_object_data_field_abstains() {
+    let tokens = "export const colors = { text: '#fff' } as const;\n";
+    let screen = "\
+import { StyleSheet } from 'react-native';
+import { colors } from './tokens';
+
+const styles = StyleSheet.create({
+  card: { flex: 1 },
+});
+
+export function run() {
+  (colors as any).text();
+  (styles as any).card();
+}
+";
+    let result = resolve(&[("src/tokens.ts", tokens), ("src/Screen.tsx", screen)]);
+    let calls = calls_in(&result, "src/Screen.tsx");
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, t)| t.ends_with("colors.text") || t.ends_with("styles.card")),
+        "data-only Field symbols must never be bound as Call targets: {calls:?}"
+    );
+}
+
+#[test]
+fn mutated_conditional_and_dynamic_const_objects_abstain_on_name_references() {
+    let src = "\
+const conditional = { text: '#fff' };
+if (Math.random() > 0.5) {
+  conditional.text = '#000';
+}
+const deleted = { text: '#fff' };
+delete (deleted as any).text;
+
+const k = 'text';
+const computed = { text: '#fff', [k]: '#000' };
+const spreadUnknown = { text: '#fff', ...getOverrides() };
+
+export function readAll() {
+  return [conditional.text, deleted.text, computed.text, spreadUnknown.text];
+}
+";
+    let result = resolve(&[("src/a.ts", src)]);
+    let field_refs: Vec<&str> = result
+        .edges
+        .iter()
+        .filter(|e| e.source_file == "src/a.ts" && e.edge_kind == EdgeKind::References)
+        .map(|e| e.target_symbol.as_str())
+        .filter(|t| t.ends_with(".text"))
+        .collect();
+    assert!(
+        field_refs.is_empty(),
+        "mutated, deleted, computed-key, and unknown-spread objects must abstain: {field_refs:?}"
+    );
+}
+
+/// The References edges to `member` written in `file`.
+fn reads_of(files: &[(&str, &str)], file: &str, member: &str) -> Vec<String> {
+    resolve(files)
+        .edges
+        .iter()
+        .filter(|e| e.source_file == file && e.edge_kind == EdgeKind::References)
+        .map(|e| e.target_symbol.clone())
+        .filter(|t| t.ends_with(&format!(".{member}")))
+        .collect()
+}
+
+#[test]
+fn const_object_keys_are_not_fields_of_a_type_of_the_same_name() {
+    // A type another package declares.
+    let tokens = "export const Theme = { text: '#fff' };\n";
+    let ui = "import type { Theme } from 'styled-components';\n\
+              export function css(t: Theme) { return t.text; }\n";
+    assert!(reads_of(&[("tokens.ts", tokens), ("ui.ts", ui)], "ui.ts", "text").is_empty());
+
+    // A type alias whose members are not indexed.
+    let files = [
+        (
+            "svc.ts",
+            "export type Status = { code: number } | null;\n\
+             export function getStatus(): Status { return null; }\n",
+        ),
+        ("tokens2.ts", "export const Status = { code: 1 };\n"),
+        (
+            "api.ts",
+            "import { getStatus } from './svc';\n\
+             export function f() { const s = getStatus(); return s.code; }\n",
+        ),
+    ];
+    assert!(reads_of(&files, "api.ts", "code").is_empty());
+
+    // An unrelated const does not hide the interface.
+    for from in ["./one", "@lib/one"] {
+        let three = format!(
+            "import {{ useTheme }} from './one';\nimport type {{ Theme }} from '{from}';\n\
+             export function r() {{ const t = useTheme(); return t.text; }}\n\
+             export function p(t: Theme) {{ return t.text; }}\n"
+        );
+        let files = [
+            (
+                "one.ts",
+                "export interface Theme { text: string }\n\
+                 export function useTheme(): Theme { return null as any; }\n",
+            ),
+            ("two.ts", tokens),
+            ("three.ts", three.as_str()),
+        ];
+        assert_eq!(
+            reads_of(&files, "three.ts", "text"),
+            ["one.ts::Theme.text", "one.ts::Theme.text"],
+            "{from}"
+        );
+    }
+
+    // The const itself, and the type written over it, keep their members.
+    let own = "export const Theme = { text: '#fff' };\nexport type Theme = typeof Theme;\n";
+    let uses = "import { Theme } from './own';\n\
+                export function v() { return Theme.text; }\n\
+                export function t(t: Theme) { return t.text; }\n";
+    assert_eq!(
+        reads_of(&[("own.ts", own), ("uses.ts", uses)], "uses.ts", "text"),
+        ["own.ts::Theme.text", "own.ts::Theme.text"]
+    );
+}
+
+#[test]
+fn a_member_of_an_imported_value_is_not_a_const_of_its_module() {
+    let read = |module: (&str, &str), import: &str, file: &str| {
+        let user = format!("{import}\nexport function f() {{ return theme.colors.primary; }}\n");
+        reads_of(&[module, (file, &user)], file, "primary")
+    };
+    let default = "import theme from './theme';";
+    let require = "const theme = require('./theme');";
+    let consts = "export const colors = { primary: '#fff' };\n";
+    let none: Vec<String> = Vec::new();
+
+    let named = format!(
+        "{consts}const theme = {{ colors: {{ primary: '#000' }} }};\nexport default theme;\n"
+    );
+    assert_eq!(read(("theme.ts", &named), default, "use.ts"), none);
+    let anonymous = format!("{consts}export default {{ colors: {{ primary: '#000' }} }};\n");
+    assert_eq!(read(("theme.ts", &anonymous), default, "use.ts"), none);
+    for exported in [
+        "module.exports = { colors: { primary: 2 } };",
+        "module.exports = { colors: other };",
+        "module.exports = { palette: colors };",
+        "",
+    ] {
+        let private = format!(
+            "const colors = {{ primary: 1 }};\nconst other = {{ primary: 3 }};\n{exported}\n"
+        );
+        let bound = read(("theme.js", &private), require, "use.js");
+        assert!(
+            !bound.contains(&"theme.js::colors.primary".to_string()),
+            "{exported}: {bound:?}"
+        );
+    }
+
+    // The members of a whole module are what it exports, under that name.
+    let namespace = "import * as theme from './theme';";
+    let bound = ["theme.ts::colors.primary"];
+    let listed = "const colors = { primary: 1 };\nexport { colors };\n";
+    for module in [consts, named.as_str(), listed] {
+        assert_eq!(read(("theme.ts", module), namespace, "use.ts"), bound);
+        assert_eq!(read(("theme.ts", module), require, "use.js"), bound);
+    }
+    let renamed = "const colors = { primary: 1 };\nconst dark = { primary: 2 };\n\
+                   export { dark as colors, colors as light };\n";
+    assert_eq!(
+        read(("theme.ts", renamed), namespace, "use.ts"),
+        ["theme.ts::dark.primary"]
+    );
+}
+
+#[test]
+fn a_const_object_method_reads_its_own_keys_through_this() {
+    let own = "export const Theme = {\n  text: '#fff',\n  get() { return this.text; },\n\
+               fn: function() { return this.text; },\n};\n";
+    let one = "export interface Theme { text: string }\n";
+    let want = ["own.ts::Theme.text", "own.ts::Theme.text"];
+    assert_eq!(reads_of(&[("own.ts", own)], "own.ts", "text"), want);
+    // Types of the same name in other files are not what `this` is.
+    let files = [("own.ts", own), ("one.ts", one), ("two.ts", one)];
+    assert_eq!(reads_of(&files[..2], "own.ts", "text"), want);
+    assert_eq!(reads_of(&files, "own.ts", "text"), want);
+}
+
+#[test]
+fn a_const_exported_inline_and_under_an_alias_has_both_names() {
+    let module = "export const colors = { primary: 1 };\nexport { colors as palette };\n";
+    let uses = "import * as theme from './theme';\n\
+                export function f() { return theme.colors.primary; }\n\
+                export function g() { return theme.palette.primary; }\n";
+    assert_eq!(
+        reads_of(
+            &[("theme.ts", module), ("use.ts", uses)],
+            "use.ts",
+            "primary"
+        ),
+        ["theme.ts::colors.primary", "theme.ts::colors.primary"]
+    );
+}

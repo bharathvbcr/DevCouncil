@@ -51,8 +51,10 @@ fn declared(extraction: &Extraction) -> Vec<&str> {
 
 /// Error ranges in the repository schema that are not the CHECK gap: SQLite
 /// trigger bodies (`BEGIN … END`, `RAISE(ABORT, …)`) and `CREATE VIRTUAL TABLE
-/// … USING fts5(…)`, which the linked grammar does not know.
-const OTHER_ERRORS: usize = 10;
+/// … USING fts5(…)`, which the linked grammar does not know. Multi-statement
+/// error ranges are confined into per-declaration sub-ranges so surviving
+/// declarations account for them.
+const OTHER_ERRORS: usize = 14;
 
 /// Written tables the extraction loses. Empty: a dialect ERROR no longer
 /// drops the relation that follows it, and a virtual table is a symbol.
@@ -285,10 +287,11 @@ fn the_workbench_schema_keeps_work_events_and_the_fts_table() {
         !declared(&extraction).contains(&"work_events_entity"),
         "an index is not a symbol"
     );
-    assert!(
-        !declared(&extraction).contains(&"work_items_insert"),
-        "a trigger is not a symbol"
-    );
+    for trigger in ["work_items_insert", "work_items_update"] {
+        let symbol = relation(&extraction, trigger);
+        assert_eq!(symbol.kind, SymbolKind::Function, "{trigger}");
+        assert_eq!(symbol.qualified_name, format!("{path}::{trigger}"));
+    }
 }
 
 #[test]
@@ -332,13 +335,8 @@ CREATE TABLE nope (id INT
     // what the grammar read after it (see
     // `recovery_never_removes_a_symbol_the_grammar_parsed_outside_an_error`).
     assert_eq!(relation(&extraction, "f").kind, SymbolKind::Function);
-    for absent in [
-        "fake",
-        "commented",
-        "quoted_in_trigger",
-        "tr",
-        "docs_fts2_nope",
-    ] {
+    assert_eq!(relation(&extraction, "tr").kind, SymbolKind::Function);
+    for absent in ["fake", "commented", "quoted_in_trigger", "docs_fts2_nope"] {
         assert!(!names.contains(&absent), "invented {absent}: {names:?}");
     }
     assert_exactly_what_the_grammar_emits(

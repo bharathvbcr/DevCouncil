@@ -31,6 +31,7 @@ import shutil
 import sqlite3
 import statistics
 import subprocess
+import sys
 import time
 
 ARMS = ("a", "b")
@@ -74,6 +75,11 @@ def find_stage_prefix(stages: list[dict], prefix: str) -> dict | None:
     return None
 
 
+def maxrss_kib(ru_maxrss: int, platform: str = sys.platform) -> int:
+    """`ru_maxrss` in KiB: macOS counts it in bytes, other systems in KiB."""
+    return ru_maxrss // 1024 if platform == "darwin" else ru_maxrss
+
+
 def run_with_rusage(cmd: list[str]) -> tuple[int, bytes, bytes, int]:
     """Run cmd and return (returncode, stdout, stderr, maxrss_kib)."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -97,7 +103,7 @@ def run_with_rusage(cmd: list[str]) -> tuple[int, bytes, bytes, int]:
     t_err.join()
     _, status, rusage = os.wait4(proc.pid, 0)
     proc.returncode = os.waitstatus_to_exitcode(status)
-    return proc.returncode, b"".join(out_chunks), b"".join(err_chunks), int(rusage.ru_maxrss)
+    return proc.returncode, b"".join(out_chunks), b"".join(err_chunks), maxrss_kib(rusage.ru_maxrss)
 
 
 def schedule(rounds: int) -> list[tuple[str, str]]:

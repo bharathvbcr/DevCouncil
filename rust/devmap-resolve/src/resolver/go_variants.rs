@@ -1,5 +1,34 @@
 use super::*;
 
+/// The files that declare one Go package-level name, and whether they are build
+/// variants of it.
+///
+/// The one owner of the rule: the resolver decides with it which calls name a
+/// set, and `devmap-analyze` which symbols and files such a call keeps alive.
+/// Each caller gathers the declarations its own question is about.
+#[derive(Debug, Default)]
+pub struct GoVariantDeclarations<'a> {
+    files: BTreeSet<&'a str>,
+    unconstrained: bool,
+    repeated: bool,
+}
+
+impl<'a> GoVariantDeclarations<'a> {
+    /// Add one declaration of the name, in `file`.
+    pub fn declare(&mut self, file: &'a str, build_constrained: bool) {
+        self.repeated |= !self.files.insert(file);
+        self.unconstrained |= !build_constrained;
+    }
+
+    /// Go forbids two declarations of one name in a package, so two or more
+    /// files that all carry a constraint can only coexist because the
+    /// constraints exclude one another. One unconstrained file, or one file
+    /// declaring the name twice, is no evidence of that.
+    pub fn are_variants(&self) -> bool {
+        self.files.len() >= 2 && !self.unconstrained && !self.repeated
+    }
+}
+
 impl Resolver {
     /// The build-constraint variants of the Go package-level function `name` in
     /// package `package` of `dir`, as one [`Resolution::Dispatch`] naming every
@@ -18,10 +47,9 @@ impl Resolver {
     /// compiles because the constraints exclude one another; the constraint
     /// expressions themselves are not evaluated. A constrained file beside an
     /// unconstrained one, or two unconstrained twins, is a package that does
-    /// not compile or an extraction fault, and is no evidence of variants. This
-    /// is the predicate `go_build_variant_identities` in `devmap-analyze`'s
-    /// liveness already uses, so a variant the resolver gives edges to is one
-    /// liveness exempts.
+    /// not compile or an extraction fault, and is no evidence of variants.
+    /// [`GoVariantDeclarations`] is that rule, and `devmap-analyze` asks it too,
+    /// so a variant the resolver gives edges to is one liveness exempts.
     ///
     /// Keyed on `(directory, package clause)`, so it never reaches another
     /// package or the external `package x_test`. Functions only: a method is
@@ -43,19 +71,16 @@ impl Resolver {
         let hits =
             self.go_package_symbols
                 .get(&(dir.to_string(), package.clone(), name.to_string()))?;
-        let mut files: BTreeSet<&str> = BTreeSet::new();
+        let mut declared = GoVariantDeclarations::default();
         let mut candidates: Vec<(String, String)> = Vec::new();
         for (path, qualified, kind) in hits {
             if *kind != SymbolKind::Function || (!from_test && path.ends_with("_test.go")) {
                 continue;
             }
-            // Two declarations in one file is not two files declaring it.
-            if !files.insert(path.as_str()) || !self.go_constrained_files.contains(path) {
-                return None;
-            }
+            declared.declare(path, self.go_constrained_files.contains(path));
             candidates.push((path.clone(), qualified.clone()));
         }
-        if candidates.len() < 2 {
+        if !declared.are_variants() {
             return None;
         }
         candidates.sort();

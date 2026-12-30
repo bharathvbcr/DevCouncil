@@ -122,7 +122,7 @@ pub fn f<'a>(x: &'a str) {
         "app.php",
         r#"<?php class App {
   const K = "@phpconst@";
-  function f($p = '@phpdefault@') { connect('@phprecv@')->status(); $t['@phpsub@']->run(); }
+  function f($p = '@phpdefault@') { connect('@phprecv@')->status(); connect('@phpchain@')->open()->status(); $t['@phpsub@']->run(); }
 }
 "#,
     ),
