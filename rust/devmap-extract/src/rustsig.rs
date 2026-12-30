@@ -93,6 +93,7 @@ pub fn returns_type(header: &Header<'_>, type_name: &str, unwrapped: bool) -> bo
     let mut ty = returns.trim();
     let mut peeled_wrapper = false;
     for _ in 0..8 {
+        ty = strip_ref_prefixes(ty);
         if names_type(ty, type_name) {
             return !peeled_wrapper || unwrapped;
         }
@@ -114,28 +115,38 @@ pub fn returns_type(header: &Header<'_>, type_name: &str, unwrapped: bool) -> bo
 
 /// The type a call's value has, read off the written return type `returns`.
 ///
-/// `Arc`/`Rc`/`Box` are seen through, because a method call sees through them.
-/// A `Result` or `Option` is peeled to its first type argument only when the
-/// caller `unwrapped` it (`?`, `.unwrap()`, `.expect(..)`): a `Result<T>` has
-/// its own methods and is not a `T`. Any other generic (`Vec<T>`, a user
-/// generic) answers `None` — it names no type a method can be dispatched on
-/// here. The answer is the type text as written; whether it names one indexed
-/// type is the resolver's decision.
+/// Leading references and lifetimes are stripped, and `Arc`/`Rc`/`Box` are
+/// seen through because a method call sees through them. A `Result` or
+/// `Option` is peeled to its first type argument at most once when the caller
+/// `unwrapped` it (`?`, `.unwrap()`, `.expect(..)`): a `Result<T>` has its own
+/// methods and is not a `T`. Non-nominal Rust container wrappers in
+/// [`crate::deref::RUST_NON_NOMINAL_CONTAINERS`] answer `None`. Any other
+/// balanced generic type answers its path-qualified nominal head before
+/// `<...>` (e.g. `tauri::App` for `tauri::App<tauri::test::MockRuntime>`,
+/// `Response` for `Response<devmap_query::SymbolHit>`). Whether the answer
+/// names one indexed type is the resolver's decision.
 pub fn value_type(returns: &str, unwrapped: bool) -> Option<&str> {
     let mut ty = returns.trim();
     let mut peeled_wrapper = false;
     for _ in 0..8 {
-        let Some((outer, args)) = generic_parts(ty) else {
-            return (!ty.is_empty()).then_some(ty);
-        };
-        let first = split_top(args, ',').into_iter().next().unwrap_or("").trim();
-        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
-            ty = first;
-        } else if !peeled_wrapper && unwrapped && (outer == "Result" || outer == "Option") {
-            peeled_wrapper = true;
-            ty = first;
-        } else {
+        ty = strip_ref_prefixes(ty);
+        if ty.is_empty() {
             return None;
+        }
+        if let Some((head, outer, args)) = generic_head_and_args(ty) {
+            let first = split_top(args, ',').into_iter().next().unwrap_or("").trim();
+            if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+                ty = first;
+            } else if !peeled_wrapper && unwrapped && (outer == "Result" || outer == "Option") {
+                peeled_wrapper = true;
+                ty = first;
+            } else if crate::deref::RUST_NON_NOMINAL_CONTAINERS.contains(&outer) {
+                return None;
+            } else {
+                return Some(head);
+            }
+        } else {
+            return (!ty.contains(['<', '>'])).then_some(ty);
         }
     }
     None
@@ -511,21 +522,46 @@ fn is_self_param(param: &str) -> bool {
             .all(|word| word == "mut" || word.starts_with('&'))
 }
 
-/// Whether `ty` is exactly `Self` or `type_name`, with any leading path.
+/// Whether `ty` is `Self` or `type_name`, with any leading references,
+/// lifetimes, module path, or balanced trailing generic arguments.
 fn names_type(ty: &str, type_name: &str) -> bool {
-    let bare = ty.trim().rsplit("::").next().unwrap_or(ty).trim();
+    let ty = strip_ref_prefixes(ty);
+    let head = if ty.contains('<') {
+        let Some((head, _, _)) = generic_head_and_args(ty) else {
+            return false;
+        };
+        head
+    } else {
+        ty
+    };
+    let bare = head.rsplit("::").next().unwrap_or(head).trim();
     bare == "Self" || bare == type_name
 }
 
-/// `("Result", "Self, E")` for `std::io::Result<Self, E>`.
-fn generic_parts(ty: &str) -> Option<(&str, &str)> {
+/// `("std::io::Result", "Result", "Self, E")` for `std::io::Result<Self, E>`.
+/// Returns `None` if `<` is absent, unbalanced, not trailing, or if the
+/// nominal head before `<` is empty or malformed.
+fn generic_head_and_args(ty: &str) -> Option<(&str, &str, &str)> {
     let ty = ty.trim();
     let open = ty.find('<')?;
     if matching_close(ty, open)? != ty.len() - 1 {
         return None;
     }
-    let outer = ty[..open].trim().rsplit("::").next()?.trim();
-    Some((outer, &ty[open + 1..ty.len() - 1]))
+    let head = ty[..open].trim().trim_end_matches("::").trim();
+    if head.is_empty() || head.contains(['<', '>', ',']) {
+        return None;
+    }
+    let outer = head.rsplit("::").next()?.trim();
+    if !is_ident(outer) {
+        return None;
+    }
+    Some((head, outer, &ty[open + 1..ty.len() - 1]))
+}
+
+/// `("Result", "Self, E")` for `std::io::Result<Self, E>`.
+fn generic_parts(ty: &str) -> Option<(&str, &str)> {
+    let (_, outer, args) = generic_head_and_args(ty)?;
+    Some((outer, args))
 }
 
 fn is_ident(text: &str) -> bool {
@@ -655,7 +691,25 @@ mod tests {
         // Two wrappers are one more than `?` removes.
         assert_eq!(value_type("Option<Option<Outcome>>", true), None);
         assert_eq!(value_type("Vec<Outcome>", true), None);
+        assert_eq!(value_type("Mutex<Outcome>", true), None);
+        assert_eq!(value_type("HashMap<String, Outcome>", true), None);
         assert_eq!(value_type("", false), None);
+
+        // Parameterized nominal return types yield their path-qualified head.
+        assert_eq!(value_type("Harness<'a>", false), Some("Harness"));
+        assert_eq!(value_type("&'a mut Harness<'a>", false), Some("Harness"));
+        assert_eq!(value_type("Builder<MockRuntime>", false), Some("Builder"));
+        assert_eq!(
+            value_type("tauri::App<tauri::test::MockRuntime>", false),
+            Some("tauri::App")
+        );
+        assert_eq!(
+            value_type("Response<devmap_query::SymbolHit>", false),
+            Some("Response")
+        );
+        assert_eq!(value_type("Option<Node<'_>>", true), Some("Node"));
+        assert_eq!(value_type("Option<Node<'_>>", false), None);
+        assert_eq!(value_type("Response<Broken", false), None);
     }
 
     #[test]
@@ -703,10 +757,27 @@ mod tests {
         let shared = parse_header("fn shared() -> Arc<Self>").unwrap();
         assert!(returns_type(&shared, "Anything", false));
 
+        // Generic and lifetime-parameterized constructor returns.
+        let lbr = parse_header("pub fn new(rdr: R) -> LineBufferReader<'b, R>").unwrap();
+        assert!(returns_type(&lbr, "LineBufferReader", false));
+        let event_loop = parse_header("pub fn new() -> EventLoop<()>").unwrap();
+        assert!(returns_type(&event_loop, "EventLoop", false));
+        let event_name = parse_header("pub fn new() -> crate::Result<EventName<S>>").unwrap();
+        assert!(returns_type(&event_name, "EventName", true));
+        assert!(
+            !returns_type(&event_name, "EventName", false),
+            "un-unwrapped crate::Result<EventName<S>> is not an EventName"
+        );
+        let ref_return =
+            parse_header("pub fn borrowed<'a>() -> &'a LineBufferReader<'b, R>").unwrap();
+        assert!(returns_type(&ref_return, "LineBufferReader", false));
+
         for refused in [
             "fn list() -> Vec<Self>",
             "fn pair() -> (Self, Self)",
             "fn nested() -> Result<Option<Self>>",
+            "fn locked() -> Mutex<Self>",
+            "fn broken() -> LineBufferReader<'b, R",
             "fn nothing()",
             "fn other() -> Result<Other>",
         ] {
