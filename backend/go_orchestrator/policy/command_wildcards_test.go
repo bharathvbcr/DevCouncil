@@ -332,6 +332,45 @@ func TestAWordThatMayBeARevisionIsAskedAboutAsOne(t *testing.T) {
 	}
 }
 
+// A folder is the same one in each spelling, and the path rules refuse only the
+// spellings that lead somewhere they protect.
+func TestAFolderIsAskedAboutInAnySpelling(t *testing.T) {
+	t.Parallel()
+	root := filepath.ToSlash(patternRepo(t, "docs/.env"))
+	patternGit(t, root, "branch", "secret")
+	for _, there := range []bool{true, false} {
+		lines := []string{"git checkout secret -- %", "git checkout secret %", "git restore -s secret %", "git restore --source=secret -- %"}
+		if there {
+			lines = append(lines, "git checkout %", "git checkout -- %", "git restore %", "git rm -r %", "git mv % old")
+		} else {
+			patternGit(t, root, "rm", "-q", "docs/.env")
+			patternGit(t, root, "commit", "-q", "-m", "drop it")
+		}
+		for _, line := range lines {
+			for _, folder := range []string{
+				"docs", "./docs", "docs/.", "docs/", "docs//", ".//docs", "docs/../docs", "a/../docs", "./a/../docs/", "a/b/../../docs", "docs/x/..", "'a/../docs/*'", "'src/../*'",
+				root + "/docs", root + "/a/../docs/", "'" + root + "/docs/*'", "'" + root + "/*'",
+			} {
+				line := strings.ReplaceAll(line, "%", folder)
+				if d := judgeLine(root, line); d.Action != Deny || d.Severity != Hard || d.Rule != RuleSecretPath {
+					t.Errorf("%s: got %s %s: %s", line, d.Action, d.Rule, d.Reason)
+				}
+			}
+			for _, folder := range []string{"src", "./src", "a/../src", "docs/../src/", "'a/../src/*'", root + "/src", root + "/src/main.go", "docs/../docs/a.md", "a/../src/new.go"} {
+				line := strings.ReplaceAll(line, "%", folder)
+				if d := judgeLine(root, line); d.Severity == Hard {
+					t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
+				}
+			}
+		}
+	}
+	for _, line := range []string{"rm docs/../.e*", "rm " + root + "/.e*", "rm a/../config/id_*"} {
+		if d := judgeLine(root, line); d.Severity != Hard || d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s: %s", line, d.Action, d.Rule, d.Reason)
+		}
+	}
+}
+
 // Without a branch to go back to, `-` names nothing, and git says so itself.
 func TestNoEarlierBranchIsNoRefusal(t *testing.T) {
 	t.Parallel()
@@ -453,6 +492,14 @@ func TestAskingGitFetchesNothing(t *testing.T) {
 	}
 	if d := gate.evaluateHostTree(reset, nil, ""); d.Blocked() {
 		t.Errorf("a reset of a file without a filter: %s", d.Reason)
+	}
+	// Git takes an empty name for a filter as well.
+	patternGit(t, root, "config", "filter..clean", script)
+	if err := os.WriteFile(filepath.Join(root, ".git", "info", "attributes"), []byte("* filter=\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if d := gate.evaluateHostTree(reset, nil, ""); !d.Blocked() || !strings.Contains(d.Reason, "could not be checked") {
+		t.Errorf("a reset of a file only the filter without a name can compare: %+v", d)
 	}
 	if out, err := os.ReadFile(ran); err == nil {
 		t.Fatalf("asking git ran a program of the repository's configuration:\n%s", out)

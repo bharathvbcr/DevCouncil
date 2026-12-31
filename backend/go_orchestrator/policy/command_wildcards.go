@@ -78,7 +78,7 @@ func (g CommandGate) wildcardViolation(line string) (RuleID, string) {
 				written[target] = true
 			}
 			for _, word := range args {
-				if !word.expands || !written[word.text] || protectedSpelling(word.text) {
+				if !word.expands || !written[word.text] || protectedSpelling(word.text) && protectedSpelling(g.settledPath(word.text)) {
 					continue
 				}
 				if rule, reason := aimedPattern(word.text); rule != "" {
@@ -128,15 +128,15 @@ func (g CommandGate) gitPatternViolation(args []shellWord) (RuleID, string) {
 				return rule, "`git checkout` with `" + operand + "` names a protected path."
 			}
 		}
-		cleaned := path.Clean(normalizeSlashes(named))
-		if protectedSpelling(named) || judged && cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		cleaned := g.settledPath(named)
+		if protectedSpelling(named) && protectedSpelling(cleaned) || judged && cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 			continue // refused by the path rules, in their own words
 		}
 		if hasWildcard(named) {
 			if rule, reason := aimedPattern(named); rule != "" {
 				return rule, reason
 			}
-		} else if info, err := os.Lstat(filepath.Join(ask.dir, filepath.FromSlash(cleaned))); dirKnown && err == nil && !info.IsDir() {
+		} else if info, err := os.Lstat(ask.onDisk(named)); dirKnown && err == nil && !info.IsDir() {
 			continue // one file, already judged by its name
 		}
 		ask.operands = append(ask.operands, operand)
@@ -151,6 +151,29 @@ func (g CommandGate) gitPatternViolation(args []shellWord) (RuleID, string) {
 		return "", "" // nowhere for the command to act
 	}
 	return ask.reached()
+}
+
+// settledPath is the repository path word names, without the `..` and the root
+// it may be spelled with. The path rules judge that path, so a spelling that only
+// looks as if it led outside (`docs/../docs`, `<root>/docs`) is not refused there.
+// One that does lead outside is returned as it is.
+func (g CommandGate) settledPath(word string) string {
+	cleaned := path.Clean(normalizeSlashes(word))
+	if g.Root != "" && filepath.IsAbs(filepath.FromSlash(cleaned)) {
+		if inside, outside := NormalizeRepoPath(g.Root, cleaned); !outside {
+			return inside
+		}
+	}
+	return cleaned
+}
+
+// onDisk is where the path named by a word of the command is.
+func (q gitQuestion) onDisk(named string) string {
+	named = filepath.FromSlash(path.Clean(normalizeSlashes(named)))
+	if filepath.IsAbs(named) {
+		return named
+	}
+	return filepath.Join(q.dir, named)
 }
 
 // withoutMagic is the path or pattern behind git's pathspec magic, if any:
