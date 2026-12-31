@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -122,6 +123,38 @@ func TestRunManviReviewActionRejectsOversizedOutput(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("expected oversized output error, got: %v", err)
+	}
+}
+
+// Rewriting the review as pr-review.json must not take one that Manvi was allowed
+// to send over the size limit.
+func TestRunManviReviewActionKeepsAReviewNearTheSizeLimit(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	for name, finding := range map[string]string{
+		"many small findings": `{"id":"f","severity":"nit","tags":[1,2,3,4]}`,
+		"HTML characters":     `{"id":"f","summary":"` + strings.Repeat("<&>", 100) + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			count := int(prgate.MaxReviewArtifactBytes)*9/10/(len(finding)+1) - 1
+			review := `{"summary":"S","review_record":{"findings":[` + strings.Repeat(finding+",", count) + finding + `]}}`
+			if err := os.WriteFile(filepath.Join(tmp, "review.json"), []byte(review), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fakeManvi := filepath.Join(tmp, "manvi")
+			if err := os.WriteFile(fakeManvi, []byte(oldManviCLI+"cat '"+filepath.Join(tmp, "review.json")+"'\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_, raw, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+				ManviBin: fakeManvi, RepoRoot: tmp, BaseSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40), Timeout: time.Minute,
+			})
+			if err != nil {
+				t.Fatalf("a review of %d bytes: %v", len(review), err)
+			}
+			if got := bytes.Count(raw, []byte(`"id":"f"`)); got != count+1 {
+				t.Fatalf("pr-review.json has %d findings, want %d", got, count+1)
+			}
+		})
 	}
 }
 

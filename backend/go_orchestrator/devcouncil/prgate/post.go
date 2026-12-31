@@ -120,7 +120,9 @@ type PRReviewArtifact struct {
 	Degraded           json.RawMessage `json:"degraded,omitempty"`
 }
 
-// MarshalPRReviewArtifact renders a deterministic `devcouncil.pr_review/v1` JSON payload.
+// MarshalPRReviewArtifact renders a deterministic `devcouncil.pr_review/v1` JSON
+// payload. It adds no indentation and no HTML escapes: both could take a review
+// that Manvi was allowed to send over MaxReviewArtifactBytes.
 func MarshalPRReviewArtifact(art PRReviewArtifact) ([]byte, error) {
 	if art.Schema == "" {
 		art.Schema = ReviewSchemaVersion
@@ -128,11 +130,13 @@ func MarshalPRReviewArtifact(art PRReviewArtifact) ([]byte, error) {
 	if art.Comments == nil {
 		art.Comments = []PRReviewComment{}
 	}
-	b, err := json.MarshalIndent(art, "", "  ")
-	if err != nil {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(art); err != nil {
 		return nil, err
 	}
-	return append(b, '\n'), nil
+	return b.Bytes(), nil
 }
 
 // ManviReviewArtifact is the bounded subset of raw `manvi review --json`

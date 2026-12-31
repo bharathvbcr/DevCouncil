@@ -1520,11 +1520,13 @@ func scrubManviReviewArtifact(ctx context.Context, scrubber *redact.Scrubber, ra
 	if err := scrubber.ScrubStructured(ctx, &payload, redact.StructuredOptions{}); err != nil {
 		return nil, err
 	}
-	scrubbed, err := json.Marshal(payload)
-	if err != nil {
+	var scrubbed bytes.Buffer
+	enc := json.NewEncoder(&scrubbed)
+	enc.SetEscapeHTML(false) // see prgate.MarshalPRReviewArtifact
+	if err := enc.Encode(payload); err != nil {
 		return nil, fmt.Errorf("encode scrubbed pr-review.json: %w", err)
 	}
-	return append(scrubbed, '\n'), nil
+	return scrubbed.Bytes(), nil
 }
 
 func filterOutEnvKeys(environ []string, keys ...string) []string {
