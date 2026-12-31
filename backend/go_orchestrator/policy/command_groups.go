@@ -144,8 +144,8 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 			begins := words.bracket(runes[wordAt:i])
 			// A test reads only qualifiers that say so.
 			glued := i > wordAt && (!begins || words.inTest)
-			if endsPattern(runes, i, glued) && (!words.inTest || strings.HasPrefix(string(runes[i+1:min(i+3, len(runes))]), "#q")) {
-				found.patternRuns = found.patternRuns || runsForFiles(runes[i+1:])
+			if endsPattern(runes, wordAt, i, glued) && (!words.inTest || strings.HasPrefix(string(runes[i+1:min(i+3, len(runes))]), "#q")) {
+				found.patternRuns = found.patternRuns || runsForFiles(runes[i-1], runes[i+1:])
 			}
 			if begins && top.kind == subshell && !words.inTest {
 				open, found.groups[i] = append(open, openBracket{at: i}), len(runes)
@@ -193,7 +193,7 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 // endsPattern reports whether the bracket at i can hold the qualifiers of a file
 // pattern: behind a part of a word (glued), or behind another bracket. That of
 // `a=(`, `<(` and `>(` is none, unless the `>` ends a range of numbers (`<->`).
-func endsPattern(runes []rune, i int, glued bool) bool {
+func endsPattern(runes []rune, wordAt, i int, glued bool) bool {
 	if i == 0 {
 		return false
 	}
@@ -203,7 +203,18 @@ func endsPattern(runes []rune, i int, glued bool) bool {
 	case '=', '<':
 		return false
 	case '>':
-		return glued && i > 1 && (runes[i-2] == '-' || unicode.IsDigit(runes[i-2]))
+		if !glued || i <= wordAt+2 || (runes[i-2] != '-' && !unicode.IsDigit(runes[i-2])) {
+			return false
+		}
+		for j := i - 3; j >= wordAt; j-- {
+			if runes[j] == '<' {
+				return true
+			}
+			if runes[j] != '-' && !unicode.IsDigit(runes[j]) {
+				return false
+			}
+		}
+		return false
 	}
 	return glued
 }

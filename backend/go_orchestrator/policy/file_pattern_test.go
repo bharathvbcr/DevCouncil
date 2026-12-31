@@ -16,6 +16,11 @@ func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
 		// Behind another bracket, and where else a pattern can stand.
 		"ls (z|q)(e:'date':)", "ls <->(e:'date':)", "ls <1-9>(e:'date':)", "for f in (a|b)(e:date:); do true; done", "[[ -n *(#qe:date:) ]]",
 		"echo ${a:-*(e:date:)}", "echo ${a#(}; ls *(e:date:)",
+		// Paired '(' delimiters, alphanumeric delimiters, and unrecognized qualifiers.
+		"echo *(e'(cat .env)')", "echo *(e'xcat .envx')", "echo *(e'0cat .env0')", "echo *(exidx)", "echo *(e0id0)",
+		"echo *(e'(git reset --hard HEAD)')", "echo *(e'xgit reset --hard HEADx')", "ls *(#qZ)",
+		// Unquoted paired '(', executable sort qualifiers, dotted-filename smuggling, and disallowed modifiers.
+		"echo *(e(id))", "echo *(e(x))", "ls *(oe:date:)", "ls *(oe'id')", "ls *(ne.id.ts)", "ls *(some.id.ts)", "ls *(Z)", "ls *(:s/a/b/)",
 	} {
 		if d := gate.EvaluateCommand(line, nil); d.Rule != RuleCommandSubstitution || d.Severity != Hard {
 			t.Errorf("%q: %+v", line, d)
