@@ -139,7 +139,7 @@ func (s *GitSession) repositoryConfig(ctx context.Context) (*repositoryConfig, e
 	if s.config != nil && stampOK && s.stampSet && stamp == s.stamp {
 		return s.config, nil
 	}
-	config, err := readRepositoryConfig(ctx, s.git, s.root)
+	config, err := readRepositoryConfig(ctx, s.git, "", s.root)
 	if err != nil {
 		return nil, err
 	}
@@ -254,6 +254,19 @@ type repositoryConfig struct {
 	partialClone bool
 }
 
+// FilterOverrides are the arguments in front of a subcommand that keep git from
+// running the filter drivers root's own configuration names, as
+// readRepositoryConfig decides them, for a caller that starts git itself.
+func FilterOverrides(ctx context.Context, git OutsideProgram, root string) ([]string, error) {
+	// From the top of git's file system: a wrapper called git may go by the files
+	// where it starts, and those of a repository have no say. So root is in full.
+	config, err := readRepositoryConfig(ctx, git, filepath.VolumeName(git.Path)+string(filepath.Separator), root)
+	if err != nil {
+		return nil, err
+	}
+	return config.filters, nil
+}
+
 // readRepositoryConfig lists the repository's filter and partial-clone
 // config once, with scopes.
 //
@@ -274,12 +287,17 @@ type repositoryConfig struct {
 // A driver name a -c argument cannot spell (one containing "=") is refused
 // rather than left running. A root git cannot enter has no repository config
 // to neutralize; git reports the root itself.
-func readRepositoryConfig(ctx context.Context, git OutsideProgram, root string) (*repositoryConfig, error) {
+//
+// git starts in dir, or where this process is when that is "".
+func readRepositoryConfig(ctx context.Context, git OutsideProgram, dir, root string) (*repositoryConfig, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, git.Path, "-C", root, "config", "--show-scope", "-z", "--get-regexp", repositoryConfigPattern)
 	ConfigureGroup(cmd)
 	cmd.Env = gitEnv(git)
+	if dir != "" {
+		cmd.Dir, cmd.Env = dir, append(cmd.Env, "PWD="+dir)
+	}
 	out := &CappedBuffer{Limit: filterConfigLimit}
 	var stderr bytes.Buffer
 	cmd.Stdout = out
