@@ -56,7 +56,9 @@ pub(crate) struct Args {
     /// Exit 0 instead of 2 when the plan is degraded (e.g. missing CSR sidecar).
     #[arg(long, default_value_t = false)]
     pub(crate) allow_degraded: bool,
-    /// Skip native `git merge-tree` textual conflict checks and run CSR-only semantic planning.
+    /// Skip native `git merge-tree` textual conflict checks (each target against
+    /// the base and against each other target, with worktrees snapshotted first)
+    /// and run CSR-only semantic planning.
     #[arg(long, default_value_t = false)]
     pub(crate) no_merge_tree: bool,
     /// Treat 1-hop caller/callee adjacency links as hard batch-splitting conflicts
@@ -231,32 +233,32 @@ fn emit_human(report: &devmap_query::MergeQueuePlanReport) {
         outln!("  note: {note}");
     }
     for t in &report.targets {
-        if t.conflicts_with_base {
-            outln!(
-                "  #{} {} risk={} ({}) blast={} conflicts={} symbols={} hot={} batch=excluded(base-conflict)",
-                t.rank,
-                t.target,
-                t.risk_score,
-                t.risk_tier,
-                t.blast_radius,
-                t.conflict_degree,
-                t.touched_symbols,
-                t.hot_file_overlap,
-            );
+        let batch = if t.conflicts_with_base {
+            "excluded(base-conflict)".to_string()
+        } else if t.merge_unverified {
+            "excluded(unverified)".to_string()
         } else {
-            outln!(
-                "  #{} {} risk={} ({}) blast={} conflicts={} symbols={} hot={} batch={}",
-                t.rank,
-                t.target,
-                t.risk_score,
-                t.risk_tier,
-                t.blast_radius,
-                t.conflict_degree,
-                t.touched_symbols,
-                t.hot_file_overlap,
-                t.batch_index,
-            );
-        }
+            t.batch_index.to_string()
+        };
+        outln!(
+            "  #{} {} risk={} ({}) blast={} conflicts={} symbols={} hot={} batch={}",
+            t.rank,
+            t.target,
+            t.risk_score,
+            t.risk_tier,
+            t.blast_radius,
+            t.conflict_degree,
+            t.touched_symbols,
+            t.hot_file_overlap,
+            batch,
+        );
+    }
+    for unverified in &report.unverified_targets {
+        outln!(
+            "  [UNVERIFIED] {}: {}",
+            unverified.target,
+            unverified.reason
+        );
     }
     for bc in &report.base_conflicts {
         if bc.paths.is_empty() {

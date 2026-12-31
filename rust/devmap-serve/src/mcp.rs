@@ -3292,7 +3292,7 @@ index lacks is refused, and an unbuilt index answers `index_state: unbuilt` with
                         "default": devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
                         "description": "Wall-clock planning budget in milliseconds (1 to 25000, default 15000). A larger value is refused, because this server stops a call after 30 seconds; `devmap merge-queue-plan --budget-ms` accepts up to 300000."},
                     "include_merge_tree": {"type": "boolean", "default": true,
-                        "description": "When true (default), run a quarantined git merge-tree pass over commit-resolvable target pairs and merge textual conflicts into the conflict matrix."},
+                        "description": "When true (default), run git merge-tree over every target against the base and over every pair of targets. A worktree directory is first snapshotted as a temporary commit, tracked edits and untracked non-ignored files included. A target that conflicts with the base is listed in `base_conflicts`, and one that could not be checked in `unverified_targets`, which leaves the plan unverified; neither is in a batch. Pair conflicts go to the conflict matrix. Git's own objects go to a temporary directory that is removed; a clean filter the operator configured, such as git-lfs, runs on changed files and may write its own."},
                     "block_on_1hop": {"type": "boolean", "default": false,
                         "description": "When true, treat 1-hop caller/callee adjacency links as hard batch-splitting conflicts in conflict_matrix instead of soft ordering advisories."},
                     "external_conflicts": {
@@ -4300,7 +4300,10 @@ Candidate list to verify, not a delete list.",
                 "targets": {"type": "array"},
                 "recommended_order": {"type": "array", "items": {"type": "string"}},
                 "conflict_matrix": {"type": "array"},
-                "base_conflicts": {"type": "array"},
+                "base_conflicts": {"type": "array",
+                    "description": "Targets that do not merge cleanly into the base (`target`, `paths`). They are in no compatible batch."},
+                "unverified_targets": {"type": "array",
+                    "description": "Targets whose merge could not be checked (`target`, `reason`). They are in no compatible batch, and the plan is `degraded`; the other targets keep their answer."},
                 "compatible_batches": {"type": "array"}
             },
             "required": [
