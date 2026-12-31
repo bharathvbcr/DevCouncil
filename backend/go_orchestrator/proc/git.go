@@ -294,7 +294,9 @@ func readRepositoryConfig(ctx context.Context, git OutsideProgram, dir, root str
 	defer cancel()
 	cmd := exec.CommandContext(ctx, git.Path, "-C", root, "config", "--show-scope", "-z", "--get-regexp", repositoryConfigPattern)
 	ConfigureGroup(cmd)
-	cmd.Env = gitEnv(git)
+	// The pattern has to match every byte of a key, and a name that is no text in
+	// the operator's locale has some that a `.` there does not match.
+	cmd.Env = append(gitEnv(git), "LC_ALL=C")
 	if dir != "" {
 		cmd.Dir, cmd.Env = dir, append(cmd.Env, "PWD="+dir)
 	}
@@ -478,7 +480,7 @@ func filterOverrides(listing []byte) ([]string, error) {
 		scope := string(fields[i])
 		key, value, hasValue := strings.Cut(string(fields[i+1]), "\n")
 		dot := strings.LastIndexByte(key, '.')
-		if !strings.HasPrefix(key, "filter.") || dot <= len("filter.") {
+		if !strings.HasPrefix(key, "filter.") || dot < len("filter.") {
 			continue
 		}
 		name := key[len("filter."):dot]

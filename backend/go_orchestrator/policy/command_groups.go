@@ -52,7 +52,8 @@ type openBracket struct {
 	// runs is whether the bracket names a command when it ends its word
 	// (runsForFiles).
 	runs bool
-	// alone is whether it begins its word.
+	// alone is whether it is no part of a longer pattern of `case`: it begins its
+	// word, or stands where a command does.
 	alone bool
 	// pair is where in the open brackets the inner one of the nearest `((` is,
 	// this one included, or -1. held is whether a bracket inside that one names a
@@ -179,6 +180,7 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 			for i+1 < len(runes) && runes[i+1] != '\n' {
 				i++
 			}
+			wordAt = i + 1
 		case r == '(':
 			inCase := words.inCase
 			begins := words.bracket(runes[wordAt:i])
@@ -194,11 +196,12 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 				found.patternRuns = found.patternRuns || looks && (glued || runes[i-1] == ')')
 				atEnd = atEnd && !inCase
 			}
+			alone := i == wordAt || !inCase
 			if begins && top.kind == subshell && !words.inTest {
-				enter(openBracket{at: i, runs: atEnd, alone: i == wordAt})
+				enter(openBracket{at: i, runs: atEnd, alone: alone})
 				found.groups[i] = len(runes)
 			} else {
-				enter(openBracket{at: i, kind: otherBracket, runs: atEnd, alone: i == wordAt})
+				enter(openBracket{at: i, kind: otherBracket, runs: atEnd, alone: alone})
 			}
 			if begins {
 				wordAt = i + 1
@@ -225,10 +228,13 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 		case strings.ContainsRune(";&|\n\r", r) && !isRedirection(runes, i):
 			words.end(runes[wordAt:i])
 			wordAt = i + 1
-			inCase := words.inCase && r == '|' && separator != i-1 || separator == i-1 && i > 0 && runes[i-1] == ';' && r != '\n' && r != '\r'
+			// Another choice of the pattern, what stands behind `;;`, or the line
+			// after either or after `in`.
+			inCase := words.inCase && r == '|' && separator != i-1 || separator == i-1 && i > 0 && runes[i-1] == ';' && r != '\n' && r != '\r' ||
+				words.inCase && words.awaits && r == '\n'
 			separator = i
 			words.next()
-			words.inCase = inCase // another choice of the pattern, or what stands behind `;;`
+			words.inCase, words.awaits = inCase, inCase
 		case unicode.IsSpace(r):
 			words.end(runes[wordAt:i])
 			wordAt = i + 1
@@ -281,6 +287,9 @@ type clauseWords struct {
 	free int
 	// inCase is whether a pattern of `case` can stand here, which names no files.
 	inCase bool
+	// awaits is whether nothing of that pattern stands yet, so that it can begin
+	// on a later line.
+	awaits bool
 }
 
 // anyWords is more words than a command has.
@@ -289,7 +298,7 @@ const anyWords = 1 << 30
 // next begins another command.
 func (c *clauseWords) next() {
 	if !c.inTest {
-		c.plain, c.free, c.inCase = false, 0, false
+		c.plain, c.free, c.inCase, c.awaits = false, 0, false, false
 	}
 }
 
@@ -300,6 +309,9 @@ func (c *clauseWords) end(word []rune) {
 	if strings.HasPrefix(text, "{{") && strings.Trim(text, "{") == "" {
 		text = "{" // to zsh each of them begins a list
 	}
+	if text != "" {
+		c.awaits = c.inCase && c.free > 0 && (text == "in" || text == "{") // zsh takes `{` for `in`
+	}
 	switch {
 	case text == "":
 	case c.inTest:
@@ -308,12 +320,15 @@ func (c *clauseWords) end(word []rune) {
 			c.next()
 		}
 	case text == "}": // zsh needs no `;` in front of it
-		c.free, c.plain = anyWords, false
+		c.free, c.plain, c.inCase = anyWords, false, false
 	case c.plain:
 	case text == "[[" && c.tests:
 		c.inTest = true
 	case c.free > 0:
 		c.free--
+		if text == "esac" || text == "{}" { // a case without a pattern
+			c.inCase = false
+		}
 	case strings.HasPrefix(text, "-"): // an option of time
 	case strings.ContainsAny(text, "<>"):
 		if last := word[len(word)-1]; strings.ContainsRune("<>&|!", last) {
@@ -321,7 +336,7 @@ func (c *clauseWords) end(word []rune) {
 		}
 	default:
 		operands, opens := openingWords[text]
-		c.free, c.plain, c.inCase = operands, !opens && !shellReservedPrefixes[text], text == "case"
+		c.free, c.plain, c.inCase = operands, !opens && !shellReservedPrefixes[text], text == "case" || c.inCase && text != "esac"
 	}
 }
 
