@@ -16,7 +16,7 @@ use devmap_query::{Cancel, StackedStore};
 use devmap_store::Store;
 use serde_json::{json, Value};
 
-use crate::bindings::{bindings, file_key, Binding};
+use crate::bindings::{bindings, file_key, go_module, reexports, Binding, Reexport};
 use crate::git::normalize_path;
 use crate::model::{CachedSymbolDecl, DegradedReason, RouteContractFinding};
 use crate::returns::HandlerText;
@@ -422,6 +422,43 @@ impl<'a> Rebound<'a> {
 /// How many files are searched for a handler that a route no longer names.
 const MAX_HANDLER_FILES: usize = 16;
 
+/// A handler as a module exports it.
+#[derive(Clone)]
+struct Exported {
+    /// The name that is exported: of the handler, or of the class or the object that
+    /// has it.
+    root: String,
+    is_handler: bool,
+    /// The handler, and its class when that is known.
+    name: String,
+    class: Option<String>,
+}
+
+impl Exported {
+    /// The same handler where `passed_on` takes it from.
+    fn through(&self, passed_on: &Reexport) -> Self {
+        let root = passed_on.name.clone();
+        if root == "*" {
+            // The object is a module, which exports the handler itself.
+            return Self {
+                root: self.name.clone(),
+                is_handler: true,
+                class: None,
+                ..self.clone()
+            };
+        }
+        let mut next = self.clone();
+        // A default export is declared by a name that only its own file knows.
+        let known = (root != "default").then(|| root.clone());
+        if self.is_handler {
+            next.name = known.unwrap_or(next.name);
+        } else if self.class.is_some() {
+            next.class = known;
+        }
+        Self { root, ..next }
+    }
+}
+
 /// Reads files as they are and as they were, each one once.
 struct Versions<'a> {
     repo_root: &'a Path,
@@ -432,6 +469,10 @@ struct Versions<'a> {
     before: BTreeMap<String, Result<Option<FileBefore>, ()>>,
     /// The calls in a file before the change. `None` when it could not be read.
     calls_before: BTreeMap<String, Option<Vec<ScannedRouteSiteRow>>>,
+    /// The names that a file passed on before the change.
+    reexports_before: BTreeMap<String, Vec<Reexport>>,
+    /// The present paths of all files by the `file_key` that each had before.
+    modules_before: Option<BTreeMap<String, Vec<String>>>,
 }
 
 impl<'a> Versions<'a> {
@@ -449,6 +490,8 @@ impl<'a> Versions<'a> {
             now: BTreeMap::new(),
             before: BTreeMap::new(),
             calls_before: BTreeMap::new(),
+            reexports_before: BTreeMap::new(),
+            modules_before: None,
         }
     }
 
@@ -569,13 +612,24 @@ impl<'a> Versions<'a> {
         files
     }
 
-    /// The declarations of `name` in one file before the change. `None` when they
-    /// could not be read.
-    fn declared_before(&mut self, path: &str, name: &str) -> Option<Vec<HandlerText>> {
+    /// The declarations of `name` in one file before the change, of a method of
+    /// `class` when there is one. `None` when they could not be read.
+    fn declared_before(
+        &mut self,
+        path: &str,
+        name: &str,
+        class: Option<&str>,
+    ) -> Option<Vec<HandlerText>> {
         let Some(file) = self.file_before(path)? else {
             return Some(Vec::new());
         };
+        let is_in = |decl: &CachedSymbolDecl, class: &str| {
+            let own = decl.qualified_name.rsplit("::").next().unwrap_or_default();
+            let mut parts = own.rsplit('.');
+            parts.next() == Some(name) && parts.next() == Some(class)
+        };
         let decls = file.decls.iter().filter(|decl| decl.name == name);
+        let decls = decls.filter(|decl| class.is_none_or(|class| is_in(decl, class)));
         decls.map(|decl| text_of_decl(file, decl)).collect()
     }
 
@@ -598,8 +652,9 @@ impl<'a> Versions<'a> {
             let text = known.then(|| binding.arguments.clone());
             return (text.into_iter().collect(), true);
         }
+        let class = binding.class.as_deref();
         if binding.module.is_none() {
-            match self.declared_before(path, name) {
+            match self.declared_before(path, name, class) {
                 Some(found) if found.is_empty() => {}
                 found => return (found.unwrap_or_default(), true),
             }
@@ -608,39 +663,189 @@ impl<'a> Versions<'a> {
         let nodes = graph["nodes"].as_array().into_iter().flatten();
         let named = nodes.filter(|node| node["name"] == name && node["kind"] != "file");
         let mut files: BTreeSet<&str> = named.filter_map(|node| node["path"].as_str()).collect();
-        let changed = self.changed.paths.iter().map(String::as_str);
-        let changed = changed.filter(|path| devmap_extract::is_indexable_source(path));
-        // The module that the name comes from, unless that only passes it on.
-        if let Some(module) = &binding.module {
-            let all = files.iter().copied().chain(changed.clone());
-            let all: BTreeMap<&str, String> = all.map(|p| (p, self.key_before(p))).collect();
-            let tail = format!("/{module}");
-            let is_it = |key: &String| key == module;
-            let ends = |key: &String| key.ends_with(&tail);
-            for is_module in [&is_it as &dyn Fn(&String) -> bool, &ends] {
-                let of_module = all.iter().filter(|(_, key)| is_module(key));
-                let of_module = Vec::from_iter(of_module.map(|(path, _)| *path));
-                if of_module.len() > MAX_HANDLER_FILES {
-                    return (Vec::new(), false);
-                }
-                let found = self.all_declared_before(of_module, name);
-                if !found.is_empty() {
-                    return (found, true);
-                }
-            }
+        let found = if path.ends_with(".go") {
+            self.in_go_package_before(path, binding, &files)
+        } else if let Some(module) = &binding.module {
+            let wanted = Exported {
+                root: binding.exported_name().to_string(),
+                is_handler: !binding.is_member(),
+                name: name.to_string(),
+                class: class.map(str::to_string),
+            };
+            self.exported_before(module, wanted, &files)
+        } else {
+            Vec::new()
+        };
+        if !found.is_empty() {
+            return (found, true);
         }
         if files.len() > MAX_HANDLER_FILES {
             return (Vec::new(), false);
         }
-        files.extend(changed);
-        (self.all_declared_before(files, name), false)
+        files.extend(self.changed_sources());
+        (self.all_declared_before(files, name, None), false)
     }
 
-    /// The `file_key` of a file before the change.
-    fn key_before(&mut self, path: &str) -> String {
+    fn changed_sources(&self) -> impl Iterator<Item = &'a str> {
+        let changed = self.changed.paths.iter().map(String::as_str);
+        changed.filter(|path| devmap_extract::is_indexable_source(path))
+    }
+
+    /// The handler in the package that the file at `path` takes it from: its own one,
+    /// or an imported one that is in the repository. `named` are the files that
+    /// declare the name now. Empty when it is in neither.
+    fn in_go_package_before(
+        &mut self,
+        path: &str,
+        binding: &Binding,
+        named: &BTreeSet<&str>,
+    ) -> Vec<HandlerText> {
+        let (name, class) = (binding.handler.as_str(), binding.class.as_deref());
+        let package = match &binding.module {
+            Some(module) => self.go_folder_before(path, module),
+            // The object before the name can be of any package.
+            None if !binding.is_bare() && class.is_none() => None,
+            None => Some(folder(&self.path_before(path)).to_string()),
+        };
+        let Some(package) = package else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        for path in named.iter().copied().chain(self.changed_sources()) {
+            let before = self.path_before(path);
+            let is_part = before.ends_with(".go") && !before.ends_with("_test.go");
+            if is_part && folder(&before) == package && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        if files.len() > MAX_HANDLER_FILES {
+            return Vec::new();
+        }
+        self.all_declared_before(files, name, class)
+    }
+
+    /// The folder of the package that the file at `path` imports as `module`. `None`
+    /// when the `go.mod` of the file does not name it as one of its own.
+    fn go_folder_before(&mut self, path: &str, module: &str) -> Option<String> {
+        let path = self.path_before(path);
+        let mut root = folder(&path);
+        loop {
+            let place = |rest: &str| {
+                Vec::from_iter([root, rest].into_iter().filter(|p| !p.is_empty())).join("/")
+            };
+            if let Some(Some(file)) = self.file_before(&place("go.mod")) {
+                let rest = module.strip_prefix(go_module(&file.source)?)?;
+                return (rest.is_empty() || rest.starts_with('/'))
+                    .then(|| place(rest.trim_start_matches('/')));
+            }
+            if root.is_empty() {
+                return None;
+            }
+            root = folder(root);
+        }
+    }
+
+    /// The handler where `module` takes it from: its own declaration, or the one of a
+    /// file whose names it passes on. Empty when that is not found, and when the way is
+    /// longer than `MAX_HANDLER_FILES`.
+    fn exported_before(
+        &mut self,
+        module: &str,
+        wanted: Exported,
+        named: &BTreeSet<&str>,
+    ) -> Vec<HandlerText> {
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut open = vec![(self.files_of_module(module, named), wanted)];
+        while let Some((files, wanted)) = open.pop() {
+            for path in files {
+                if !seen.insert((path.clone(), wanted.root.clone())) {
+                    continue;
+                }
+                if seen.len() > MAX_HANDLER_FILES {
+                    return Vec::new();
+                }
+                let Some(here) = self.declared_before(&path, &wanted.name, wanted.class.as_deref())
+                else {
+                    return Vec::new();
+                };
+                if !here.is_empty() {
+                    found.extend(here);
+                    continue;
+                }
+                let Some(passed_on) = self.reexports_before(&path) else {
+                    return Vec::new();
+                };
+                let by_name = passed_on.iter().filter(|r| r.exported == wanted.root);
+                let mut next = Vec::from_iter(by_name.map(|r| (r.clone(), wanted.through(r))));
+                if next.is_empty() && wanted.root != "default" {
+                    let all = passed_on.iter().filter(|r| r.exported == "*");
+                    next.extend(all.map(|r| (r.clone(), wanted.clone())));
+                }
+                for (passed_on, wanted) in next {
+                    let files = match &passed_on.module {
+                        Some(module) => self.files_of_module(module, named),
+                        None => vec![path.clone()],
+                    };
+                    open.push((files, wanted));
+                }
+            }
+        }
+        found
+    }
+
+    fn reexports_before(&mut self, path: &str) -> Option<Vec<Reexport>> {
+        if !self.reexports_before.contains_key(path) {
+            let file = self.file_before(path)?;
+            let found = file.map(|file| reexports(&file.path, &file.source));
+            let found = found.unwrap_or_default();
+            self.reexports_before.insert(path.to_string(), found);
+        }
+        self.reexports_before.get(path).cloned()
+    }
+
+    /// The files that `module` can name, by their present paths: the one at that path,
+    /// or else those whose path ends with it. When these are too many, only the ones of
+    /// `named`.
+    fn files_of_module(&mut self, module: &str, named: &BTreeSet<&str>) -> Vec<String> {
+        if self.modules_before.is_none() {
+            let graph = self.graph;
+            let nodes = graph["nodes"].as_array().into_iter().flatten();
+            let files = nodes.filter(|node| node["kind"] == "file");
+            let files = files.filter_map(|node| node["path"].as_str());
+            let files: BTreeSet<&str> = files.chain(self.changed_sources()).collect();
+            let mut modules: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for path in files {
+                let key = file_key(&self.path_before(path));
+                modules.entry(key).or_default().push(path.to_string());
+            }
+            self.modules_before = Some(modules);
+        }
+        let modules = self.modules_before.iter().flatten();
+        let mut files = Vec::new();
+        for (key, paths) in modules {
+            if key == module {
+                return paths.clone();
+            }
+            if key
+                .strip_suffix(module)
+                .is_some_and(|rest| rest.ends_with('/'))
+            {
+                files.extend(paths.iter().cloned());
+            }
+        }
+        if files.len() > MAX_HANDLER_FILES {
+            files.retain(|path| named.contains(path.as_str()));
+        }
+        files
+    }
+
+    /// The path of a file before the change.
+    fn path_before(&mut self, path: &str) -> String {
         let is_changed = self.changed.paths.contains(path);
         let before = is_changed.then(|| self.file_before(path)).flatten();
-        file_key(before.flatten().map_or(path, |file| &file.path))
+        let before = before.flatten().map_or(path, |file| &file.path);
+        before.to_string()
     }
 
     /// As `declared_before`, for several files. Empty when one could not be read.
@@ -648,10 +853,11 @@ impl<'a> Versions<'a> {
         &mut self,
         paths: impl IntoIterator<Item = &'p str>,
         name: &str,
+        class: Option<&str>,
     ) -> Vec<HandlerText> {
         let found = paths
             .into_iter()
-            .map(|path| self.declared_before(path, name))
+            .map(|path| self.declared_before(path, name, class))
             .collect::<Option<Vec<_>>>();
         found.unwrap_or_default().concat()
     }
@@ -721,6 +927,11 @@ impl<'a> Versions<'a> {
         }
         edit
     }
+}
+
+/// The folder of a file or of another folder. Empty for one at the root.
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
 /// `handler`, now in the file at `path`, before the change.
