@@ -47,6 +47,7 @@ pub mod linguist;
 pub mod manifest;
 pub mod map_preview;
 pub mod merge_queue;
+pub mod merge_queue_train;
 pub mod model;
 pub mod overlay;
 mod page;
@@ -186,6 +187,12 @@ pub use merge_queue::{
     MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
     PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
     DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_BUDGET_MS, MAX_MERGE_QUEUE_TARGETS,
+};
+pub use merge_queue_train::{
+    default_eight_branch_fixture, simulate_plan_report, simulate_train, FailureCacheKey,
+    JobOutcome, MergeQueueTrain, SyntheticFixtureConfig, TrainAction, TrainConfig, TrainError,
+    TrainEvent, TrainMetrics, TrainSimulationReport, DEFAULT_MAX_SPECULATIVE_BATCHES,
+    DEFAULT_PENDING_FAILURE_DEPTH,
 };
 pub use model::*;
 pub use snapshots::{
