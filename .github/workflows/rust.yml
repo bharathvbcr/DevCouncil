@@ -444,8 +444,9 @@ jobs:
         uses: ./.github/actions/setup-gusset
       - name: Format the standalone gusset-engine workspace
         run: cargo fmt --all --manifest-path rust/gusset-engine/Cargo.toml -- --check
-      # The only place this workspace's own tests run: the Go tests go through
-      # the archive, and not everything the floor refuses reaches it from Go.
+      # The only CI job that runs this workspace's own tests (ci:local runs them
+      # too): the Go tests go through the archive, and not everything the floor
+      # refuses reaches it from Go.
       - name: Lint and test the standalone gusset-engine workspace
         run: |
           cargo clippy --locked --manifest-path rust/gusset-engine/Cargo.toml --workspace --all-targets -- -D warnings

@@ -130,7 +130,8 @@ All commits must carry a DCO 1.1 `Signed-off-by:` trailer (`git commit -s`; see 
 Nothing enforces a gate on `git push`, so the gate is a rule: run
 `npm run ci:local` from the repository root before pushing to `main`. It runs the
 script tests, the release-identity gates, the workflow lint, the npm package
-checks, `gofmt` with the toolchain `go.mod` declares, the Go host and
+checks, `gofmt` with the toolchain `go.mod` declares, the clippy and tests of the
+`rust/gusset-engine` workspace, the Go host and
 orchestrator tests against the Gusset engine, and `rust/verify.sh --quick`. A
 step that cannot run is reported as NOT RUN or fails; it is never counted as a
 pass, and the final line lists every NOT RUN step. For Rust changes also run
