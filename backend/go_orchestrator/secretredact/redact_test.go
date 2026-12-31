@@ -2,7 +2,9 @@ package secretredact
 
 import (
 	"encoding/json"
+	"math/rand/v2"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -201,5 +203,49 @@ func TestScrubFindsTheEndOfEachString(t *testing.T) {
 	got, err := Scrub(in)
 	if err != nil || got != want {
 		t.Errorf("Scrub(%s) = %s, %v, want %s", in, got, err, want)
+	}
+}
+
+// Leaving out the rules whose words a text lacks changes no result.
+func TestARuleIsOnlyLeftOutWhenItCannotMatch(t *testing.T) {
+	token := strings.Repeat("aB3dE6gH", 6)
+	fragments := []string{
+		"-----BEGIN ", "-----BEGIN... (12 chars)", "-----END ", "RSA PRIVATE KEY", "-----", "AKIA", "A3TX", "github_pat_", "ghp_", "sk-ant-", "sk-proj-", "sk-or-v1-",
+		"sk-", "rk_live_", "whsec_", "AIza", "ya29.", "GOCSPX-", "glpat-", "xoxb-", "SG.", "npm_", "pypi-", "dop_v1_", "lin_api_", "gsk_", "hvs.", "pscale_tkn_",
+		"dp.st.", "key-", "SK", "hf_", "AccountKey=", "https://bob:", "@", "Authorization: ", "BEARER ", "Digest username=", "\"Cookie\": \"", "Set-Cookie: ", " --api-key ",
+		" --token=", " --oauth2-bearer=", "PASSWORD=", "pa\u017fsword=", "\u017fecret_key: ", "api_\u212aey=", "to\u212aen", "x_client_secret=", "%70assword%3D", "\\u0070asswd=",
+		"\"", "'", " ", "\n", ".", "=", "é", "\xff", token, token[:32], strings.Repeat("0123456789abcdef", 2), strings.Repeat("ABCDEFGH", 3), "hunter2secret",
+	}
+	all := slices.Clone(fallbackRules())
+	for i := range all {
+		if all[i].needs == nil && all[i].re != nil {
+			t.Errorf("%s: no word that every match holds", all[i].name)
+		}
+		all[i].needs = nil
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	matched := 0
+	for range 1_500 {
+		var b strings.Builder
+		for range 1 + rng.IntN(8) {
+			b.WriteString(fragments[rng.IntN(len(fragments))])
+		}
+		text := b.String()
+		want, wantErr := scrub(text, all)
+		got, err := Scrub(text)
+		if got != want || (err == nil) != (wantErr == nil) || Contains(text) != contains(text, all) {
+			t.Fatalf("%q: got %q, %v, want %q, %v", text, got, err, want, wantErr)
+		}
+		if want != text {
+			matched++
+		}
+	}
+	if matched < 500 {
+		t.Errorf("only %d texts held a secret", matched)
+	}
+	for _, text := range []string{"pa\u017fsword=hunter2xyz", "\u017fecret_\u212aey=hunter2xyz", "Coo\u212aie: a=hunter2xyz"} {
+		if got, err := Scrub(text); err != nil || strings.Contains(got, "hunter2xyz") {
+			t.Errorf("%q: got %q, %v", text, got, err)
+		}
 	}
 }
