@@ -779,6 +779,272 @@ func TestReviewCallbackRejectsBadSignatureAndUntrustedAttestation(t *testing.T) 
 	}
 }
 
+func TestReviewCallbackEnforcesIsolationAndQuorum(t *testing.T) {
+	const (
+		webhookSecret  = "whsec_cb_iso"
+		callbackSecret = "cb_hmac_iso"
+		keyID          = "trusted-worker-iso"
+	)
+	now := time.Unix(1760000300, 0)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	signers, err := dc.NewReviewSigners(map[string]ed25519.PublicKey{keyID: pub})
+	if err != nil {
+		t.Fatalf("NewReviewSigners: %v", err)
+	}
+
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	subject, criterion := testReviewDigests(baseSHA, headSHA)
+
+	makeCustomRecord := func(t *testing.T, iso dc.ReviewIsolation, reviewers []dc.ReviewerRun) dc.ReviewRecord {
+		t.Helper()
+		rec := dc.NewReviewRecord(
+			"pr-42",
+			"ac-1",
+			subject,
+			criterion,
+			"manvi/work.review.pr",
+			dc.ReviewRubric{
+				Path:   ".devcouncil/pr_review_rubric.md",
+				SHA256: strings.Repeat("e", 64),
+			},
+			iso,
+			reviewers,
+			nil,
+			dc.VerdictPassed,
+		)
+		if err := rec.Sign(keyID, priv); err != nil {
+			t.Fatalf("sign review record: %v", err)
+		}
+		if err := rec.Validate(); err != nil {
+			t.Fatalf("validate signed review record: %v", err)
+		}
+		return rec
+	}
+
+	twoCompleted := []dc.ReviewerRun{
+		{ID: "security", Persona: "security", Model: "claude-sonnet", Status: dc.ReviewerCompleted},
+		{ID: "correctness", Persona: "correctness", Model: "claude-sonnet", Status: dc.ReviewerCompleted},
+	}
+
+	cases := []struct {
+		name            string
+		isolation       dc.ReviewIsolation
+		reviewers       []dc.ReviewerRun
+		wantConclusion  string
+		wantTitleSubs   []string
+		wantSummarySubs []string
+		forbidSummary   []string
+	}{
+		{
+			name: "isolation_failed",
+			isolation: dc.ReviewIsolation{
+				Probe:  dc.IsolationFailed,
+				Detail: "author prompt leaked\nsecond line",
+			},
+			reviewers:      twoCompleted,
+			wantConclusion: "failure",
+			wantTitleSubs:  []string{"isolation probe failed"},
+			wantSummarySubs: []string{
+				"- **Reviewers:** 2 of 2 completed (minimum 2)",
+				"- **Isolation:** `failed` (author prompt leaked second line)",
+				"- **Gate failure:**",
+				"isolation probe `failed` did not pass",
+			},
+		},
+		{
+			name: "isolation_not_run",
+			isolation: dc.ReviewIsolation{
+				Probe:  dc.IsolationNotRun,
+				Detail: "probe skipped by harness",
+			},
+			reviewers:      twoCompleted,
+			wantConclusion: "failure",
+			wantTitleSubs:  []string{"isolation probe not_run"},
+			wantSummarySubs: []string{
+				"- **Reviewers:** 2 of 2 completed (minimum 2)",
+				"- **Isolation:** `not_run` (probe skipped by harness)",
+				"- **Gate failure:**",
+				"isolation probe `not_run` did not pass",
+			},
+		},
+		{
+			name: "single_completed_reviewer",
+			isolation: dc.ReviewIsolation{
+				Probe:  dc.IsolationPassed,
+				Detail: "isolated",
+			},
+			reviewers: []dc.ReviewerRun{
+				{ID: "security", Persona: "security", Model: "claude-sonnet", Status: dc.ReviewerCompleted},
+			},
+			wantConclusion: "failure",
+			wantTitleSubs:  []string{"1 of 1 reviewer(s) completed; need at least 2"},
+			wantSummarySubs: []string{
+				"- **Reviewers:** 1 of 1 completed (minimum 2)",
+				"- **Isolation:** `passed` (isolated)",
+				"- **Gate failure:**",
+				"reviewer quorum not met: 1 of 1 completed (minimum 2 independent reviewers required)",
+			},
+		},
+		{
+			name: "two_reviewers_one_failed",
+			isolation: dc.ReviewIsolation{
+				Probe:  dc.IsolationPassed,
+				Detail: "isolated",
+			},
+			reviewers: []dc.ReviewerRun{
+				{ID: "security", Persona: "security", Model: "claude-sonnet", Status: dc.ReviewerCompleted},
+				{ID: "correctness", Persona: "correctness", Model: "claude-sonnet", Status: dc.ReviewerFailed, Error: "timeout"},
+			},
+			wantConclusion: "failure",
+			wantTitleSubs:  []string{"1 of 2 reviewer(s) completed; need at least 2"},
+			wantSummarySubs: []string{
+				"- **Reviewers:** 1 of 2 completed (minimum 2)",
+				"- **Isolation:** `passed` (isolated)",
+				"- **Gate failure:**",
+				"reviewer quorum not met: 1 of 2 completed (minimum 2 independent reviewers required)",
+			},
+		},
+		{
+			name: "two_reviewers_one_cancelled",
+			isolation: dc.ReviewIsolation{
+				Probe:  dc.IsolationPassed,
+				Detail: "isolated",
+			},
+			reviewers: []dc.ReviewerRun{
+				{ID: "security", Persona: "security", Model: "claude-sonnet", Status: dc.ReviewerCompleted},
+				{ID: "correctness", Persona: "correctness", Model: "claude-sonnet", Status: dc.ReviewerCancelled, Error: "deadline"},
+			},
+			wantConclusion: "failure",
+			wantTitleSubs:  []string{"1 of 2 reviewer(s) completed; need at least 2"},
+			wantSummarySubs: []string{
+				"- **Reviewers:** 1 of 2 completed (minimum 2)",
+				"- **Isolation:** `passed` (isolated)",
+				"- **Gate failure:**",
+				"reviewer quorum not met: 1 of 2 completed (minimum 2 independent reviewers required)",
+			},
+		},
+		{
+			name: "isolation_failed_and_under_quorum",
+			isolation: dc.ReviewIsolation{
+				Probe:  dc.IsolationFailed,
+				Detail: "context leak",
+			},
+			reviewers: []dc.ReviewerRun{
+				{ID: "security", Persona: "security", Model: "claude-sonnet", Status: dc.ReviewerCompleted},
+				{ID: "correctness", Persona: "correctness", Model: "claude-sonnet", Status: dc.ReviewerFailed},
+			},
+			wantConclusion: "failure",
+			wantTitleSubs:  []string{"isolation failed", "1 of 2 reviewer(s) completed, need 2"},
+			wantSummarySubs: []string{
+				"- **Reviewers:** 1 of 2 completed (minimum 2)",
+				"- **Isolation:** `failed` (context leak)",
+				"- **Gate failure:**",
+				"isolation probe `failed` did not pass (context leak)",
+				"reviewer quorum not met: 1 of 2 completed (minimum 2 independent reviewers required)",
+			},
+		},
+		{
+			name: "valid_isolated_two_reviewers",
+			isolation: dc.ReviewIsolation{
+				Probe:  dc.IsolationPassed,
+				Detail: "isolated",
+			},
+			reviewers:      twoCompleted,
+			wantConclusion: "success",
+			wantTitleSubs:  []string{"passed (2 of 2 reviewer(s) completed)"},
+			wantSummarySubs: []string{
+				"- **Reviewers:** 2 of 2 completed (minimum 2)",
+				"- **Isolation:** `passed` (isolated)",
+			},
+			forbidSummary: []string{"- **Gate failure:**"},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &recordingGitHubClient{}
+			srv := NewServer(ServerConfig{
+				WebhookSecret:        webhookSecret,
+				GitHub:               gh,
+				ReviewCallbackSecret: callbackSecret,
+				ReviewSigners:        signers,
+				Now:                  func() time.Time { return now },
+			})
+			defer srv.Shutdown(context.Background())
+
+			checkRunID := int64(100 + i)
+			payload := ReviewCallbackPayload{
+				Schema:         ReviewCallbackSchema,
+				JobID:          fmt.Sprintf("job-iso-%d", i),
+				InstallationID: 10,
+				CheckRunID:     checkRunID,
+				Owner:          "acme",
+				Repo:           "app",
+				PullNumber:     42,
+				BaseSHA:        baseSHA,
+				HeadSHA:        headSHA,
+				ReviewRecord:   makeCustomRecord(t, tc.isolation, tc.reviewers),
+				Redaction:      "dcredact",
+			}
+
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatalf("marshal payload: %v", err)
+			}
+			ts := strconv.FormatInt(now.Unix(), 10)
+			sig := ComputeAppServiceSignature(callbackSecret, http.MethodPost, DefaultReviewCallbackPath, ts, raw)
+			req := httptest.NewRequest(http.MethodPost, DefaultReviewCallbackPath, bytes.NewReader(raw))
+			req.Header.Set(HeaderAppTimestamp, ts)
+			req.Header.Set(HeaderAppSignature, sig)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected HTTP 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+
+			var respBody struct {
+				Conclusion string `json:"conclusion"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &respBody); err != nil {
+				t.Fatalf("decode callback response: %v", err)
+			}
+			if respBody.Conclusion != tc.wantConclusion {
+				t.Fatalf("callback response conclusion = %q, want %q", respBody.Conclusion, tc.wantConclusion)
+			}
+
+			gh.mu.Lock()
+			defer gh.mu.Unlock()
+			if len(gh.updatedChecks) != 1 {
+				t.Fatalf("expected 1 Check Run update, got %d", len(gh.updatedChecks))
+			}
+			upd := gh.updatedChecks[0]
+			if upd.ID != checkRunID {
+				t.Fatalf("updated CheckRunID = %d, want %d", upd.ID, checkRunID)
+			}
+			if upd.Req.Status != "completed" || upd.Req.Conclusion != tc.wantConclusion {
+				t.Fatalf("check run status=%q conclusion=%q, want completed/%q", upd.Req.Status, upd.Req.Conclusion, tc.wantConclusion)
+			}
+			for _, sub := range tc.wantTitleSubs {
+				if !strings.Contains(upd.Req.Output.Title, sub) {
+					t.Errorf("check run title %q missing substring %q", upd.Req.Output.Title, sub)
+				}
+			}
+			for _, sub := range tc.wantSummarySubs {
+				if !strings.Contains(upd.Req.Output.Summary, sub) {
+					t.Errorf("check run summary %q missing substring %q", upd.Req.Output.Summary, sub)
+				}
+			}
+			for _, forbid := range tc.forbidSummary {
+				if strings.Contains(upd.Req.Output.Summary, forbid) {
+					t.Errorf("check run summary %q unexpectedly contains %q", upd.Req.Output.Summary, forbid)
+				}
+			}
+		})
+	}
+}
+
 func TestCLIRunnerRunReviewSlicePurgesAuthBeforeDevMap(t *testing.T) {
 	const installToken = "ghs_secret_install_token"
 	fixture := newGitHTTPFixture(t, installToken)

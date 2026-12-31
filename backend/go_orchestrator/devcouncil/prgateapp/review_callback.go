@@ -410,17 +410,28 @@ func buildFailedManviReviewCheckRun(clean *reviewCleaner, headSHA, errMsg string
 func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallbackPayload, scope string, placed []PRReviewComment, unplaced int, inline inlineReviewResult, inlined bool) CheckRunRequest {
 	rec := payload.ReviewRecord
 	openBlockers, openMajors := openBlockersAndMajors(rec)
+	completedReviewers := rec.CompletedReviewers()
+	isolationPassed := rec.Isolation.Probe == dc.IsolationPassed
+	quorumMet := completedReviewers >= dc.MinIndependentReviewers
+	probe := sanitizeCode(string(rec.Isolation.Probe))
+	isolationDetail := clean.line(rec.Isolation.Detail, 240)
 
 	conclusion := "failure"
-	if rec.Verdict == dc.VerdictPassed && openBlockers == 0 && strings.TrimSpace(payload.Error) == "" {
+	if rec.Verdict == dc.VerdictPassed && openBlockers == 0 && strings.TrimSpace(payload.Error) == "" && isolationPassed && quorumMet {
 		conclusion = "success"
 	}
 
 	title := fmt.Sprintf("DevCouncil Manvi Review: %s (%d finding(s))", conclusion, len(rec.Findings))
 	if conclusion == "success" {
-		title = fmt.Sprintf("DevCouncil Manvi Review: passed (%d reviewer(s))", len(rec.Reviewers))
+		title = fmt.Sprintf("DevCouncil Manvi Review: passed (%d of %d reviewer(s) completed)", completedReviewers, len(rec.Reviewers))
 	} else if openBlockers > 0 {
 		title = fmt.Sprintf("DevCouncil Manvi Review: blocked (%d blocker finding(s))", openBlockers)
+	} else if !isolationPassed && !quorumMet {
+		title = fmt.Sprintf("DevCouncil Manvi Review: failed (isolation %s; %d of %d reviewer(s) completed, need %d)", probe, completedReviewers, len(rec.Reviewers), dc.MinIndependentReviewers)
+	} else if !isolationPassed {
+		title = fmt.Sprintf("DevCouncil Manvi Review: failed (isolation probe %s)", probe)
+	} else if !quorumMet {
+		title = fmt.Sprintf("DevCouncil Manvi Review: failed (%d of %d reviewer(s) completed; need at least %d)", completedReviewers, len(rec.Reviewers), dc.MinIndependentReviewers)
 	}
 
 	var b strings.Builder
@@ -430,7 +441,28 @@ func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallb
 		fmt.Fprintf(&b, "- **Recommendation:** `%s`\n", recStr)
 	}
 	b.WriteString(scope)
-	fmt.Fprintf(&b, "- **Reviewers:** %d\n", len(rec.Reviewers))
+	fmt.Fprintf(&b, "- **Reviewers:** %d of %d completed (minimum %d)\n", completedReviewers, len(rec.Reviewers), dc.MinIndependentReviewers)
+	if isolationDetail != "" {
+		fmt.Fprintf(&b, "- **Isolation:** `%s` (%s)\n", probe, isolationDetail)
+	} else {
+		fmt.Fprintf(&b, "- **Isolation:** `%s`\n", probe)
+	}
+	if conclusion == "failure" {
+		var gateFailures []string
+		if !isolationPassed {
+			reason := fmt.Sprintf("isolation probe `%s` did not pass", probe)
+			if isolationDetail != "" {
+				reason += " (" + isolationDetail + ")"
+			}
+			gateFailures = append(gateFailures, reason)
+		}
+		if !quorumMet {
+			gateFailures = append(gateFailures, fmt.Sprintf("reviewer quorum not met: %d of %d completed (minimum %d independent reviewers required)", completedReviewers, len(rec.Reviewers), dc.MinIndependentReviewers))
+		}
+		if len(gateFailures) > 0 {
+			fmt.Fprintf(&b, "- **Gate failure:** %s\n", strings.Join(gateFailures, "; "))
+		}
+	}
 	fmt.Fprintf(&b, "- **Findings:** %d total (%d open blocker, %d open major)\n", len(rec.Findings), openBlockers, openMajors)
 	fmt.Fprintf(&b, "- **Attestation key:** `%s` (verified)\n", sanitizeCode(rec.KeyID))
 	fmt.Fprintf(&b, "- **Redaction:** `%s`\n", sanitizeCode(payload.Redaction))
