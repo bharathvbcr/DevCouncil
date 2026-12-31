@@ -532,9 +532,10 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return failClosed("devcouncil pr-gate: commit status egress scrubbing failed")
 	}
 	// GitHubClient redacts what it is given, which would start dcredact again for
-	// the same text. That is skipped only if its scrubber is the one used above.
+	// the same text. That is skipped only if its scrubber is the one used above, and
+	// its marker the one that ScrubMarkdown has checked line 1 for.
 	upsertComment, createStatus := client.UpsertStickyComment, client.CreateCommitStatus
-	if gh, ok := client.(*GitHubClient); ok && gh.Scrubber == cfg.Scrubber {
+	if gh, ok := client.(*GitHubClient); ok && gh.Scrubber == cfg.Scrubber && gh.marker() == StickyMarker {
 		upsertComment = gh.upsertStickyComment
 		createStatus = func(ctx context.Context, owner, repo, sha, state, description string) error {
 			return gh.postCommitStatus(ctx, owner, repo, sha, state, description, "")

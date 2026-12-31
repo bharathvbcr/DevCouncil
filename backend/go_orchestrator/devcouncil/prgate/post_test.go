@@ -1090,6 +1090,16 @@ printf '{"ok":true,"id":"dcredact","component":"dc-redact","schema_version":1,"r
 	}))
 	defer srv.Close()
 
+	// A client that looks for another marker must not post this report under it.
+	comment, status = "", ""
+	err = ValidateAndPostArtifacts(t.Context(), &GitHubClient{APIBase: srv.URL, Token: "ghs_test", Marker: "<!-- devcouncil:other -->"}, PostConfig{
+		ArtifactsDir: dir, Owner: "octo", Repo: "repo", BaseRepoID: 100,
+		WorkflowRunHeadSHA: headSHA, WorkflowRunHeadRepoID: 500, AnalysisResult: "success",
+	})
+	if err == nil || comment != "" || status != "devcouncil pr-gate: upsert sticky comment failed" {
+		t.Errorf("another marker: %v; posted comment %q and status %q", err, comment, status)
+	}
+
 	early, earlyRuns := newScrubber("hunter")
 	other, otherRuns := newScrubber("public")
 	for _, tc := range []struct {

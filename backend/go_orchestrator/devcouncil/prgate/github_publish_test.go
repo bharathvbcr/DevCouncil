@@ -7,11 +7,15 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func TestCreateCommitStatus(t *testing.T) {
@@ -549,6 +553,71 @@ func TestCreateCommitStatusEgressScrubbing(t *testing.T) {
 			t.Errorf("posted %v", got)
 		}
 	})
+}
+
+// GitHub counts the text it decodes, in which each invalid byte has become a
+// character of three bytes.
+func TestCommentIsCutBetweenCharacters(t *testing.T) {
+	var sent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Body string `json:"body"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		sent = payload.Body
+	}))
+	defer srv.Close()
+	client := &GitHubClient{APIBase: srv.URL, Token: "ghs_test"}
+	for i := range 4 {
+		if err := client.EditComment(t.Context(), "octo", "repo", 9, strings.Repeat("x", i)+strings.Repeat("😀", MaxCommentBytes/4+1)); err != nil {
+			t.Fatal(err)
+		}
+		if len(sent) > MaxCommentBytes || len(sent) < MaxCommentBytes-100 || strings.ContainsRune(sent, utf8.RuneError) {
+			t.Errorf("%d before: %d bytes, a character was cut = %v", i, len(sent), strings.ContainsRune(sent, utf8.RuneError))
+		}
+	}
+	if err := client.EditComment(t.Context(), "octo", "repo", 9, strings.Repeat("a\xff", MaxCommentBytes/3)); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) > MaxCommentBytes || !strings.Contains(sent, "Report truncated") {
+		t.Errorf("invalid bytes: %d bytes sent", len(sent))
+	}
+}
+
+// A cancelled job must not leave the commit with an older success because
+// redaction was what the cancellation interrupted.
+func TestFixedErrorStatusOutlivesCancelledRedaction(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	bin := filepath.Join(t.TempDir(), "dcredact")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var posted []map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		posted = append(posted, payload)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := os.Stat(bin + ".started"); err == nil {
+				cancel()
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	client := &GitHubClient{APIBase: srv.URL, Token: "ghs_test", Scrubber: &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}}
+	if err := client.CreateCommitStatus(ctx, "octo", "repo", strings.Repeat("a", 40), "success", "passed"); err == nil {
+		t.Error("no error although success was not posted")
+	}
+	if len(posted) != 1 || posted[0]["state"] != "error" || posted[0]["description"] != withheldStatusDescription {
+		t.Errorf("posted %v, want the fixed error", posted)
+	}
 }
 
 // A later run reads the result marker to see whose the comment is, so a report

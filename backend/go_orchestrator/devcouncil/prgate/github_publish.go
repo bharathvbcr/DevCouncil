@@ -38,6 +38,10 @@ const (
 	// redacted. It must stay a constant.
 	withheldStatusDescription = "devcouncil pr-gate: details withheld because redaction failed; not a pass"
 
+	// fixedStatusTimeout bounds the post of that text. A cancelled job is killed
+	// after about ten seconds.
+	fixedStatusTimeout = 8 * time.Second
+
 	maxGitHubResponseBytes = 4 << 20
 	maxPaginationPages     = 100
 )
@@ -271,7 +275,8 @@ func (c *GitHubClient) CreateCommitStatus(ctx context.Context, owner, repo, sha,
 //
 // The description is redacted first. If that fails, the commit gets `error` with
 // a fixed text, so that it does not keep an older `success`. The error returned
-// is then nil only if `error` was what the caller asked for.
+// is then nil only if `error` was what the caller asked for. This also holds if
+// ctx ended during redaction: the fixed text has a short time limit of its own.
 func (c *GitHubClient) CreateCommitStatusWithTarget(ctx context.Context, owner, repo, sha, state, description, targetURL string) error {
 	switch state {
 	case "success", "failure", "error":
@@ -283,7 +288,9 @@ func (c *GitHubClient) CreateCommitStatusWithTarget(ctx context.Context, owner, 
 		return c.postCommitStatus(ctx, owner, repo, sha, state, scrubbed, targetURL)
 	}
 	scrubErr = fmt.Errorf("scrub commit status description: %w", scrubErr)
-	if err := c.postCommitStatus(ctx, owner, repo, sha, "error", withheldStatusDescription, targetURL); err != nil {
+	fixedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fixedStatusTimeout)
+	defer cancel()
+	if err := c.postCommitStatus(fixedCtx, owner, repo, sha, "error", withheldStatusDescription, targetURL); err != nil {
 		return fmt.Errorf("%w (also failed to post a fixed error status: %w)", scrubErr, err)
 	}
 	if state == "error" {

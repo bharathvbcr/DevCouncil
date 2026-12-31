@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
@@ -479,7 +480,10 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+// enforceCommentCap cuts a comment to MaxCommentBytes, as counted after encoding:
+// JSON makes a three-byte character of every invalid byte, so that is done first.
 func enforceCommentCap(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	if len(s) <= MaxCommentBytes {
 		return s
 	}
@@ -492,6 +496,9 @@ func enforceCommentCap(s string) string {
 	cut := MaxCommentBytes - len(footer) - len(trailer)
 	if nl := strings.LastIndexByte(s[:cut], '\n'); nl > 0 {
 		cut = nl
+	}
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
 	}
 	return s[:cut] + footer + trailer
 }
