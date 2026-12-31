@@ -3800,6 +3800,93 @@ pub fn beta() -> i32 {
         );
     }
 
+    /// The base deleted the file already, so a pull request that repeats it
+    /// changes nothing there.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_deletion_the_base_already_holds_conflicts_with_nobody() {
+        let delete = |repo: &Path| std::fs::remove_file(repo.join("app.go")).unwrap();
+        for merge_tree in [true, false] {
+            assert_clean(&plan_after_base_moved_on(
+                "deletion-in-base",
+                &delete,
+                &delete,
+                &delete,
+                false,
+                &[],
+                merge_tree,
+            ));
+        }
+
+        // What it changes elsewhere still counts.
+        let and_add = |body: &'static str| {
+            move |repo: &Path| {
+                delete(repo);
+                std::fs::write(repo.join("new.go"), body).unwrap();
+            }
+        };
+        let report = plan_after_base_moved_on(
+            "deletion-in-base-and-more",
+            &delete,
+            &and_add("package app\n\nfunc one() int { return 1 }\n"),
+            &and_add("package app\n\nfunc two() int { return 2 }\n"),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert_eq!(report.conflict_matrix[0].relation, "path_add_add_collision");
+        assert_eq!(report.conflict_matrix[0].added_path_collisions, ["new.go"]);
+
+        // An edit of the deleted file conflicts with the base, not with the pull
+        // request that repeats the deletion, and is not clean without git.
+        let edit = write_go("app.go", two_functions(1, 60, 1));
+        let stale = plan_after_base_moved_on(
+            "deletion-in-base-edited",
+            &delete,
+            &delete,
+            &edit,
+            false,
+            &[],
+            true,
+        );
+        assert_eq!(stale.status, "conflicts", "report={stale:?}");
+        assert_eq!(stale.base_conflicts.len(), 1, "report={stale:?}");
+        assert_eq!(stale.base_conflicts[0].target, "sibling");
+        let no_git = plan_after_base_moved_on(
+            "deletion-in-base-edited-no-git",
+            &delete,
+            &delete,
+            &edit,
+            false,
+            &[],
+            false,
+        );
+        assert!(!no_git.verified, "report={no_git:?}");
+        assert!(no_git.conflict_matrix.is_empty(), "report={no_git:?}");
+        assert_eq!(no_git.unverified_targets.len(), 1, "report={no_git:?}");
+        assert_eq!(no_git.unverified_targets[0].target, "sibling");
+    }
+
+    /// The base only moved the file, so its deletion is a change.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_deletion_of_a_file_the_base_moved_is_a_change() {
+        let report = plan_after_base_moved_on(
+            "deletion-of-moved",
+            &move_app("moved.go"),
+            &|repo: &Path| std::fs::remove_file(repo.join("app.go")).unwrap(),
+            &write_go("app.go", two_functions(1, 60, 1)),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(
+            shared_symbols(&report),
+            [("moved.go".to_string(), "alpha".to_string())]
+        );
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {

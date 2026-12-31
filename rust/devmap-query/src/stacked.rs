@@ -10967,6 +10967,10 @@ pub(crate) fn collect_target_dirty_nodes(
                 }
             }
         }
+        // The base holds the same deletion, so the target changes nothing here.
+        if change.removed && in_base == InBase::Deleted {
+            continue;
+        }
         touched_files.insert(graph_path.clone());
 
         if kind == ConflictDeltaKind::Deleted
@@ -11031,15 +11035,11 @@ pub(crate) fn collect_target_dirty_nodes(
                 continue;
             }
             cancel.check()?;
-            // A base that deleted the file too has nothing the index misses.
-            let gone = kind == ConflictDeltaKind::Deleted && in_base == InBase::Deleted;
             let is_unlocated = matches!(in_base, InBase::Unknown(_));
             match index_miss(repo_root, &graph_path) {
                 IndexMiss::NotSource => {}
                 IndexMiss::Excluded => {
-                    if !gone {
-                        excluded.insert(rel_path);
-                    }
+                    excluded.insert(rel_path);
                 }
                 IndexMiss::Missing => {
                     #[cfg(feature = "parse")]
@@ -11053,7 +11053,7 @@ pub(crate) fn collect_target_dirty_nodes(
                     #[cfg(not(feature = "parse"))]
                     let names = BTreeSet::from([graph_path.clone()]);
                     compare_by_name(&graph_path, &names, &mut delta);
-                    if !gone && !is_unlocated && !names.is_empty() {
+                    if !is_unlocated && !names.is_empty() {
                         unindexed.insert(rel_path, names);
                     }
                 }
