@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -492,11 +493,16 @@ func TestCreateCommitStatusEgressScrubbing(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed on scrubber error with zero HTTP calls", func(t *testing.T) {
-		called := false
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			called = true
-			w.WriteHeader(http.StatusCreated)
+	t.Run("posts a fixed error and none of the text when the scrubber fails", func(t *testing.T) {
+		var posted []map[string]string
+		answer := http.StatusCreated
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			posted = append(posted, payload)
+			w.WriteHeader(answer)
 		}))
 		defer srv.Close()
 
@@ -505,13 +511,110 @@ func TestCreateCommitStatusEgressScrubbing(t *testing.T) {
 			Token:    "ghs_test",
 			Scrubber: &redact.Scrubber{RequireBinary: true},
 		}
-		if err := client.CreateCommitStatus(context.Background(), "octo", "repo", sha, "success", "passed"); err == nil {
-			t.Fatal("expected fail-closed error when scrubber fails")
+		want := map[string]string{"state": "error", "context": StatusContext, "description": withheldStatusDescription}
+		for _, state := range []string{"success", "failure", "error"} {
+			posted = nil
+			err := client.CreateCommitStatus(context.Background(), "octo", "repo", sha, state, "blocked near "+awsKey)
+			if len(posted) != 1 || !maps.Equal(posted[0], want) {
+				t.Errorf("%s: posted %v, want one %v", state, posted, want)
+			}
+			// The commit says something other than what was asked for, unless that
+			// was `error`.
+			if (err == nil) != (state == "error") {
+				t.Errorf("%s: err = %v", state, err)
+			}
+			if err != nil && strings.Contains(err.Error(), awsKey) {
+				t.Errorf("%s: the error repeats the description: %v", state, err)
+			}
 		}
-		if called {
-			t.Fatal("HTTP server must not be called when commit status scrubbing fails")
+
+		answer = http.StatusForbidden
+		if err := client.CreateCommitStatus(context.Background(), "octo", "repo", sha, "error", "x"); err == nil {
+			t.Error("no error although the fixed status was refused")
 		}
 	})
+
+	t.Run("a pending status needs no scrubber", func(t *testing.T) {
+		var got map[string]string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&got)
+			w.WriteHeader(http.StatusCreated)
+		}))
+		defer srv.Close()
+		client := &GitHubClient{APIBase: srv.URL, Token: "ghs_test", Scrubber: &redact.Scrubber{RequireBinary: true}}
+		if err := client.CreatePendingStatus(context.Background(), "octo", "repo", sha, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got["state"] != "pending" || got["description"] != pendingStatusDescription {
+			t.Errorf("posted %v", got)
+		}
+	})
+}
+
+// A later run reads the result marker to see whose the comment is, so a report
+// that is cut to size must keep it.
+func TestCommentCutToSizeKeepsResultMarker(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	want := ResultMarker{HeadSHA: head, RunID: "18446744073709551615"}
+	const line = "- one finding\n"
+	report := StickyMarker + "\n" + strings.Repeat(line, (MaxCommentBytes-len(StickyMarker)-2)/len(line))
+	report += strings.Repeat("x", MaxCommentBytes-len(report)-1) + "\n"
+	if len(report) != MaxCommentBytes {
+		t.Fatalf("report is %d bytes", len(report))
+	}
+
+	var sent string
+	var existing []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(existing)
+			return
+		}
+		var payload struct {
+			Body string `json:"body"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		sent = payload.Body
+		_, _ = w.Write([]byte(`{"id":9}`))
+	}))
+	defer srv.Close()
+	client := &GitHubClient{APIBase: srv.URL, Token: "ghs_test"}
+	upsert := func(body string) error {
+		_, _, err := client.UpsertStickyComment(t.Context(), "octo", "repo", 1, body)
+		return err
+	}
+	for _, tc := range []struct {
+		name  string
+		found bool
+		send  func(string) error
+	}{
+		{"create", false, upsert},
+		{"update", true, upsert},
+		{"edit", false, func(body string) error { return client.EditComment(t.Context(), "octo", "repo", 9, body) }},
+	} {
+		for size, body := range map[string]string{"at the cap": report, "over the cap": report + strings.Repeat(line, 5000)} {
+			sent, existing = "", []map[string]any{}
+			if tc.found {
+				existing = append(existing, map[string]any{
+					"id": 9, "body": StickyMarker, "user": map[string]string{"type": "Bot", "login": DefaultStickyBotLogin},
+				})
+			}
+			if err := tc.send(AppendResultMarker(body, want.HeadSHA, want.RunID)); err != nil {
+				t.Fatalf("%s %s: %v", tc.name, size, err)
+			}
+			if got, ok := ParseResultMarker(sent); !ok || got != want {
+				t.Errorf("%s %s: marker = %v %v; the comment ends %q", tc.name, size, got, ok, sent[max(len(sent)-120, 0):])
+			}
+			if len(sent) > MaxCommentBytes || !strings.HasPrefix(sent, StickyMarker+"\n") || strings.Count(sent, "Report truncated") != 1 {
+				t.Errorf("%s %s: %d bytes, starts %q, %d notes that it was cut", tc.name, size, len(sent), sent[:min(len(sent), 40)], strings.Count(sent, "Report truncated"))
+			}
+		}
+	}
+	// Nothing is cut, and the marker stays, when both fit.
+	small := AppendResultMarker(StickyMarker+"\nfine\n", want.HeadSHA, want.RunID)
+	if got := enforceCommentCap(small); got != small {
+		t.Errorf("a small comment was changed to %q", got)
+	}
 }
 
 func TestUpsertStickyCommentAndEditCommentEgressScrubbing(t *testing.T) {

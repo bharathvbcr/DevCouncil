@@ -484,15 +484,16 @@ func enforceCommentCap(s string) string {
 		return s
 	}
 	const footer = "\n\n_(Report truncated to fit GitHub comment size limit.)_\n"
-	limit := MaxCommentBytes - len(footer)
-	if limit < 0 {
-		limit = 0
+	// Only the report is cut. The marker line says whose comment it is.
+	trailer := resultMarkerLine(s)
+	if trailer != "" {
+		trailer = "\n" + trailer + "\n"
 	}
-	cut := limit
+	cut := MaxCommentBytes - len(footer) - len(trailer)
 	if nl := strings.LastIndexByte(s[:cut], '\n'); nl > 0 {
 		cut = nl
 	}
-	return s[:cut] + footer
+	return s[:cut] + footer + trailer
 }
 
 // RenderAnnotations emits GitHub Actions workflow annotations (`::error`,
@@ -786,12 +787,17 @@ type RenderedOutputs struct {
 // ScrubMarkdown runs fail-closed egress scrubbing on rendered Markdown while
 // preserving the sticky comment marker and GitHub's comment size cap.
 func ScrubMarkdown(ctx context.Context, md string, s *redact.Scrubber) (string, error) {
+	return scrubMarkedMarkdown(ctx, md, StickyMarker, s)
+}
+
+// scrubMarkedMarkdown is ScrubMarkdown for a comment with its own marker on line 1.
+func scrubMarkedMarkdown(ctx context.Context, md, marker string, s *redact.Scrubber) (string, error) {
 	scrubbed, err := s.Scrub(ctx, md)
 	if err != nil {
 		return "", fmt.Errorf("scrub markdown: %w", err)
 	}
 	scrubbed = enforceCommentCap(scrubbed)
-	if !strings.HasPrefix(scrubbed, StickyMarker+"\n") && scrubbed != StickyMarker {
+	if !strings.HasPrefix(scrubbed, marker+"\n") && scrubbed != marker {
 		return "", errors.New("scrub markdown: sticky comment marker was lost after redaction")
 	}
 	return scrubbed, nil

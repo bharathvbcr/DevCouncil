@@ -972,11 +972,12 @@ func TestValidateAndPostArtifactsCommentAndStatusScrubberFailClosed(t *testing.T
 		}
 	})
 
-	t.Run("real GitHubClient fails closed on both comment scrub and error status without write HTTP calls", func(t *testing.T) {
+	t.Run("real GitHubClient posts only a fixed error status", func(t *testing.T) {
 		dir := t.TempDir()
 		writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
 
 		var writeCalls []string
+		var posted map[string]string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet && r.URL.Path == "/repos/octo/repo/pulls/99" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -988,6 +989,7 @@ func TestValidateAndPostArtifactsCommentAndStatusScrubberFailClosed(t *testing.T
 				return
 			}
 			writeCalls = append(writeCalls, r.Method+" "+r.URL.Path)
+			_ = json.NewDecoder(r.Body).Decode(&posted)
 			w.WriteHeader(http.StatusCreated)
 		}))
 		defer srv.Close()
@@ -1009,11 +1011,110 @@ func TestValidateAndPostArtifactsCommentAndStatusScrubberFailClosed(t *testing.T
 			AnalysisResult:        "success",
 			Scrubber:              failScrubber,
 		})
-		if err == nil || !strings.Contains(err.Error(), "markdown egress scrubbing failed") || !strings.Contains(err.Error(), "also failed to post error status") {
-			t.Fatalf("err = %v, want both markdown scrubbing and error status failure", err)
+		if err == nil || !strings.Contains(err.Error(), "markdown egress scrubbing failed") || strings.Contains(err.Error(), "also failed to post error status") {
+			t.Fatalf("err = %v, want the markdown scrubbing failure only", err)
 		}
-		if len(writeCalls) != 0 {
-			t.Fatalf("expected zero GitHub write HTTP calls on scrubber failure, got %v", writeCalls)
+		if want := []string{"POST /repos/octo/repo/statuses/" + headSHA}; !reflect.DeepEqual(writeCalls, want) {
+			t.Fatalf("GitHub writes = %v, want %v", writeCalls, want)
+		}
+		if posted["state"] != "error" || posted["description"] != withheldStatusDescription {
+			t.Fatalf("posted %v, want the fixed error", posted)
 		}
 	})
+}
+
+// Every redaction starts a dcredact process, so the comment and the status are
+// redacted once each. A client with another scrubber still applies its own.
+func TestValidateAndPostArtifactsRedactsOnce(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+	headSHA, baseSHA := strings.Repeat("c", 40), strings.Repeat("b", 40)
+	// Stands in for dcredact: it counts its runs and masks one word, and leaves
+	// the length alone.
+	newScrubber := func(word string) (*redact.Scrubber, func() int) {
+		bin := filepath.Join(t.TempDir(), "dcredact")
+		script := `#!/bin/sh
+echo run >> "$0.runs"
+text=$(sed -e 's/^{"text"://' -e 's/}$//' -e 's/\\u003c/</g' -e 's/\\u003e/>/g' -e 's/` + word + `/xxxxxx/g')
+bare=${text#?}
+size=$(printf '%b' "${bare%?}" | wc -c)
+printf '{"ok":true,"id":"dcredact","component":"dc-redact","schema_version":1,"redaction_ran":true,"input_bytes":%d,"output_bytes":%d,"text":%s}' "$size" "$size" "$text"
+`
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}, func() int {
+			raw, err := os.ReadFile(bin + ".runs")
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			return strings.Count(string(raw), "run")
+		}
+	}
+
+	dir := t.TempDir()
+	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+	rep, err := json.Marshal(map[string]any{
+		"schema": SchemaVersion, "head_sha": headSHA, "outcome": OutcomeFailure, "should_post": true,
+		"status_state": "failure", "status_description": "blocked by hunter and public",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pr-gate.json"), rep, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pr-gate.md"), []byte(StickyMarker+"\nfound hunter and public\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var comment, status string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct{ Body, Description string }
+		switch {
+		case r.URL.Path == "/repos/octo/repo/pulls/99":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 99,
+				"state":  "open",
+				"head":   map[string]any{"sha": headSHA, "repo": map[string]any{"id": 500}},
+				"base":   map[string]any{"sha": baseSHA, "repo": map[string]any{"id": 100}},
+			})
+			return
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		comment, status = comment+payload.Body, status+payload.Description
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":1}`))
+	}))
+	defer srv.Close()
+
+	early, earlyRuns := newScrubber("hunter")
+	other, otherRuns := newScrubber("public")
+	for _, tc := range []struct {
+		name                 string
+		client               *redact.Scrubber
+		wantEarly, wantOther int
+		want                 string
+	}{
+		{"same scrubber", early, 2, 0, "xxxxxx and public"},
+		{"another scrubber", other, 2, 2, "xxxxxx and xxxxxx"},
+	} {
+		comment, status = "", ""
+		wasEarly, wasOther := earlyRuns(), otherRuns()
+		err := ValidateAndPostArtifacts(t.Context(), &GitHubClient{APIBase: srv.URL, Token: "ghs_test", Scrubber: tc.client}, PostConfig{
+			ArtifactsDir: dir, Owner: "octo", Repo: "repo", BaseRepoID: 100,
+			WorkflowRunHeadSHA: headSHA, WorkflowRunHeadRepoID: 500, AnalysisResult: "success", Scrubber: early,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if a, b := earlyRuns()-wasEarly, otherRuns()-wasOther; a != tc.wantEarly || b != tc.wantOther {
+			t.Errorf("%s: %d and %d redactions, want %d and %d", tc.name, a, b, tc.wantEarly, tc.wantOther)
+		}
+		if comment != StickyMarker+"\nfound "+tc.want+"\n" || status != "blocked by "+tc.want {
+			t.Errorf("%s: posted comment %q and status %q", tc.name, comment, status)
+		}
+	}
 }

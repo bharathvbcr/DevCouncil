@@ -34,6 +34,10 @@ const (
 
 	pendingStatusDescription = "devcouncil pr-gate: review in progress"
 
+	// withheldStatusDescription stands in for a description that could not be
+	// redacted. It must stay a constant.
+	withheldStatusDescription = "devcouncil pr-gate: details withheld because redaction failed; not a pass"
+
 	maxGitHubResponseBytes = 4 << 20
 	maxPaginationPages     = 100
 )
@@ -264,13 +268,28 @@ func (c *GitHubClient) CreateCommitStatus(ctx context.Context, owner, repo, sha,
 // status's "Details". Like it, it posts results only and refuses `pending`. A
 // target that is not an https or loopback URL is left out, not an error: a bad
 // link must not cost the pull request its result.
+//
+// The description is redacted first. If that fails, the commit gets `error` with
+// a fixed text, so that it does not keep an older `success`. The error returned
+// is then nil only if `error` was what the caller asked for.
 func (c *GitHubClient) CreateCommitStatusWithTarget(ctx context.Context, owner, repo, sha, state, description, targetURL string) error {
 	switch state {
 	case "success", "failure", "error":
 	default:
 		return fmt.Errorf("refusing invalid commit status state %q", state)
 	}
-	return c.postCommitStatus(ctx, owner, repo, sha, state, description, targetURL)
+	scrubbed, scrubErr := c.Scrubber.Scrub(ctx, description)
+	if scrubErr == nil {
+		return c.postCommitStatus(ctx, owner, repo, sha, state, scrubbed, targetURL)
+	}
+	scrubErr = fmt.Errorf("scrub commit status description: %w", scrubErr)
+	if err := c.postCommitStatus(ctx, owner, repo, sha, "error", withheldStatusDescription, targetURL); err != nil {
+		return fmt.Errorf("%w (also failed to post a fixed error status: %w)", scrubErr, err)
+	}
+	if state == "error" {
+		return nil
+	}
+	return scrubErr
 }
 
 // CreatePendingStatus marks the commit as being reviewed. It is separate from
@@ -279,16 +298,14 @@ func (c *GitHubClient) CreatePendingStatus(ctx context.Context, owner, repo, sha
 	return c.postCommitStatus(ctx, owner, repo, sha, "pending", pendingStatusDescription, targetURL)
 }
 
+// postCommitStatus sends description as it is: it must be redacted already, or be
+// one of this package's constants.
 func (c *GitHubClient) postCommitStatus(ctx context.Context, owner, repo, sha, state, description, targetURL string) error {
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
 		return errors.New("owner and repo are required")
 	}
 	if !gitrev.IsSHA40(sha) {
 		return fmt.Errorf("refusing to post commit status without a valid 40-hex SHA (got %q)", sha)
-	}
-	scrubbedDesc, err := c.Scrubber.Scrub(ctx, description)
-	if err != nil {
-		return fmt.Errorf("scrub commit status description: %w", err)
 	}
 	if target, err := validateHTTPSOrLoopbackURL(targetURL, "target_url"); err == nil {
 		targetURL = target
@@ -308,7 +325,7 @@ func (c *GitHubClient) postCommitStatus(ctx context.Context, owner, repo, sha, s
 	}{
 		State:       state,
 		Context:     StatusContext,
-		Description: clampDescription(scrubbedDesc),
+		Description: clampDescription(description),
 		TargetURL:   targetURL,
 	}
 	// Posting the same status twice leaves the commit in the same state.
@@ -414,6 +431,7 @@ func (c *GitHubClient) EditComment(ctx context.Context, owner, repo string, comm
 	return c.editComment(ctx, owner, repo, commentID, enforceCommentCap(scrubbedBody))
 }
 
+// editComment is EditComment for a body that is already redacted and cut to size.
 func (c *GitHubClient) editComment(ctx context.Context, owner, repo string, commentID int64, body string) error {
 	base, err := c.baseURL()
 	if err != nil {
@@ -433,22 +451,6 @@ func (c *GitHubClient) editComment(ctx context.Context, owner, repo string, comm
 	return nil
 }
 
-func (c *GitHubClient) scrubStickyComment(ctx context.Context, body string) (string, error) {
-	marker := c.marker()
-	if marker == StickyMarker {
-		return ScrubMarkdown(ctx, body, c.Scrubber)
-	}
-	scrubbed, err := c.Scrubber.Scrub(ctx, body)
-	if err != nil {
-		return "", fmt.Errorf("scrub markdown: %w", err)
-	}
-	scrubbed = enforceCommentCap(scrubbed)
-	if !strings.HasPrefix(scrubbed, marker+"\n") && scrubbed != marker {
-		return "", errors.New("scrub markdown: sticky comment marker was lost after redaction")
-	}
-	return scrubbed, nil
-}
-
 // UpsertStickyComment scrubs body fail-closed and updates the comment
 // FindStickyComment finds, or creates one if there is none.
 func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
@@ -458,10 +460,16 @@ func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo stri
 	if prNumber <= 0 {
 		return 0, false, fmt.Errorf("invalid pull request number: %d", prNumber)
 	}
-	scrubbedBody, err := c.scrubStickyComment(ctx, body)
+	scrubbedBody, err := scrubMarkedMarkdown(ctx, body, c.marker(), c.Scrubber)
 	if err != nil {
 		return 0, false, err
 	}
+	return c.upsertStickyComment(ctx, owner, repo, prNumber, scrubbedBody)
+}
+
+// upsertStickyComment is UpsertStickyComment for a body that is already redacted
+// and cut to size.
+func (c *GitHubClient) upsertStickyComment(ctx context.Context, owner, repo string, prNumber int, scrubbedBody string) (int64, bool, error) {
 	existingID, _, found, err := c.FindStickyComment(ctx, owner, repo, prNumber)
 	if err != nil {
 		return 0, false, err
