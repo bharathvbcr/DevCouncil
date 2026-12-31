@@ -771,14 +771,15 @@ func TestScrubStructured(t *testing.T) {
 		Quote   string `json:"quote,omitempty"`
 	}
 	type payload struct {
-		Schema          string            `json:"schema"`
-		HeadSHA         string            `json:"head_sha"`
-		Signature       string            `json:"signature"`
-		Summary         string            `json:"summary"`
-		MaxSpendNanoUSD int64             `json:"max_spend_nano_usd"`
-		Items           []nestedItem      `json:"items"`
-		Tags            []string          `json:"tags"`
-		Meta            map[string]string `json:"meta"`
+		Schema               string            `json:"schema"`
+		HeadSHA              string            `json:"head_sha"`
+		Signature            string            `json:"signature"`
+		LappiFirstPassSHA256 string            `json:"lappi_first_pass_sha256"`
+		Summary              string            `json:"summary"`
+		MaxSpendNanoUSD      int64             `json:"max_spend_nano_usd"`
+		Items                []nestedItem      `json:"items"`
+		Tags                 []string          `json:"tags"`
+		Meta                 map[string]string `json:"meta"`
 	}
 
 	// Fake dcredact that replaces customSecret, counts invocations, and obeys the JSON wire contract.
@@ -807,12 +808,17 @@ print(json.dumps({
 	scrubber := &Scrubber{Client: New(fakeBin), RequireBinary: true}
 
 	t.Run("redacts_nested_fields_preserves_allowlist_and_batches_subprocess", func(t *testing.T) {
+		if _, ok := DefaultAllowFields()["lappi_first_pass_sha256"]; !ok {
+			t.Fatalf("DefaultAllowFields() missing lappi_first_pass_sha256")
+		}
+		lappiHash := "sha256:" + customSecret // allowlisted field must NOT be touched even if it matches a rule
 		p := payload{
-			Schema:          "devcouncil.test/v1",
-			HeadSHA:         headSHA,
-			Signature:       sigVal,
-			Summary:         "Found " + awsKey + " and " + customSecret,
-			MaxSpendNanoUSD: 5_000_000_000_123,
+			Schema:               "devcouncil.test/v1",
+			HeadSHA:              headSHA,
+			Signature:            sigVal,
+			LappiFirstPassSHA256: lappiHash,
+			Summary:              "Found " + awsKey + " and " + customSecret,
+			MaxSpendNanoUSD:      5_000_000_000_123,
 			Items: []nestedItem{
 				{Message: "token=" + ghpTok, Quote: "nested " + customSecret},
 				{Message: "clean text"},
@@ -837,6 +843,9 @@ print(json.dumps({
 		}
 		if p.Signature != sigVal {
 			t.Fatalf("allowlisted signature was scrubbed: %q", p.Signature)
+		}
+		if p.LappiFirstPassSHA256 != lappiHash {
+			t.Fatalf("allowlisted lappi_first_pass_sha256 was scrubbed: %q", p.LappiFirstPassSHA256)
 		}
 		if p.Meta["base_sha"] != headSHA {
 			t.Fatalf("nested allowlisted base_sha altered: %q", p.Meta["base_sha"])
