@@ -19,8 +19,8 @@ use crate::overlay::{
     DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
 use crate::stacked::{
-    collect_target_dirty_nodes, name_some_files, run_git_checked, unindexed_reason,
-    verify_store_matches_base_sha,
+    collect_target_dirty_nodes, name_some_files, run_git_checked, unverified_reason,
+    verify_store_matches_base_sha, BaseHistory, Unlocated,
 };
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
@@ -548,7 +548,15 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     let lookup = CsrDigestLookup::from_reader(&csr_reader);
     let mut precollected: Vec<PrecollectedMergeTarget> = Vec::with_capacity(unique_targets.len());
     let mut resolved_commits: Vec<Option<String>> = Vec::with_capacity(unique_targets.len());
-    let mut unindexed_by_target: Vec<(String, BTreeMap<String, BTreeSet<String>>)> = Vec::new();
+    type Gaps = (BTreeMap<String, BTreeSet<String>>, Option<Unlocated>);
+    let mut gaps_by_target: Vec<(String, Gaps)> = Vec::new();
+    let mut history = BaseHistory::new(
+        merge_tree_git_program,
+        repo_root,
+        &base_sha,
+        Some(deadline),
+        engine.cancel(),
+    );
     let mut excluded: BTreeSet<String> = BTreeSet::new();
 
     for target in &unique_targets {
@@ -556,14 +564,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             truncated = true;
             break;
         }
-        let col = match collect_target_dirty_nodes(
-            repo_root,
-            store,
-            &lookup,
-            &base_sha,
-            target,
-            engine.cancel(),
-        ) {
+        let col = match collect_target_dirty_nodes(store, &lookup, target, &mut history) {
             Ok(col) => col,
             // A caller that stopped waiting is not a degraded plan.
             Err(err)
@@ -604,7 +605,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             truncated = true;
         }
         resolved_commits.push(col.commit_sha);
-        unindexed_by_target.push((target.clone(), col.unindexed));
+        gaps_by_target.push((target.clone(), (col.unindexed, col.unlocated)));
         excluded.extend(col.excluded);
         precollected.push(PrecollectedMergeTarget {
             target: target.clone(),
@@ -675,18 +676,18 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     }
 
     // A changed symbol without a node was compared by name only: nobody looked at
-    // its callers. Where the file conflicts with the base that is the answer.
-    for (target, mut unindexed) in unindexed_by_target {
+    // its callers. Where the file conflicts with the base that is the answer. A
+    // file git did not find in the base can hold any such symbol.
+    for (target, (mut unindexed, unlocated)) in gaps_by_target {
         for conflict in &merged_opts.base_conflicts {
             if conflict.target == target {
                 unindexed.retain(|path, _| !conflict.paths.contains(path));
             }
         }
-        if !unindexed.is_empty() {
-            merged_opts.unverified_targets.push(UnverifiedMergeTarget {
-                reason: unindexed_reason(&unindexed),
-                target,
-            });
+        if let Some(reason) = unverified_reason(&unindexed, unlocated.as_slice()) {
+            merged_opts
+                .unverified_targets
+                .push(UnverifiedMergeTarget { target, reason });
         }
     }
 
@@ -3771,6 +3772,32 @@ pub fn beta() -> i32 {
         );
         assert_eq!(report.status, "conflicts", "report={report:?}");
         assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+    }
+
+    /// The base gave a file without a source name one, so an edit of it is
+    /// followed there like any other.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_file_the_base_renamed_to_source_is_followed() {
+        let tool = |first: u32, last: u32| {
+            move |repo: &Path| {
+                std::fs::write(repo.join("tool"), two_functions(first, last, 1)).unwrap()
+            }
+        };
+        let report = plan_from_fork_point(
+            "renamed-to-source",
+            &tool(1, 6),
+            &|repo: &Path| std::fs::rename(repo.join("tool"), repo.join("tool.go")).unwrap(),
+            &tool(10, 6),
+            &tool(1, 60),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(
+            shared_symbols(&report),
+            [("tool.go".to_string(), "alpha".to_string())]
+        );
     }
 
     #[cfg(feature = "parse")]

@@ -10117,11 +10117,15 @@ enum ConflictDeltaKind {
     Submodule,
 }
 
-/// One path of a `git diff --raw`, and the blob it has on the new side. A
-/// changed file of a worktree has none yet.
+/// One path of a `git diff --raw`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangedPath {
     kind: ConflictDeltaKind,
+    /// The new side has nothing at the path. A source file replaced by a
+    /// submodule is `Deleted` too, but not removed.
+    removed: bool,
+    old_blob: Option<String>,
+    /// `None` also for a changed file of a worktree, which has no blob yet.
     new_blob: Option<String>,
 }
 
@@ -10146,7 +10150,7 @@ fn parse_raw_diff(stdout: &[u8]) -> Vec<(String, ChangedPath)> {
             continue;
         };
         let columns: Vec<&str> = entry.trim_start_matches(':').split(' ').collect();
-        let &[old_mode, new_mode, _, new_blob, status] = columns.as_slice() else {
+        let &[old_mode, new_mode, old_blob, new_blob, status] = columns.as_slice() else {
             continue;
         };
         let kind = match (old_mode == SUBMODULE, new_mode == SUBMODULE, status) {
@@ -10155,11 +10159,18 @@ fn parse_raw_diff(stdout: &[u8]) -> Vec<(String, ChangedPath)> {
             (true, _, _) => ConflictDeltaKind::Submodule,
             _ => ConflictDeltaKind::Modified,
         };
-        let new_blob = new_blob
-            .bytes()
-            .any(|digit| digit != b'0')
-            .then(|| new_blob.to_string());
-        out.push((path.to_string(), ChangedPath { kind, new_blob }));
+        let blob = |id: &str| {
+            id.bytes()
+                .any(|digit| digit != b'0')
+                .then(|| id.to_string())
+        };
+        let change = ChangedPath {
+            kind,
+            removed: status == "D",
+            old_blob: blob(old_blob),
+            new_blob: blob(new_blob),
+        };
+        out.push((path.to_string(), change));
     }
     out
 }
@@ -10363,6 +10374,9 @@ pub(crate) struct TargetDirtyCollection {
     /// them at the merge base. They are in `delta` too, so two targets that
     /// change one still meet; their callers cannot be looked up.
     pub(crate) unindexed: BTreeMap<String, BTreeSet<String>>,
+    /// Changed files git did not find in the base. Those the target edits are in
+    /// `delta` by the name of their symbols, under their old path.
+    pub(crate) unlocated: Option<Unlocated>,
     /// Changed files the index leaves out by its own rules.
     pub(crate) excluded: BTreeSet<String>,
     pub(crate) truncated: bool,
@@ -10380,13 +10394,41 @@ pub(crate) fn name_some_files<'a>(files: impl ExactSizeIterator<Item = &'a Strin
     }
 }
 
-/// Why a target with `unindexed` changes cannot be called verified.
-pub(crate) fn unindexed_reason(unindexed: &BTreeMap<String, BTreeSet<String>>) -> String {
+fn unindexed_reason(unindexed: &BTreeMap<String, BTreeSet<String>>) -> String {
     format!(
         "{} changed symbol(s) are not in the index of the base commit, in {}",
         unindexed.values().map(BTreeSet::len).sum::<usize>(),
         name_some_files(unindexed.keys())
     )
+}
+
+/// Changed files git did not find in the base, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unlocated {
+    pub(crate) files: BTreeSet<String>,
+    pub(crate) cause: String,
+}
+
+/// Why a target with these gaps cannot be called verified, or `None` when there
+/// is no gap.
+pub(crate) fn unverified_reason(
+    unindexed: &BTreeMap<String, BTreeSet<String>>,
+    unlocated: &[Unlocated],
+) -> Option<String> {
+    let mut reasons: Vec<String> = unlocated
+        .iter()
+        .map(|gap| {
+            format!(
+                "git did not say whether the base moved or deleted {}: {}",
+                name_some_files(gap.files.iter()),
+                gap.cause
+            )
+        })
+        .collect();
+    if !unindexed.is_empty() {
+        reasons.push(unindexed_reason(unindexed));
+    }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 /// Whether the index should have held `graph_path`.
@@ -10414,36 +10456,226 @@ fn index_miss(repo_root: &Path, graph_path: &str) -> IndexMiss {
     }
 }
 
-/// The files `base` holds under another path than `merge_base` did, old path to
-/// new. As many are compared as `git merge` compares, so both follow the same.
-fn paths_renamed_between(
-    repo_root: &Path,
-    merge_base: &str,
-    base: &str,
-) -> Result<HashMap<String, String>> {
-    let out = run_git_checked(
-        repo_root,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--name-status",
-            "--diff-filter=R",
-            "-M",
-            "-l7000",
-            "-z",
-            merge_base,
+/// The same as `git merge` compares, so both follow the same files.
+const RENAME_LIMIT: usize = 7_000;
+
+/// Where the base has a file that a target changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InBase {
+    SamePath,
+    MovedTo(String),
+    Deleted,
+    /// Git did not say, for this reason.
+    Unknown(String),
+}
+
+/// What the base changed since one merge base.
+struct BaseChanges {
+    paths: HashMap<String, ChangedPath>,
+    deletions: usize,
+    additions: usize,
+    /// The blobs of the files the base added, and whether one of the files with
+    /// that blob is source.
+    added_blobs: HashMap<String, bool>,
+}
+
+impl BaseChanges {
+    /// Whether the base can have renamed a deleted file to one that is source.
+    /// Git pairs files of equal content before it looks at any other.
+    fn may_have_become_source(&self, deleted: &ChangedPath) -> bool {
+        match deleted
+            .old_blob
+            .as_ref()
+            .and_then(|blob| self.added_blobs.get(blob))
+        {
+            Some(&source) => source,
+            None => self.added_blobs.values().any(|&source| source),
+        }
+    }
+}
+
+struct BaseRenames {
+    /// Old path to new.
+    moved: HashMap<String, String>,
+    /// `false` when there were too many files for git to compare them all.
+    complete: bool,
+}
+
+/// What the base did since the targets left it, asked of git once for each merge
+/// base. An answer git failed to give is kept as well, so the targets that share
+/// it do not each wait for it again.
+pub(crate) struct BaseHistory<'a> {
+    git: &'a std::ffi::OsStr,
+    repo_root: &'a Path,
+    base: &'a str,
+    deadline: Option<std::time::Instant>,
+    cancel: &'a crate::cancel::Cancel,
+    policy: devmap_extract::languages::PathPolicy,
+    changes: HashMap<String, std::result::Result<BaseChanges, String>>,
+    renames: HashMap<String, std::result::Result<BaseRenames, String>>,
+}
+
+impl<'a> BaseHistory<'a> {
+    pub(crate) fn new(
+        git: &'a std::ffi::OsStr,
+        repo_root: &'a Path,
+        base: &'a str,
+        deadline: Option<std::time::Instant>,
+        cancel: &'a crate::cancel::Cancel,
+    ) -> Self {
+        Self {
+            git,
+            repo_root,
             base,
-            "--",
-        ],
-    )?;
-    let mut fields = out.split(|&b| b == 0).filter(|field| !field.is_empty());
+            deadline,
+            cancel,
+            policy: devmap_extract::languages::PathPolicy::from_env(),
+            changes: HashMap::new(),
+            renames: HashMap::new(),
+        }
+    }
+
+    fn is_source(&self, path: &str) -> bool {
+        self.policy.evaluate(path) != devmap_extract::languages::PathVerdict::NotSource
+    }
+
+    /// Runs git for at most half of the time that is left, so that a slow answer
+    /// for one merge base leaves time for the other targets.
+    fn ask(&self, args: &[&str]) -> std::result::Result<Vec<u8>, String> {
+        use devmap_extract::subprocess::{git_with_program, run_bounded_with_stdin_until, Bounds};
+        let deadline = match self.deadline {
+            Some(deadline) => deadline.saturating_duration_since(std::time::Instant::now()) / 2,
+            None => GIT_BOUNDS.deadline,
+        };
+        if deadline.is_zero() {
+            return Err("no time was left to ask git".to_string());
+        }
+        let bounds = Bounds {
+            deadline,
+            ..GIT_BOUNDS
+        };
+        let mut cmd = git_with_program(self.git, self.repo_root, args.iter().copied())
+            .map_err(|e| e.to_string())?;
+        let out =
+            run_bounded_with_stdin_until(&mut cmd, &[], bounds, || self.cancel.is_cancelled())
+                .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("git diff failed: {}", out.stderr_trimmed()));
+        }
+        if out.stdout_truncated {
+            return Err(format!(
+                "git diff answered with more than {} bytes",
+                GIT_BOUNDS.stdout_cap
+            ));
+        }
+        Ok(out.stdout)
+    }
+
+    fn changes(&mut self, merge_base: &str) -> Result<&std::result::Result<BaseChanges, String>> {
+        if !self.changes.contains_key(merge_base) {
+            let answer = self
+                .ask(&[RAW_DIFF, &[merge_base, self.base, "--"]].concat())
+                .map(|out| {
+                    let paths: HashMap<String, ChangedPath> =
+                        parse_raw_diff(&out).into_iter().collect();
+                    let mut added_blobs: HashMap<String, bool> = HashMap::new();
+                    for (path, change) in &paths {
+                        if let (None, Some(blob)) = (&change.old_blob, &change.new_blob) {
+                            *added_blobs.entry(blob.clone()).or_default() |= self.is_source(path);
+                        }
+                    }
+                    BaseChanges {
+                        deletions: paths.values().filter(|c| c.removed).count(),
+                        additions: paths.values().filter(|c| c.old_blob.is_none()).count(),
+                        added_blobs,
+                        paths,
+                    }
+                });
+            self.cancel.check()?;
+            self.changes.insert(merge_base.to_string(), answer);
+        }
+        Ok(&self.changes[merge_base])
+    }
+
+    fn renames(&mut self, merge_base: &str) -> Result<&std::result::Result<BaseRenames, String>> {
+        if !self.renames.contains_key(merge_base) {
+            let limit = format!("-l{RENAME_LIMIT}");
+            let answer = self.ask(&[
+                "diff",
+                "--no-ext-diff",
+                "--name-status",
+                "--diff-filter=R",
+                "-M",
+                &limit,
+                "-z",
+                merge_base,
+                self.base,
+                "--",
+            ]);
+            self.cancel.check()?;
+            let answer = match (answer, self.changes(merge_base)?) {
+                (Err(cause), _) => Err(cause),
+                (Ok(_), Err(cause)) => Err(cause.clone()),
+                (Ok(out), Ok(changes)) => {
+                    let moved = parse_renames(&out);
+                    // Past the limit git pairs only files of equal content, and
+                    // answers as if it had compared the rest.
+                    let left_old = changes.deletions.saturating_sub(moved.len());
+                    let left_new = changes.additions.saturating_sub(moved.len());
+                    Ok(BaseRenames {
+                        complete: left_old.saturating_mul(left_new) <= RENAME_LIMIT * RENAME_LIMIT,
+                        moved,
+                    })
+                }
+            };
+            self.renames.insert(merge_base.to_string(), answer);
+        }
+        Ok(&self.renames[merge_base])
+    }
+
+    /// Where the base has `path` of `merge_base`. The renames, which git finds by
+    /// comparing whole files, are asked for only when the base deleted a file
+    /// that is source or can have become it.
+    fn locate(&mut self, merge_base: &str, path: &str) -> Result<InBase> {
+        if self.base == merge_base {
+            return Ok(InBase::SamePath);
+        }
+        let is_source = self.is_source(path);
+        match self.changes(merge_base)? {
+            Err(cause) if is_source => return Ok(InBase::Unknown(cause.clone())),
+            Err(_) => return Ok(InBase::SamePath),
+            Ok(changes) => match changes.paths.get(path) {
+                Some(change) if change.removed => {
+                    if !is_source && !changes.may_have_become_source(change) {
+                        return Ok(InBase::Deleted);
+                    }
+                }
+                _ => return Ok(InBase::SamePath),
+            },
+        }
+        Ok(match self.renames(merge_base)? {
+            Err(cause) => InBase::Unknown(cause.clone()),
+            Ok(renames) => match renames.moved.get(path) {
+                Some(new_path) => InBase::MovedTo(new_path.clone()),
+                None if renames.complete => InBase::Deleted,
+                None => InBase::Unknown(
+                    "the base changed too many files for git to compare them all".to_string(),
+                ),
+            },
+        })
+    }
+}
+
+/// Parses `R<score>\0<old path>\0<new path>\0`.
+fn parse_renames(stdout: &[u8]) -> HashMap<String, String> {
+    let mut fields = stdout.split(|&b| b == 0).filter(|field| !field.is_empty());
     let mut renamed = HashMap::new();
     while let (Some(_score), Some(old), Some(new)) = (fields.next(), fields.next(), fields.next()) {
         if let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) {
             renamed.insert(old.to_string(), new.to_string());
         }
     }
-    Ok(renamed)
+    renamed
 }
 
 /// The merge-base lines `target` changed in `rel_path`, or `None` when git did
@@ -10576,14 +10808,15 @@ fn compare_by_name(
 /// merge-base and file-listing calls, at the top of every per-file iteration
 /// and before the per-file diff, so a caller that stopped waiting stops the
 /// loop at the next file instead of leaving it to spawn git to the end.
+///
+/// `history` is of the base commit, and the targets of one answer share it.
 pub(crate) fn collect_target_dirty_nodes(
-    repo_root: &Path,
     store: &Store,
     lookup: &crate::overlay::CsrDigestLookup,
-    base_ref: &str,
     target: &str,
-    cancel: &crate::cancel::Cancel,
+    history: &mut BaseHistory<'_>,
 ) -> Result<TargetDirtyCollection> {
+    let (repo_root, base_ref, cancel) = (history.repo_root, history.base, history.cancel);
     let target_path = Path::new(target);
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
@@ -10635,6 +10868,8 @@ pub(crate) fn collect_target_dirty_nodes(
                 if let Ok(p) = std::str::from_utf8(raw) {
                     let added = ChangedPath {
                         kind: ConflictDeltaKind::Added,
+                        removed: false,
+                        old_blob: None,
                         new_blob: None,
                     };
                     delta_map.insert(p.to_string(), added);
@@ -10671,7 +10906,7 @@ pub(crate) fn collect_target_dirty_nodes(
     let mut touched_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut unindexed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut excluded: BTreeSet<String> = BTreeSet::new();
-    let mut renamed_in_base: Option<HashMap<String, String>> = None;
+    let mut unlocated: Option<Unlocated> = None;
     let symbols_of = |path: &str| {
         store
             .latest_symbols_for_file(path)
@@ -10706,16 +10941,31 @@ pub(crate) fn collect_target_dirty_nodes(
         // `graph_path` in the graph.
         let mut graph_path = rel_path.clone();
         let mut rows = symbols_of(&rel_path);
-        if rows.is_empty() && base_ref != merge_base_sha {
-            let renamed = match renamed_in_base.take() {
-                Some(renamed) => renamed,
-                None => paths_renamed_between(repo_root, &merge_base_sha, base_ref)?,
-            };
-            if let Some(new_path) = renamed.get(&rel_path) {
+        let in_base = if rows.is_empty() {
+            history.locate(&merge_base_sha, &rel_path)?
+        } else {
+            InBase::SamePath
+        };
+        match &in_base {
+            InBase::SamePath | InBase::Deleted => {}
+            InBase::MovedTo(new_path) => {
                 graph_path.clone_from(new_path);
                 rows = symbols_of(&graph_path);
             }
-            renamed_in_base = Some(renamed);
+            InBase::Unknown(cause) => {
+                unlocated
+                    .get_or_insert_with(|| Unlocated {
+                        files: BTreeSet::new(),
+                        cause: cause.clone(),
+                    })
+                    .files
+                    .insert(rel_path.clone());
+                // It can be a deletion that the base has as well.
+                if kind == ConflictDeltaKind::Deleted {
+                    touched_files.insert(rel_path);
+                    continue;
+                }
+            }
         }
         touched_files.insert(graph_path.clone());
 
@@ -10782,9 +11032,8 @@ pub(crate) fn collect_target_dirty_nodes(
             }
             cancel.check()?;
             // A base that deleted the file too has nothing the index misses.
-            let in_base = format!("{base_ref}:{graph_path}");
-            let gone = kind == ConflictDeltaKind::Deleted
-                && run_git_checked(repo_root, &["cat-file", "-e", &in_base]).is_err();
+            let gone = kind == ConflictDeltaKind::Deleted && in_base == InBase::Deleted;
+            let is_unlocated = matches!(in_base, InBase::Unknown(_));
             match index_miss(repo_root, &graph_path) {
                 IndexMiss::NotSource => {}
                 IndexMiss::Excluded => {
@@ -10804,7 +11053,7 @@ pub(crate) fn collect_target_dirty_nodes(
                     #[cfg(not(feature = "parse"))]
                     let names = BTreeSet::from([graph_path.clone()]);
                     compare_by_name(&graph_path, &names, &mut delta);
-                    if !gone && !names.is_empty() {
+                    if !gone && !is_unlocated && !names.is_empty() {
                         unindexed.insert(rel_path, names);
                     }
                 }
@@ -11045,6 +11294,7 @@ pub(crate) fn collect_target_dirty_nodes(
         delta,
         touched_files,
         unindexed,
+        unlocated,
         excluded,
         truncated,
     })
@@ -11118,6 +11368,27 @@ pub(crate) fn query_semantic_conflicts_inner(
     target_b: &str,
     base_ref: Option<&str>,
     limit: usize,
+) -> Result<crate::overlay::SemanticConflictsReport> {
+    query_semantic_conflicts_with_git_program(
+        engine,
+        repo_root,
+        target_a,
+        target_b,
+        base_ref,
+        limit,
+        std::ffi::OsStr::new("git"),
+    )
+}
+
+/// `base_history_git` is what [`BaseHistory`] runs.
+fn query_semantic_conflicts_with_git_program(
+    engine: &crate::engine::StoreQueryEngine<'_>,
+    repo_root: &Path,
+    target_a: &str,
+    target_b: &str,
+    base_ref: Option<&str>,
+    limit: usize,
+    base_history_git: &std::ffi::OsStr,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
     let store = engine.store();
     // The engine's own flag: the IPC dispatcher builds the engine with the
@@ -11227,8 +11498,9 @@ pub(crate) fn query_semantic_conflicts_inner(
     }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let col_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a, cancel)?;
-    let col_b = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b, cancel)?;
+    let mut history = BaseHistory::new(base_history_git, repo_root, &base_sha, None, cancel);
+    let col_a = collect_target_dirty_nodes(store, &lookup, target_a, &mut history)?;
+    let col_b = collect_target_dirty_nodes(store, &lookup, target_b, &mut history)?;
 
     #[cfg(feature = "parse")]
     let diagnostic_note: Option<String> = None;
@@ -11256,16 +11528,25 @@ pub(crate) fn query_semantic_conflicts_inner(
         diagnostic_note,
     );
     // A conflict that was found stands. That there is none does not, when a
-    // changed symbol could not be looked up.
+    // changed file or symbol could not be looked up.
     let mut missing = col_a.unindexed;
     for (path, names) in col_b.unindexed {
         missing.entry(path).or_default().extend(names);
     }
-    if !missing.is_empty() && report.has_conflicts == Some(false) {
+    let mut unlocated: Vec<Unlocated> = Vec::new();
+    for gap in [col_a.unlocated, col_b.unlocated].into_iter().flatten() {
+        match unlocated.iter_mut().find(|known| known.cause == gap.cause) {
+            Some(known) => known.files.extend(gap.files),
+            None => unlocated.push(gap),
+        }
+    }
+    if let Some(reason) =
+        unverified_reason(&missing, &unlocated).filter(|_| report.has_conflicts == Some(false))
+    {
         report.status = "degraded".to_string();
         report.verified = false;
         report.has_conflicts = None;
-        report.degraded_reason = Some(unindexed_reason(&missing));
+        report.degraded_reason = Some(reason);
     }
     apply_head_drift(&mut report);
     Ok(report)
@@ -11278,6 +11559,20 @@ mod tests {
     use std::process::Command;
     #[cfg(unix)]
     use std::sync::Arc;
+
+    /// The collection for one target alone.
+    fn collect_target_dirty_nodes(
+        repo_root: &Path,
+        store: &Store,
+        lookup: &crate::overlay::CsrDigestLookup,
+        base_ref: &str,
+        target: &str,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<TargetDirtyCollection> {
+        let git = std::ffi::OsStr::new("git");
+        let mut history = BaseHistory::new(git, repo_root, base_ref, None, cancel);
+        super::collect_target_dirty_nodes(store, lookup, target, &mut history)
+    }
 
     /// `with_fake_git` replaces `PATH` for the whole process, so every test that
     /// runs real git holds a shared guard (taken in `temp_repo_dir`, kept for the
@@ -23637,6 +23932,192 @@ pub fn alpha() -> i32 {
             "{missing:?}"
         );
         let _ = remove_readonly_tree(&root);
+    }
+
+    /// The rename lookup is the one git call here that grows with the whole
+    /// change of the base. It runs once for all targets, only for those that
+    /// changed a source file the base no longer has, and costs no other target
+    /// its answer when it fails.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_rename_lookup_runs_once_and_its_failure_costs_only_who_needed_it() {
+        let root = temp_repo_dir("rename-lookup");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let source = |first: u32| {
+            format!("pub fn alpha() -> i32 {{\n    let a = {first};\n    let b = 2;\n    let c = 3;\n    a + b + c\n}}\n")
+        };
+        fs::write(anchor.join("src/old.rs"), source(1)).unwrap();
+        fs::write(anchor.join("src/kept.rs"), source(1)).unwrap();
+        fs::write(anchor.join("LICENSE"), "old\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c1"]);
+        for (branch, rel, text) in [
+            ("license", "LICENSE", "new\n".to_string()),
+            ("kept", "src/kept.rs", source(5)),
+            ("moved-a", "src/old.rs", source(10)),
+            (
+                "moved-b",
+                "src/old.rs",
+                source(1).replace("c = 3", "c = 30"),
+            ),
+        ] {
+            run_git_ok(&anchor, &["checkout", "-b", branch, "main"]);
+            fs::write(anchor.join(rel), text).unwrap();
+            run_git_ok(&anchor, &["commit", "-am", branch]);
+        }
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["mv", "src/old.rs", "src/new.rs"]);
+        run_git_ok(&anchor, &["commit", "-m", "c2"]);
+        index_tree(&anchor, &["src/new.rs", "src/kept.rs"]);
+        let store = Store::open(store_path(&anchor)).unwrap();
+
+        let lookups = root.join("lookups");
+        // Every command but the rename lookup goes to the real git.
+        let git_with_lookup = |lookup: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let script = root.join("lookup-git");
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in --diff-filter=R) echo x >> '{}'; {lookup} ;; esac\ndone\nexec git \"$@\"\n",
+                    lookups.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+        let plan = |lookup: &str, targets: &[&str]| {
+            let _ = fs::remove_file(&lookups);
+            let targets: Vec<String> = targets.iter().map(ToString::to_string).collect();
+            let report = crate::merge_queue::plan_merge_queue_inner_with_git_program(
+                &crate::StoreQueryEngine::new(&store),
+                &anchor,
+                &targets,
+                &crate::merge_queue::MergeQueuePlanOptions {
+                    base_ref: Some("main".to_string()),
+                    budget_ms: 10_000,
+                    ..Default::default()
+                },
+                git_with_lookup(lookup).as_os_str(),
+            )
+            .unwrap();
+            let ran = fs::read_to_string(&lookups).map_or(0, |text| text.lines().count());
+            (report, ran)
+        };
+
+        let (report, ran) = plan(":", &["license", "kept"]);
+        assert_eq!((report.status.as_str(), ran), ("clean", 0), "{report:?}");
+        let (report, ran) = plan(":", &["license", "moved-a", "kept", "moved-b"]);
+        assert_eq!(
+            (report.status.as_str(), ran),
+            ("conflicts", 1),
+            "{report:?}"
+        );
+        assert!(report.verified, "{report:?}");
+
+        for lookup in ["echo boom >&2; exit 3", "exec sleep 120"] {
+            let (report, ran) = plan(lookup, &["license", "moved-a", "kept", "moved-b"]);
+            assert_eq!(ran, 1, "a lookup that failed is not repeated: {report:?}");
+            assert_eq!(report.status, "degraded", "{report:?}");
+            assert!(!report.verified, "{report:?}");
+            assert_eq!(report.has_conflicts, None, "{report:?}");
+            assert_eq!(report.targets_analyzed, 4, "{report:?}");
+            assert!(!report.truncated, "{report:?}");
+            let unchecked: Vec<&str> = report
+                .unverified_targets
+                .iter()
+                .map(|t| t.target.as_str())
+                .collect();
+            assert_eq!(unchecked, ["moved-a", "moved-b"], "{report:?}");
+            let cause = if lookup.contains("boom") {
+                "boom"
+            } else {
+                "killed"
+            };
+            for unverified in &report.unverified_targets {
+                assert!(unverified.reason.contains("src/old.rs"), "{report:?}");
+                assert!(unverified.reason.contains(cause), "{report:?}");
+            }
+            // What was found for the others stays, as does the conflict by name.
+            let mut batched = report.compatible_batches[0].targets.clone();
+            batched.sort();
+            assert_eq!(batched, ["kept", "license"], "{report:?}");
+            assert_eq!(report.conflict_matrix.len(), 1, "{report:?}");
+        }
+
+        let compare = |a: &str, b: &str| {
+            query_semantic_conflicts_with_git_program(
+                &crate::StoreQueryEngine::new(&store),
+                &anchor,
+                a,
+                b,
+                Some("main"),
+                16,
+                git_with_lookup("echo boom >&2; exit 3").as_os_str(),
+            )
+            .unwrap()
+        };
+        let unchecked = compare("moved-a", "license");
+        assert_eq!(unchecked.status, "degraded", "{unchecked:?}");
+        assert!(!unchecked.verified, "{unchecked:?}");
+        assert_eq!(unchecked.has_conflicts, None, "{unchecked:?}");
+        let reason = unchecked.degraded_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("src/old.rs") && reason.contains("boom"),
+            "{unchecked:?}"
+        );
+        assert_eq!(compare("moved-a", "moved-b").status, "conflicts");
+        assert_eq!(compare("kept", "license").status, "clean");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Past its limit git answers with the renames of equal content only, as if it
+    /// had compared the rest. That is no answer for a file it does not list.
+    #[test]
+    fn a_file_git_did_not_compare_is_not_deleted_in_the_base() {
+        let cancel = crate::cancel::Cancel::new();
+        let locate = |complete: bool, path: &str| {
+            let git = std::ffi::OsStr::new("git");
+            let mut history = BaseHistory::new(git, Path::new("."), "base", None, &cancel);
+            let deleted = |blob: &str| ChangedPath {
+                kind: ConflictDeltaKind::Deleted,
+                removed: true,
+                old_blob: Some(blob.to_string()),
+                new_blob: None,
+            };
+            history.changes.insert(
+                "fork".to_string(),
+                Ok(BaseChanges {
+                    paths: HashMap::from([
+                        ("moved.rs".to_string(), deleted("1")),
+                        ("other.rs".to_string(), deleted("2")),
+                        ("LICENSE".to_string(), deleted("3")),
+                    ]),
+                    deletions: 3,
+                    additions: 1,
+                    added_blobs: HashMap::from([("3".to_string(), false)]),
+                }),
+            );
+            history.renames.insert(
+                "fork".to_string(),
+                Ok(BaseRenames {
+                    moved: HashMap::from([("moved.rs".to_string(), "new.rs".to_string())]),
+                    complete,
+                }),
+            );
+            history.locate("fork", path).unwrap()
+        };
+        for complete in [true, false] {
+            let moved = InBase::MovedTo("new.rs".to_string());
+            assert_eq!(locate(complete, "moved.rs"), moved);
+            assert_eq!(locate(complete, "LICENSE"), InBase::Deleted);
+            assert_eq!(locate(complete, "kept.rs"), InBase::SamePath);
+        }
+        assert_eq!(locate(true, "other.rs"), InBase::Deleted);
+        assert!(matches!(locate(false, "other.rs"), InBase::Unknown(_)));
     }
 
     /// Both lanes branched from a commit older than the indexed one, and the
