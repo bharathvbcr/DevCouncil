@@ -4045,8 +4045,9 @@ fn sync_antigravity_user_assets(
     report.skills_differing.extend(user_skills.differing);
     for path in &user_skills.kept {
         report.notes.push(format!(
-            "antigravity: {} is unmanaged or locally modified and was left unchanged, so \
-             DevMap's copy of this skill is not installed; move it aside to install it",
+            "antigravity: {} is unmanaged, locally modified or behind a symlink and was left \
+             unchanged, so DevMap's copy of this skill is not installed; move it (or the \
+             symlink) aside to install it",
             path.display()
         ));
     }

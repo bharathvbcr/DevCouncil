@@ -663,6 +663,41 @@ fn a_kept_antigravity_user_skill_does_not_stop_the_other_assets() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A `skills` directory linked to somewhere else is the user's own, too: nothing
+/// is written through it, and the caller's server is still registered.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_antigravity_skills_directory_does_not_stop_the_servers() {
+    let request = serde_json::to_vec(&json!({"servers": [{
+        "name": "mine", "command": server_command(), "args": ["x"],
+    }]}))
+    .unwrap();
+    let home = scratch("agy-linked-skills-home");
+    let own = home.join("dotfiles/skills");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+    std::os::unix::fs::symlink(&own, home.join(".gemini/antigravity/skills")).unwrap();
+    for extra in [Some("--dry-run"), None] {
+        let mut args = vec!["--json", "integrate", "antigravity", "--scope", "user"];
+        args.push("--servers-stdin");
+        args.extend(extra);
+        let run = devmap(&args, &request, &home);
+        assert_eq!(run.status, Some(0), "{}", run.stderr);
+        let report: Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(
+            report["kept_foreign"].as_array().unwrap().len(),
+            5,
+            "{report}"
+        );
+        assert_eq!(report["check_ok"], json!(false), "{report}");
+    }
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+    let config = std::fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap();
+    let document: Value = serde_json::from_str(&config).unwrap();
+    assert!(document["mcpServers"].get("mine").is_some(), "{document}");
+    std::fs::remove_dir_all(&home).ok();
+}
+
 /// A `--scope user` apply that fails after its first write names the files it
 /// had already written. The held skill lock is what a dry run does not see.
 #[test]

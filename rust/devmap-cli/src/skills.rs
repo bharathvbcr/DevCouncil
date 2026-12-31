@@ -50,7 +50,7 @@ pub struct SkillInstallReport {
     pub differing: Vec<PathBuf>,
     /// Paths written on a successful apply.
     pub written: Vec<PathBuf>,
-    /// Unmanaged or locally modified skills left as they are, under
+    /// Unmanaged, locally modified or symlinked skills left as they are, under
     /// [`ForeignSkills::Keep`]. None of them is installed, so `check_ok` is false.
     pub kept: Vec<PathBuf>,
     pub receipt: PathBuf,
@@ -69,6 +69,7 @@ pub enum ForeignSkills {
     /// Refuse the whole install.
     Refuse,
     /// Leave the file as it is, report it in `kept`, and install the others.
+    /// This covers a symlink, a directory or an oversized file at its place too.
     Keep,
 }
 
@@ -449,8 +450,14 @@ fn install_skills_waiting(
     }
 
     let mut rendered: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+    // Under `Keep` a symlink on the way is not refused here: the plan reports
+    // the skill behind it as kept.
+    let resolve = |relative: &str| match foreign {
+        ForeignSkills::Refuse => validate_relative(&root, relative),
+        ForeignSkills::Keep => Ok(join_parts(&root, &relative_parts(relative)?)),
+    };
     for rel in destinations {
-        validate_relative(&root, rel)?;
+        resolve(rel)?;
     }
     let mut names = std::collections::BTreeSet::new();
     for Skill { name, content } in skills {
@@ -463,8 +470,7 @@ fn install_skills_waiting(
         }
         for rel in destinations {
             let relative = format!("{rel}/{name}/SKILL.md");
-            let target = validate_relative(&root, &relative)?;
-            rendered.insert(target, content.clone());
+            rendered.insert(resolve(&relative)?, content.clone());
         }
     }
     let batch: usize = rendered.values().map(Vec::len).sum();
@@ -748,7 +754,8 @@ fn validate_skill_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+/// The components of a skill destination, refused if any could leave the root.
+fn relative_parts(relative: &str) -> anyhow::Result<Vec<&str>> {
     if relative.is_empty()
         || relative.contains('\\')
         || relative.contains(':')
@@ -763,6 +770,39 @@ fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     {
         bail!("Invalid skill destination: {relative:?}");
     }
+    Ok(parts)
+}
+
+fn join_parts(root: &Path, parts: &[&str]) -> PathBuf {
+    let mut path = root.to_path_buf();
+    path.extend(parts);
+    path
+}
+
+/// Whether something DevMap never installs stands at `relative`: a symlink or
+/// a file on the way to it, or a skill that is not a regular file of legal size.
+fn foreign_destination(root: &Path, relative: &str) -> anyhow::Result<bool> {
+    let parts = relative_parts(relative)?;
+    for end in 1..=parts.len() {
+        let meta = match join_parts(root, &parts[..end]).symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let expected = if end < parts.len() {
+            meta.is_dir()
+        } else {
+            meta.is_file() && meta.len() <= SKILL_FILE_LIMIT as u64
+        };
+        if !expected {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    let parts = relative_parts(relative)?;
     let mut path = root.to_path_buf();
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
@@ -844,6 +884,10 @@ fn scaffold_plan(
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| target.display().to_string());
+        if foreign == ForeignSkills::Keep && foreign_destination(root, &key)? {
+            kept.push(target.clone());
+            continue;
+        }
         let _ = validate_relative(root, &key)?;
         let current = read_bounded(target, SKILL_FILE_LIMIT)?;
         if current.as_deref() != Some(content.as_slice()) {
@@ -1139,6 +1183,49 @@ mod tests {
         assert_eq!(fs::read(dir.join(RECEIPT_REL)).unwrap(), receipt);
         fs::write(&edited, shipped).unwrap();
         assert!(install(false, true).check_ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink, a directory or an oversized file is as much the user's own as
+    /// a plain file is, so it does not stop the others either.
+    #[test]
+    fn keeping_foreign_skills_keeps_what_is_not_a_plain_file() {
+        let dir = scratch("keep-odd").canonicalize().unwrap();
+        let skill = |name: &str| dir.join("skills").join(name).join("SKILL.md");
+        fs::create_dir_all(skill("devmap")).unwrap();
+        fs::create_dir_all(skill("devmap-impact").parent().unwrap()).unwrap();
+        fs::write(skill("devmap-impact"), vec![b'x'; SKILL_FILE_LIMIT + 1]).unwrap();
+        let mut expected = vec![skill("devmap"), skill("devmap-impact")];
+        #[cfg(unix)]
+        {
+            let own = dir.join("own");
+            fs::create_dir(&own).unwrap();
+            std::os::unix::fs::symlink(&own, dir.join("skills/devmap-refactoring")).unwrap();
+            expected.push(skill("devmap-refactoring"));
+        }
+        for (dry_run, check) in [(true, false), (false, true), (false, false)] {
+            let report =
+                install_devmap_skills_keeping_foreign(&dir, &["skills"], dry_run, check).unwrap();
+            assert_eq!(report.kept, expected, "{report:?}");
+            assert_eq!(report.differing.len(), 5 - expected.len(), "{report:?}");
+            assert!(!report.check_ok, "{report:?}");
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::read_dir(dir.join("own")).unwrap().count(), 0);
+            // The whole skills directory may be a link, too.
+            let linked = scratch("keep-linked").canonicalize().unwrap();
+            std::os::unix::fs::symlink(dir.join("own"), linked.join("skills")).unwrap();
+            for dry_run in [true, false] {
+                let report =
+                    install_devmap_skills_keeping_foreign(&linked, &["skills"], dry_run, false)
+                        .unwrap();
+                assert_eq!(report.kept.len(), 5, "{report:?}");
+                assert!(report.written.is_empty(), "{report:?}");
+            }
+            assert_eq!(fs::read_dir(dir.join("own")).unwrap().count(), 0);
+            let _ = fs::remove_dir_all(&linked);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
