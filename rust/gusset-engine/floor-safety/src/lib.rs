@@ -8,9 +8,12 @@
 //!
 //! The matcher reads names that somebody else wrote (the labels of a UI). It
 //! resists case, spacing, look-alike letters, invisible characters, digits for
-//! letters and the synonyms in [`terms`]. A list of words is finite, so text it
-//! cannot read (another script, an unnamed control, an action kind it does not
-//! know) is not allowed either: it goes to a person as [`verdict::UNCLASSIFIED`].
+//! letters and the synonyms in [`terms`]. A list of words is finite, so an action
+//! that changes something is allowed only when [`routine`] knows every word of
+//! its label, and text that cannot be read (another script, an unnamed control,
+//! an action kind it does not know) is not allowed either: both go to a person
+//! as [`verdict::UNCLASSIFIED`]. An action that says it only reads is held to
+//! [`terms`] alone.
 //!
 //! Errors and reasons never repeat the text they are about, because a label or
 //! a header can hold a secret.
@@ -19,6 +22,7 @@ pub mod fold;
 pub mod frame;
 pub mod redact;
 pub mod risk;
+pub mod routine;
 pub mod terms;
 pub mod verdict;
 

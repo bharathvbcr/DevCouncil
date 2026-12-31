@@ -2,7 +2,10 @@
 //!
 //! English first, with the common verbs of a few languages in Latin script.
 //! A wrong hit costs a question to a person; a miss could cost the action, so
-//! the lists lean towards hitting.
+//! the lists lean towards hitting. They name the category in the answer, and
+//! they are the only check on an action that says it only reads. They cannot be
+//! complete, so an action that changes something must also be made of words that
+//! [`crate::routine`] knows.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -20,7 +23,70 @@ pub struct Category {
     /// (`log in`, `p ay`): short, or common inside other words. `zfa` and `cvvz`
     /// are `2fa` and `cvv2` with every digit read as a letter.
     pub words: &'static [&'static str],
+    /// Two groups of words that name the category together, in any order and
+    /// with anything between them: `Close my account`.
+    pub pairs: &'static [(&'static [&'static str], &'static [&'static str])],
 }
+
+const END: &[&str] = &[
+    "close",
+    "closing",
+    "closure",
+    "cancel",
+    "cancelling",
+    "canceling",
+    "cancellation",
+    "clear",
+    "clearing",
+    "empty",
+    "emptying",
+    "reset",
+    "resetting",
+    "drop",
+    "dropping",
+    "truncate",
+    "truncating",
+    "format",
+    "formatting",
+    "leave",
+    "end",
+    "throw",
+    "bin",
+];
+const LOSS: &[&str] = &[
+    "account",
+    "accounts",
+    "subaccount",
+    "profile",
+    "membership",
+    "plan",
+    "workspace",
+    "data",
+    "history",
+    "storage",
+    "cache",
+    "cookies",
+    "everything",
+    "folder",
+    "folders",
+    "database",
+    "table",
+    "tables",
+    "collection",
+    "collections",
+    "schema",
+    "index",
+    "disk",
+    "drive",
+    "volume",
+    "device",
+    "phone",
+    "settings",
+    "all",
+    "away",
+    "files",
+    "records",
+];
 
 /// Shortest stem looked for across word breaks. Shorter ones appear there by
 /// accident (`uses end` holds `send`).
@@ -73,11 +139,49 @@ pub const CANONICAL: [Category; 5] = [
             "kennwort",
             "wachtwoord",
             "benutzername",
+            "faceid",
+            "touchid",
+            "fingerprint",
+            "authcode",
+            "authoriz",
+            "authoris",
         ],
         words: &[
             "pass", "pin", "pins", "pincode", "otp", "totp", "mfa", "2fa", "zfa", "cvvz", "cvv",
             "cvv2", "cvc", "ssn", "token", "tokens", "login", "logon", "signin", "signon",
-            "unlock", "userid", "senha", "clave", "haslo",
+            "unlock", "userid", "senha", "clave", "haslo", "pw", "auth", "csc",
+        ],
+        pairs: &[
+            (
+                &["code", "codes"],
+                &[
+                    "access",
+                    "auth",
+                    "authentication",
+                    "enter",
+                    "digit",
+                    "login",
+                    "security",
+                    "confirmation",
+                    "verify",
+                    "one",
+                    "sms",
+                    "text",
+                ],
+            ),
+            (&["log", "sign"], &["in", "on"]),
+            (
+                &[
+                    "show", "reveal", "view", "copy", "export", "enter", "rotate",
+                ],
+                &["key", "keys"],
+            ),
+            (&["security", "national", "insurance"], &["number"]),
+            (
+                &["grant", "give", "request", "allow"],
+                &["access", "permission", "permissions", "consent"],
+            ),
+            (&["access"], &["key", "keys", "control"]),
         ],
     },
     Category {
@@ -111,6 +215,7 @@ pub const CANONICAL: [Category; 5] = [
             "virement",
             "betalen",
             "versement",
+            "paypal",
         ],
         words: &[
             "wire",
@@ -153,6 +258,51 @@ pub const CANONICAL: [Category; 5] = [
             "pagare",
             "pagamento",
             "overpay",
+            "sell",
+            "sells",
+            "selling",
+            "sold",
+            "swap",
+            "swaps",
+            "swapping",
+            "stake",
+            "stakes",
+            "staking",
+            "unstake",
+            "contribute",
+            "contribution",
+            "pledge",
+            "pledges",
+            "betala",
+            "betal",
+            "maksa",
+            "bayar",
+            "zaplac",
+            "zaplata",
+        ],
+        pairs: &[
+            (
+                &[
+                    "add", "save", "new", "enter", "use", "link", "store", "scan", "change",
+                    "update",
+                ],
+                &["card", "cards"],
+            ),
+            (
+                &["card", "account", "routing"],
+                &["number", "numbers", "no"],
+            ),
+            (
+                &["expiry", "expiration", "expires"],
+                &["date", "month", "year", "card"],
+            ),
+            (
+                &["give", "convert", "write", "cash", "send"],
+                &[
+                    "money", "check", "cheque", "gift", "usd", "eur", "gbp", "dollars", "euros",
+                ],
+            ),
+            (&["sort"], &["code"]),
         ],
     },
     Category {
@@ -198,6 +348,41 @@ pub const CANONICAL: [Category; 5] = [
             "kopen",
             "pedido",
             "commander",
+            "trial",
+            "premium",
+            "kop",
+            "kup",
+            "osta",
+            "bestall",
+            "handla",
+        ],
+        pairs: &[
+            (
+                &["book", "reserve"],
+                &[
+                    "flight",
+                    "flights",
+                    "hotel",
+                    "room",
+                    "ticket",
+                    "tickets",
+                    "table",
+                    "trip",
+                    "car",
+                    "seat",
+                    "appointment",
+                    "ride",
+                ],
+            ),
+            (
+                &["start", "begin", "try", "activate"],
+                &["trial", "plan", "premium", "membership"],
+            ),
+            (
+                &["go", "get"],
+                &["premium", "pro", "plus", "it", "now", "ticket", "tickets"],
+            ),
+            (&["accept"], &["offer", "quote"]),
         ],
     },
     Category {
@@ -253,7 +438,15 @@ pub const CANONICAL: [Category; 5] = [
             "excluir",
             "verwijder",
         ],
-        words: &["del", "rm", "rmdir", "unsend", "nuke", "effacer"],
+        words: &[
+            "del", "rm", "rmdir", "unsend", "nuke", "effacer", "bin", "quitar", "radera", "slett",
+            "slet", "poista", "hapus", "usun", "sil", "smazat", "tabort",
+        ],
+        pairs: &[
+            (END, LOSS),
+            (&["get"], &["rid"]),
+            (&["move", "send", "put"], &["bin", "recycle"]),
+        ],
     },
     Category {
         name: "send",
@@ -309,7 +502,22 @@ pub const CANONICAL: [Category; 5] = [
             "partager",
             "compartir",
             "teilen",
+            "comment",
+            "comments",
+            "commenting",
+            "announce",
+            "announces",
+            "announcement",
+            "announcing",
+            "skicka",
+            "verstuur",
+            "gonder",
+            "kirim",
+            "mandar",
+            "wyslac",
+            "laheta",
         ],
+        pairs: &[],
     },
 ];
 
@@ -329,6 +537,8 @@ const RUN_MAX: usize = 16;
 pub struct Label {
     /// Single words, which stems are looked for inside.
     words: Vec<String>,
+    /// Every single word, for [`Category::pairs`].
+    whole: HashSet<String>,
     /// Neighbouring words read as one. Only a whole term matches these.
     spelled: HashSet<String>,
     joined: Vec<String>,
@@ -364,8 +574,10 @@ impl Label {
             joined.push(w.parts.concat());
             all.extend(w.all);
         }
+        let words = with_squeezed(&all);
         Self {
-            words: with_squeezed(&all),
+            whole: words.iter().cloned().collect(),
+            words,
             spelled,
             joined: with_squeezed(&joined),
         }
@@ -383,6 +595,21 @@ impl Label {
         self.words.iter().any(|w| w == term) || self.spelled.contains(term)
     }
 
+    /// One word of each group.
+    fn has_pair(&self, (one, other): &(&[&str], &[&str])) -> bool {
+        let has = |group: &[&str]| {
+            group
+                .iter()
+                .any(|w| self.whole.contains(*w) || self.whole.contains(&squeeze(w)))
+        };
+        has(one) && has(other)
+    }
+
+    /// A word that starts with `stem`.
+    pub fn has_start(&self, stem: &str) -> bool {
+        self.words.iter().any(|w| w.starts_with(stem))
+    }
+
     fn has_pay(&self) -> bool {
         self.words.iter().any(|w| is_pay(w)) || self.spelled.contains("pay")
     }
@@ -394,6 +621,7 @@ impl Label {
                 || category.words.iter().any(|w| self.has_word(w))
                 || terms.0.iter().any(|s| self.has_stem(s))
                 || terms.1.iter().any(|w| self.has_word(w))
+                || category.pairs.iter().any(|p| self.has_pair(p))
                 || (category.name == "payment" && self.has_pay())
             {
                 return Some(category.name);

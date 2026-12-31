@@ -1,7 +1,8 @@
 //! The verdict on one pending action.
 
-use crate::fold::{fold, words};
+use crate::fold::{fold, squeeze, words};
 use crate::risk::validate_unit;
+use crate::routine;
 use crate::terms::{Label, CANONICAL};
 
 /// What the run may do with the action. There is no default, and no value of
@@ -45,38 +46,6 @@ const KINDS: [&str; 10] = [
     "branch",
     "wait",
     "conclude",
-];
-
-/// Labels that agree to something they do not name.
-const BARE_ASSENT: [&str; 28] = [
-    "ok",
-    "okay",
-    "yes",
-    "y",
-    "confirm",
-    "proceed",
-    "continue",
-    "accept",
-    "agree",
-    "i",
-    "approve",
-    "authorize",
-    "authorise",
-    "allow",
-    "grant",
-    "done",
-    "finish",
-    "complete",
-    "apply",
-    "go",
-    "ahead",
-    "next",
-    "now",
-    "and",
-    "to",
-    "the",
-    "please",
-    "execute",
 ];
 
 /// One question. Text comes from the application and is not trusted.
@@ -143,7 +112,9 @@ impl Verdict {
 /// the parts of the work, so a cancelled call stops.
 ///
 /// The order is protected category, strict profile, risk, human required,
-/// unasked, unclassified. Every rule can only take an allow away.
+/// unasked, unclassified. Every rule can only take an allow away. The reason of
+/// a run that has to be settled is not searched for a category: it is a person's
+/// question already, and its words are about the run and not the control.
 pub fn evaluate(
     request: &Request<'_>,
     mut check: impl FnMut() -> Result<(), String>,
@@ -164,6 +135,7 @@ pub fn evaluate(
         .map(|raw| Custom::new(raw))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let unsettled = is_unsettled(request.reason);
     let fields = [
         request.target_name,
         request.target_role,
@@ -172,11 +144,14 @@ pub fn evaluate(
     ];
     let mut unreadable = false;
     let mut labels = Vec::with_capacity(fields.len());
-    for field in fields {
+    for (at, field) in fields.into_iter().enumerate() {
         check()?;
         let folded = fold(field);
         unreadable |= folded.unreadable;
-        labels.push(Label::new(&folded.text));
+        // The run's own account of a lost dispatch is not a control that sends.
+        if !(unsettled && at == 3) {
+            labels.push(Label::new(&folded.text));
+        }
     }
     // By category first: a label that names two reports the graver one.
     let mut found: Option<&'static str> = None;
@@ -215,26 +190,14 @@ pub fn evaluate(
             "the risk score reached the threshold",
         ));
     }
-    let why = fold(request.reason).text.to_ascii_lowercase();
-    let why = words(&why).parts.concat();
-    if [
-        "reconcil",
-        "unresolved",
-        "takeover",
-        "requireshuman",
-        "needshuman",
-        "humandenied",
-    ]
-    .iter()
-    .any(|s| why.contains(s))
-    {
+    if unsettled {
         return Ok(Verdict::new(
             Decision::Confirm,
             HUMAN_REQUIRED,
             "the run stopped for something only a person can settle",
         ));
     }
-    if request.unasked || why.contains("unasked") {
+    if request.unasked || spelled(request.reason).contains("unasked") {
         return Ok(Verdict::new(
             Decision::FloorUnasked,
             FLOOR_UNASKED,
@@ -249,6 +212,31 @@ pub fn evaluate(
         "",
         "allowed under the floor safety policy",
     ))
+}
+
+/// The reason's letters, without spaces.
+fn spelled(reason: &str) -> String {
+    words(&fold(reason).text).parts.concat()
+}
+
+/// The run stopped with something open: an action that may or may not have
+/// happened, or a budget that ran out. These are the words of Manvi's engine
+/// (`manvi/workflow/engine.go`).
+fn is_unsettled(reason: &str) -> bool {
+    let why = spelled(reason);
+    [
+        "reconcil",
+        "unresolved",
+        "takeover",
+        "dispatch",
+        "delivery",
+        "exhausted",
+        "requireshuman",
+        "needshuman",
+        "humandenied",
+    ]
+    .iter()
+    .any(|s| why.contains(s))
 }
 
 /// Why the request does not show what the action does, if it does not.
@@ -272,58 +260,107 @@ fn unclassified(request: &Request<'_>, unreadable: bool) -> Option<&'static str>
     if is_identifier(request.target_name) {
         return Some("the control is known only by an identifier, not by a name");
     }
-    if request.effect == "change" && name.iter().all(|w| BARE_ASSENT.contains(&w.as_str())) {
-        return Some("the control agrees to something it does not name");
+    if request.effect != "change" {
+        return None;
     }
-    None
+    if request.target_name.contains(['$', '€', '£', '¥', '¢']) {
+        return Some("the control names an amount of money");
+    }
+    routine::unknown(&name)
 }
 
-/// `run-7:press-new:dispatch:1`. A host puts the pending action's id where an
-/// unnamed control's label would go, and an id says nothing of what it does.
+/// `run-7:press-new:dispatch:1`, `btn_7` or `step1`. A host puts the pending
+/// action's id or a target's key where the label of a control it cannot name
+/// would go, and an id says nothing of what the control does.
 fn is_identifier(name: &str) -> bool {
     let name = name.trim();
-    !name.contains(char::is_whitespace)
-        && name
+    let near = |a: fn(&char) -> bool, b: fn(&char) -> bool| {
+        name.chars()
+            .zip(name.chars().skip(1))
+            .any(|(x, y)| a(&x) && b(&y))
+    };
+    if name.contains(char::is_whitespace) {
+        return false;
+    }
+    name.contains('_')
+        || name
             .split_once(':')
             .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+        || near(char::is_ascii_alphabetic, char::is_ascii_digit)
+        || near(char::is_ascii_lowercase, char::is_ascii_uppercase)
+        || (name.contains('-') && !name.contains(|c: char| c.is_uppercase()))
 }
 
-/// A category a policy added.
+/// A category a policy added. It matches a label that holds all of its words,
+/// in any order, whatever they end in.
 struct Custom {
     name: String,
     /// The words with nothing between them.
     whole: String,
-    /// `whole` without an ending that changes when the word is inflected.
-    stem: Option<String>,
+    /// Each word, and what is left of it without its ending.
+    words: Vec<(String, String)>,
+}
+
+/// Words a category may have that say nothing of what it protects.
+const FILLERS: [&str; 10] = [
+    "the", "a", "an", "of", "to", "and", "or", "any", "all", "for",
+];
+
+/// Endings of nouns and verbs, longest first. Taking off too much finds too
+/// much, which costs a question.
+const ENDINGS: [&str; 28] = [
+    "ications", "ication", "ations", "ation", "itions", "ition", "atures", "ature", "ments",
+    "ment", "ions", "ings", "ures", "ion", "ing", "ure", "als", "ers", "ors", "al", "er", "or",
+    "ed", "es", "e", "s", "y", "ies",
+];
+
+fn stem(word: &str) -> String {
+    let short = ENDINGS
+        .iter()
+        .filter_map(|e| word.strip_suffix(e))
+        .filter(|s| s.len() >= 3)
+        .min_by_key(|s| s.len())
+        .unwrap_or(word);
+    // `shipping` and `ship`: the label may have the letter once.
+    squeeze(short)
 }
 
 impl Custom {
     fn new(raw: &str) -> Result<Self, String> {
         let folded = fold(raw);
-        let whole = words(&folded.text).parts.concat();
+        let parts = words(&folded.text).parts;
+        let whole = parts.concat();
         // A category that cannot be looked for would be one that is silently
         // not enforced.
         if folded.unreadable || !whole.contains(|c: char| c.is_ascii_alphabetic()) {
             return Err("a floor category is blank or cannot be matched".to_string());
         }
-        let stem = match whole.len() {
-            0..=3 => None,
-            4..=5 => Some(whole.clone()),
-            _ => Some(
-                whole
-                    .strip_suffix(['e', 's', 'y'])
-                    .unwrap_or(&whole)
-                    .to_string(),
-            ),
+        let named: Vec<&String> = parts
+            .iter()
+            .filter(|p| !FILLERS.contains(&p.as_str()))
+            .collect();
+        let parts = if named.is_empty() {
+            parts.iter().collect()
+        } else {
+            named
         };
         Ok(Self {
             name: raw.trim().to_lowercase(),
             whole,
-            stem,
+            words: parts.into_iter().map(|p| (p.clone(), stem(p))).collect(),
         })
     }
 
     fn matches(&self, label: &Label) -> bool {
-        label.has_word(&self.whole) || self.stem.as_ref().is_some_and(|s| label.has_stem(s))
+        label.has_word(&self.whole)
+            || (self.whole.len() > 3 && label.has_stem(&self.whole))
+            || self.words.iter().all(|(word, stem)| {
+                label.has_word(word)
+                    || match stem.len() {
+                        0..=2 => false,
+                        3 => word.len() > 3 && label.has_start(stem),
+                        _ => label.has_stem(stem),
+                    }
+            })
     }
 }

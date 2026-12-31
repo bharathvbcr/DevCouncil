@@ -2,7 +2,8 @@
 //!
 //! No Unicode tables from a crate: what is listed here folds to a letter, a
 //! short list of punctuation is a separator, and every other non-ASCII
-//! character makes the text [`Folded::unreadable`]. So a look-alike missing
+//! character makes the text [`Folded::unreadable`], and so does a sign that
+//! touches a letter and could stand for one (`§end`). So a look-alike missing
 //! from these tables costs a question to a person, never an allow.
 
 /// A label as ASCII, with case kept so that `deleteAccount` can be split.
@@ -127,6 +128,29 @@ fn is_separator(c: char) -> bool {
         | 0x2713..=0x2718)
 }
 
+/// The separators that are written next to words and look like no letter.
+fn is_plain_separator(c: char) -> bool {
+    matches!(c as u32,
+        0x00A8 | 0x00AB | 0x00AF | 0x00B0 | 0x00B4 | 0x00B7 | 0x00B8 | 0x00BB | 0x00BF
+        | 0x2010..=0x201F | 0x2022..=0x2027 | 0x2032..=0x2037 | 0x2039 | 0x203A)
+}
+
+/// The letter a sign resembles when it stands next to one.
+fn sign_as_letter(c: char) -> Option<char> {
+    Some(match c {
+        '§' => 's',
+        '©' => 'c',
+        '®' => 'r',
+        'µ' => 'm',
+        '¶' => 'p',
+        '†' | '‡' | '┼' => 't',
+        '×' | '✕' | '✖' | '✗' | '✘' => 'x',
+        '¡' | '¦' | '│' => 'i',
+        '○' | '●' | '◯' | '◦' => 'o',
+        _ => return None,
+    })
+}
+
 /// Letters and digits that are whole alphabets in order.
 fn from_block(c: char) -> Option<char> {
     let cp = c as u32;
@@ -173,18 +197,30 @@ fn lookup(table: &[(char, &str)], c: char) -> Option<char> {
 /// Folds `input`; see [`Folded`].
 pub fn fold(input: &str) -> Folded {
     let mut out = Folded::default();
-    for c in input.chars() {
+    // Whether the last character shown was part of a word.
+    let mut in_word = false;
+    let mut chars = input.chars().filter(|c| !is_invisible(*c)).peekable();
+    while let Some(c) = chars.next() {
+        let after_word = std::mem::replace(&mut in_word, c.is_alphanumeric() || is_letter_sign(c));
         if c.is_whitespace() {
             out.text.push(' ');
         } else if c.is_control() {
             out.unreadable = true;
         } else if c.is_ascii() || is_letter_sign(c) {
             out.text.push(c);
-        } else if is_invisible(c) {
         } else if let Some(plain) = from_block(c) {
             out.text.push(plain);
         } else if is_separator(c) {
-            out.text.push(' ');
+            let before_word = chars.peek().is_some_and(|n| n.is_alphanumeric());
+            // `¡Enviar!` opens with one; inside a word it is a letter.
+            let touches = after_word || (before_word && c != '¡');
+            if touches && !is_plain_separator(c) {
+                out.unreadable = true;
+                out.text.push(sign_as_letter(c).unwrap_or(' '));
+                in_word = true;
+            } else {
+                out.text.push(' ');
+            }
         } else if let Some((_, word)) = PICTURES.iter().find(|(set, _)| set.contains(c)) {
             out.text.push(' ');
             out.text.push_str(word);
@@ -225,8 +261,9 @@ fn fold_letter(c: char, upper: bool, out: &mut Folded) {
 pub struct Words {
     /// Lowercase words, split at punctuation and at `aB` and `ABc`.
     pub parts: Vec<String>,
-    /// [`Words::parts`], the words before they were split on case, and runs of
-    /// single letters (`d e l e t e`) as one word.
+    /// [`Words::parts`], the words before they were split on case, the letters
+    /// between digits (`1pay1`), and runs of single letters (`d e l e t e`) as
+    /// one word.
     pub all: Vec<String>,
 }
 
@@ -303,6 +340,16 @@ pub fn words(text: &str) -> Words {
             .filter(|w| !w.is_empty())
             .map(str::to_ascii_lowercase),
     );
+    for part in parts
+        .iter()
+        .filter(|p| p.contains(|c: char| c.is_ascii_digit()))
+    {
+        all.extend(
+            part.split(|c: char| c.is_ascii_digit())
+                .filter(|w| w.len() > 1)
+                .map(str::to_string),
+        );
+    }
     let mut run = String::new();
     for part in parts.iter().map(String::as_str).chain([""]) {
         if part.len() == 1 {
@@ -367,10 +414,21 @@ mod tests {
             "a\u{e0041}",
             "🦀",
             "ΔELTA",
+            // A sign in the place of a letter.
+            "§end",
+            "©heckout",
+            "†rash",
+            "eµail",
+            "µail",
+            "T○p up",
+            "de¡ete",
+            "®emove",
         ] {
             assert!(fold(s).unreadable, "{s:?}");
         }
         assert_eq!(fold("Dеlete").text, "Delete");
+        assert_eq!(fold("§end").text, "send");
+        assert!(!fold("¡Hola! “Search” · Save… ● Open © 2024").unreadable);
     }
 
     #[test]

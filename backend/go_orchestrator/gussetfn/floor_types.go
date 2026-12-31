@@ -48,10 +48,13 @@ type FloorRequest struct {
 	// Effect is "read" or "change".
 	Effect string `json:"effect"`
 	// TargetName is the control's label. An identifier put here for a control
-	// that has no label is recognised by its shape and never allowed.
+	// that has no label (run-7:press, btn_7, saveButton) is recognised by its
+	// shape and never allowed. With Effect "change" the label must also be made
+	// of words the engine knows to be routine; any other word needs a person.
 	TargetName string `json:"target_name"`
 	TargetRole string `json:"target_role"`
-	// Reason is why the run stopped at this gate.
+	// Reason is why the run stopped at this gate. One that says an outcome is
+	// open needs a person, with FloorCodeHumanRequired.
 	Reason string `json:"reason"`
 	// RiskScore and RiskThreshold are in [0, 1]. A score at or above the
 	// threshold needs a person.

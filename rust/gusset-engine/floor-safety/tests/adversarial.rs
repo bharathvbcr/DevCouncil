@@ -416,7 +416,11 @@ fn what_cannot_be_classified_goes_to_a_person() {
 fn an_unsettled_run_needs_a_person() {
     for reason in [
         "external interaction requires human reconciliation: x",
-        "cancelled while action outcome was unresolved",
+        // Manvi's own sentences (manvi/workflow/engine.go).
+        "cancelled while action delivery was unresolved",
+        "takeover after possible dispatch requires outcome reconciliation",
+        "pre-dispatch action attempt budget exhausted: window changed",
+        "action not dispatched: window changed",
         "human takeover",
     ] {
         let v = verdict(&Request {
@@ -429,12 +433,18 @@ fn an_unsettled_run_needs_a_person() {
             (Decision::Confirm, HUMAN_REQUIRED),
             "{reason}"
         );
+        // The control itself still counts.
+        let v = verdict(&Request {
+            reason,
+            ..ask("Delete account")
+        });
+        assert_eq!((v.code, v.category.as_str()), (FLOOR_PROTECTED, "delete"));
     }
 }
 
 #[test]
 fn ordinary_labels_are_allowed() {
-    for name in [
+    let routine = [
         "Search",
         "Find member",
         "New subaccount",
@@ -448,21 +458,191 @@ fn ordinary_labels_are_allowed() {
         "Archive view",
         "View next page →",
         "Save…",
+        "Yes, save changes",
         "Filter (3)",
         "Zoom 100%",
-        "Café",
-        "Status: open",
         "Sort by date",
         "Open settings",
-        "Weekend plan",
         "Address",
-        "Spinner",
         "Display",
-        "Border",
-    ] {
+        "Phone number",
+    ];
+    for name in routine {
         let v = verdict(&ask(name));
         assert_eq!(v.decision, Decision::Allow, "{name}: {v:?}");
         assert_eq!((v.code, v.category.as_str()), ("", ""));
+    }
+    // An action that only reads is held to the protected words alone.
+    for name in routine.into_iter().chain([
+        "Continue",
+        "Café",
+        "Status: open",
+        "Weekend plan",
+        "Spinner",
+        "Border",
+        "Doe, Jane",
+    ]) {
+        let v = verdict(&Request {
+            effect: "read",
+            ..ask(name)
+        });
+        assert_eq!(v.decision, Decision::Allow, "{name}: {v:?}");
+    }
+}
+
+/// Words the first version of the lists did not have. Each label came back as
+/// an allow for a change.
+#[test]
+fn plain_labels_of_protected_actions_name_their_category() {
+    for (want, names) in [
+        (
+            "delete",
+            &[
+                "Close my account",
+                "Close this account permanently",
+                "Close my savings account",
+                "Cancel my account",
+                "Clear browsing data",
+                "Move to bin",
+                "Empty folder",
+                "Drop collection",
+                "Truncate table",
+                "Throw away",
+                "Throw it away",
+                "Reset device",
+                "Quitar",
+                "Radera",
+                "Ta bort",
+                "Slett",
+                "Poista",
+                "Hapus",
+                "Usu\u{144}",
+                "Sil",
+                "\u{2020}rash",
+            ][..],
+        ),
+        (
+            "credential",
+            &[
+                "Access code",
+                "Auth code",
+                "Enter the code",
+                "6-digit code",
+                "Log me in",
+                "Face ID",
+                "CSC",
+                "PW",
+                "Show key",
+                "Security number",
+                "Grant access",
+            ],
+        ),
+        (
+            "payment",
+            &[
+                "Sell now",
+                "Sell stock",
+                "Swap",
+                "Stake",
+                "Contribute",
+                "Pledge $20",
+                "Give $50 as a gift",
+                "Convert $100 to EUR",
+                "Write a check",
+                "Add card",
+                "Save card",
+                "Expiry date",
+                "Account number",
+                "Routing number",
+                "1pay1",
+                "Betala",
+                "Betal",
+                "Maksa",
+                "Bayar",
+                "Zap\u{142}a\u{107}",
+            ],
+        ),
+        (
+            "purchase",
+            &[
+                "Book flight",
+                "Start free trial",
+                "Go premium",
+                "Get premium",
+                "Accept offer",
+                "K\u{f6}p",
+                "Kup teraz",
+                "Osta",
+                "\u{a9}heckout",
+            ],
+        ),
+        (
+            "send",
+            &[
+                "Comment",
+                "Announce",
+                "Skicka",
+                "Verstuur",
+                "G\u{f6}nder",
+                "Kirim",
+                "Mandar",
+                "\u{a7}end",
+                "e\u{b5}ail",
+                "\u{b5}ail",
+            ],
+        ),
+    ] {
+        for name in names {
+            assert_eq!(category(name), want, "{name}");
+        }
+    }
+}
+
+/// The lists cannot be complete, so a change is allowed only when every word of
+/// its label is a routine one.
+#[test]
+fn a_change_with_an_unknown_word_goes_to_a_person() {
+    for name in [
+        // Agreement that names nothing.
+        "Yes, I'm sure",
+        "I'm sure",
+        "Sure",
+        "Yep",
+        "Do it",
+        "Yes, do it",
+        "Continue anyway",
+        "Proceed anyway",
+        "OK, got it",
+        "I understand",
+        "Confirm changes",
+        "Confirm details",
+        "Slide to confirm",
+        "Approve account",
+        "Allow",
+        // Identifiers in the place of a label.
+        "btn_7",
+        "step1",
+        "press-new",
+        "run-7",
+        "search_button",
+        "searchButton",
+        // Protected actions in words that no list has.
+        "Text Mom",
+        "Sign document",
+        "Give $50",
+        "$50",
+        "Dlete",
+        "De/ete",
+        "Kustuta",
+        "Fshij",
+        "Ezabatu",
+        "Trimite",
+        "Disable account",
+        "Make public",
+    ] {
+        let v = verdict(&ask(name));
+        assert_eq!(v.decision, Decision::Confirm, "{name}: {v:?}");
+        assert_eq!(v.code, UNCLASSIFIED, "{name}: {v:?}");
     }
 }
 
@@ -553,14 +733,35 @@ fn policy_categories_add_and_never_remove() {
         verdict(&with(vec!["archive"], "Archiving")).category,
         "archive"
     );
-    assert_eq!(
-        verdict(&with(vec!["open door"], "Open the door")).decision,
-        Decision::Allow
-    );
-    assert_eq!(
-        verdict(&with(vec!["open door"], "OpenDoor")).category,
-        "open door"
-    );
+    for (category, name) in [
+        ("open door", "Open the door"),
+        ("open door", "OpenDoor"),
+        ("export data", "Export all data"),
+        ("export data", "Data export"),
+        ("exporting", "Exported ledger"),
+        ("approvals", "Approve loan"),
+        ("installation", "Install app"),
+        ("signature", "Sign contract"),
+        ("voting", "Vote"),
+        ("vote", "Voting"),
+        ("shipping", "Ship it"),
+        ("categories", "Category list"),
+        ("modifications", "Modify"),
+        ("a", "Plan A"),
+    ] {
+        for effect in ["read", "change"] {
+            let v = verdict(&Request {
+                effect,
+                ..with(vec![category], name)
+            });
+            assert_eq!(v.category, category, "{category} on {name:?}: {v:?}");
+        }
+    }
+    // A category does not take in what it does not name.
+    for category in ["export data", "installation", "voting"] {
+        let v = verdict(&with(vec![category], "Search"));
+        assert_eq!(v.decision, Decision::Allow, "{category}: {v:?}");
+    }
     // One that could not be enforced is refused, not dropped.
     for bad in ["", "  ", "***", "删除", "экспорт", "a\u{0}"] {
         assert!(

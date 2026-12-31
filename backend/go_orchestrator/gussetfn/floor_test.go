@@ -125,6 +125,7 @@ func TestFloorRefusesABadRequestAndStaysUsable(t *testing.T) {
 // buffer) and is answered well inside floorTimeout.
 func TestFloorLargestRequestIsAnswered(t *testing.T) {
 	r := floorAsk(strings.Repeat("a ", maxFloorField/2))
+	r.Effect = "read" // a change needs a label that says something
 	r.TargetRole, r.Reason = r.TargetName, r.TargetName
 	for range maxFloorCategories {
 		r.FloorCategories = append(r.FloorCategories, strings.Repeat("z", maxFloorCategory))

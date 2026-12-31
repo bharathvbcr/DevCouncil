@@ -159,14 +159,19 @@ gate, where the crossing is not noticeable.
   6. Every failure is an error with a `confirm` verdict, and a build without the
   engine answers `ErrUnsupported`, so a host cannot run the floor without it.
   There is deliberately no Go fallback: a second copy of the word lists is a
-  second answer.
+  second answer. An action that changes something is allowed only when every
+  word of its label is on a short list of routine ones
+  (`floor-safety/src/routine.rs`), so a word nobody thought of, a misspelling and
+  another language go to a person. An action that says it only reads is held to
+  the lists of protected words alone.
 - **The policy gate** (`rust/gusset-engine/policy-gate`) answers on
   `component_opcode("jarvis.policy_gate")`: a shell deny scan and a split of text
   into typing chunks. Jarvis has a crate for the same frames
   (`desktop/crates/jarvis-policy-gate`), but Jarvis depends on this repository, so
   the umbrella cannot depend on it, and it may not be a second archive (R14).
   The umbrella therefore has its own implementation, and the frame format is the
-  contract. `gussetfn.CheckPolicyGate` proves that it is registered and answers;
+  contract. The scan is a list of what to refuse, not of what to permit: it does
+  not open the script files a command runs. `gussetfn.CheckPolicyGate` proves that it is registered and answers;
   nothing in this repository decides with it.
 
 Both crates have no dependencies and forbid `unsafe`. The umbrella's opcodes are
