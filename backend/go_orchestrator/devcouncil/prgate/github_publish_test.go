@@ -447,3 +447,172 @@ func TestPullRequestReviewBodyIsClampedAfterScrubbing(t *testing.T) {
 		t.Errorf("a body of exactly the cap was changed to %d bytes", len(got))
 	}
 }
+
+func TestCreateCommitStatusEgressScrubbing(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+
+	t.Run("scrubs secrets before clamping description", func(t *testing.T) {
+		var gotDesc string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload struct {
+				Description string `json:"description"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			gotDesc = payload.Description
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{APIBase: srv.URL, Token: "ghs_test"}
+
+		// Plain secret in description.
+		if err := client.CreateCommitStatus(context.Background(), "octo", "repo", sha, "failure", "blocked: "+awsKey); err != nil {
+			t.Fatalf("CreateCommitStatus: %v", err)
+		}
+		if strings.Contains(gotDesc, awsKey) {
+			t.Fatalf("commit status description leaked secret: %q", gotDesc)
+		}
+
+		// Secret straddling the 140-rune MaxStatusDescription boundary must be
+		// scrubbed before clamping so no partial token survives.
+		straddling := strings.Repeat("a", MaxStatusDescription-10) + " " + ghpTok
+		if err := client.CreateCommitStatus(context.Background(), "octo", "repo", sha, "failure", straddling); err != nil {
+			t.Fatalf("CreateCommitStatus straddling: %v", err)
+		}
+		if strings.Contains(gotDesc, "ghp_") {
+			t.Fatalf("commit status description leaked partial secret across clamp boundary: %q", gotDesc)
+		}
+		if len([]rune(gotDesc)) > MaxStatusDescription {
+			t.Fatalf("description not clamped: len=%d", len([]rune(gotDesc)))
+		}
+	})
+
+	t.Run("fails closed on scrubber error with zero HTTP calls", func(t *testing.T) {
+		called := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusCreated)
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{
+			APIBase:  srv.URL,
+			Token:    "ghs_test",
+			Scrubber: &redact.Scrubber{RequireBinary: true},
+		}
+		if err := client.CreateCommitStatus(context.Background(), "octo", "repo", sha, "success", "passed"); err == nil {
+			t.Fatal("expected fail-closed error when scrubber fails")
+		}
+		if called {
+			t.Fatal("HTTP server must not be called when commit status scrubbing fails")
+		}
+	})
+}
+
+func TestUpsertStickyCommentAndEditCommentEgressScrubbing(t *testing.T) {
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+
+	t.Run("scrubs secrets on both create and update paths", func(t *testing.T) {
+		var postedBody, patchedBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/repo/issues/42/comments":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"id":   202,
+						"body": StickyMarker + "\nexisting",
+						"user": map[string]string{"type": "Bot", "login": DefaultStickyBotLogin},
+					},
+				})
+				return
+			case r.Method == http.MethodPatch && r.URL.Path == "/repos/octo/repo/issues/comments/202":
+				var payload struct {
+					Body string `json:"body"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				patchedBody = payload.Body
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":202}`))
+				return
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/repo/issues/43/comments":
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
+				return
+			case r.Method == http.MethodPost && r.URL.Path == "/repos/octo/repo/issues/43/comments":
+				var payload struct {
+					Body string `json:"body"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				postedBody = payload.Body
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":303}`))
+				return
+			}
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{APIBase: srv.URL, Token: "ghs_test"}
+
+		if _, _, err := client.UpsertStickyComment(context.Background(), "octo", "repo", 42, StickyMarker+"\nsecret "+awsKey); err != nil {
+			t.Fatalf("UpsertStickyComment update: %v", err)
+		}
+		if strings.Contains(patchedBody, awsKey) {
+			t.Fatalf("updated sticky comment leaked secret: %q", patchedBody)
+		}
+		if !strings.HasPrefix(patchedBody, StickyMarker+"\n") {
+			t.Fatalf("updated sticky comment lost marker: %q", patchedBody)
+		}
+
+		if _, _, err := client.UpsertStickyComment(context.Background(), "octo", "repo", 43, StickyMarker+"\nsecret "+ghpTok); err != nil {
+			t.Fatalf("UpsertStickyComment create: %v", err)
+		}
+		if strings.Contains(postedBody, ghpTok) {
+			t.Fatalf("created sticky comment leaked secret: %q", postedBody)
+		}
+		if !strings.HasPrefix(postedBody, StickyMarker+"\n") {
+			t.Fatalf("created sticky comment lost marker: %q", postedBody)
+		}
+
+		if err := client.EditComment(context.Background(), "octo", "repo", 202, "edited "+ghpTok); err != nil {
+			t.Fatalf("EditComment: %v", err)
+		}
+		if strings.Contains(patchedBody, ghpTok) {
+			t.Fatalf("EditComment leaked secret: %q", patchedBody)
+		}
+	})
+
+	t.Run("fails closed on missing sticky marker or scrubber error with zero HTTP calls", func(t *testing.T) {
+		called := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{APIBase: srv.URL, Token: "ghs_test"}
+		if _, _, err := client.UpsertStickyComment(context.Background(), "octo", "repo", 42, "missing sticky marker"); err == nil {
+			t.Fatal("expected error when sticky marker is missing")
+		}
+
+		failClient := &GitHubClient{
+			APIBase:  srv.URL,
+			Token:    "ghs_test",
+			Scrubber: &redact.Scrubber{RequireBinary: true},
+		}
+		if _, _, err := failClient.UpsertStickyComment(context.Background(), "octo", "repo", 42, StickyMarker+"\nok"); err == nil {
+			t.Fatal("expected fail-closed error when UpsertStickyComment scrubber fails")
+		}
+		if err := failClient.EditComment(context.Background(), "octo", "repo", 202, "ok"); err == nil {
+			t.Fatal("expected fail-closed error when EditComment scrubber fails")
+		}
+		if called {
+			t.Fatal("HTTP server must not be called on marker validation or scrubber failure")
+		}
+	})
+}
