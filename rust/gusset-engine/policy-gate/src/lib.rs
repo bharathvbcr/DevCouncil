@@ -4,7 +4,10 @@
 //! lives in Jarvis's repository, and the umbrella archive cannot depend on it:
 //! Jarvis depends on DevCouncil. So the umbrella has its own implementation of
 //! the same frames, with no dependency in either direction. The frame format
-//! is the contract between the two; the verdicts here are the stricter ones.
+//! is the contract between the two. The verdicts differ: this scan reads the
+//! shell's grammar, so it denies much that Jarvis's word matching lets through
+//! (`(rm -rf /)`, `bash -c`), and it does not deny a destructive command that is
+//! only quoted text, which Jarvis's sometimes does.
 //!
 //! ```text
 //! request  op u8 | length u32le | UTF-8 text, nothing else
@@ -14,9 +17,12 @@
 //! ```
 
 pub mod deny;
+mod lex;
 pub mod typing;
 
-pub use deny::{scan_shell_command, scan_shell_command_with_budget, DenyDecision};
+pub use deny::{
+    scan_shell_command, scan_shell_command_with_budget, DenyDecision, DEFAULT_MAX_STEPS,
+};
 pub use typing::{clusters, type_chunks, TYPE_CHUNK};
 
 /// 32-bit FNV-1a of a component's name, never 0 (0 is the global handler).
@@ -48,8 +54,12 @@ pub const OP_TYPE_CHUNKS: u8 = 2;
 /// Longest text to split. A command has its own cap, which is a denial.
 pub const MAX_TYPE_TEXT: usize = 1 << 20;
 
-/// Answers one request; see the crate documentation for the bytes.
-pub fn policy_gate_frame(input: &[u8]) -> Result<Vec<u8>, String> {
+/// Answers one request; see the crate documentation for the bytes. `check` runs
+/// during a scan, so a caller that has gone away does not keep its worker.
+pub fn policy_gate_frame(
+    input: &[u8],
+    mut check: impl FnMut() -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
     let (&[op, a, b, c, d], text) = input
         .split_first_chunk::<5>()
         .ok_or("policy_gate: truncated frame header")?;
@@ -59,7 +69,7 @@ pub fn policy_gate_frame(input: &[u8]) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(text).map_err(|_| "policy_gate: text is not valid UTF-8")?;
     match op {
         OP_SCAN_SHELL => {
-            let decision = scan_shell_command(text);
+            let decision = deny::scan(text, DEFAULT_MAX_STEPS, &mut check)?;
             let mut out = vec![u8::from(decision.denied)];
             if decision.denied {
                 out.push(u8::from(decision.fail_closed));
@@ -116,11 +126,14 @@ mod tests {
 
     #[test]
     fn frames_answer_both_operations() {
-        assert_eq!(policy_gate_frame(&frame(1, b"echo hi")).unwrap(), [0]);
-        let out = policy_gate_frame(&frame(1, b"rm -rf /")).unwrap();
+        assert_eq!(
+            policy_gate_frame(&frame(1, b"echo hi"), || Ok(())).unwrap(),
+            [0]
+        );
+        let out = policy_gate_frame(&frame(1, b"rm -rf /"), || Ok(())).unwrap();
         assert_eq!(out[..2], [1, 0]);
         assert_eq!(out[2..6], ((out.len() - 6) as u32).to_le_bytes());
-        let out = policy_gate_frame(&frame(2, "a".repeat(25).as_bytes())).unwrap();
+        let out = policy_gate_frame(&frame(2, "a".repeat(25).as_bytes()), || Ok(())).unwrap();
         assert_eq!(out[..8], [2, 0, 0, 0, 20, 0, 0, 0]);
     }
 
@@ -129,15 +142,15 @@ mod tests {
         let good = frame(1, b"echo SECRET");
         for cut in 0..good.len() {
             assert!(
-                policy_gate_frame(&good[..cut]).is_err(),
+                policy_gate_frame(&good[..cut], || Ok(())).is_err(),
                 "prefix of {cut} bytes"
             );
         }
-        assert!(policy_gate_frame(&[&good[..], b"x"].concat()).is_err());
-        assert!(policy_gate_frame(&frame(0, b"")).is_err());
-        assert!(policy_gate_frame(&frame(3, b"")).is_err());
-        let err = policy_gate_frame(&frame(1, b"SECRET\xff")).unwrap_err();
+        assert!(policy_gate_frame(&[&good[..], b"x"].concat(), || Ok(())).is_err());
+        assert!(policy_gate_frame(&frame(0, b""), || Ok(())).is_err());
+        assert!(policy_gate_frame(&frame(3, b""), || Ok(())).is_err());
+        let err = policy_gate_frame(&frame(1, b"SECRET\xff"), || Ok(())).unwrap_err();
         assert!(!err.contains("SECRET"), "{err}");
-        assert!(policy_gate_frame(&frame(2, &vec![b'a'; MAX_TYPE_TEXT + 1])).is_err());
+        assert!(policy_gate_frame(&frame(2, &vec![b'a'; MAX_TYPE_TEXT + 1]), || Ok(())).is_err());
     }
 }

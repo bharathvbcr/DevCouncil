@@ -208,9 +208,10 @@ pub unsafe extern "C" fn devcouncil_gusset_init() -> i32 {
         register_engine(
             OPCODE_JARVIS_POLICY_GATE,
             |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
-                ctx.check()
-                    .map_err(|reason| format!("cancelled: {:?}", reason))?;
-                devcouncil_policy_gate::policy_gate_frame(input)
+                devcouncil_policy_gate::policy_gate_frame(input, || {
+                    ctx.check()
+                        .map_err(|reason| format!("cancelled: {:?}", reason))
+                })
             },
         ),
     ];
