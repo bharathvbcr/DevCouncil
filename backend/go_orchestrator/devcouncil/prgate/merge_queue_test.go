@@ -104,6 +104,54 @@ func TestEvaluateAndRenderMergeQueuePlanConflictsAndPaths(t *testing.T) {
 	}
 }
 
+// A sibling that no longer merges into the base is in no batch. The report must
+// say so and why: its batch_index is one past the last batch, and the conflict
+// matrix has no row for it.
+func TestMergeQueuePlanShowsAStaleSiblingAsExcludedWithItsCause(t *testing.T) {
+	in := minimalCleanEvalInput()
+	hasConflicts := true
+	in.MergeQueuePlan = &devmap.MergeQueuePlanReport{
+		Status:       "conflicts",
+		Verified:     true,
+		HasConflicts: &hasConflicts,
+		Targets: []devmap.MergeQueueTargetRisk{
+			{Target: in.HeadSHA, Rank: 1, RiskTier: "low"},
+			{Target: "feat/stale", Rank: 2, RiskTier: "low", BatchIndex: 1, ConflictsWithBase: true, BaseConflictPaths: []string{"Cargo.toml"}},
+		},
+		BaseConflicts:     []devmap.MergeQueueBaseConflict{{Target: "feat/stale", Paths: []string{"Cargo.toml"}}},
+		CompatibleBatches: []devmap.CompatibleBatch{{BatchIndex: 0, Targets: []string{in.HeadSHA}}},
+	}
+	md := RenderMarkdown(Evaluate(in))
+	for _, want := range []string{
+		"| 0 | Batch 1 |",
+		"| 0 | excluded: conflicts with base |",
+		"**Base Conflicts**",
+		"| `feat/stale` | `Cargo.toml` |",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("markdown lacks %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(strings.ToLower(md), "batch 2") {
+		t.Errorf("markdown names a batch that does not exist:\n%s", md)
+	}
+}
+
+func TestMergeQueuePlanNamesATargetItCouldNotCheck(t *testing.T) {
+	in := minimalCleanEvalInput()
+	in.MergeQueuePlan = &devmap.MergeQueuePlanReport{
+		Status:            "degraded",
+		UnverifiedTargets: []devmap.MergeQueueUnverifiedTarget{{Target: "feat/unread"}},
+	}
+	rep := Evaluate(in)
+	if rep.Outcome != OutcomeError {
+		t.Fatalf("outcome = %s, want a fail-closed error", rep.Outcome)
+	}
+	if md := RenderMarkdown(rep); !strings.Contains(md, "- **Not checked:** `feat/unread`") {
+		t.Errorf("markdown does not name the unchecked target:\n%s", md)
+	}
+}
+
 func TestEvaluateMergeQueuePlanDegradedFailsClosed(t *testing.T) {
 	t.Run("degraded report", func(t *testing.T) {
 		in := minimalCleanEvalInput()

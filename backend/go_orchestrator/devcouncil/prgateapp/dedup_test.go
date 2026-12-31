@@ -144,6 +144,44 @@ func TestHasBlockingCollisionAndCheckRunGateOnMergeQueuePlanDegradedOrUnverified
 	}
 }
 
+// The check run is public text. A target that conflicts with the base must be
+// shown as excluded with its cause, not as a batch that does not exist, and a
+// secret-spelled path must not be named.
+func TestCheckRunShowsBaseConflictsAsExcludedAndWithholdsSecretPaths(t *testing.T) {
+	const secret = "deploy/.env.production"
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
+	defer srv.Shutdown(context.Background())
+
+	plan := &devmap.MergeQueuePlanReport{
+		Status:       "conflicts",
+		Verified:     true,
+		HasConflicts: boolPtr(true),
+		Targets: []devmap.MergeQueueTargetRisk{
+			{Target: "3333333333333333333333333333333333333333", RiskTier: "low", Rank: 1},
+			{Target: testHeadSHA, RiskTier: "low", BatchIndex: 1, Rank: 2, ConflictsWithBase: true, BaseConflictPaths: []string{secret, "Cargo.toml"}},
+		},
+		BaseConflicts:     []devmap.MergeQueueBaseConflict{{Target: testHeadSHA, Paths: []string{secret, "Cargo.toml"}}},
+		CompatibleBatches: []devmap.CompatibleBatch{{Targets: []string{"3333333333333333333333333333333333333333"}}},
+	}
+	cr := srv.buildDedupCheckRun(context.Background(), testHeadSHA, DedupReport{HeadSHA: testHeadSHA, MergeQueuePlan: plan})
+	if cr.Conclusion != "failure" {
+		t.Fatalf("conclusion = %q, want failure", cr.Conclusion)
+	}
+	for _, want := range []string{"1 target(s) against the base", "rank 2, excluded: conflicts with base"} {
+		if !strings.Contains(cr.Output.Title, want) {
+			t.Errorf("title lacks %q: %q", want, cr.Output.Title)
+		}
+	}
+	for _, want := range []string{"| 0 | Batch 1 |", "| 0 | excluded: conflicts with base |", "**Base Conflicts**", "`Cargo.toml`"} {
+		if !strings.Contains(cr.Output.Summary, want) {
+			t.Errorf("summary lacks %q:\n%s", want, cr.Output.Summary)
+		}
+	}
+	if out := cr.Output.Title + cr.Output.Summary; strings.Contains(strings.ToLower(out), "batch 2") || strings.Contains(out, secret) {
+		t.Errorf("the check run names a batch that does not exist, or a secret path:\n%s", out)
+	}
+}
+
 func TestHasBlockingCollisionAndCheckRunSucceedOnCleanVerifiedMergeQueuePlan(t *testing.T) {
 	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
 	defer srv.Shutdown(context.Background())

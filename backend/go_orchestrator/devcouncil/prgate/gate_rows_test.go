@@ -164,6 +164,8 @@ func TestMergeResultsWithholdSecretPathsAndNameSiblings(t *testing.T) {
 			CallerCalleeEdges:   []devmap.MergeQueueSymbolLink{{CallerFile: secret, CallerSymbol: secret + "::C", CalleeFile: secret, CalleeSymbol: secret + "::D"}},
 			MergeTreePaths:      []string{secret},
 		}},
+		Targets:       []devmap.MergeQueueTargetRisk{{Target: "feature-x", ConflictsWithBase: true, BaseConflictPaths: []string{secret, "b.go"}}},
+		BaseConflicts: []devmap.MergeQueueBaseConflict{{Target: "feature-x", Paths: []string{secret, "b.go"}}},
 	}
 	in.MergeQueueLabels = map[string]string{testHead: "topic/a-1"}
 	// The blast names the same file as one it could not attribute.
@@ -191,7 +193,7 @@ func TestMergeResultsWithholdSecretPathsAndNameSiblings(t *testing.T) {
 	if !strings.Contains(string(raw), "a.go::F") {
 		t.Error("an ordinary symbol was withheld too")
 	}
-	for _, ref := range []string{"`origin/feature-x`", "`topic/a-1` <-> `feature-x`"} {
+	for _, ref := range []string{"`origin/feature-x`", "`topic/a-1` <-> `feature-x`", "| `feature-x` | `" + policy.WithheldSecretPath + "`, `b.go` |"} {
 		if !strings.Contains(md, ref) {
 			t.Errorf("markdown does not name %s:\n%s", ref, md)
 		}
