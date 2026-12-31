@@ -708,17 +708,20 @@ fn a_user_scope_apply_that_stops_part_way_lists_what_it_wrote() {
     let run = devmap(&["integrate", "antigravity", "--scope", "user"], b"", &home);
     assert_ne!(run.status, Some(0), "{}", run.stdout);
     assert!(run.stderr.contains("busy"), "{}", run.stderr);
+    // Windows prints `\` where the paths joined here hold `/`.
+    let slashes = |text: &str| text.replace('\\', "/");
     let list = run
         .stderr
         .split_once("already written: ")
-        .unwrap_or_else(|| panic!("no list of written files: {}", run.stderr))
-        .1;
+        .map(|(_, list)| slashes(list))
+        .unwrap_or_else(|| panic!("no list of written files: {}", run.stderr));
     for path in [
         home.join(".gemini/config/mcp_config.json"),
         base.join("sidecars/devmap/sidecar.json"),
     ] {
         assert!(path.is_file());
-        assert!(list.contains(path.to_str().unwrap()), "{}", run.stderr);
+        let written = slashes(path.to_str().unwrap());
+        assert!(list.contains(&written), "{}", run.stderr);
     }
     std::fs::remove_dir_all(&home).ok();
 }

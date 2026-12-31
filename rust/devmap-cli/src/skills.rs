@@ -1195,14 +1195,18 @@ mod tests {
         fs::create_dir_all(skill("devmap")).unwrap();
         fs::create_dir_all(skill("devmap-impact").parent().unwrap()).unwrap();
         fs::write(skill("devmap-impact"), vec![b'x'; SKILL_FILE_LIMIT + 1]).unwrap();
-        let mut expected = vec![skill("devmap"), skill("devmap-impact")];
         #[cfg(unix)]
         {
             let own = dir.join("own");
             fs::create_dir(&own).unwrap();
             std::os::unix::fs::symlink(&own, dir.join("skills/devmap-refactoring")).unwrap();
-            expected.push(skill("devmap-refactoring"));
         }
+        let expected = [
+            skill("devmap"),
+            skill("devmap-impact"),
+            #[cfg(unix)]
+            skill("devmap-refactoring"),
+        ];
         for (dry_run, check) in [(true, false), (false, true), (false, false)] {
             let report =
                 install_devmap_skills_keeping_foreign(&dir, &["skills"], dry_run, check).unwrap();
