@@ -149,6 +149,10 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
             "Merge queue plan",
             "Planning conflict matrix, risk order, and compatible batches",
         ),
+        Commands::MergeQueueTrain(_) => (
+            "Merge queue train",
+            "Running speculative batching, optimistic merge, and bisection",
+        ),
         Commands::Claude(_) => ("Claude integration", "Checking the connections"),
         Commands::Skills(_) => ("Skills", "Packing your toolkit"),
         Commands::Agents(_) => ("Agents", "Installing host agents"),

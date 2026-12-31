@@ -498,6 +498,10 @@ impl Cli {
                 "merge-queue-plan",
                 &["--limit", "--max-targets", "--max-json-bytes"],
             ),
+            Commands::MergeQueueTrain(_) => spec(
+                "merge-queue-train",
+                &["--max-speculative-batches", "--pfd", "--max-json-bytes"],
+            ),
         }
     }
 }
@@ -1148,6 +1152,10 @@ pub(crate) enum Commands {
     #[command(name = "merge-queue-plan")]
     MergeQueuePlan(commands::merge_queue_plan::Args),
 
+    /// Run or simulate the deterministic speculative batch and bisection merge-queue train.
+    #[command(name = "merge-queue-train")]
+    MergeQueueTrain(commands::merge_queue_train::Args),
+
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
     LeanTcb(commands::lean_tcb::Args),
@@ -1725,6 +1733,28 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             *budget_ms,
             devmap_query::MAX_MERGE_QUEUE_BUDGET_MS,
         ),
+        Commands::MergeQueueTrain(commands::merge_queue_train::Args {
+            max_speculative_batches,
+            pfd,
+            ..
+        }) => {
+            if *max_speculative_batches == 0
+                || *max_speculative_batches
+                    > commands::merge_queue_train::MAX_SPECULATIVE_BATCHES
+            {
+                return Err(format!(
+                    "--max-speculative-batches must be in 1..={}, got {max_speculative_batches}",
+                    commands::merge_queue_train::MAX_SPECULATIVE_BATCHES
+                ));
+            }
+            if *pfd > commands::merge_queue_train::MAX_PENDING_FAILURE_DEPTH {
+                return Err(format!(
+                    "--pfd must be in 0..={}, got {pfd}",
+                    commands::merge_queue_train::MAX_PENDING_FAILURE_DEPTH
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
