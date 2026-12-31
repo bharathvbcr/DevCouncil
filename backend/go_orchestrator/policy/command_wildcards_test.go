@@ -249,6 +249,109 @@ func TestAFileOfTheRevisionRestoredFromCounts(t *testing.T) {
 	}
 }
 
+// Git takes the files from the revision it reads in the line, however that is
+// spelled (#1063).
+func TestTheRevisionGitReadsIsTheOneAskedAbout(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "src/.env")
+	patternGit(t, root, "branch", "secret")
+	patternGit(t, root, "branch", "src") // the name of a folder too
+	patternGit(t, root, "checkout", "-q", "-b", "side")
+	writeFiles(t, root, "docs/side.md")
+	patternGit(t, root, "add", "-A")
+	patternGit(t, root, "commit", "-q", "-m", "side")
+	patternGit(t, root, "checkout", "-q", "main")
+	patternGit(t, root, "rm", "-q", "src/.env")
+	patternGit(t, root, "commit", "-q", "-m", "drop it")
+	patternGit(t, root, "branch", "clean")
+
+	for _, line := range []string{
+		"git restore --staged --workt -- '.e*'", "git restore --staged --workt --source=HEAD~1 -- '*'",
+		"git restore --sou=HEAD~1 -- '*'", "git restore --sou HEAD~1 -- src", "git restore -s HEAD --source=HEAD~1 -- '*'",
+		"git restore --source=HEAD -s HEAD~1 -- '*'", "git checkout --conflict merge HEAD~1 -- '*'", "git checkout -p -U 3 HEAD~1 -- src",
+		"git checkout --conf merge HEAD~1 src", "git checkout src -- src", "git restore --source=src src",
+		"git checkout - -- src", "git checkout - src", "git checkout HEAD...secret -- src", "git checkout secret... src",
+		"git restore --source=...side -- src", "git restore -s main...side src",
+		"git clean -f --excl -n src; git checkout secret -- src",
+	} {
+		if d := judgeLine(root, line); d.Action != Deny || d.Severity != Hard || d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s: %s", line, d.Action, d.Rule, d.Reason)
+		}
+	}
+	// A revision that is not there yet: what it will hold is not known.
+	for _, line := range []string{
+		"git restore --source=nosuch -- '*'", "git restore -s nosuch src", "git checkout nosuch -- src",
+		"git tag t HEAD~1 && git checkout t -- src",
+	} {
+		if d := judgeLine(root, line); d.Rule != RuleSecretPath || !strings.Contains(d.Reason, "git knows no revision") {
+			t.Errorf("%s: got %s %s: %s", line, d.Action, d.Rule, d.Reason)
+		}
+	}
+	// What these reach holds nothing protected, or the gate cannot tell which
+	// revision they mean and asks about the index, as it always has.
+	for _, line := range []string{
+		"git restore --source=HEAD src", "git restore --sou=clean -- src", "git restore -s HEAD~1 -s HEAD src", "git checkout HEAD -- src", "git checkout clean src",
+		"git checkout HEAD...clean -- src", "git checkout ...clean src", "git restore --source=main... src",
+		"git restore --source=$BASE -- src/", "git checkout $BASE -- src/", "git checkout $BASE...HEAD -- src", `git checkout "$BASE" src`,
+		"git checkout nosuch...HEAD -- src", "git checkout src docs", "git checkout docs src", "git checkout --detach", "git checkout -b new HEAD",
+		"git restore --staged --workt -- src/main.go", "git restore --staged --source=nosuch src",
+	} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
+		}
+	}
+	patternGit(t, root, "checkout", "-q", "clean")
+	patternGit(t, root, "checkout", "-q", "main")
+	for _, line := range []string{"git checkout - -- src", "git checkout - src"} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s, from a branch without a secret: refused by %s: %s", line, d.Rule, d.Reason)
+		}
+	}
+}
+
+// Without a branch to go back to, `-` names nothing, and git says so itself.
+func TestNoEarlierBranchIsNoRefusal(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t)
+	if d := judgeLine(root, "git checkout - -- src"); d.Severity == Hard {
+		t.Errorf("refused by %s: %s", d.Rule, d.Reason)
+	}
+}
+
+// A merge in progress has several versions of a file in the index.
+func TestAConflictedIndexAnswersForARevision(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t)
+	for branch, text := range map[string]string{"a": "one\n", "b": "two\n"} {
+		patternGit(t, root, "checkout", "-q", "-b", branch, "main")
+		if err := os.WriteFile(filepath.Join(root, "src", "main.go"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		patternGit(t, root, "commit", "-q", "-am", branch)
+	}
+	merge := exec.Command("git", "-C", root, "-c", "user.name=T", "-c", "user.email=t@example.com", "merge", "a", "b")
+	if out, err := merge.CombinedOutput(); err == nil {
+		t.Fatalf("the merge has no conflict: %s", out)
+	}
+	for _, line := range []string{"git checkout HEAD -- src", "git restore --source=a src", "git checkout a...b -- src"} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
+		}
+	}
+}
+
+// `git clean` with a shortened --exclude, whose value looks like an option.
+func TestTheValueOfAShortenedExcludeSelectsNothing(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t)
+	writeFiles(t, root, "build/.env.local")
+	for _, line := range []string{"git clean -fd --excl -X -- build", "git clean -fd --excl -n -- build"} {
+		if d := judgeLine(root, line); d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s", line, d.Action, d.Rule)
+		}
+	}
+}
+
 func TestAskingGitRunsNoProgramOfTheRepositorys(t *testing.T) {
 	t.Parallel()
 	root := patternRepo(t)

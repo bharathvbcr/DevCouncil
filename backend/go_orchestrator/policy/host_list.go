@@ -89,11 +89,8 @@ func (g FileGate) evaluateHostTree(path HostPath, task *dc.Task, taskID string) 
 	case err != nil || noRoot != nil:
 		return unchecked(gitListedNothing)
 	}
-	env := append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
-		return strings.HasPrefix(pair, "GIT_")
-	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	// Submodules are named, not looked into.
-	cmd := gitCommand(ctx, git, env, "-C", root, "-c", "core.fsmonitor=false",
+	cmd := gitCommand(ctx, git, askingGitEnv(), "-C", root, "-c", "core.fsmonitor=false",
 		"diff-index", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", path.Path, "--")
 	cmd.WaitDelay = time.Second
 	out := &proc.CappedBuffer{Limit: hostTreeOutputCap}

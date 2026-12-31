@@ -2,6 +2,7 @@ package policy
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -172,10 +173,13 @@ func (q gitQuestion) firstCheckoutWord() string {
 		return ""
 	}
 	first := ""
+	full := parseShaped(q.args, gitCheckoutShape)
+	// Neither takes a path, unless a later option takes it back.
+	noPaths := createsBranch(full) || full.stands("--detach", "")
 	for _, arg := range q.args {
 		name, _, _ := strings.Cut(arg.text, "=")
 		switch {
-		case slices.Contains([]string{"--", "-b", "-B", "--orphan", "--detach"}, name):
+		case name == "--" || noPaths && slices.Contains([]string{"-b", "-B", "--orphan", "--detach"}, name):
 			return ""
 		case first == "" && !strings.HasPrefix(name, "-"):
 			first = arg.text
@@ -469,19 +473,132 @@ type gitQuestion struct {
 // protected one. An answer that did not come, or was cut short, is a refusal:
 // nobody knows what the command would touch.
 func (q gitQuestion) reached() (RuleID, string) {
-	if source := q.source(); source != "" {
+	first := q.source()
+	rule, reason, known := q.reachedFrom(first)
+	if rule != "" {
+		return rule, reason
+	}
+	// That is one reading of the line. Git may read another revision in it.
+	source, explicit := q.revision()
+	if source == "" || source == first && known {
+		return "", ""
+	}
+	base, resolved, answered := q.resolve(source)
+	switch {
+	case !answered:
+		return q.unchecked(gitListedNothing)
+	case resolved:
+		if rule, reason, answered := q.list("--with-tree=" + base); answered || rule != "" {
+			return rule, reason
+		}
+	}
+	// Git takes nothing from a revision that is not there. An earlier command of
+	// the line may still make it, and then nobody has seen what is in it.
+	if explicit && source == base {
+		return RuleSecretPath, q.named() + " could not be checked for protected files (git knows no revision `" + clipForReason(source) +
+			"` yet). Run what creates it first, as a command of its own."
+	}
+	return "", ""
+}
+
+// reachedFrom is reached for files taken from source, or from the index when it
+// is "". known is whether git knows source.
+func (q gitQuestion) reachedFrom(source string) (rule RuleID, reason string, known bool) {
+	if source != "" {
 		// Files of the revision they are restored from count too. A word that
 		// is no revision is a path, or an error git reports itself.
 		if rule, reason, answered := q.list("--with-tree=" + source); answered || rule != "" {
-			return rule, reason
+			return rule, reason, answered
 		}
-		q.operands = append(q.operands, source)
+		q.operands = append(slices.Clone(q.operands), source)
 	}
 	rule, reason, answered := q.list()
 	if !answered && rule == "" {
-		return q.unchecked(gitListedNothing)
+		rule, reason = q.unchecked(gitListedNothing)
 	}
-	return rule, reason
+	return rule, reason, false
+}
+
+// revision is the one git takes the files from, by its own reading of the
+// options. explicit is whether the word can be nothing else: the value of
+// `restore --source`, or what stands before the `--` of checkout. A word whose
+// value the gate does not know is left out, and the index alone is asked about.
+func (q gitQuestion) revision() (word string, explicit bool) {
+	switch q.sub {
+	case "restore":
+		for _, opt := range parseShaped(q.args, gitRestoreShape).seen {
+			if opt.name == "-s" || opt.name == "--source" {
+				word, explicit = opt.value, true // the last one counts
+			}
+		}
+	case "checkout":
+		p := parseShaped(q.args, gitCheckoutShape)
+		if len(p.operands) == 0 {
+			return "", false
+		}
+		word = p.operands[0]
+		explicit = p.operandAt[0] < p.end
+		if !explicit && (p.end >= 0 || word == q.firstCheckoutWord()) {
+			return "", false // it is a path
+		}
+	}
+	word = strings.ReplaceAll(word, unpeeledMark, "")
+	if hasExpansion(word) {
+		return "", false
+	}
+	return word, explicit
+}
+
+// resolve spells source for `git ls-files`, which knows neither the `-` of
+// checkout nor the `A...B` of both commands. Any other word is returned as it is.
+// answered is false when git did not say in time.
+func (q gitQuestion) resolve(source string) (revision string, resolved, answered bool) {
+	if source == "-" && q.sub == "checkout" {
+		return "@{-1}", true, true
+	}
+	one, other, symmetric := strings.Cut(source, "...")
+	if !symmetric {
+		return source, true, true
+	}
+	one, other = cmp.Or(one, "HEAD"), cmp.Or(other, "HEAD")
+	if strings.HasPrefix(one, "-") || strings.HasPrefix(other, "-") {
+		return "", false, true // no revision begins like an option
+	}
+	dir, err := inFull(q.dir)
+	if err != nil {
+		return "", false, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), q.time.left())
+	defer cancel()
+	late := func() (string, bool, bool) {
+		// The line is refused for the time, if it has an allowance.
+		return "", false, q.time.stopped(slowAnswer)
+	}
+	git, err := findGit(ctx, q.root, dir)
+	switch {
+	case ctx.Err() != nil:
+		return late()
+	case err != nil:
+		return "", false, false
+	}
+	cmd := gitCommand(ctx, git, askingGitEnv(), "-C", dir, "merge-base", "--all", one, other)
+	cmd.WaitDelay = time.Second
+	bases := &proc.CappedBuffer{Limit: maxWildcardComplaint}
+	cmd.Stdout = bases
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	if timedOut || ctx.Err() != nil {
+		return late()
+	}
+	// Git takes files from a merge base only when there is exactly one.
+	base := strings.TrimSpace(bases.String())
+	return base, err == nil && isObjectID(base), true
+}
+
+// askingGitEnv is the environment of a git that is only asked something.
+func askingGitEnv() []string {
+	return append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
+		return strings.HasPrefix(pair, "GIT_")
+	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 }
 
 func (q gitQuestion) unchecked(why string) (RuleID, string) {
@@ -493,7 +610,7 @@ func (q gitQuestion) named() string {
 }
 
 // source is the revision checkout or restore takes the files from, when the
-// line spells one.
+// line spells one and its options are in full; revision knows the others.
 func (q gitQuestion) source() string {
 	word := ""
 	switch q.sub {
@@ -567,10 +684,7 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 	// Stopping git early is not the deadline, which RunBounded watches.
 	running, stop := context.WithCancel(ctx)
 	defer stop()
-	env := append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
-		return strings.HasPrefix(pair, "GIT_")
-	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	cmd := gitCommand(running, git, env, argv...)
+	cmd := gitCommand(running, git, askingGitEnv(), argv...)
 	cmd.WaitDelay = time.Second
 	complaint := &proc.CappedBuffer{Limit: maxWildcardComplaint}
 	cmd.Stderr = complaint
@@ -636,11 +750,13 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 // cleanSelection is which untracked files `git clean` with these options
 // removes. Tracked files are never among them.
 func cleanSelection(args []shellWord) []string {
-	p := parseOptArgs(args, "e", "exclude")
+	p := readGitArgs(args, gitCleanShape, "e", "exclude")
 	switch {
-	case p.has("-X"):
+	case p.plain.has("-X") != p.full.has("-X"): // one of them is the value of a shortened --exclude
+		return []string{"--others"}
+	case p.plain.has("-X"):
 		return []string{"--others", "--ignored", "--exclude-standard"}
-	case p.has("-x"):
+	case p.plain.has("-x") || p.full.has("-x"):
 		return []string{"--others"}
 	}
 	return []string{"--others", "--exclude-standard"}
