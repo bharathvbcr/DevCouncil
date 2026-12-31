@@ -177,9 +177,28 @@ config layer a host reads from outside the repository and labels
 the repository rule. Every safety flag away from its safest value is still
 listed by `Weakened()` with the layer that set it.
 
-Not yet covered: the DevCouncil MCP host builds the flag registry once at
-startup, so a corrected `config.yaml` takes effect on the next start, and it
-does not yet print the `Weakened()` list at startup.
+The DevCouncil MCP host rebuilds the write gate whenever
+`.devcouncil/config.yaml` changes (`gatescfg.ConfigKey` via `reg.OpenGate` ->
+`openAnnouncedGate` in `backend/go_orchestrator/cmd/devcouncil/main.go`), so a
+corrected `config.yaml` recovers without a restart, a broken or weakening edit
+fails closed (`not_initialized`), and every build/reload prints `WeakenedFlags`
+to stderr.
+
+### PR writes and approval tickets (`policy/approval_ticket.go`)
+
+In the strict and dev postures the command gate refuses
+`gh pr merge|close|ready|reopen` and mutating `gh api` calls on pull requests;
+yolo allows them. It does not refuse `gh pr create`, `review`, `edit` or
+`comment` once a task allows the command.
+
+The gate does not read tickets. `policy/approval_ticket.go` is a library with
+which a host can check a v1 Ed25519-signed, single-use `ApprovalTicket` before
+it runs `create`, `review`, `ready`, `merge`, `close` or `reopen` itself. A
+ticket is bound to its `repo` and, through the `plan_digest` SHA-256, to the
+action, PR number, `head_oid`, `method` and `delete_branch`
+(`DefaultMaxTicketTTL = 1h`, `DefaultClockSkew = 30s`). The `comment` text is
+carried but neither signed nor compared, and for actions other than `merge` the
+head is compared only when the caller supplies the current one.
 
 ## Filesystem operations
 

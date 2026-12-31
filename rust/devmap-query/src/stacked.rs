@@ -5960,23 +5960,9 @@ impl StackedStore {
         dirty_paths.sort();
         for path in dirty_paths {
             if let Some(ext) = self.overlay.added_extractions.get(path) {
-                for block in &ext.clone_blocks {
-                    candidates.push(devmap_analyze::CloneCandidate {
-                        repo: None,
-                        file_path: path.clone(),
-                        symbol_name: block.owner_name.clone(),
-                        qualified_name: block.owner_qualified_name.clone(),
-                        span_start: block.span.start_byte,
-                        span_end: block.span.end_byte,
-                        kind: devmap_extract::model::SymbolKind::Function,
-                        exact: block.exact,
-                        structural: block.structural,
-                        nodes: block.nodes,
-                        sketch: block.sketch,
-                        is_block: true,
-                        block_kind: Some(block.block_kind.clone()),
-                    });
-                }
+                candidates.extend(devmap_analyze::block_candidates_from_extractions(
+                    std::slice::from_ref(ext),
+                ));
             }
         }
         Ok(candidates)
@@ -6017,6 +6003,7 @@ impl StackedStore {
                         span_end: sym.span.end_byte,
                         is_exported: sym.is_exported,
                         body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                        is_test_scoped: sym.is_test_scoped,
                     });
                 }
             }
@@ -20345,6 +20332,60 @@ mod tests {
             live_go_package_edges(&lane),
             full_build_go_package_edges(&lane, &files, &go_modules)
         );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// The standard library's own source imports its packages as `net/http`,
+    /// from a module called `std`. A lane finds them where a build does.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_lane_of_the_standard_librarys_source_links_what_a_build_links() {
+        const STD: &str = "module std\n\ngo 1.27\n";
+        let sources = [
+            ("go.mod", STD),
+            ("fmt/print.go", "package fmt\n\nfunc Println() {}\n"),
+            (
+                "net/http/server.go",
+                "package http\n\ntype Server struct{}\n\nfunc (*Server) Serve() {}\n",
+            ),
+            ("expvar/expvar.go", "package expvar\n"),
+        ];
+        let root = temp_repo_dir("go-std-source");
+        let anchor = root.join("anchor");
+        for (rel, text) in sources {
+            let at = anchor.join(rel);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, text).unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let files: Vec<&str> = sources.iter().map(|(path, _)| *path).collect();
+        let modules = [devmap_extract::parse_go_mod("go.mod", STD).unwrap()];
+        index_tree_with_go_modules(&anchor, &files, &modules);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(
+            lane.join("expvar/expvar.go"),
+            "package expvar\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n)\n\nfunc Handle(s *http.Server) {\n\tfmt.Println()\n\ts.Serve()\n}\n",
+        )
+        .unwrap();
+        let from_expvar = |edges: BTreeSet<String>| -> BTreeSet<String> {
+            edges
+                .into_iter()
+                .filter(|edge| edge.contains(" expvar/expvar.go"))
+                .collect()
+        };
+        let cold = from_expvar(cold_all_edges(&lane, &files, STD));
+        let live = from_expvar(live_all_edges(&lane));
+        assert_eq!(live, cold);
+        for called in ["Println", "Server.Serve"] {
+            assert!(
+                live.iter()
+                    .any(|edge| edge.starts_with("Calls ") && edge.ends_with(called)),
+                "{called}: {live:?}"
+            );
+        }
         let _ = remove_readonly_tree(&root);
     }
 

@@ -1,7 +1,11 @@
 /* Declares a rule and a custom property, and *uses* the property, so the
    `REFERENCES` bit this language declares is exercised rather than asserted
-   vacuously. `crate::markup` reads all three. */
+   vacuously. `crate::markup` reads all three. CSS value functions (`rgb()`,
+   `calc()`, `linear-gradient()`) must not be scanned as `Capability::Calls`. */
 .probe {
   --probe-ink: red;
   color: var(--probe-ink);
+  border-color: rgb(10, 20, 30);
+  width: calc(100% - 2rem);
+  background-image: linear-gradient(to right, red, blue);
 }

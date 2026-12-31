@@ -81,6 +81,16 @@ required-features = ["parse"]
 name = "v48_shared_copies"
 required-features = ["parse"]
 
+# Builds its generations from extracted source.
+[[test]]
+name = "v49_shared_god_nodes"
+required-features = ["parse"]
+
+# Builds its generation from extracted source.
+[[test]]
+name = "delta_rows_are_the_resolvers_rows"
+required-features = ["parse"]
+
 # Builds its generation from extracted source.
 [[test]]
 name = "full_text_damage_open"
@@ -282,6 +292,10 @@ required-features = ["parse"]
 # level.
 [[test]]
 name = "raw_opens_keep_sqlite_locks"
+required-features = ["parse"]
+
+[[test]]
+name = "cold_persist_fast_paths"
 required-features = ["parse"]
 
 [lints.clippy]

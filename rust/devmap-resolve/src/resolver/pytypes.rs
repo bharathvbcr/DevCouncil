@@ -120,29 +120,29 @@ impl Resolver {
             return self.python_dotted_class(file, scope, root, member, &binds);
         }
         let is_class = |path: &str, identity: &str| {
-            self.symbol_index
-                .get(identity.rsplit("::").next().unwrap_or(identity))
+            self.symbol_index_get(identity.rsplit("::").next().unwrap_or(identity))
                 .into_iter()
                 .flatten()
-                .any(|(candidate, kind, family, candidate_identity)| {
-                    candidate == path
-                        && **candidate_identity == *identity
-                        && *kind == SymbolKind::Class
-                        && *family == LangFamily::Python
+                .any(|&(pid, kind, family, sym_id)| {
+                    self.resolve_path(pid) == path
+                        && self.resolve_str(sym_id) == identity
+                        && kind == SymbolKind::Class
+                        && family == LangFamily::Python
                 })
         };
-        let local: Vec<&Arc<str>> = self
-            .symbol_index
-            .get(written)
+        let local: Vec<&str> = self
+            .symbol_index_get(written)
             .into_iter()
             .flatten()
-            .filter(|(path, kind, family, identity)| {
-                path == file
-                    && *kind == SymbolKind::Class
-                    && *family == LangFamily::Python
-                    && self.declared_at_file_level(path, identity)
+            .filter_map(|&(pid, kind, family, sym_id)| {
+                let path = self.resolve_path(pid);
+                let identity = self.resolve_str(sym_id);
+                (path == file
+                    && kind == SymbolKind::Class
+                    && family == LangFamily::Python
+                    && self.declared_at_file_level(path, identity))
+                .then_some(identity)
             })
-            .map(|(_, _, _, identity)| identity)
             .collect();
         match local.as_slice() {
             [only] => return Some((file.to_string(), only.to_string())),
@@ -230,17 +230,18 @@ impl Resolver {
                     .any(|(enclosing, is_callable)| *is_callable && enclosing == scope)
             });
         nested_class
-            || self.symbol_index.get(name).into_iter().flatten().any(
-                |(path, kind, family, identity)| {
+            || self.symbol_index_get(name).into_iter().flatten().any(
+                |&(pid, kind, family, sym_id)| {
+                    let path = self.resolve_path(pid);
+                    let identity = self.resolve_str(sym_id);
                     path == file
-                        && *family == LangFamily::Python
+                        && family == LangFamily::Python
                         && matches!(
                             kind,
                             SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
                         )
                         && self
-                            .symbol_parents
-                            .get(&(file.to_string(), identity.to_string()))
+                            .symbol_parents_get(file, identity)
                             .is_some_and(|parent| parent == scope)
                 },
             )
@@ -265,12 +266,12 @@ impl Resolver {
     ) -> Result<Option<PythonMethod>, ()> {
         let (class_file, identity) = self.python_class_named(file, scope, written).ok_or(())?;
         let type_key = Self::python_type_key(&identity);
-        let own = self.python_own_members(&self.type_methods, &class_file, type_key, method);
+        let own = self.python_own_members(false, &class_file, type_key, method);
         match own.as_slice() {
             [(path, symbol)] => {
                 return Ok(Some(PythonMethod {
-                    file: path.clone(),
-                    symbol: symbol.clone(),
+                    file: (*path).to_string(),
+                    symbol: (*symbol).to_string(),
                     declaring_type: type_key.to_string(),
                 }));
             }
@@ -291,12 +292,12 @@ impl Resolver {
     ) -> Result<Option<PythonMethod>, ()> {
         let (class_file, identity) = self.python_class_named(file, scope, written).ok_or(())?;
         let type_key = Self::python_type_key(&identity);
-        let own = self.python_own_members(&self.type_fields, &class_file, type_key, field);
+        let own = self.python_own_members(true, &class_file, type_key, field);
         match own.as_slice() {
             [(path, symbol)] => {
                 return Ok(Some(PythonMethod {
-                    file: path.clone(),
-                    symbol: symbol.clone(),
+                    file: (*path).to_string(),
+                    symbol: (*symbol).to_string(),
                     declaring_type: type_key.to_string(),
                 }));
             }
@@ -310,16 +311,20 @@ impl Resolver {
     /// declared in `class_file`, writes on itself.
     fn python_own_members<'a>(
         &'a self,
-        table: &'a TypeMemberIndex,
+        is_fields: bool,
         class_file: &str,
         type_key: &str,
         member: &str,
-    ) -> Vec<&'a (String, String)> {
-        table
-            .get(&(LangFamily::Python, type_key.to_string(), member.to_string()))
-            .into_iter()
+    ) -> Vec<(&'a str, &'a str)> {
+        let hits = if is_fields {
+            self.type_fields_get(LangFamily::Python, type_key, member)
+        } else {
+            self.type_methods_get(LangFamily::Python, type_key, member)
+        };
+        hits.into_iter()
             .flatten()
-            .filter(|(path, _)| path == class_file)
+            .map(|&(pid, sid)| (self.resolve_path(pid), self.resolve_str(sid)))
+            .filter(|&(path, _)| path == class_file)
             .collect()
     }
 
@@ -413,14 +418,13 @@ impl Resolver {
             let opaque = if depth == 0 {
                 opaque_in(file)
             } else {
-                self.symbol_index
-                    .get(current.rsplit('.').next().unwrap_or(&current))
+                self.symbol_index_get(current.rsplit('.').next().unwrap_or(&current))
                     .into_iter()
                     .flatten()
-                    .filter(|(_, kind, family, _)| {
-                        *kind == SymbolKind::Class && *family == LangFamily::Python
+                    .filter(|&&(_, kind, family, _)| {
+                        kind == SymbolKind::Class && family == LangFamily::Python
                     })
-                    .map(|(path, _, _, _)| opaque_in(path))
+                    .map(|&(pid, _, _, _)| opaque_in(self.resolve_path(pid)))
                     .max()
                     .unwrap_or(0)
             };
@@ -471,30 +475,28 @@ impl Resolver {
     fn python_class_declarations(&self, file: &str, identity: &str) -> usize {
         let key = Self::python_type_key(identity);
         let bare = key.rsplit('.').next().unwrap_or(key);
-        self.symbol_index
-            .get(bare)
+        self.symbol_index_get(bare)
             .into_iter()
             .flatten()
-            .filter(|(path, kind, family, candidate_identity)| {
-                path == file
-                    && Self::python_type_key(candidate_identity) == key
-                    && *kind == SymbolKind::Class
-                    && *family == LangFamily::Python
+            .filter(|&&(pid, kind, family, sym_id)| {
+                self.resolve_path(pid) == file
+                    && Self::python_type_key(self.resolve_str(sym_id)) == key
+                    && kind == SymbolKind::Class
+                    && family == LangFamily::Python
             })
             .count()
     }
 
     /// Whether `identity`, declared in `path`, is a Python class.
     fn python_is_class(&self, path: &str, identity: &str) -> bool {
-        self.symbol_index
-            .get(identity.rsplit("::").next().unwrap_or(identity))
+        self.symbol_index_get(identity.rsplit("::").next().unwrap_or(identity))
             .into_iter()
             .flatten()
-            .any(|(candidate, kind, family, candidate_identity)| {
-                candidate == path
-                    && **candidate_identity == *identity
-                    && *kind == SymbolKind::Class
-                    && *family == LangFamily::Python
+            .any(|&(pid, kind, family, sym_id)| {
+                self.resolve_path(pid) == path
+                    && self.resolve_str(sym_id) == identity
+                    && kind == SymbolKind::Class
+                    && family == LangFamily::Python
             })
     }
 
@@ -503,9 +505,7 @@ impl Resolver {
     /// or a relative one that names no indexed file. A star import binds no
     /// particular name and does not count.
     fn python_name_is_imported(&self, file: &str, name: &str) -> bool {
-        self.import_bindings
-            .get(file)
-            .is_some_and(|bound| bound.contains_key(name))
+        self.import_bindings_get(file, name).is_some()
             || self
                 .external_imports
                 .get(file)
@@ -663,7 +663,7 @@ impl Resolver {
             None => self
                 .python_import_binding(file, scope, root)
                 .filter(|_| !self.is_value_import(file, root))
-                .map(|(module_file, _)| module_file.clone())
+                .map(|(module_file, _)| module_file.to_string())
                 .or_else(|| {
                     self.resolve_import_path(file, "python", &bind.module_spec())
                         .map(ResolvedImportTarget::into_path)
@@ -744,12 +744,15 @@ impl Resolver {
         let package = format!("{tail}/__init__.py");
         let nested_module = format!("/{module}");
         let nested_package = format!("/{package}");
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::FileSymbols));
         let namesakes = self
             .file_symbols
+            .as_untracked()
             .keys()
-            .filter(|path| {
-                **path == module
-                    || **path == package
+            .map(|&pid| self.resolve_path(pid))
+            .filter(|&path| {
+                path == module
+                    || path == package
                     || path.ends_with(&nested_module)
                     || path.ends_with(&nested_package)
             })
@@ -763,13 +766,14 @@ impl Resolver {
     /// Whether `file` declares `name` at file level under any kind: a class, a
     /// function or a module-level assignment all rebind an imported name.
     fn python_declares_at_file_level(&self, file: &str, name: &str) -> bool {
-        self.symbol_index
-            .get(name)
+        self.symbol_index_get(name)
             .into_iter()
             .flatten()
-            .any(|(path, _, family, identity)| {
+            .any(|&(pid, _, family, sym_id)| {
+                let path = self.resolve_path(pid);
+                let identity = self.resolve_str(sym_id);
                 path == file
-                    && *family == LangFamily::Python
+                    && family == LangFamily::Python
                     && self.declared_at_file_level(path, identity)
             })
     }
@@ -869,9 +873,7 @@ impl Resolver {
         if !beside.contains(&found) || at_a_root.contains(&found) {
             return true;
         }
-        !self
-            .file_symbols
-            .contains_key(&format!("{dir}/__init__.py"))
+        !self.file_symbols_contains(&format!("{dir}/__init__.py"))
     }
 
     /// What `file`'s imports bind the local `name` to, minus every `from m
@@ -930,13 +932,17 @@ impl Resolver {
         if self.python_dynamic_all.contains(file) {
             return None;
         }
+        // The table, not the names listed now: a name added to the list, or a
+        // first `__all__`, is in none of their buckets.
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::ScopeLocals));
         let all_key = format!("{file}::__all__");
-        let lowest = (file.to_string(), all_key.clone(), String::new());
+        let pid = self.interner.lookup_path(file)?;
+        let all_sid = self.interner.lookup_str(&all_key)?;
         let listed: BTreeSet<&str> = self
             .scope_locals
-            .range(lowest..)
-            .take_while(|(path, scope, _)| *path == file && *scope == all_key)
-            .map(|(_, _, name)| name.as_str())
+            .as_untracked()
+            .range((pid, all_sid, SymbolStrId::MIN)..=(pid, all_sid, SymbolStrId::MAX))
+            .map(|&(_, _, name_id)| self.resolve_str(name_id))
             .collect();
         (!listed.is_empty()).then_some(listed)
     }
@@ -951,13 +957,14 @@ impl Resolver {
             .python_effective_binds(file, name)
             .map_or(0, |bound| bound.len());
         let declarations = self
-            .symbol_index
-            .get(name)
+            .symbol_index_get(name)
             .into_iter()
             .flatten()
-            .filter(|(path, _, family, identity)| {
+            .filter(|&&(pid, _, family, sym_id)| {
+                let path = self.resolve_path(pid);
+                let identity = self.resolve_str(sym_id);
                 path == file
-                    && *family == LangFamily::Python
+                    && family == LangFamily::Python
                     && self.declared_at_file_level(path, identity)
             })
             .count();
@@ -1102,13 +1109,7 @@ impl Resolver {
         method: &str,
         sole_declarer: bool,
     ) -> MroAnswer {
-        self.python_mro_member(
-            &self.type_methods,
-            class_file,
-            type_key,
-            method,
-            sole_declarer,
-        )
+        self.python_mro_member(false, class_file, type_key, method, sole_declarer)
     }
 
     pub(super) fn python_mro_field(
@@ -1118,18 +1119,12 @@ impl Resolver {
         field: &str,
         sole_declarer: bool,
     ) -> MroAnswer {
-        self.python_mro_member(
-            &self.type_fields,
-            class_file,
-            type_key,
-            field,
-            sole_declarer,
-        )
+        self.python_mro_member(true, class_file, type_key, field, sole_declarer)
     }
 
     fn python_mro_member(
         &self,
-        table: &TypeMemberIndex,
+        is_fields: bool,
         class_file: &str,
         type_key: &str,
         member: &str,
@@ -1149,14 +1144,17 @@ impl Resolver {
                 MroNode::Opaque(_) => return MroAnswer::Abstain,
                 MroNode::Class(file, identity) => {
                     let key = Self::python_type_key(identity);
-                    match self.python_own_members(table, file, key, member).as_slice() {
+                    match self
+                        .python_own_members(is_fields, file, key, member)
+                        .as_slice()
+                    {
                         [] => {}
                         [(path, symbol)] => {
                             let shadowed = sole_declarer
                                 && linear[position + 1..].iter().any(|later| match later {
                                     MroNode::Class(later_file, later_identity) => !self
                                         .python_own_members(
-                                            table,
+                                            is_fields,
                                             later_file,
                                             Self::python_type_key(later_identity),
                                             member,
@@ -1168,8 +1166,8 @@ impl Resolver {
                                 return MroAnswer::Abstain;
                             }
                             return MroAnswer::Found(PythonMethod {
-                                file: path.clone(),
-                                symbol: symbol.clone(),
+                                file: (*path).to_string(),
+                                symbol: (*symbol).to_string(),
                                 declaring_type: key.to_string(),
                             });
                         }
@@ -1266,14 +1264,14 @@ impl Resolver {
                         MroNode::Class(cls_file, cls_identity) => {
                             let key = Self::python_type_key(cls_identity);
                             match self
-                                .python_own_members(&self.type_methods, cls_file, key, method)
+                                .python_own_members(false, cls_file, key, method)
                                 .as_slice()
                             {
                                 [] => {}
                                 [(path, symbol)] => {
                                     return Some(PythonMethod {
-                                        file: path.clone(),
-                                        symbol: symbol.clone(),
+                                        file: (*path).to_string(),
+                                        symbol: (*symbol).to_string(),
                                         declaring_type: key.to_string(),
                                     });
                                 }
@@ -1302,15 +1300,15 @@ impl Resolver {
     pub(super) fn python_class_scope(&self, file: &str, scope: &str) -> Option<String> {
         let tail = scope.rsplit("::").next().filter(|tail| !tail.is_empty())?;
         let bare = tail.rsplit('.').next().unwrap_or(tail);
-        self.symbol_index
-            .get(bare)
+        self.symbol_index_get(bare)
             .into_iter()
             .flatten()
-            .any(|(path, kind, family, identity)| {
+            .any(|&(pid, kind, family, sym_id)| {
+                let identity = self.resolve_str(sym_id);
                 let declared = identity.rsplit("::").next().unwrap_or(identity);
-                path == file
-                    && *kind == SymbolKind::Class
-                    && *family == LangFamily::Python
+                self.resolve_path(pid) == file
+                    && kind == SymbolKind::Class
+                    && family == LangFamily::Python
                     && (declared == tail || declared.ends_with(&format!(".{tail}")))
             })
             .then(|| tail.to_string())
@@ -1433,10 +1431,9 @@ impl Resolver {
                 }
             }
             let parent = self
-                .symbol_parents
-                .get(&(file.to_string(), current.clone()))
-                .filter(|parent| parent.as_str() != file && **parent != current)?;
-            current = parent.clone();
+                .symbol_parents_get(file, &current)
+                .filter(|&parent| parent != file && parent != current)?;
+            current = parent.to_string();
         }
         Some(ScopeHit::Local)
     }
@@ -1456,15 +1453,17 @@ impl Resolver {
         file: &str,
         scope: Option<&str>,
         name: &str,
-    ) -> Option<&(String, String)> {
+    ) -> Option<(&str, &str)> {
         if let Some(scope) = scope.filter(|scope| *scope != file) {
             match self.python_scope_lookup(file, scope, name, 0) {
-                Some(ScopeHit::Import(bound)) => return bound,
+                Some(ScopeHit::Import(bound)) => {
+                    return bound.map(|(f, s)| (f.as_str(), s.as_str()));
+                }
                 Some(ScopeHit::Local) => return None,
                 None => {}
             }
         }
-        let flat = self.import_bindings.get(file)?.get(name)?;
+        let flat = self.import_bindings_get(file, name)?;
         // Only functions bind it, and to different things: the flat table
         // holds one of them, and no function enclosing this read is the one.
         (!self
@@ -1535,13 +1534,16 @@ impl Resolver {
                     let owner = if Self::receiver_is_self(receiver) {
                         self.declaring_type_of(file, scope).map(str::to_string)
                     } else {
-                        self.scoped_receiver_types
-                            .get(&format!("{file}:{scope}:{receiver}"))
-                            .cloned()
+                        self.scoped_receiver_types_get(file, scope, receiver)
+                            .map(str::to_string)
                             .or_else(|| {
-                                self.declared_types
-                                    .get(&format!("{file}:{scope}:{receiver}@type"))
-                                    .and_then(|t| Self::admissible_nominal_type(t))
+                                self.declared_types_get(
+                                    file,
+                                    Some(scope),
+                                    receiver,
+                                    deps::DeclaredSlot::Type,
+                                )
+                                .and_then(Self::admissible_nominal_type)
                             })
                             .or_else(|| {
                                 self.python_pyfacts_receiver_type(file, scope, receiver, depth + 1)
@@ -1596,17 +1598,20 @@ impl Resolver {
             .filter(|s| *s != file)
             .is_some_and(|s| self.scope_declares_local(file, s, callee))
         {
-            if let Some(sym) = self.symbol_index.get(callee).and_then(|hits| {
-                let own: Vec<_> = hits
+            if let Some(sym) = self.symbol_index_get(callee).and_then(|hits| {
+                let own: Vec<&str> = hits
                     .iter()
-                    .filter(|(path, kind, family, identity)| {
-                        path == file
-                            && *family == LangFamily::Python
+                    .filter_map(|&(pid, kind, family, sym_id)| {
+                        let path = self.resolve_path(pid);
+                        let identity = self.resolve_str(sym_id);
+                        (path == file
+                            && family == LangFamily::Python
                             && matches!(kind, SymbolKind::Function)
-                            && self.declared_at_file_level(path, identity)
+                            && self.declared_at_file_level(path, identity))
+                        .then_some(identity)
                     })
                     .collect();
-                (own.len() == 1).then(|| own[0].3.to_string())
+                (own.len() == 1).then(|| own[0].to_string())
             }) {
                 return Some((file.to_string(), sym));
             }
@@ -1676,13 +1681,11 @@ impl Resolver {
                     return None;
                 }
                 let raw = self
-                    .scoped_receiver_types
-                    .get(&format!("{file}:{fn_qname}:{var}"))
-                    .cloned()
+                    .scoped_receiver_types_get(file, fn_qname, var)
+                    .map(str::to_string)
                     .or_else(|| {
-                        self.declared_types
-                            .get(&format!("{file}:{fn_qname}:{var}@type"))
-                            .and_then(|t| Self::admissible_nominal_type(t))
+                        self.declared_types_get(file, Some(fn_qname), var, deps::DeclaredSlot::Type)
+                            .and_then(Self::admissible_nominal_type)
                     })
                     .or_else(|| {
                         self.python_pyfacts_receiver_type(file, fn_qname, var, depth + 1)
@@ -1773,10 +1776,7 @@ impl Resolver {
         if is_parametrized(scope) {
             return None;
         }
-        if let Some(parent) = self
-            .symbol_parents
-            .get(&(file.to_string(), scope.to_string()))
-        {
+        if let Some(parent) = self.symbol_parents_get(file, scope) {
             if is_parametrized(parent) {
                 return None;
             }
@@ -2097,10 +2097,10 @@ pub(super) fn python_import_binds(
 /// qualified name.
 ///
 /// The extraction does not link a decorator to what it decorates: `@many` is a
-/// `Name` reference at the enclosing scope, ahead of the `def`. So the test is
-/// the one the spans allow, and it errs toward abstaining: a callable counts as
-/// decorated when any such reference (a name or call that is not the target of
-/// an assignment) begins after the previous symbol ended and inside the
+/// `Name` reference at the enclosing scope, ahead of the `def`, and `@many()` a
+/// call. So the test is the one the spans allow, and it errs toward abstaining: a
+/// callable counts as decorated when any such name or call (one whose value is
+/// not assigned) begins after the previous symbol ended and inside the
 /// callable's own enclosing scope, and ends before the `def`. A statement
 /// like `register(x)` between two functions therefore also counts, which costs
 /// a return type, never a wrong edge.
@@ -2147,9 +2147,8 @@ pub(super) fn python_decorated_callables(ext: &Extraction) -> Vec<String> {
         })
         .map(|r| r.span.start_byte)
         .collect();
-    let transparent = |r: &ExtractedReference| -> bool {
-        let name = r.name.as_str();
-        match r.receiver_expr.as_deref() {
+    let transparent =
+        |name: &str, receiver: Option<&str>, start: usize, is_name: bool| match receiver {
             Some(root) => is_cache_name(name) && is_functools_module(root),
             None => {
                 (matches!(name, "staticmethod" | "classmethod")
@@ -2160,28 +2159,41 @@ pub(super) fn python_decorated_callables(ext: &Extraction) -> Vec<String> {
                         Some(PythonImportBind::Member(member))
                             if member == "functools.cache" || member == "functools.lru_cache"
                     )
-                    || (is_cache_name(name) && functools_roots.contains(&r.span.start_byte))
-                    || (r.kind == ReferenceKind::Name && is_functools_module(name))
+                    || (is_cache_name(name) && functools_roots.contains(&start))
+                    || (is_name && is_functools_module(name))
             }
-        }
-    };
+        };
     let base_spans: BTreeSet<(usize, usize)> = ext
         .references
         .iter()
         .filter(|r| r.kind == ReferenceKind::Heritage)
         .map(|r| (r.span.start_byte, r.span.end_byte))
         .collect();
-    let mut gaps: Vec<(usize, usize)> = ext
+    let names = ext.references.iter().filter(|r| {
+        r.kind == ReferenceKind::Name
+            && r.assigned_to.is_none()
+            && !transparent(&r.name, r.receiver_expr.as_deref(), r.span.start_byte, true)
+            && !base_spans.contains(&(r.span.start_byte, r.span.end_byte))
+    });
+    // The store keeps a call's reference only when its value is assigned, so
+    // every call is read from `calls`, and such a reference says which are.
+    let assigned: BTreeSet<(usize, &str)> = ext
         .references
         .iter()
         .filter(|r| {
-            matches!(r.kind, ReferenceKind::Name | ReferenceKind::Call)
-                && r.assigned_to.is_none()
-                && !transparent(r)
-                && !(r.kind == ReferenceKind::Name
-                    && base_spans.contains(&(r.span.start_byte, r.span.end_byte)))
+            matches!(r.kind, ReferenceKind::Call | ReferenceKind::Constructor)
+                && r.assigned_to.is_some()
         })
+        .map(|r| (r.span.start_byte, r.name.as_str()))
+        .collect();
+    let calls = ext.calls.iter().filter(|call| {
+        let (name, start) = (call.callee_name.as_str(), call.span.start_byte);
+        !assigned.contains(&(start, name))
+            && !transparent(name, call.receiver_expr.as_deref(), start, false)
+    });
+    let mut gaps: Vec<(usize, usize)> = names
         .map(|r| (r.span.start_byte, r.span.end_byte))
+        .chain(calls.map(|call| (call.span.start_byte, call.span.end_byte)))
         .collect();
     gaps.sort_unstable();
     let mut ends: Vec<usize> = ext

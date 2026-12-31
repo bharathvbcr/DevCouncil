@@ -476,6 +476,298 @@ fn stored_edges_that_disagree_with_a_fresh_resolution_are_replaced_not_carried()
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// A dead row can cite a call in another file. Moving that call inside a body
+/// changes no edge, no unresolved reference and no declaration, only the byte
+/// the row of the file nobody edited cites.
+///
+/// The broken script makes the status `Partial`, as a real repository's is. The
+/// scoped analysis carries that, so the store is what has to see the moved byte.
+#[test]
+fn a_dead_row_citing_a_call_that_moved_in_another_file_is_not_carried() {
+    let root = scratch("moved-dead-evidence");
+    let cold_root = scratch("moved-dead-evidence-cold");
+    write_independent_tree(&root);
+    let caller = |body: &str| format!("def run(thing):\n    {body}\n    return 0\n");
+    for (path, text) in [
+        (
+            "src/broken.py",
+            "def ok():\n    return 1\n\n\n?? !! ))) (((\n\n\ndef after():\n    return ok()\n",
+        ),
+        ("src/owner.py", "def settle():\n    return 1\n"),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    std::fs::write(root.join("src/user.py"), caller("pass; thing.settle()")).unwrap();
+    build(&root);
+
+    let rows = |root: &std::path::Path| {
+        devmap_store::Store::open(db_path(root))
+            .unwrap()
+            .latest_dead_symbols()
+            .unwrap()
+    };
+    let cited = |root: &std::path::Path| {
+        let evidence = rows(root)
+            .into_iter()
+            .find(|row| row.file_path == "src/owner.py" && row.symbol_name == "settle")
+            .expect("a function no edge reaches has a dead row")
+            .evidence
+            .expect("a row something may reach cites the site");
+        assert_eq!(evidence.first_path.as_deref(), Some("src/user.py"));
+        evidence.first_byte.expect("the cited site has a byte")
+    };
+    let before = cited(&root);
+
+    let swapped = caller("thing.settle(); pass");
+    for (what, source, carried) in [
+        ("the call moves", swapped.clone(), false),
+        (
+            "nothing the rows read moves",
+            format!("{swapped}\n# a note\n"),
+            true,
+        ),
+    ] {
+        std::fs::write(root.join("src/user.py"), source).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{what}: {out}"
+        );
+        let _ = cold_generation(&root, &cold_root);
+        assert_eq!(
+            cited(&cold_root) + 6,
+            before,
+            "{what}: `pass; ` was 6 bytes"
+        );
+        // Every stored field, evidence included; `dead` leaves it out.
+        assert_eq!(
+            format!("{:#?}", rows(&root)),
+            format!("{:#?}", rows(&cold_root)),
+            "{what}"
+        );
+        assert_eq!(
+            out["persist_fast_path"]["dead_symbols_carried"].as_bool(),
+            Some(carried),
+            "{what}: {out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cold_root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A delta build holds only part of the corpus, and its report is of all of it.
+///
+/// Two trees. The first holds files that failed to parse, which the report lists
+/// whether or not this build read them. The second holds none, and its
+/// `unresolved_*` tallies are counted from the store.
+#[test]
+fn a_delta_build_reports_the_whole_tree() {
+    let failed_paths = |out: &serde_json::Value| -> Vec<String> {
+        out["parse_failed_files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no parse_failed_files list: {out}"))
+            .iter()
+            .map(|row| row["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let note_last_module = |root: &std::path::Path, body: &str| {
+        std::fs::write(
+            root.join("src/mod_19.py"),
+            format!("def leaf_19():\n    return 19\n\n\ndef caller_19():\n    return {body}\n"),
+        )
+        .unwrap();
+    };
+
+    // No linked grammar reads `.vb`, so it is a failed parse, not a partial one,
+    // and one that leaves the analysis `Ok`: no Python file can be called from it.
+    let root = scratch("delta-report-failed");
+    let cold_root = scratch("delta-report-failed-cold");
+    write_independent_tree(&root);
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    let notebook = "{\"cells\": [], \"metadata\": {\"language_info\": {\"name\": \"python\"}}, \"nbformat\": 4, \"nbformat_minor\": 5}\n";
+    write("src/broken.vb", "kept()\n");
+    write("src/note.ipynb", notebook);
+    let first = build_json(&root);
+    assert_eq!(failed_paths(&first), ["src/broken.vb"], "{first}");
+
+    // Each edit, the failures it leaves, and whether a delta build takes it.
+    // A delta build refuses a deleted file (`deleted_paths` in the CLI build), a
+    // new file, and a changed file in a language it cannot index again, such as
+    // a notebook (`update_extractions_delta`). So today a delta build only
+    // carries a failure it did not read; the other edits hold the full builds
+    // that add or drop one.
+    type Edit<'a> = (&'a str, Box<dyn Fn() + 'a>, &'a [&'a str], bool);
+    let both: &[&str] = &["src/broken.vb", "src/note.ipynb"];
+    let edits: [Edit; 11] = [
+        (
+            "an unrelated edit",
+            Box::new(|| note_last_module(&root, "leaf_19()  # a note")),
+            &["src/broken.vb"],
+            true,
+        ),
+        (
+            "an edit that changes a fact",
+            Box::new(|| note_last_module(&root, "leaf_19() + len([])")),
+            &["src/broken.vb"],
+            true,
+        ),
+        (
+            "an edit that breaks a file",
+            Box::new(|| write("src/note.ipynb", "{")),
+            both,
+            false,
+        ),
+        (
+            "an unrelated edit beside two broken files",
+            Box::new(|| note_last_module(&root, "leaf_19()  # two")),
+            both,
+            true,
+        ),
+        (
+            "a broken file fixed",
+            Box::new(|| write("src/note.ipynb", notebook)),
+            &["src/broken.vb"],
+            false,
+        ),
+        (
+            "a broken file edited",
+            Box::new(|| write("src/broken.vb", "kept(1)\n")),
+            &["src/broken.vb"],
+            false,
+        ),
+        (
+            "a second broken file added",
+            Box::new(|| write("src/second.vb", "other()\n")),
+            &["src/broken.vb", "src/second.vb"],
+            false,
+        ),
+        (
+            "a broken file renamed",
+            Box::new(|| {
+                std::fs::rename(root.join("src/second.vb"), root.join("src/third.vb")).unwrap()
+            }),
+            &["src/broken.vb", "src/third.vb"],
+            false,
+        ),
+        (
+            "a broken file deleted",
+            Box::new(|| std::fs::remove_file(root.join("src/broken.vb")).unwrap()),
+            &["src/third.vb"],
+            false,
+        ),
+        (
+            "a broken file now ignored",
+            Box::new(|| write(".ignore", "src/third.vb\n")),
+            &[],
+            false,
+        ),
+        (
+            "an unrelated edit of a tree with none left",
+            Box::new(|| note_last_module(&root, "leaf_19()")),
+            &[],
+            true,
+        ),
+    ];
+    for (what, edit, expected, by_delta) in edits {
+        edit();
+        let out = build_json(&root);
+        let _ = std::fs::remove_dir_all(&cold_root);
+        copy_tree(&root, &cold_root);
+        let cold = build_json(&cold_root);
+        assert_eq!(failed_paths(&cold), expected, "{what}: {cold}");
+        assert_eq!(
+            out["parse_failed_files"], cold["parse_failed_files"],
+            "{what}: {out}"
+        );
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(by_delta),
+            "{what}: {out}"
+        );
+        // Both routes of a delta build: over the slice, and over the graph
+        // reassembled from the store.
+        let scoped = match what {
+            "an unrelated edit" => Some(true),
+            "an edit that changes a fact" => Some(false),
+            _ => None,
+        };
+        if let Some(scoped) = scoped {
+            assert_eq!(
+                out["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
+                Some(scoped),
+                "{what}: {out}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&cold_root);
+
+    // The text summary counts from the same list.
+    write("src/broken.vb", "kept()\n");
+    build(&root);
+    note_last_module(&root, "leaf_19()  # again");
+    let text = Command::new(devmap())
+        .args(["build", "."])
+        .current_dir(&root)
+        .output()
+        .expect("devmap build");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&text.stdout),
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(text.contains("Parse failed: 1 file(s)"), "{text}");
+    let _ = std::fs::remove_dir_all(&root);
+
+    let root = scratch("delta-report-tallies");
+    write_independent_tree(&root);
+    std::fs::write(
+        root.join("src/open.py"),
+        "import os\n\n\ndef run(thing, callback):\n    print(len(thing))\n    os.getcwd()\n    thing.method()\n    callback()\n    nowhere()\n",
+    )
+    .unwrap();
+    build(&root);
+    note_last_module(&root, "leaf_19()  # a note");
+    let delta = build_json(&root);
+    assert_eq!(delta["delta_index_used"].as_bool(), Some(true), "{delta}");
+    assert_eq!(
+        delta["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
+        Some(true),
+        "the tallies must be those of a build that did not reassemble the graph: {delta}"
+    );
+    let full = Command::new(devmap())
+        .args(["--json", "build", ".", "--full"])
+        .current_dir(&root)
+        .output()
+        .expect("devmap --json build --full");
+    assert!(
+        full.status.success(),
+        "build --full failed: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let full: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
+    assert_eq!(full["delta_index_used"].as_bool(), Some(false), "{full}");
+    let tallies = |out: &serde_json::Value| -> Vec<(String, u64)> {
+        out.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.starts_with("unresolved_"))
+            .map(|(key, count)| (key.clone(), count.as_u64().unwrap()))
+            .collect()
+    };
+    assert!(
+        tallies(&full)
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .count()
+            >= 4,
+        "fixture precondition: several tallies to compare: {full}"
+    );
+    assert_eq!(tallies(&delta), tallies(&full));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Two calls swap receivers and every unresolved name stays. `ext` is an import,
 /// so `ext.gone()` is known to mean something else; `thing` is anything, so
 /// `thing.gone()` may be the `gone` nothing else calls, which is then no longer
@@ -1230,6 +1522,194 @@ fn an_edit_of_a_literal_all_reaches_the_star_importers() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A name's letter case, whether its declaration is a trigger, and the keys of a
+/// const object are decided in one file and read from others. Each step edits
+/// only the declaring file, and the build after it is the one a cold build makes.
+#[test]
+fn an_edit_of_a_folded_name_a_trigger_or_a_const_key_reaches_its_readers() {
+    let root = scratch("folded-names");
+    write_independent_tree(&root);
+    let write = |path: &str, text: &str| std::fs::write(root.join("src").join(path), text).unwrap();
+    write(
+        "calls.sql",
+        "CREATE FUNCTION g(n int) RETURNS int AS $$ SELECT ADD_ONE(n); $$ LANGUAGE sql;\n\
+         CREATE TRIGGER touch BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION public.touch();\n",
+    );
+    write("main.ps1", "function Go { Get-Service }\n");
+    write(
+        "screen.ts",
+        "import { theme } from './theme';\n\
+         export function paint(k: string) { return [theme.ink, (theme as any)[k]]; }\n",
+    );
+    let function = |name: &str| {
+        format!("CREATE FUNCTION {name}(n int) RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;\n")
+    };
+    let trigger = |name: &str| {
+        format!("CREATE TRIGGER {name} BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();\n")
+    };
+    let steps: [(&str, String, &str, bool); 13] = [
+        (
+            "names.sql",
+            function("add_one"),
+            "calls.sql::g>src/names.sql::add_one",
+            true,
+        ),
+        (
+            "names.sql",
+            trigger("add_one"),
+            "calls.sql::g>src/names.sql::add_one",
+            false,
+        ),
+        (
+            "names.sql",
+            function("Add_One"),
+            "calls.sql::g>src/names.sql::Add_One",
+            true,
+        ),
+        (
+            "names.sql",
+            function("Add_One") + &function("add_ONE"),
+            "calls.sql::g>src/names.sql::Add_One",
+            false,
+        ),
+        (
+            "names.sql",
+            function("touch"),
+            "calls.sql::touch>src/names.sql::touch",
+            true,
+        ),
+        (
+            "names.sql",
+            function("touch") + &trigger("touch"),
+            "calls.sql::touch>src/names.sql::touch",
+            true,
+        ),
+        (
+            "names.sql",
+            trigger("touch"),
+            "calls.sql::touch>src/names.sql::touch",
+            false,
+        ),
+        (
+            "lib.ps1",
+            "function get-service { return 1 }\n".into(),
+            "main.ps1::Go>src/lib.ps1::get-service",
+            true,
+        ),
+        (
+            "lib.ps1",
+            "function get-other { return 1 }\n".into(),
+            "main.ps1::Go>src/lib.ps1::get-service",
+            false,
+        ),
+        (
+            "theme.ts",
+            "export const theme = { ink: '#000', paper: '#fff' };\n".into(),
+            "screen.ts::paint>src/theme.ts::theme.ink",
+            true,
+        ),
+        (
+            "theme.ts",
+            "const theme = { ink: '#000', paper: '#fff' };\nexport { theme };\n".into(),
+            "screen.ts::paint>src/theme.ts::theme.ink",
+            true,
+        ),
+        (
+            "theme.ts",
+            "export const theme = { paper: '#fff' };\n".into(),
+            "screen.ts::paint>src/theme.ts::theme.ink",
+            false,
+        ),
+        (
+            "theme.ts",
+            "export const theme = { ink() {}, ink: '#000' };\n".into(),
+            "screen.ts::paint>src/theme.ts::theme.ink",
+            // The key is one symbol, the method; a read of the later value is open.
+            false,
+        ),
+    ];
+    build(&root);
+    for (step, (path, text, edge, bound)) in steps.iter().enumerate() {
+        write(path, text);
+        build(&root);
+        let edge = format!("src/{edge}:");
+        assert_eq!(
+            graph(&root).iter().any(|row| row.starts_with(&edge)),
+            *bound,
+            "step {step}, {edge}: {:?}",
+            graph(&root)
+        );
+        let cold = scratch("folded-names-cold");
+        assert_eq!(
+            generation(&root),
+            cold_generation(&root, &cold),
+            "step {step}"
+        );
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A stylesheet has no calls to lose, and a const table past the symbol ceiling
+/// loses its own tail: the build that adds, moves and removes them is a cold one.
+#[test]
+fn an_edit_of_a_stylesheet_or_an_oversized_const_table_matches_a_cold_build() {
+    let root = scratch("css-table");
+    write_independent_tree(&root);
+    let write = |path: &str, text: &str| std::fs::write(root.join("src").join(path), text).unwrap();
+    let table = |keys: usize| {
+        let mut text = String::from("export const TABLE = {\n");
+        for key in 0..keys {
+            text.push_str(&format!("  k{key}: {key},\n"));
+        }
+        text + "};\nexport function kept() { return TABLE.k1; }\n"
+    };
+    write(
+        "reader.ts",
+        "import { TABLE } from './table';\nexport const last = () => TABLE.k20010;\n",
+    );
+    write(
+        "site.css",
+        ":root { --ink: red; }\n.a { color: var(--ink); }\n",
+    );
+    build(&root);
+    for (step, (path, text)) in [
+        (
+            "site.css",
+            ":root { --ink: rgb(1, 2, 3); }\n.a { background: url(x.png); color: var(--ink); }\n"
+                .to_string(),
+        ),
+        ("table.ts", table(20_050)),
+        ("table.ts", table(3)),
+        ("table.ts", format!("// moved\n{}", table(20_050))),
+        ("site.css", ".a { width: calc(1px + 2px); }\n".to_string()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(path, &text);
+        build(&root);
+        let cold = scratch("css-table-cold");
+        assert_eq!(
+            generation(&root),
+            cold_generation(&root, &cold),
+            "step {step}"
+        );
+        let _ = std::fs::remove_dir_all(&cold);
+    }
+    assert!(
+        graph(&root)
+            .iter()
+            .any(|row| row.starts_with("src/table.ts::kept>src/table.ts::TABLE.k1:")),
+        "an oversized table keeps its file"
+    );
+    assert!(
+        !graph(&root).iter().any(|row| row.contains("TABLE.k20010")),
+        "a dropped key is bound by nothing"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A contract artifact's node belongs to no source file, so an incremental
 /// build that reloads the graph file by file has to put it back.
 #[test]
@@ -1771,6 +2251,12 @@ fn lsp_build_json_reports_skipped_languages_for_uncovered_files() {
                 && row["files"].as_u64() == Some(1)
                 && row["sites"].as_u64().unwrap_or(0) >= 1),
         "expected php in lsp.skipped_languages, got: {skipped:?}"
+    );
+    assert_eq!(
+        parsed["lsp"]["sites_shadowed"].as_u64(),
+        Some(0),
+        "{}",
+        parsed["lsp"]
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -4722,7 +5208,7 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
 /// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
 /// `Resolver`) stored in `delta_resolution_meta.resolver_snapshot_blob` must
 /// trigger a clean fallback to full indexing without errors or corrupt graphs,
-/// and the subsequent `DMRSLV06` delta build must achieve exact query parity
+/// and the subsequent `DMRSLV07` delta build must achieve exact query parity
 /// with a cold `--full` build.
 #[test]
 fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
@@ -4756,7 +5242,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
         .unwrap();
     }
 
-    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV06 snapshot.
+    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV07 snapshot.
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 10; }\n",
@@ -4770,7 +5256,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv02-fallback");
 
-    // Subsequent edit must take the DMRSLV06 delta fast path (computing prior
+    // Subsequent edit must take the DMRSLV07 delta fast path (computing prior
     // shared-table keys on demand from SQLite) and match a cold build on every query.
     std::fs::write(
         src.join("math.ts"),
@@ -4781,7 +5267,7 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     assert_eq!(
         delta_build["delta_index_used"].as_bool(),
         Some(true),
-        "DMRSLV06 delta fast path should activate after fallback rebuild: {delta_build}"
+        "DMRSLV07 delta fast path should activate after fallback rebuild: {delta_build}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv03-delta-parity");
 
@@ -5489,8 +5975,9 @@ fn patched_wired_to_edges_three_generation_parity_with_cold() {
 /// no file's stored share of the resolution. A build that puts the whole graph
 /// together from those shares has to add every contract node back.
 ///
-/// The broken script makes the stored status `Partial`, which the scoped
-/// analysis refuses, so the edit takes the path that reassembles the graph.
+/// The broken script makes the stored status `Partial`. The scoped analysis
+/// carries a status that only files cause, and refuses this edit because its
+/// facts changed, so the edit takes the path that reassembles the graph.
 #[test]
 fn an_incremental_build_keeps_every_contract_node() {
     let root = scratch("contract-nodes");

@@ -1329,7 +1329,33 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// collection field read through a typed name; and `*` under a Python file's
 /// `{file}::__all__` when the list is not only the literals written in it. An
 /// earlier payload has none of them.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "159";
+///
+/// 160 recovers SQL triggers, procedures and `CALL`s the grammar cannot read,
+/// gives the calls inside them to the routine, and records the schema a routine
+/// is declared in and which of them are triggers; a trigger that shares its name
+/// with a routine of its file is `{file}::trigger.{name}`. A Rust function-pointer field has no collection element. An
+/// earlier payload of these files has other symbols, calls and spans.
+///
+/// 160 also stops reading a CSS value function (`url()`, `rgb()`, `calc()`) as a
+/// call. An earlier payload of a stylesheet has a `Call` reference for each, which
+/// the ledger lists as an unresolved call.
+///
+/// 160 also indexes static, non-computed data property keys of module-level `const`
+/// object literals and `StyleSheet.create({...})` calls in JS/JSX/TS/TSX as
+/// `SymbolKind::Field` nodes and `JsObjectPart::Field` entries. An earlier
+/// payload lacks those field symbols and `JsObjectPart::Field` facts. The keys
+/// take the room a file's declarations leave under `MAX_FILE_SYMBOLS`; past it
+/// the file is `Partial` over the dropped ones.
+///
+/// 160 also marks a Rust test function by the span of its item, so a production
+/// function of the same name is no longer marked, and records the declaration's
+/// own name of a JS/TS const that is exported under two names.
+///
+/// 161 records other keys for a client call: the names that a response of `fetch`
+/// or axios has itself are none, the fields under the `data` of axios are, and a
+/// call with type arguments or with its URL on the next line is found. An earlier
+/// payload has the old keys, by which breaking-check blocks a correct client.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "161";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

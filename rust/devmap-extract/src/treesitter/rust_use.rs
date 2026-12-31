@@ -887,8 +887,17 @@ fn rust_attribute_is_cfg_not_test_dead_code(text: &str) -> bool {
         && (inner.contains("allow(dead_code)") || inner.contains("expect(dead_code)"))
 }
 
+/// Whether an attribute above the function hands it to the test harness.
+fn rust_fn_is_harness_test(node: Node, source: &str) -> bool {
+    rust_attribute_paths(node, source).iter().any(|path| {
+        crate::wiring::rust_attribute_entry_reason(path)
+            .is_some_and(crate::wiring::is_test_harness_reason)
+    })
+}
+
 /// Collect byte spans of every Rust item/module gated by `#[cfg(test)]` (or
-/// `#[cfg(all(test, ...))]`), plus whether the entire file has `#![cfg(test)]`.
+/// `#[cfg(all(test, ...))]`) and of every `#[test]` function, plus whether the
+/// entire file has `#![cfg(test)]`.
 ///
 /// The third value is the spans whose author allowed dead code outside tests.
 ///
@@ -940,7 +949,9 @@ pub(super) fn collect_rust_cfg_test_spans(
             | "function_signature_item"
             | "field_declaration" => {
                 let span = (node.start_byte(), node.end_byte());
-                if rust_item_has_attr(node, source, rust_attribute_is_cfg_test) {
+                if rust_item_has_attr(node, source, rust_attribute_is_cfg_test)
+                    || (node.kind() == "function_item" && rust_fn_is_harness_test(node, source))
+                {
                     spans.push(span);
                 } else if rust_item_has_attr(node, source, rust_attribute_is_cfg_not_test_dead_code)
                 {
@@ -981,7 +992,9 @@ pub(super) fn exempt_allowed_dead_code(extraction: &mut Extraction, spans: &[(us
 /// - a test file (`WiringKind::TestFile`) or `#![cfg(test)]` file;
 /// - a Rust `#[cfg(test)]` module or item (excluding `#[cfg(not(test))]`);
 /// - a test-harness entry point (`is_test_harness_reason`), plus any symbol
-///   nested inside its span.
+///   nested inside its span. In Rust `rust_cfg_test_spans` holds these: an
+///   inline `#[test]` can share its name with production code, and the wiring
+///   annotation knows only the name.
 pub(super) fn stamp_test_scopes(
     extraction: &mut Extraction,
     rust_cfg_test_spans: &[(usize, usize)],
@@ -1003,7 +1016,8 @@ pub(super) fn stamp_test_scopes(
         .wiring
         .iter()
         .filter(|w| {
-            w.kind == WiringKind::RuntimeEntryPoint
+            extraction.language != "rust"
+                && w.kind == WiringKind::RuntimeEntryPoint
                 && crate::wiring::is_test_harness_reason(&w.details)
         })
         .map(|w| w.target_symbol.clone())

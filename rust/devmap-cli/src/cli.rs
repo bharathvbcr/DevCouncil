@@ -498,19 +498,6 @@ impl Cli {
                 "merge-queue-plan",
                 &["--limit", "--max-targets", "--max-json-bytes"],
             ),
-            Commands::ContextPack(_) => spec(
-                "context-pack",
-                &[
-                    "--budget",
-                    "--max-hops",
-                    "--max-nodes",
-                    "--focal-count",
-                    "--min-confidence",
-                    "--path",
-                    "--language",
-                    "--max-json-bytes",
-                ],
-            ),
         }
     }
 }
@@ -821,9 +808,6 @@ pub(crate) enum Commands {
     /// Alias for `ask --evidence` matching MCP `devmap_ask_evidence`.
     #[command(name = "ask-evidence")]
     AskEvidence(commands::ask::Args),
-    /// Experimental graph-guided context packing (requires `DEVMAP_EXP_CONTEXT_PACK=1`).
-    #[command(name = "context-pack")]
-    ContextPack(commands::context_pack::Args),
     /// Outbound dependencies of a file or symbol.
     #[command(alias = "dependencies")]
     Deps(commands::deps::Args),
@@ -1318,36 +1302,6 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
-        Commands::ContextPack(commands::context_pack::Args {
-            budget,
-            max_hops,
-            max_nodes,
-            focal_count,
-            min_confidence,
-            ..
-        }) => {
-            check_budget(*budget)?;
-            check_confidence(*min_confidence)?;
-            if *max_hops == 0 || *max_hops > devmap_query::CONTEXT_PACK_MAX_HOPS {
-                return Err(format!(
-                    "--max-hops must be between 1 and {}, got {max_hops}",
-                    devmap_query::CONTEXT_PACK_MAX_HOPS
-                ));
-            }
-            if *max_nodes == 0 || *max_nodes > devmap_query::CONTEXT_PACK_MAX_NODES {
-                return Err(format!(
-                    "--max-nodes must be between 1 and {}, got {max_nodes}",
-                    devmap_query::CONTEXT_PACK_MAX_NODES
-                ));
-            }
-            if *focal_count == 0 || *focal_count > devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT {
-                return Err(format!(
-                    "--focal-count must be between 1 and {}, got {focal_count}",
-                    devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT
-                ));
-            }
-            Ok(())
-        }
         Commands::Dead(commands::dead::Args {
             budget,
             min_confidence,
@@ -1762,11 +1716,14 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             targets,
             limit,
             max_targets,
+            budget_ms,
             ..
         }) => devmap_query::contract::validate_merge_queue_plan_inputs(
             targets,
             *max_targets,
             *limit,
+            *budget_ms,
+            devmap_query::MAX_MERGE_QUEUE_BUDGET_MS,
         ),
     }
 }
@@ -1807,7 +1764,6 @@ impl Commands {
             Commands::Ask(args) if args.evidence => "ask_evidence",
             Commands::AskEvidence(_) => "ask_evidence",
             Commands::Ask(_) => "ask",
-            Commands::ContextPack(_) => "context_pack",
             Commands::Deps(_) => "deps",
             Commands::Impact(_) => "impact",
             Commands::Neighbors(_) => "neighbors",
@@ -2280,11 +2236,41 @@ mod tests {
             "merge-queue-plan must accept 32 targets"
         );
 
+        let max_budget_str = devmap_query::MAX_MERGE_QUEUE_BUDGET_MS.to_string();
+        let over_budget_str = (devmap_query::MAX_MERGE_QUEUE_BUDGET_MS + 1).to_string();
+
+        for good_args in [
+            vec!["devmap", "merge-queue-plan", "--block-on-1hop", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--budget-ms", "1", "HEAD"],
+            vec![
+                "devmap",
+                "merge-queue-plan",
+                "--budget-ms",
+                max_budget_str.as_str(),
+                "--block-on-1hop",
+                "HEAD",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(&good_args).unwrap();
+            assert!(
+                validate_limits(&parsed.command).is_ok(),
+                "expected validation success for {good_args:?}"
+            );
+        }
+
         for bad_args in [
             vec!["devmap", "merge-queue-plan", "--max-targets", "0", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--max-targets", "33", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--limit", "0", "HEAD"],
             vec!["devmap", "merge-queue-plan", "--limit", "129", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--budget-ms", "0", "HEAD"],
+            vec![
+                "devmap",
+                "merge-queue-plan",
+                "--budget-ms",
+                over_budget_str.as_str(),
+                "HEAD",
+            ],
             vec![
                 "devmap",
                 "semantic-conflicts",
@@ -2386,6 +2372,39 @@ mod tests {
             })
             .collect();
         Some(substituted)
+    }
+
+    #[test]
+    fn stdio_contract_names_every_merge_queue_plan_flag() {
+        use clap::CommandFactory;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../protocols/devmap/stdio.v4.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let contract: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+        let usage = find_key(&contract, "merge_queue_plan_result")
+            .and_then(|entry| entry["command"].as_str())
+            .expect("merge_queue_plan_result command");
+
+        let cli = Cli::command();
+        let missing: Vec<String> = cli
+            .find_subcommand("merge-queue-plan")
+            .expect("merge-queue-plan subcommand")
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .map(|long| format!("--{long}"))
+            .filter(|flag| !usage.split(['[', ']', ' ']).any(|word| word == flag))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?} missing from {usage:?}");
+    }
+
+    fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        let object = value.as_object()?;
+        object
+            .get(key)
+            .or_else(|| object.values().find_map(|child| find_key(child, key)))
     }
 
     #[test]

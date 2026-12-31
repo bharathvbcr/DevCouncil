@@ -566,6 +566,39 @@ fn a_warm_daemon_follows_a_macro_that_starts_to_declare_a_name() {
     );
 }
 
+/// A file can leave the index without being deleted, by growing past the size
+/// limit, and come back; one can appear; and one can be indexed that has no code.
+#[test]
+fn a_warm_daemon_follows_files_into_and_out_of_the_index() {
+    let grown = format!(
+        "def thing():\n    return 1\n{}",
+        "# filler filler filler filler filler\n".repeat(40_000)
+    );
+    assert_warm_steps_equal_cold(
+        "warm-index-members",
+        &[
+            ("p/__init__.py", ""),
+            ("p/a.py", "def thing():\n    return 1\n"),
+            (
+                "p/u.py",
+                "from p.a import thing\n\ndef u1():\n    return thing()\n",
+            ),
+        ],
+        &[
+            ("p/a.py", &grown),
+            ("p/a.py", "def thing():\n    return 2\n"),
+            (
+                "p/new.py",
+                "from p.a import thing\n\ndef n1():\n    return thing()\n",
+            ),
+            ("p/new.py", ""),
+            ("notes.md", "# Notes\n\nSee `p/a.py`.\n"),
+            ("p/data.json", "{\"a\": 1}\n"),
+            ("p/broken.py", "def (:\n  return\n"),
+        ],
+    );
+}
+
 /// Pointing a re-export at another module moves edges between two files nobody
 /// edited. The warm daemon stored the new edges with the old god nodes and file
 /// coupling, which both still credited `p/a.py`.
@@ -588,4 +621,245 @@ fn a_warm_daemon_recounts_edges_that_moved_between_unedited_files() {
             ("p/__init__.py", "from .a import thing\n"),
         ],
     );
+}
+
+/// Forty files declare `leaf`, so binding the one call to it charges the
+/// budget for each of them.
+const CHARGING: &str = "caller.py";
+
+fn charging_files() -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("p{i}.py"), "def leaf():\n    pass\n".to_string()))
+        .collect();
+    files.push((CHARGING.to_string(), "def run():\n    leaf()\n".to_string()));
+    files
+}
+
+/// A build that takes files from an earlier one does not charge them, so the
+/// warm entry must keep the sum: the next edit is measured against it.
+#[test]
+fn a_warm_entry_keeps_what_the_whole_tree_was_charged() {
+    for through_build in [false, true] {
+        let fixture = Fixture::new("charge");
+        for (path, text) in charging_files() {
+            fs::write(fixture.root.join(path), text).unwrap();
+        }
+        let daemon = fixture.daemon();
+        let charged = || {
+            let generation = fixture.store().latest_generation_id().unwrap().unwrap();
+            let entry = daemon
+                .warm_cache()
+                .take_matching(&fixture.root, generation)
+                .expect("warm entry");
+            let usage = entry.resolution_state.usage;
+            daemon.warm_cache().put(entry);
+            [usage.visits, usage.retained_bytes, usage.evidence_bytes]
+        };
+        daemon
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        let whole = charged();
+        assert!(whole[0] >= 40, "fixture: {whole:?}");
+
+        for round in 2..4 {
+            fs::write(
+                fixture.root.join("z.py"),
+                format!("def z():\n    return {round}\n"),
+            )
+            .unwrap();
+            if through_build {
+                daemon
+                    .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                    .unwrap();
+            } else {
+                fixture.enqueue("z.py");
+                assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+            }
+            let now = charged();
+            assert!(
+                now.iter().zip(whole).all(|(now, whole)| *now >= whole),
+                "round {round}, through_build={through_build}: {now:?} after {whole:?}"
+            );
+        }
+    }
+}
+
+/// A daemon that starts on an earlier build's blobs charges only what it resolves
+/// again, so the first warm entry it keeps has to add what the blobs were charged.
+#[test]
+fn a_warm_entry_made_from_the_cache_on_disk_counts_the_whole_tree() {
+    for through_build in [false, true] {
+        let fixture = Fixture::new("charge-from-disk");
+        for (path, text) in charging_files() {
+            fs::write(fixture.root.join(path), text).unwrap();
+        }
+        let charged = |daemon: &Daemon| {
+            let generation = fixture.store().latest_generation_id().unwrap().unwrap();
+            daemon
+                .warm_cache()
+                .take_matching(&fixture.root, generation)
+                .expect("warm entry")
+                .resolution_state
+                .usage
+                .visits
+        };
+        let first = fixture.daemon();
+        first
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        let whole = charged(&first);
+        drop(first);
+        assert!(whole >= 40, "fixture: {whole}");
+
+        fs::write(fixture.root.join("z.py"), "def z():\n    return 2\n").unwrap();
+        let second = fixture.daemon();
+        if through_build {
+            second
+                .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                .unwrap();
+        } else {
+            fixture.enqueue("z.py");
+            assert_eq!(second.drain_pending_batch().unwrap(), 1);
+        }
+        let now = charged(&second);
+        assert!(
+            now >= whole,
+            "through_build={through_build}: {now} after {whole}"
+        );
+    }
+}
+
+/// A process that starts cold has only the receipt beside the blobs to say what
+/// the tree was charged, so a build that reused files writes it as well.
+#[test]
+fn the_receipt_on_disk_counts_every_build_since_the_full_one() {
+    for through_build in [false, true] {
+        let fixture = Fixture::new("receipt");
+        for (path, text) in charging_files() {
+            fs::write(fixture.root.join(path), text).unwrap();
+        }
+        fixture
+            .daemon()
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        let visits = || -> u64 {
+            let bytes = fs::read(reuse_dir(&fixture.root).join("budget.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["usage"]["visits"]
+                .as_u64()
+                .unwrap()
+        };
+        let whole = visits();
+        assert!(whole >= 40, "fixture: {whole}");
+
+        for round in 1..4 {
+            let added = format!("added{round}.py");
+            fs::write(
+                fixture.root.join(&added),
+                format!("def run{round}():\n    leaf()\n"),
+            )
+            .unwrap();
+            // Another process each time, so nothing is carried in memory.
+            let daemon = fixture.daemon();
+            if through_build {
+                daemon
+                    .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                    .unwrap();
+            } else {
+                fixture.enqueue(&added);
+                assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+            }
+            let now = visits();
+            assert!(
+                now >= whole + 40 * round,
+                "round {round}, through_build={through_build}: {now} after {whole}"
+            );
+        }
+    }
+}
+
+/// A warm daemon keeps its index only while a cold one would build the same. A
+/// Go file nobody indexes, appearing beside an edit, changes what a call in its
+/// package may bind to though no indexed file's symbols or imports change.
+#[test]
+fn an_unindexed_go_file_beside_an_edit_is_answered_like_a_cold_index() {
+    let start = [
+        // Hidden from the index, so only the directory listing shows it.
+        (".gitignore", "zz_*.go\n"),
+        ("go.mod", "module example.com/x\n\ngo 1.27\n"),
+        (
+            "api/handler.go",
+            "package api\n\nfunc Handle(id string) {\n\tif job, ok := lookup(id); ok {\n\t\tjob.record(7)\n\t}\n}\n",
+        ),
+        (
+            "api/job.go",
+            "package api\n\ntype Job struct {\n\tbuf []int\n}\n\nfunc (j *Job) record(e int) {\n\tj.buf = append(j.buf, e)\n}\n",
+        ),
+    ];
+    let edit = [
+        (
+            "api/zz_gen.go",
+            "package api\n\ntype Other struct{}\n\nfunc (Other) record(e int) {}\n",
+        ),
+        ("z.py", "def z():\n    return 2\n"),
+    ];
+    let write = |fixture: &Fixture, files: &[(&str, &str)]| {
+        for (path, source) in files {
+            let path = fixture.root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
+    };
+    let repository = |label: &str| {
+        let fixture = Fixture::new(label);
+        // An ignore file counts only inside a repository.
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&fixture.root)
+            .status()
+            .expect("git init");
+        assert!(git.success());
+        write(&fixture, &start);
+        fixture
+    };
+    let bound = |fixture: &Fixture| {
+        fixture
+            .store()
+            .latest_edges_for_test()
+            .unwrap()
+            .iter()
+            .any(|row| row.starts_with("api/handler.go::Handle>api/job.go::Job.record:"))
+    };
+    let edges = |fixture: &Fixture| {
+        let mut rows = fixture.store().latest_edges_for_test().unwrap();
+        rows.sort();
+        rows
+    };
+    for drained in [false, true] {
+        let warm = repository("go-warm");
+        let daemon = warm.daemon();
+        daemon
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        assert!(bound(&warm), "drained={drained}: fixture");
+
+        write(&warm, &edit);
+        if drained {
+            warm.enqueue("z.py");
+            assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+        } else {
+            let built = daemon
+                .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+                .unwrap();
+            assert_eq!(built["warm_cache_hit"], serde_json::json!(true), "{built}");
+        }
+        assert!(daemon.warm_cache().stats().hits >= 1, "drained={drained}");
+
+        let cold = repository("go-cold");
+        write(&cold, &edit);
+        cold.daemon()
+            .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+            .unwrap();
+        assert_eq!(edges(&warm), edges(&cold), "drained={drained}");
+        assert!(!bound(&warm), "drained={drained}: the edge is stale");
+    }
 }

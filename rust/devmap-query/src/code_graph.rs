@@ -28,16 +28,15 @@ use std::path::Path;
 use std::rc::Rc;
 
 use crate::artifacts::{
-    file_area, refuse_foreign_artifact, string_at, write_atomic, write_consumer_artifact,
+    file_area, publish_atomic, refuse_foreign_artifact, string_at, write_consumer_artifact,
+    Published,
 };
 use crate::engine::byte_span_to_line_range_in;
 use crate::manifest::{entry_root_paths, CONSUMER_MAP_ENGINE, UNWIRED_CANDIDATE_CAP};
 use crate::model::FreshnessInfo;
 use devmap_analyze::model::{AnalysisStatus, AnalysisSummary};
-use devmap_extract::languages::Capability;
 use devmap_extract::model::{
-    confidence_millis, EdgeKind, ExtractedSymbol, Extraction, LineIndex, ParseOutcome, SymbolKind,
-    WiringKind,
+    confidence_millis, EdgeKind, ExtractedSymbol, Extraction, LineIndex, SymbolKind, WiringKind,
 };
 use devmap_resolve::model::ResolvedEdge;
 use serde::ser::SerializeMap;
@@ -330,8 +329,7 @@ pub(crate) fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &s
 
 /// Lightweight per-file flags (`unwired`, `entry_roots`, `file_liveness`)
 /// computed by streaming `file_payloads` one row at a time (decoding only
-/// `wiring`) and reading `Store::generation_edges` directly — zero retained
-/// `Extraction` or `serde_json::Value` graph DOM.
+/// `wiring`) — zero retained `Extraction` or `serde_json::Value` graph DOM.
 pub(crate) struct StoreFileFlags {
     pub(crate) unwired: BTreeSet<String>,
     pub(crate) entry_roots: BTreeSet<String>,
@@ -339,53 +337,22 @@ pub(crate) struct StoreFileFlags {
     pub(crate) file_liveness: BTreeMap<String, (&'static str, String)>,
 }
 
-///
 /// `recorded_unwired` is the generation's own unwired scan, written at build
 /// time by `devmap_analyze::unwired_candidates` — the owner `code_graph.json`
-/// calls too. When it is present it is the unwired set, so a store-direct view
-/// agrees with the artifact, multi-hop dead import chains and isolated import
-/// cycles included. The one-hop inbound join below answers only for a
-/// generation written before the scan was recorded.
+/// calls too. A generation written before the scan was recorded is put to that
+/// owner here, over its stored extractions and edges, so there is one rule for
+/// what wires a file. That reads the whole generation, as the artifact does.
 pub(crate) fn compute_store_file_flags(
     store: &devmap_store::Store,
     edge_index: Option<&devmap_store::GenerationEdges>,
     recorded_unwired: Option<&devmap_analyze::UnwiredScan>,
 ) -> anyhow::Result<StoreFileFlags> {
-    struct FileMeta {
-        path: String,
-        language: String,
-        liveness_candidate: bool,
-        parse_loss: bool,
-        has_imports_cap: bool,
-    }
-
-    let mut non_authoring_importers: BTreeSet<String> = BTreeSet::new();
-    let mut dynamic_forms: BTreeSet<String> = BTreeSet::new();
     let mut entry_roots: BTreeSet<String> = BTreeSet::new();
     let mut file_liveness: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
-    let mut files: Vec<FileMeta> = Vec::new();
 
     store.for_each_latest_file_wiring_until(
         &mut || false,
-        |path, language, parse_outcome, engine, wiring| {
-            // A test, vendored or generated file's dynamic import is no more
-            // production wiring than its static one (#303).
-            let non_authoring = wiring.iter().any(|w| {
-                matches!(
-                    w.kind,
-                    WiringKind::TestFile | WiringKind::Vendored | WiringKind::GeneratedFile
-                )
-            });
-            if non_authoring {
-                non_authoring_importers.insert(path.to_string());
-            }
-            if !non_authoring {
-                for w in wiring {
-                    if w.kind == WiringKind::DynamicImport {
-                        dynamic_forms.insert(w.target_symbol.clone());
-                    }
-                }
-            }
+        |path, language, _parse_outcome, _engine, wiring| {
             if wiring.iter().any(|w| {
                 matches!(
                     w.kind,
@@ -406,100 +373,29 @@ pub(crate) fn compute_store_file_flags(
                 }
                 devmap_extract::model::FileLiveness::Candidate => String::new(),
             };
-            let liveness_candidate =
-                matches!(liveness, devmap_extract::model::FileLiveness::Candidate);
             file_liveness.insert(path.to_string(), (liveness.label(), why));
-
-            let is_parse_failure = matches!(parse_outcome, ParseOutcome::Failed { .. })
-                && !matches!(
-                    engine,
-                    devmap_extract::model::ExtractionEngine::NotApplicable { .. }
-                );
-            let parse_loss =
-                is_parse_failure || matches!(parse_outcome, ParseOutcome::Fallback { .. });
-            let has_imports_cap = devmap_extract::model::capabilities_of(language, engine)
-                .contains(Capability::Imports);
-            files.push(FileMeta {
-                path: path.to_string(),
-                language: language.to_string(),
-                liveness_candidate,
-                parse_loss,
-                has_imports_cap,
-            });
         },
     )?;
 
-    let mut depended_on_by_production: BTreeSet<String> = BTreeSet::new();
-    let mut imported_go_packages: BTreeSet<String> = BTreeSet::new();
-    if let Some(edge_index) = edge_index {
-        for eid in 0..edge_index.len() as u32 {
-            let kind = edge_index.kind(eid);
-            if matches!(
-                kind,
-                EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
-            ) {
-                continue;
-            }
-            if kind != EdgeKind::Imports
-                && confidence_millis(edge_index.confidence(eid)) < EXTRACTED_FLOOR_MILLIS
-            {
-                continue;
-            }
-            let src_file = edge_index.source_file(eid);
-            let dst_file = edge_index.target_file(eid);
-            if src_file == dst_file || non_authoring_importers.contains(src_file) {
-                continue;
-            }
-            if let Some(package_node) = dst_file.strip_prefix("package:") {
-                // `package:./pkg` and a slashless `package:pkg` are the
-                // repository root, whose files have directory `""` below (see
-                // `devmap_analyze::unwired`).
-                let directory = match package_node.rsplit_once('/') {
-                    Some((".", _)) | None => "",
-                    Some((directory, _)) => directory,
-                };
-                imported_go_packages.insert(directory.to_string());
-                continue;
-            }
-            // A synthetic `contract:<path>` boundary node is not a file a
-            // production importer depends on; its member files carry the wiring.
-            if dst_file.starts_with("module:")
-                || dst_file.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
-            {
-                continue;
-            }
-            depended_on_by_production.insert(dst_file.to_string());
+    let unwired = match recorded_unwired {
+        Some(scan) => scan.paths.iter().cloned().collect(),
+        None => {
+            let edges = edge_index
+                .map(|index| {
+                    index
+                        .stored_edges()
+                        .into_iter()
+                        .map(crate::engine::resolved_edge_from_stored)
+                        .collect::<anyhow::Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            devmap_analyze::unwired_candidates(&store.latest_extractions()?, &edges)
+                .paths
+                .into_iter()
+                .collect()
         }
-    }
-
-    if let Some(scan) = recorded_unwired {
-        return Ok(StoreFileFlags {
-            unwired: scan.paths.iter().cloned().collect(),
-            entry_roots,
-            file_liveness,
-        });
-    }
-    let dynamic_refs: BTreeSet<&str> = dynamic_forms.iter().map(String::as_str).collect();
-    let mut unwired: BTreeSet<String> = BTreeSet::new();
-    for file in &files {
-        if depended_on_by_production.contains(file.path.as_str()) {
-            continue;
-        }
-        if file.language == "go" && !imported_go_packages.is_empty() {
-            let dir = file.path.rsplit_once('/').map_or("", |(d, _)| d);
-            if imported_go_packages.contains(dir) {
-                continue;
-            }
-        }
-        if devmap_analyze::unwired::reached_dynamically(&file.path, &dynamic_refs) {
-            continue;
-        }
-        if !file.liveness_candidate || file.parse_loss || !file.has_imports_cap {
-            continue;
-        }
-        unwired.insert(file.path.clone());
-    }
-
+    };
     Ok(StoreFileFlags {
         unwired,
         entry_roots,
@@ -1940,6 +1836,15 @@ pub fn decode_compact(compact: &Value) -> anyhow::Result<Value> {
 /// `force` is set. Identity is `meta.map_engine == "devmap-rust"`; missing that
 /// key is the live Python schema, which writes no engine marker at all.
 pub fn write_code_graph_atomically(path: &Path, json: &str, force: bool) -> anyhow::Result<bool> {
+    publish_code_graph(path, json, force).map(|published| published.changed)
+}
+
+/// [`write_code_graph_atomically`] for a caller that records what it wrote.
+pub(crate) fn publish_code_graph(
+    path: &Path,
+    json: &str,
+    force: bool,
+) -> anyhow::Result<Published> {
     write_consumer_artifact(
         path,
         json.as_bytes(),
@@ -1954,7 +1859,7 @@ pub fn write_code_graph_atomically(path: &Path, json: &str, force: bool) -> anyh
 ///
 /// The bytes written parse to the same value as `json`; they differ only by
 /// whitespace between top-level elements (see [`crate::block_layout`]). Written
-/// over a clone of the previous file by [`write_atomic`], an unchanged segment
+/// over a clone of the previous file by [`crate::write_atomic`], an unchanged segment
 /// stays on the disk blocks it shared with the file this one was cloned from.
 /// The interned encoding does not use this: its string table renumbers on any
 /// insertion, so there is no unchanged region to keep.
@@ -1963,11 +1868,20 @@ pub fn write_verbose_code_graph_atomically(
     json: &str,
     force: bool,
 ) -> anyhow::Result<bool> {
+    publish_verbose_code_graph(path, json, force).map(|published| published.changed)
+}
+
+/// [`write_verbose_code_graph_atomically`] for a caller that records what it wrote.
+pub(crate) fn publish_verbose_code_graph(
+    path: &Path,
+    json: &str,
+    force: bool,
+) -> anyhow::Result<Published> {
     refuse_foreign_artifact(path, force, "/meta/map_engine", "code graph")?;
     let previous = read_previous_layout(path);
     let laid_out =
         crate::block_layout::lay_out(json, previous.as_deref(), CODE_GRAPH_EXPORT_MAX_BYTES);
-    Ok(write_atomic(path, &laid_out)?)
+    Ok(publish_atomic(path, &laid_out)?)
 }
 
 /// The bytes of the file about to be replaced, as a layout hint. Absent, not a
@@ -1999,7 +1913,7 @@ mod tests {
     use crate::model::StampedFreshness;
     use devmap_analyze::model::{AnalysisStatus, CommunityReport, DeadSymbolReport};
     use devmap_extract::extract_file;
-    use devmap_extract::model::Confidence;
+    use devmap_extract::model::{Confidence, ParseOutcome};
 
     fn edge(source: &str, target: &str, kind: EdgeKind, confidence: Confidence) -> ResolvedEdge {
         ResolvedEdge {

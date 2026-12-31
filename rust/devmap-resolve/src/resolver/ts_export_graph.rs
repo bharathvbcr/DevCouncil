@@ -97,9 +97,12 @@ impl Resolver {
                 if local != export.exported_name
                     && export.exported_name != "default"
                     && self
-                        .file_symbols
-                        .get(&ext.file_path)
-                        .is_some_and(|symbols| symbols.iter().any(|symbol| symbol == local))
+                        .file_symbols_get(&ext.file_path)
+                        .is_some_and(|symbols| {
+                            self.interner
+                                .lookup_str(local)
+                                .is_some_and(|lid| symbols.contains(&lid))
+                        })
                 {
                     node.named_reexports
                         .entry(export.exported_name.clone())
@@ -190,15 +193,13 @@ impl Resolver {
         let node = self.ts_export_graph.get(module_file)?;
         if let Some(target) = node.namespace_reexports.get(segment) {
             return self
-                .file_symbols
-                .contains_key(target.as_str())
+                .file_symbols_contains(target.as_str())
                 .then(|| target.clone());
         }
         if let Some((target_file, source_name)) = node.named_reexports.get(segment) {
             if source_name == "*" {
                 return self
-                    .file_symbols
-                    .contains_key(target_file.as_str())
+                    .file_symbols_contains(target_file.as_str())
                     .then(|| target_file.clone());
             }
             return self.ts_export_graph_resolve_namespace_segment_inner(
@@ -269,11 +270,13 @@ impl Resolver {
         if let Some(hit) = self.lookup_in_package(module_file, name) {
             return Some(hit);
         }
-        let hits = self.symbol_index.get(name)?;
+        let hits = self.symbol_index_get(name)?;
         let mut callable: Option<String> = None;
-        for (path, kind, fam, identity) in hits {
+        for &(path_id, kind, fam, identity_id) in hits {
+            let path = self.resolve_path(path_id);
+            let identity = self.resolve_str(identity_id);
             if path != module_file
-                || *fam != LangFamily::JsTs
+                || fam != LangFamily::JsTs
                 || !self.declared_at_file_level(path, identity)
             {
                 continue;

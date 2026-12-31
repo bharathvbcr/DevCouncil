@@ -55,7 +55,7 @@ One canonical owner per concern. Other repos hold thin adapters only.
 | Verification and evidence | `dc-verify` / `dc-evidence`. Manvi has its own `serve/verify.go` checks (V, overlap extent U) | DevCouncil | Manvi's `work.verify.task` delegates to dcverify, keeping only orchestration |
 | Task and lease state | `dc-store` defines `SCHEMA_VERSION` 12 and `WORKBENCH_SCHEMA` 20 (V). Waylode reads execution tasks read-only and vendors the workbench API; `tasks/file_tasks.rs` reads Markdown briefs, it is not a store (V) | DevCouncil schema; Manvi's `work.*` is a client; Waylode is the board UI | Keep schema ownership clear across consumer manifests |
 | Policy decisions (command/write gate, grants) | Code in DevCouncil `backend/go_orchestrator/policy`, `gate`, `grants` (V). Manvi wraps it (`serve/policy.go`, V). Waylode hooks reach it through Waylode's harness "guard_command" helper in its `src-tauri/` crate → `manvi serve` (I) | DevCouncil decides; Manvi and Waylode enforce | Marketing calls it "Manvi's command gate". Say "DevCouncil policy, enforced by Manvi and Waylode" |
-| `devcouncil_*` task tools (checkout, renew, verify, release, …) | DevCouncil's MCP registry has 8 tools; Manvi's native table has ~54, of which ~8 share names with DevCouncil's. Manvi's other tools are harness tools (exec, write_file, subagents) | DevCouncil owns the shared task tools; Manvi owns its harness tools | Give the ~8 shared tools one implementation in a DevCouncil Go package that both register |
+| `devcouncil_*` task tools (checkout, renew, verify, release, …) | DevCouncil's MCP registry has 9 tools; Manvi's native table has ~54, of which all 9 share names with DevCouncil's (`devcouncil_get_diff`, `devcouncil_checkout_task`, `devcouncil_renew_lease`, `devcouncil_release_task`, `devcouncil_next_task`, `devcouncil_verify_task`, `devcouncil_get_gaps`, `devcouncil_policy_check_write`, `devcouncil_policy_check_command`). Manvi's other tools are harness tools (exec, write_file, subagents) | DevCouncil owns the shared task tools (`backend/go_orchestrator/dc/toolspecs.go`); Manvi owns its harness tools | Finish replacing Manvi's copied tool declarations with direct `dc.SharedToolSpec*` delegation |
 | Agent runtime: turn loop, providers, local models, managed runs, TUI | Manvi (V) | Manvi | None |
 | Worktrees, sessions, collisions, claims, load, git, board UI | Waylode (V) | Waylode | None |
 | Wiring into agent hosts (MCP registration, hooks, plugins) | Three engines: `devmap integrate` (owns the host table), `dev integrate`, and Waylode's Connect flow (`agentIntegration.ts`, `claude_hook.rs`, `agy_plugin.rs`) (V) | One engine in DevCouncil; Waylode is its UI | Route `dev integrate` and Waylode Connect through the one host table |
@@ -135,9 +135,10 @@ Manvi-based agent, such as Vani, a computer-use arm.
   pins them, by design. Today that is a sibling `replace` at `v0.0.0`. Target: the same packages under a
   tag (section 3). The README sentence "reaches every one of them across a process boundary, linking none"
   is false for Go today and must be corrected now, not when the target lands.
-- **Shared task tools:** about 8 tool names appear in both DevCouncil's MCP registry and Manvi's
-  native table (I). Those task tools get one implementation in a DevCouncil Go package, and both
-  register it. Manvi's other ~34 tools are harness tools and stay in Manvi.
+- **Shared task tools:** 9 tool names appear in both DevCouncil's MCP registry
+  (`backend/go_orchestrator/dc/toolspecs.go`) and Manvi's native table
+  (`manvi/devcouncil/tools.go`) (V). Those task tools get one implementation in a DevCouncil Go package, and both
+  register it. Manvi's other tools are harness tools and stay in Manvi.
 
 **Jarvis: the computer-use arm.** The owner defines Jarvis as the computer-use arm for Manvi, for
 Vani and for agents still to come (2026-11-22). Jarvis already ships a `vani` profile and policy
@@ -330,10 +331,11 @@ Waylode's vendored copies record DevCouncil revisions that must be kept aligned.
 
 **The fix has two parts.**
 
-*A compatibility window.* Today `CURRENT_SCHEMA_VERSION` is 48 and `MIN_READER_SCHEMA_VERSION` is 48
-(`rust/devmap-store/src/schema.rs:2717,2759`, V). Schemas 30–47 shared one window, so a consumer did not
+*A compatibility window.* Today `CURRENT_SCHEMA_VERSION` is 49 and `MIN_READER_SCHEMA_VERSION` is 48
+(`rust/devmap-store/src/schema.rs`, V). Schemas 30–47 shared one window, so a consumer did not
 have to move on every additive bump. Schema 48 closed it: it moved rows an older reader selects, and
-that reader would leave out caveats without an error. The next additive bump opens a new window from 48.
+that reader would leave out caveats without an error. Schema 49 is additive and opened a new window from
+48, so a schema 48 reader still reads a schema 49 store.
 Target:
 
 - Each module publishes the schema it writes and the oldest reader it supports. Each consumer

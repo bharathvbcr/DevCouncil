@@ -1,0 +1,165 @@
+{
+  "mode": "abba",
+  "rounds": 12,
+  "binaries": {
+    "a": {
+      "path": "devmap-base",
+      "sha256": "ba86aa072d724259ff74c8a2ffe7c528ab7e04f7e0aea1657574a067184be67e"
+    },
+    "b": {
+      "path": "devmap-head",
+      "sha256": "97edca3254560f1a4c78633fe07c61c320ffb948ec4013b66eb49e7924894120"
+    }
+  },
+  "corpora": [
+    {
+      "name": "DevCouncil",
+      "repo": "corpus/DevCouncil",
+      "store": {
+        "db_path": "DevCouncil.sqlite",
+        "db_bytes": 399638528,
+        "db_mib": 381.12,
+        "generation_id": 1,
+        "indexed_files": 3813,
+        "scoped_attribution_rows": 54712,
+        "default_file": "docs/verify-sandbox-security-impact.md",
+        "default_symbol": "backend/go_orchestrator/cmd/dcinstall/main_test.go::TestAnUnknownVerbIsAUsageError"
+      },
+      "bytes_saved_on_disk": 0,
+      "noise_floor_ms": 6.26,
+      "queries": {
+        "snapshots_all": {
+          "args": [
+            "snapshots"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 10.19,
+              "median_ms": 10.52,
+              "max_ms": 11.58,
+              "spread_ms": 1.39,
+              "peak_rss_mib_median": 15.25,
+              "peak_rss_mib_max": 15.31
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 10.18,
+              "median_ms": 10.85,
+              "max_ms": 11.87,
+              "spread_ms": 1.69,
+              "peak_rss_mib_median": 15.16,
+              "peak_rss_mib_max": 15.34
+            }
+          },
+          "delta": {
+            "min_ms_saved": 0.01,
+            "median_ms_saved": -0.33,
+            "speedup_median": 0.97,
+            "peak_rss_mib_saved": 0.09
+          }
+        },
+        "snapshots_file": {
+          "args": [
+            "snapshots",
+            "docs/verify-sandbox-security-impact.md"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 9.07,
+              "median_ms": 9.83,
+              "max_ms": 10.21,
+              "spread_ms": 1.14,
+              "peak_rss_mib_median": 14.34,
+              "peak_rss_mib_max": 14.42
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 9.3,
+              "median_ms": 9.92,
+              "max_ms": 13.74,
+              "spread_ms": 4.44,
+              "peak_rss_mib_median": 14.17,
+              "peak_rss_mib_max": 14.31
+            }
+          },
+          "delta": {
+            "min_ms_saved": -0.23,
+            "median_ms_saved": -0.09,
+            "speedup_median": 0.99,
+            "peak_rss_mib_saved": 0.17
+          }
+        },
+        "explore": {
+          "args": [
+            "explore",
+            "lock_conn"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 75.64,
+              "median_ms": 76.71,
+              "max_ms": 78.21,
+              "spread_ms": 2.57,
+              "peak_rss_mib_median": 107.38,
+              "peak_rss_mib_max": 107.53
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 60.24,
+              "median_ms": 61.4,
+              "max_ms": 77.68,
+              "spread_ms": 17.44,
+              "peak_rss_mib_median": 67.26,
+              "peak_rss_mib_max": 69.45
+            }
+          },
+          "delta": {
+            "min_ms_saved": 15.4,
+            "median_ms_saved": 15.31,
+            "speedup_median": 1.25,
+            "peak_rss_mib_saved": 40.12
+          }
+        },
+        "impact": {
+          "args": [
+            "impact",
+            "lock_conn"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 12,
+              "min_ms": 84.59,
+              "median_ms": 85.52,
+              "max_ms": 87.38,
+              "spread_ms": 2.79,
+              "peak_rss_mib_median": 109.1,
+              "peak_rss_mib_max": 109.38
+            },
+            "b": {
+              "n": 12,
+              "min_ms": 80.54,
+              "median_ms": 81.8,
+              "max_ms": 87.05,
+              "spread_ms": 6.51,
+              "peak_rss_mib_median": 73.8,
+              "peak_rss_mib_max": 74.58
+            }
+          },
+          "delta": {
+            "min_ms_saved": 4.05,
+            "median_ms_saved": 3.72,
+            "speedup_median": 1.05,
+            "peak_rss_mib_saved": 35.3
+          }
+        }
+      }
+    }
+  ]
+}

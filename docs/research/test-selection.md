@@ -2,9 +2,9 @@
 
 - **Study ID**: `test-selection`
 - **Repository**: `DevCouncil`
-- **Flag**: `DEVMAP_EXP_TEST_SELECTION` (environment variable, reserved for the one prototype stage 2 allows; stage 1 measures shipped code and needs no flag)
-- **Code references**: `benchmarks/test-selection/`, `rust/dc-regress-store/src/lib.rs` (`StoreGraph::affected_tests`), `rust/devmap-cli/src/commands/{blast,affected}.rs`
-- **Status**: `active`
+- **Flag**: `DEVMAP_EXP_TEST_SELECTION` (environment variable; it selected the one prototype stage 2 allowed and was removed on graduation)
+- **Code references**: `benchmarks/test-selection/`, `rust/dc-regress/src/rust_tests.rs`, `rust/dc-regress-store/src/lib.rs` (`StoreGraph::affected_tests`, `widen_affected_tests_report`)
+- **Status**: `adopt` (graduated for Rust; the benchmark has not been rerun on the graduated code, see "Graduation")
 - **Owning loop**: `dc-regress`
 
 The sections up to and including "Refuting result" were committed before any
@@ -205,12 +205,12 @@ had at least one of these causes:
 
 ### The prototype
 
-`rust/devmap-cli/src/commands/test_widen.rs`, on only when
-`DEVMAP_EXP_TEST_SELECTION=1`, has one rule per cause: walk to depth 16 when the
+`rust/devmap-cli/src/commands/test_widen.rs` (at commit `5c946751`; deleted on
+graduation), on only when `DEVMAP_EXP_TEST_SELECTION=1`, had one rule per cause: walk to depth 16 when the
 first walk finds no test; select a changed Rust file that has inline tests; and
 select the `tests/` of every Cargo package that builds a binary from the changed
 package, directly or through workspace dependencies. With the flag off, the
-selections of all four repositories are identical to those of the unmodified
+selections of all four repositories were identical to those of the unmodified
 build.
 
 On the tuning repositories, which it was designed on, it missed none of the 124
@@ -302,16 +302,16 @@ faults would have missed none of them.
 ## Decision
 
 **Study verdict: H1 and H3 refuted, H2 supported. The prototype met all five
-adoption conditions: adopt, for Rust, as specified below. Ledger status: `active`
-pending a graduation PR**, because this ledger's `adopt` requires the flag to be
-gone from the code.
+adoption conditions: adopt, for Rust, as specified below. Ledger status: `adopt`.**
+The flag is gone from the code; "Graduation" says what replaced the prototype and
+what is still unmeasured.
 
 **Owner decision, 2026-12-25: adopt, for Rust.** The handover spec below is
 released to the owning loops.
 
 - **Adopt** the rule "a Rust change selects the integration tests of every binary
   built from it, and its own inline tests".
-- **Do not graduate the prototype's code as it stands.** Review found defects,
+- **Do not graduate the prototype's code as it stood.** Review found defects,
   listed below. None is triggered by the `ripgrep` or `just` manifests.
 - **No claim** for Python, Go, TypeScript or Java, nor about agent success, tokens
   or time. The deeper-walk rule changed 4 faults outside Rust, too few to judge.
@@ -334,7 +334,7 @@ mutants reproduce it:
 
 **3. `dc-regress` (`StoreGraph::affected_tests`): the Rust rule, shared by `blast`
 and `affected`, and served the same by the CLI, the daemon and MCP.** Beyond what
-`test_widen.rs` does, it must:
+`test_widen.rs` did, it must:
 
 - identify packages by manifest path, not name (today a fixture with the same
   package name removes the real package's tests);
@@ -353,3 +353,39 @@ and `affected`, and served the same by the CLI, the daemon and MCP.** Beyond wha
 on `ripgrep` and `just`, apart from differences these fixes explain, the other
 seven repositories' selections do not change, and each defect above has a test.
 Then remove the flag and set the ledger to `adopt`.
+
+## Graduation
+
+The Rust rule now lives in `rust/dc-regress/src/rust_tests.rs` and is applied by
+`blast` and `affected` in the CLI, the daemon and MCP, without a flag. Every figure
+on this page was measured on the prototype or on the shipped selector before it.
+
+**The acceptance rerun was not done.** The condition above asks
+`benchmarks/test-selection` to reproduce the prototype's selections on `ripgrep`
+and `just`, and the other seven repositories' selections to stay as they were.
+None of the nine was rerun on the graduated code. The defects listed above have
+tests; the figures do not carry over until someone runs it. `arms.py --prototype`
+takes a build of `5c946751` for that comparison.
+
+How the graduated rule differs from the prototype:
+
+- **Links between crates.** Dependencies are followed by path across the whole
+  repository, with or without a shared workspace. Within a workspace they are also
+  followed by package name, and `[workspace.dependencies]`, `[patch]` and
+  `package.workspace` are read.
+- **Crates the workspace excludes** are not selected. When one builds a binary from
+  the change and has integration tests, the answer is incomplete and names it.
+- **Crates Cargo refuses to build**, because an enclosing workspace does not list
+  them, are left out without a note: none of their tests can run.
+- **Manifests that are not TOML** make the answer incomplete only where the change
+  depends on one. Templates and fixtures broken on purpose do not.
+- **Which tree.** `blast` reads the indexed commit. `affected` reads the indexed
+  working tree, uncommitted files included.
+
+What it still does not see, and does not report as missing:
+
+- a test that runs a binary its own crate does not depend on, for example one that
+  finds another crate's program in `target/`;
+- patches and path overrides given in `.cargo/config.toml`;
+- a change to a file that is not Rust source, such as an embedded asset or a
+  manifest, which the Rust rule does not look at.

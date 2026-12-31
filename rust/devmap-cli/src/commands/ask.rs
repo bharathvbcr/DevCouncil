@@ -3,7 +3,8 @@ use devmap_query::ResolutionAvailability;
 use crate::cli::Cli;
 use crate::output::{
     emit_honesty_summary, emit_honesty_summary_prefixed, emit_recovery, emit_scope, emit_search,
-    emit_text_footer, emit_truncation, emit_unavailable, open_for_read, TextFooter, WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, open_for_one_question, open_for_read,
+    TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -73,7 +74,7 @@ fn run_with_evidence(cli: &Cli, args: &Args, evidence: bool) -> anyhow::Result<(
         }
     } else {
         let scope = devmap_query::SymbolScope::new(paths, languages)?;
-        let store = open_for_read(cli)?;
+        let store = open_for_one_question(cli)?;
         let engine = store.engine();
         let resp = engine.ask_scoped(question, *budget, *min_confidence, scope.as_ref())?;
         if cli.json {

@@ -198,6 +198,19 @@ impl Store {
         Self::pending_watermark_in(&conn)
     }
 
+    /// The paths queued after `watermark` was read, oldest first, as they are stored.
+    /// For a build that is about to replace this store: what was asked of it since
+    /// has to be asked of the new one.
+    pub fn pending_paths_after(&self, watermark: &PendingWatermark) -> Result<Vec<String>> {
+        let conn = lock_conn(&self.conn)?;
+        Self::check_pending_epoch(&conn, watermark)?;
+        let mut after = conn.prepare(
+            "SELECT path FROM pending_paths WHERE revision > ?1 ORDER BY revision, path",
+        )?;
+        let paths = after.query_map([watermark.revision], |row| row.get(0))?;
+        paths.collect()
+    }
+
     fn check_pending_epoch(conn: &Connection, watermark: &PendingWatermark) -> Result<()> {
         if Self::pending_watermark_in(conn)?.epoch != watermark.epoch {
             return Err(refusal(
@@ -214,7 +227,7 @@ impl Store {
         Self::check_repo_root_in(&conn, &root)
     }
 
-    pub(super) fn normalized_repo_root(root: &Path) -> Result<String> {
+    pub(crate) fn normalized_repo_root(root: &Path) -> Result<String> {
         let absolute = root
             .canonicalize()
             .or_else(|error| {
@@ -335,6 +348,9 @@ impl Store {
             "UPDATE pending_state SET repo_root = ?1 WHERE singleton = 1",
             [root],
         )?;
+        if previous.is_none() {
+            Self::name_the_first_checkout(conn, root)?;
+        }
         Ok(previous)
     }
 
@@ -669,7 +685,6 @@ impl Store {
         before_apply: &dyn Fn(),
     ) -> Result<PendingReconcile> {
         self.bind_repo_root(root)?;
-        let indexed: BTreeSet<String> = self.latest_file_hashes()?.into_keys().collect();
         let rows: Vec<(String, f64, u32, i64)> = {
             let conn = lock_conn(&self.conn)?;
             let mut stmt = conn.prepare(
@@ -682,6 +697,11 @@ impl Store {
                 .collect::<Result<Vec<_>>>()?;
             rows
         };
+        if rows.is_empty() {
+            before_apply();
+            return Ok(PendingReconcile::default());
+        }
+        let indexed: BTreeSet<String> = self.latest_file_hashes()?.into_keys().collect();
 
         let mut outcome = PendingReconcile::default();
         // One memo for the whole sweep: 51,136 rows were measured on the live
@@ -954,5 +974,39 @@ impl Store {
             tx.execute("DELETE FROM pending_paths WHERE path = ?1", params![path])?;
         }
         tx.commit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn reconcile_pending_paths_skips_latest_file_hashes_when_empty() {
+        let store = Store::open_in_memory().expect("open in-memory store");
+        // Drop `generations` so any call to `latest_file_hashes()` fails immediately.
+        {
+            let conn = lock_conn(&store.conn).expect("lock conn");
+            conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE generations;")
+                .expect("drop generations");
+        }
+        assert!(
+            store.latest_file_hashes().is_err(),
+            "sanity check: latest_file_hashes must fail when generations table is absent"
+        );
+
+        let before_apply_called = AtomicBool::new(false);
+        let root = std::env::temp_dir();
+        let outcome = store
+            .reconcile_pending_paths_with(&root, &|| {
+                before_apply_called.store(true, Ordering::SeqCst);
+            })
+            .expect("empty pending_paths must short-circuit before latest_file_hashes");
+        assert_eq!(outcome, PendingReconcile::default());
+        assert!(
+            before_apply_called.load(Ordering::SeqCst),
+            "before_apply hook must still run on empty pending_paths"
+        );
     }
 }

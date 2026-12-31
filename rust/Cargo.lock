@@ -402,6 +402,7 @@ dependencies = [
  "devmap-extract",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

@@ -1,4 +1,6 @@
-use super::imports::{apply_go_replace, INFERRED_GO_MODULE_DIR};
+use super::imports::apply_go_replace;
+#[cfg(feature = "parse")]
+use super::imports::INFERRED_GO_MODULE_DIR;
 use super::*;
 use devmap_extract::GoModule;
 
@@ -628,6 +630,84 @@ fn the_suffix_tier_answers_only_for_files_no_go_mod_covers() {
         nested.resolve_go_import("othersub2/i.go", spec),
         ["deep/nested/pkg/n.go"],
         "a sibling whose name merely starts with the module's directory is not"
+    );
+}
+
+/// The standard library's own source, read from its `src` directory or from the
+/// repository that holds it. The module is `std`, the imports are not `std/...`.
+#[test]
+#[cfg(feature = "parse")]
+fn the_standard_librarys_source_finds_its_own_packages() {
+    for src in ["", "src"] {
+        let at = |path: &str| {
+            if src.is_empty() {
+                path.to_string()
+            } else {
+                format!("{src}/{path}")
+            }
+        };
+        let extractions: Vec<_> = [
+            ("fmt/print.go", "package fmt\nfunc Println() {}\n"),
+            ("net/http/server.go", "package http\nfunc Serve() {}\n"),
+            ("cmd/go/main.go", "package main\nfunc main() {}\n"),
+            ("cmd/internal/obj/o.go", "package obj\nfunc O() {}\n"),
+        ]
+        .iter()
+        .map(|(path, source)| devmap_extract::extract_file(&at(path), source))
+        .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        resolver.index_go_modules(&[
+            module(src, "std", &[]),
+            module(&at("cmd"), "cmd", &[]),
+            module("tools", "example.com/tools", &[]),
+        ]);
+        for importer in ["net/http/server.go", "cmd/go/main.go"] {
+            for (spec, file) in [
+                ("fmt", Some("fmt/print.go")),
+                ("net/http", Some("net/http/server.go")),
+                ("cmd/internal/obj", Some("cmd/internal/obj/o.go")),
+                ("net/nowhere", None),
+                ("example.com/other/net/http", None),
+            ] {
+                assert_eq!(
+                    resolver.resolve_go_import(&at(importer), spec),
+                    file.map(at).into_iter().collect::<Vec<_>>(),
+                    "{spec} from {importer} with the source in {src:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A folder of an ordinary module that is called like a package of the standard
+/// library is not that package, not even beside a copy of the library's source.
+#[test]
+#[cfg(feature = "parse")]
+fn an_ordinary_module_does_not_import_the_standard_library_from_the_tree() {
+    let extractions: Vec<_> = [
+        ("net/http/own.go", "package http\nfunc Own() {}\n"),
+        (
+            "third/go/src/net/http/server.go",
+            "package http\nfunc Serve() {}\n",
+        ),
+        ("cmd/tool/main.go", "package main\nfunc main() {}\n"),
+    ]
+    .iter()
+    .map(|(path, source)| devmap_extract::extract_file(path, source))
+    .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    resolver.index_go_modules(&[
+        module("", "example.com/app", &[]),
+        module("third/go/src", "std", &[]),
+    ]);
+    assert!(resolver
+        .resolve_go_import("cmd/tool/main.go", "net/http")
+        .is_empty());
+    assert_eq!(
+        resolver.resolve_go_import("third/go/src/net/http/server.go", "net/http"),
+        ["third/go/src/net/http/server.go"]
     );
 }
 

@@ -1556,7 +1556,7 @@ def main(argv: list[str] | None = None) -> int:
         "--include-experimental-arms",
         action="store_true",
         default=False,
-        help="Also run the flag-gated experimental arm (DEVMAP_EXP_SUSPECTS_FUSION=1)",
+        help="Refused: the fusion it enabled is the default now",
     )
     parser.add_argument(
         "--skip-lsp",
@@ -1565,6 +1565,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip LSP baseline queries when external language servers are not installed on the host",
     )
     args = parser.parse_args(argv)
+    if args.include_experimental_arms:
+        parser.error(
+            "--include-experimental-arms is refused: devmap no longer reads "
+            "DEVMAP_EXP_SUSPECTS_FUSION, so the experimental arm would repeat the default"
+        )
     if args.repeats < 1:
         raise SystemExit("--repeats must be >= 1")
 
@@ -1905,20 +1910,6 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     args.repeats,
                 )
-                dm_susp_exp: dict | None = None
-                if args.include_experimental_arms:
-                    dm_susp_exp = run_repeated(
-                        lambda: run_devmap_suspects(
-                            devmap_bin,
-                            db_until,
-                            wt,
-                            case["symptom_symbol"],
-                            case["symptom_file"],
-                            case["since_commit"],
-                            extra_env={"DEVMAP_EXP_SUSPECTS_FUSION": "1"},
-                        ),
-                        args.repeats,
-                    )
                 blame_res = run_repeated(
                     lambda: run_git_blame_recency(wt, case["symptom_file"], case["since_commit"], case["until_commit"]),
                     args.repeats,
@@ -1932,34 +1923,6 @@ def main(argv: list[str] | None = None) -> int:
                     }
                     for rep in (dm_susp.get("repeat_results") or [dm_susp])
                 ]
-                dm_susp_exp_row: dict | None = None
-                if dm_susp_exp is not None:
-                    dm_exp_rank = compute_rank_metrics(dm_susp_exp["ranked_commits"], case["culprit_commit"])
-                    dm_exp_reps = [
-                        {
-                            **compute_rank_metrics(rep.get("ranked_commits", []), case["culprit_commit"]),
-                            "wall_s": rep.get("wall_s"),
-                        }
-                        for rep in (dm_susp_exp.get("repeat_results") or [dm_susp_exp])
-                    ]
-                    dm_susp_exp_row = {
-                        **dm_exp_rank,
-                        "query": dm_susp_exp["query"],
-                        "complete": dm_susp_exp["complete"],
-                        "refused": dm_susp_exp["refused"],
-                        "waylode_available": dm_susp_exp["waylode_available"],
-                        "waylode_walk_incomplete": dm_susp_exp["waylode_walk_incomplete"],
-                        "unavailable": dm_susp_exp["unavailable"],
-                        "cone_size": dm_susp_exp["cone_size"],
-                        "blamed_symbols": dm_susp_exp["blamed_symbols"],
-                        "wall_s": dm_susp_exp["wall_s"],
-                        "wall_samples_s": dm_susp_exp["wall_samples_s"],
-                        "wall_min_s": dm_susp_exp["wall_min_s"],
-                        "wall_median_s": dm_susp_exp["wall_median_s"],
-                        "wall_max_s": dm_susp_exp["wall_max_s"],
-                        "wall_iqr_s": dm_susp_exp["wall_iqr_s"],
-                        "repeat_metrics": dm_exp_reps,
-                    }
                 blame_repeat_metrics = [
                     {
                         **compute_rank_metrics(rep.get("ranked_commits", []), case["culprit_commit"]),
@@ -1996,11 +1959,6 @@ def main(argv: list[str] | None = None) -> int:
                         "wall_iqr_s": dm_susp["wall_iqr_s"],
                         "repeat_metrics": dm_susp_repeat_metrics,
                     },
-                    **(
-                        {"devmap_suspects_exp": dm_susp_exp_row}
-                        if dm_susp_exp_row is not None
-                        else {}
-                    ),
                     "git_blame_recency": {
                         **bl_rank,
                         "complete": blame_res["complete"],
@@ -2068,11 +2026,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         for rname in repo_by_name
     }
-    suspects_arms = (
-        "devmap_suspects",
-        *(("devmap_suspects_exp",) if args.include_experimental_arms else ()),
-        "git_blame_recency",
-    )
+    suspects_arms = ("devmap_suspects", "git_blame_recency")
     suspects_overall = {
         arm: aggregate_suspects_arm(suspects_rows, arm)
         for arm in suspects_arms
@@ -2101,7 +2055,7 @@ def main(argv: list[str] | None = None) -> int:
             "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "repeats": args.repeats,
             "offline_measurement": True,
-            "experimental_arms": bool(args.include_experimental_arms),
+            "experimental_arms": False,
             "peer_adapters": [adapter.name for adapter, _ in peer_adapters],
             "excluded_owner_repos": sorted(EXCLUDED_OWNER_REPOS),
             "binaries": binaries_prov,

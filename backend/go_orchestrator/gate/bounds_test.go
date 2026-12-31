@@ -74,25 +74,104 @@ var adversarialShapes = []struct {
 // not a benchmark, and a loose budget is one that does not go red on a busy
 // machine. What it catches is the shape that grows without limit, which is the
 // only thing worth failing over.
+//
+// A decision over the budget is timed again, and the fastest of the attempts
+// counts. The clock also runs while a busy machine runs something else, and that
+// can hold up one attempt; work that is really there is slow every time.
+//
+// A machine can also be slow for every attempt: a loaded CI runner took 2.02 s
+// over a word that takes 0.07 s elsewhere. So a decision over the budget is
+// then held against the shorter input of its shape, timed on the same machine.
 func TestEveryCommandDecidesInBoundedTime(t *testing.T) {
-	const budget = 2 * time.Second
+	const attempts = 3
 	for _, shape := range adversarialShapes {
+		var shorter decisionCost
 		for _, n := range []int{1000, 20000, 100000} {
 			command := shape.make(n)
-			g := newGate(t, nil)
-			start := time.Now()
-			d, err := g.EvaluateCommand(command, boundsTask())
-			elapsed := time.Since(start)
-			if err != nil {
-				t.Fatalf("%s n=%d: %v", shape.name, n, err)
+			var d policy.Decision
+			var elapsed time.Duration
+			for attempt := range attempts {
+				g := newGate(t, nil)
+				start := time.Now()
+				decision, err := g.EvaluateCommand(command, boundsTask())
+				took := time.Since(start)
+				if err != nil {
+					t.Fatalf("%s n=%d: %v", shape.name, n, err)
+				}
+				if attempt == 0 || took < elapsed {
+					d, elapsed = decision, took
+				}
+				if elapsed <= decisionBudget {
+					break
+				}
+				t.Logf("%s n=%d: attempt %d took %v", shape.name, n, attempt+1, took.Round(time.Millisecond))
 			}
-			if elapsed > budget {
-				t.Errorf("%s n=%d (%d bytes) took %v to decide, over the %v budget; "+
-					"cost is growing with an input the caller controls",
-					shape.name, n, len(command), elapsed.Round(time.Millisecond), budget)
+			cost := decisionCost{bytes: len(command), took: elapsed}
+			if why := cost.unbounded(shorter); why != "" {
+				t.Errorf("%s n=%d (%d bytes) took at least %v to decide in each of %d attempts, over the %v budget; %s",
+					shape.name, n, len(command), elapsed.Round(time.Millisecond), attempts, decisionBudget, why)
 			}
+			shorter = cost
 			t.Logf("%-28s n=%-7d %8d bytes  %-22s %v",
 				shape.name, n, len(command), verdictOf(d), elapsed.Round(time.Millisecond))
+		}
+	}
+}
+
+const (
+	// decisionBudget is what a decision may take with no questions asked.
+	decisionBudget = 2 * time.Second
+	// decisionCeiling is what no machine's slowness excuses.
+	decisionCeiling = 5 * decisionBudget
+	// costGrowth is how much more a byte may cost in the longer input. The
+	// lengths tested are at least five times apart, so work that grows with
+	// the square of the length passes it.
+	costGrowth = 3
+)
+
+// decisionCost is the time one decision took over a command of some length.
+type decisionCost struct {
+	bytes int
+	took  time.Duration
+}
+
+// unbounded says why c is not the cost of bounded work, or nothing when it is.
+// shorter is the same shape at a smaller length, or zero when there is none, and
+// then the budget alone decides.
+func (c decisionCost) unbounded(shorter decisionCost) string {
+	switch {
+	case c.took <= decisionBudget:
+		return ""
+	case c.took > decisionCeiling:
+		return "no machine is that slow"
+	case shorter.bytes == 0:
+		return "there is no shorter input to hold it against"
+	}
+	perByte := float64(c.took) / float64(c.bytes)
+	if perByte > costGrowth*float64(shorter.took)/float64(shorter.bytes) {
+		return "cost is growing with an input the caller controls"
+	}
+	return ""
+}
+
+// TestASlowMachineIsNotUnboundedWork holds the judgement above to both sides:
+// the times a loaded runner gave pass, and growth, a first input over the budget
+// and anything past the ceiling do not.
+func TestASlowMachineIsNotUnboundedWork(t *testing.T) {
+	ms := time.Millisecond
+	for _, c := range []struct {
+		name          string
+		cost, shorter decisionCost
+		bounded       bool
+	}{
+		{"within the budget", decisionCost{100013, 1900 * ms}, decisionCost{20013, 14 * ms}, true},
+		{"a loaded runner", decisionCost{100013, 2024 * ms}, decisionCost{20013, 433 * ms}, true},
+		{"cost squared", decisionCost{100013, 2500 * ms}, decisionCost{20013, 100 * ms}, false},
+		{"no shorter input", decisionCost{18005, 2100 * ms}, decisionCost{}, false},
+		{"past the ceiling", decisionCost{100013, 10001 * ms}, decisionCost{20013, 2000 * ms}, false},
+	} {
+		if why := c.cost.unbounded(c.shorter); (why == "") != c.bounded {
+			t.Errorf("%s: unbounded = %q, want bounded = %v", c.name, why, c.bounded)
 		}
 	}
 }

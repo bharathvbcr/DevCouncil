@@ -1,10 +1,12 @@
 package policy
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -146,6 +148,17 @@ type CommandGate struct {
 	// Time is the allowance the line shares with whoever judges the rest of it
 	// (see gate.EvaluateCommand). Nil gives each line one of its own.
 	Time *LineTime
+
+	// judged is what the commands of the line came to so far. Its readings hold
+	// mostly the same ones (lineReadings), and what one comes to depends on
+	// nothing but its text and how deep it stands, for one line and one task.
+	judged map[judgedCommand]Decision
+}
+
+// judgedCommand is a command and the substitutions it stands in.
+type judgedCommand struct {
+	text  string
+	depth int
 }
 
 // maxSubstitutionDepth bounds the recursion into command-substitution
@@ -210,6 +223,12 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 			// transcripts and the TUI.
 			fmt.Sprintf("<%d-byte command>", len(command)), taskID))
 	}
+	g.judged = map[judgedCommand]Decision{}
+	return g.addParsed(command, task, taskID, g.evaluateLine(command, task, taskID))
+}
+
+// evaluateLine judges a line by what the scanners of this package read in it.
+func (g CommandGate) evaluateLine(command string, task *dc.Task, taskID string) Decision {
 	// Each reading of the line (lineReadings) is judged in full, and the most
 	// important refusal among them is the answer, ranked exactly as evaluate
 	// ranks clauses.
@@ -245,8 +264,9 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 		truncation := g.noteHardRules(deny(RuleCommandOperandUnverifiable,
 			"A loop or variable in this command takes more values than the gate judges (at most "+
 				fmt.Sprint(maxBindingValues)+" values per name and "+fmt.Sprint(maxBindingVariants)+
-				" combinations), so some of what it would run was not examined. Split it into smaller loops or name the files.",
+				" combinations), or it nests more brackets than the gate reads, so some of what it would run was not examined. Split it into smaller loops or name the files.",
 			command, taskID))
+		truncation.secondReading = true // it may be a comment that hid them
 		d, _ := mostImportant(judge([]Decision{truncation}))
 		return d
 	}
@@ -254,10 +274,26 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 	if len(decisions) == 1 {
 		return decisions[0]
 	}
-	if d, refused := mostImportant(decisions); refused {
-		return d
+	// What the line is refused for softly, by whichever reading, unless the first one
+	// is refused hard.
+	first := decisions[0]
+	if at := slices.IndexFunc(decisions, func(d Decision) bool { return d.Action == Deny }); at > 0 && decisions[at].Severity != Hard {
+		first = decisions[at]
 	}
-	return decisions[0]
+	d, refused := mostImportant(decisions)
+	if !refused {
+		return decisions[0]
+	}
+	if IsUnreadableRule(d.Rule) && d.Action == Deny {
+		// Of the readings that could not be read, one refused for a piece of a
+		// substitution goes first: no host softens that one (WithUnreadableOnly).
+		for _, other := range decisions {
+			if other.Action == Deny && IsUnreadableRule(other.Rule) && namesCmdProgram(other.Target) {
+				return refusedTwice(first, other)
+			}
+		}
+	}
+	return refusedTwice(first, d)
 }
 
 // maxCommandBytes bounds the command line the ladder will read.
@@ -292,6 +328,7 @@ func (g CommandGate) evaluateClauses(command string, task *dc.Task, depth int) D
 				break
 			}
 		}
+		decisions = append(decisions, g.judgeCutSubstitutions(command, parts, task, depth)...)
 		if d, refused := mostImportant(decisions); refused {
 			return d
 		}
@@ -304,7 +341,52 @@ func (g CommandGate) evaluateClauses(command string, task *dc.Task, depth int) D
 	return g.evaluateSingleCommand(command, task, depth)
 }
 
+// judgeCutSubstitutions judges the substitutions of a line that its parts hold no
+// more than a piece of: `$(a; b)` is cut in two at the `;`. The part with the
+// piece is refused as unreadable, which a host may soften when the line is refused
+// for another part as well. So what counts here is a refusal for what the
+// substitution does. The whole line is read once more only if a part cannot be.
+func (g CommandGate) judgeCutSubstitutions(command string, parts []string, task *dc.Task, depth int) []Decision {
+	cut := slices.ContainsFunc(parts, func(part string) bool {
+		_, err := liveSubstitutions(part)
+		return err != nil
+	})
+	if !cut || depth >= maxSubstitutionDepth {
+		return nil
+	}
+	spans, err := liveSubstitutions(command)
+	if err != nil {
+		return nil // no host softens the refusal of this line (namesCmdProgram)
+	}
+	for _, span := range spans {
+		if g.Time.Up(slowCommands) {
+			break
+		}
+		if slices.ContainsFunc(parts, func(part string) bool { return strings.Contains(part, span) }) {
+			continue // judged with its part
+		}
+		if d := g.evaluate(span, task, depth+1); refusesForWhatItDoes(d) {
+			return []Decision{d}
+		}
+	}
+	return nil
+}
+
+// evaluateSingleCommand judges one command, once for each line it is in.
 func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth int) Decision {
+	key := judgedCommand{command, depth}
+	d, known := g.judged[key]
+	if !known {
+		d = g.judgeSingleCommand(command, task, depth)
+		if g.judged != nil {
+			g.judged[key] = d
+		}
+	}
+	d.Degraded = slices.Clone(d.Degraded) // the caller may add to it
+	return d
+}
+
+func (g CommandGate) judgeSingleCommand(command string, task *dc.Task, depth int) Decision {
 	raw := collapseSpaces(command)
 	normalized := NormalizeAllowlistCommandInRoot(command, g.Root)
 	taskID := ""
@@ -375,7 +457,7 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		f.noteUnreadable(g.noteHardRules(unreadableOperand))
 	}
 	g.noteOpaqueConstructs(&f, raw, normalized, taskID)
-	if d, hard := g.judgeSubstitutions(&f, raw, normalized, task, taskID, depth); hard {
+	if d, hard := g.judgeSubstitutions(&f, command, normalized, task, taskID, depth); hard {
 		return d
 	}
 	g.noteDirectoryChanges(&f, command, normalized, taskID)
@@ -497,16 +579,31 @@ func (g CommandGate) noteOpaqueConstructs(f *clauseFindings, raw, normalized, ta
 	}
 }
 
-// judgeSubstitutions runs every live substitution span in raw through this
+// judgeSubstitutions runs every live substitution span in command through this
 // same gate, one level deeper. A hard refusal from inside a span is returned
 // with hard=true, to be reported at once; everything else is noted in f.
-func (g CommandGate) judgeSubstitutions(f *clauseFindings, raw, normalized string, task *dc.Task, taskID string, depth int) (Decision, bool) {
-	spans, subErr := liveSubstitutions(raw)
-	switch {
-	case subErr != nil:
+//
+// The spans are read from the clause with its new lines, which end commands and
+// comments: with a space in place of each, `"$(echo a\ncat .env)"` was one echo.
+// Those of the collapsed clause are judged too, as they always were.
+func (g CommandGate) judgeSubstitutions(f *clauseFindings, command, normalized string, task *dc.Task, taskID string, depth int) (Decision, bool) {
+	collapsed := collapseSpaces(command)
+	spans, subErr := liveSubstitutions(collapsed)
+	if collapsed != command {
+		more, err := liveSubstitutions(command)
+		subErr = cmp.Or(subErr, err)
+		for _, span := range more {
+			if !slices.Contains(spans, span) {
+				spans = append(spans, span)
+			}
+		}
+	}
+	if subErr != nil {
 		f.noteUnreadable(g.noteHardRules(deny(RuleCommandSubstitution,
 			"Command substitution could not be analysed to its end and is not allowed; "+
 				"rewrite without $(), backticks, <() or >().", normalized, taskID)))
+	}
+	switch {
 	case len(spans) > 0 && depth >= maxSubstitutionDepth:
 		f.noteUnreadable(g.noteHardRules(deny(RuleCommandSubstitution,
 			"Command substitution nested beyond the analysis limit is not allowed; "+
@@ -849,6 +946,13 @@ func shellQuoteStep(runes []rune, i int, quote rune) (next int, newQuote rune, h
 	}
 }
 
+// maxUnclosedWork is how many characters SplitCommandChain reads in search of the
+// end of substitutions that have none. Each search reads the rest of the line, so
+// a line of 10 KB of nothing else gets there and no shorter one does. Past it a
+// substitution is no longer stepped over: the line is refused as unreadable, for
+// those without an end, wherever it is cut.
+const maxUnclosedWork = 1 << 24
+
 // SplitCommandChain splits a shell command line on &&, ||, ;, |, a lone &,
 // and unquoted newlines — every operator sh treats as a command boundary.
 // Quoting is read through shellQuoteStep, so single quotes, double quotes,
@@ -859,6 +963,7 @@ func shellQuoteStep(runes []rune, i int, quote rune) (next int, newQuote rune, h
 // judged on its own merits anyway.
 func SplitCommandChain(command string) []string {
 	var parts []string
+	unclosed := 0 // the work done of maxUnclosedWork
 	var cur strings.Builder
 	quote := rune(0)
 	runes := []rune(command)
@@ -883,24 +988,18 @@ func SplitCommandChain(command string) []string {
 			// code that still executes inside it. Step over nested $(…),
 			// $((…)) and `…` spans so quotes inside them cannot toggle the
 			// outer double-quote state and swallow trailing commands.
-			if r == '$' && i+2 < n && runes[i+1] == '(' && runes[i+2] == '(' {
-				if _, next, ok := scanArithmetic(runes, i); ok {
+			substitution := r == '$' && i+1 < n && runes[i+1] == '('
+			if (substitution || r == '`') && unclosed < maxUnclosedWork {
+				scan, at := scanBacktickSpan, i
+				if substitution {
+					scan, at = scanParenSpan, i+1
+				}
+				if _, next, err := scan(runes, at); err == nil {
 					cur.WriteString(string(runes[i:next]))
 					i = next
 					continue
 				}
-			} else if r == '$' && i+1 < n && runes[i+1] == '(' {
-				if _, next, err := scanParenSpan(runes, i+1); err == nil {
-					cur.WriteString(string(runes[i:next]))
-					i = next
-					continue
-				}
-			} else if r == '`' {
-				if _, next, err := scanBacktickSpan(runes, i); err == nil {
-					cur.WriteString(string(runes[i:next]))
-					i = next
-					continue
-				}
+				unclosed += n - i
 			}
 			cur.WriteRune(r)
 			i++
@@ -1531,31 +1630,31 @@ func liveSubstitutionsAt(runes []rune, depth int) ([]string, error) {
 				return nil, err
 			}
 			spans = append(spans, text)
+			if line := unescapeBacktick(text, quote != 0); line != text {
+				spans = append(spans, line)
+			}
 			i = next
-		case r == '$' && i+2 < n && runes[i+1] == '(' && runes[i+2] == '(':
-			inner, next, ok := scanArithmetic(runes, i)
-			if !ok {
-				return nil, fmt.Errorf("unterminated arithmetic expansion")
+		case r == '$' && i+1 < n && runes[i+1] == '(':
+			opened, err := scanDollarParen(runes, i)
+			if err != nil {
+				return nil, err
+			}
+			i = opened.next
+			if !opened.arithmetic {
+				spans = append(spans, opened.inner)
+				break
 			}
 			// Descended into, not skipped: a substitution nested in here runs,
 			// and one this scanner does not report is one the ladder never
-			// judges. See scanArithmetic.
+			// judges. See scanDollarParen.
 			if depth >= maxSubstitutionDepth {
 				return nil, errNestedTooDeep
 			}
-			nested, err := liveSubstitutionsAt([]rune(inner), depth+1)
+			nested, err := liveSubstitutionsAt([]rune(opened.inner), depth+1)
 			if err != nil {
 				return nil, err
 			}
 			spans = append(spans, nested...)
-			i = next
-		case r == '$' && i+1 < n && runes[i+1] == '(':
-			text, next, err := scanParenSpan(runes, i+1)
-			if err != nil {
-				return nil, err
-			}
-			spans = append(spans, text)
-			i = next
 		// Process substitution, unlike $( … ) and ` … `, is not performed
 		// inside double quotes: `echo "<(echo hi)"` prints the text, and
 		// `>"<(>0)"` creates a file actually named `<(>0)`. Both measured
@@ -1590,75 +1689,124 @@ func isShellCommentBoundary(r rune) bool {
 }
 
 // scanParenSpan reads from the opening parenthesis at position open to its
-// matching close, honouring nested parentheses, shell quoting/escapes, `#`
-// comments at word boundaries, and nested substitutions inside double quotes.
-// It returns the inner text and the index one past the closing parenthesis.
+// matching close (matchParens). It returns the inner text and the index one past
+// the closing parenthesis.
 func scanParenSpan(runes []rune, open int) (string, int, error) {
+	span, err := matchParens(runes, open, true)
+	if err != nil {
+		return "", 0, err
+	}
+	return string(runes[open+1 : span.close]), span.close + 1, nil
+}
+
+// parenSpan is a parenthesis and its match.
+type parenSpan struct {
+	// close is where the matching parenthesis stands.
+	close int
+	// arithmetic is whether the span is `((…))` and the two at its end close the
+	// two at its beginning. `((a) )` and `((a);(b))` are subshells. So are `((a '('))`
+	// and ((a '`')): zsh counts a bracket in quotes and begins a span at a backtick
+	// or a `$[` in them, and so finds nothing that closes it. `((a ]))` neither.
+	arithmetic bool
+	// paired is whether two stand together at both ends, arithmetic or not.
+	paired bool
+}
+
+var errUnterminatedParen = errors.New("unterminated $( substitution")
+
+// matchParens finds the match of the parenthesis at position open, honouring
+// nested parentheses, shell quoting/escapes, nested substitutions inside double
+// quotes and, with comments set, `#` comments at word boundaries.
+func matchParens(runes []rune, open int, comments bool) (parenSpan, error) {
 	n := len(runes)
 	if open >= n || runes[open] != '(' {
-		return "", 0, fmt.Errorf("unterminated $( substitution")
+		return parenSpan{}, errUnterminatedParen
 	}
 	depth := 1
+	double := open+1 < n && runes[open+1] == '('
+	innerClose := -1 // where the second of two opening parentheses is closed
+	quoted := 0      // the parentheses in quotes that are open there
+	square := 0      // the square brackets that are open there, in quotes or not
+	// text takes in what is no parenthesis of the shell's grammar and yet counts
+	// for zsh when it looks for the end of arithmetic.
+	text := func(from, to int) {
+		if !double || innerClose >= 0 {
+			return
+		}
+		for at := from; at < to; at++ {
+			switch runes[at] {
+			case '(':
+				quoted++
+			case ')':
+				quoted--
+				double = double && depth+quoted >= 2
+			case '[':
+				square++
+			case ']':
+				square--
+				double = double && square >= 0
+			}
+		}
+	}
 	quote := rune(0)
 	for j := open + 1; j < n; {
 		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
+			text(j, next)
+			// Nor does it take quotes for quotes there, so these begin a span. An
+			// escaped bracket counts in some places and not in others.
+			begins := slices.Contains(runes[j:next], '`') || runes[j] == '$' && j+1 < n && runes[j+1] == '['
+			escaped := runes[j] == '\\' && j+1 < n && strings.ContainsRune("()[]", runes[j+1])
+			double = double && !begins && !escaped
 			quote = nq
 			j = next
 			continue
 		}
 		r := runes[j]
-		if quote != 0 {
-			// Only the "…" state reaches here. Consume nested substitutions
-			// so quotes inside them stay isolated from the outer double quote.
-			switch {
-			case r == '$' && j+2 < n && runes[j+1] == '(' && runes[j+2] == '(':
-				_, next, ok := scanArithmetic(runes, j)
-				if !ok {
-					return "", 0, fmt.Errorf("unterminated arithmetic expansion")
-				}
-				j = next
-			case r == '$' && j+1 < n && runes[j+1] == '(':
-				_, next, err := scanParenSpan(runes, j+1)
-				if err != nil {
-					return "", 0, err
-				}
-				j = next
-			case r == '`':
-				_, next, err := scanBacktickSpan(runes, j)
-				if err != nil {
-					return "", 0, err
-				}
-				j = next
-			default:
-				j++
-			}
-			continue
-		}
 		switch {
-		case r == '#' && (j == open+1 || isShellCommentBoundary(runes[j-1])):
-			for j < n && runes[j] != '\n' {
-				j++
-			}
 		case r == '`':
 			_, next, err := scanBacktickSpan(runes, j)
 			if err != nil {
-				return "", 0, err
+				return parenSpan{}, err
 			}
+			text(j, next)
 			j = next
+			continue
+		case r == '$' && j+1 < n && runes[j+1] == '(':
+			// Consume nested substitutions, so quotes inside them stay isolated
+			// from the outer double quote, and from the count of quoted
+			// parentheses.
+			nested, err := matchParens(runes, j+1, comments)
+			if err != nil {
+				return parenSpan{}, err
+			}
+			j = nested.close
+		case quote != 0:
+			// Only the "…" state reaches here, and the rest of it is text.
+			text(j, j+1)
+		case r == '#' && comments && (j == open+1 || isShellCommentBoundary(runes[j-1])):
+			for j < n && runes[j] != '\n' {
+				j++
+			}
+			continue
+		case r == '[' || r == ']':
+			text(j, j+1)
 		case r == '(':
 			depth++
-			j++
 		case r == ')':
 			depth--
-			if depth == 0 {
-				return string(runes[open+1 : j]), j + 1, nil
+			if depth == 1 && innerClose < 0 {
+				innerClose = j
+				double = double && quoted == 0 && square == 0
 			}
-			j++
-		default:
-			j++
+			double = double && (innerClose >= 0 || depth+quoted >= 2)
+			if depth == 0 {
+				paired := runes[open+1] == '(' && innerClose == j-1
+				return parenSpan{close: j, arithmetic: double && paired, paired: paired}, nil
+			}
 		}
+		j++
 	}
-	return "", 0, fmt.Errorf("unterminated $( substitution")
+	return parenSpan{}, errUnterminatedParen
 }
 
 // scanBacktickSpan reads from the opening backtick at position open to its
@@ -1678,100 +1826,68 @@ func scanBacktickSpan(runes []rune, open int) (string, int, error) {
 	return "", 0, fmt.Errorf("unterminated backtick substitution")
 }
 
-// scanArithmetic consumes a $(( … )) span. It returns the text between the
-// opening `$((` and the closing `))`, the index one past the span, and whether
-// the span closed at all; anything that does not close as arithmetic is
-// reported so the caller can refuse rather than misparse.
+// unescapeBacktick is the text of a backtick span as the shell reads it: a
+// backslash in front of a backslash, a backtick or a `$` is taken away, and in
+// double quotes one in front of a `"` as well. Without it `\`cat .env\“ within a
+// span is a word that begins with a backtick, and not a span of its own.
+func unescapeBacktick(text string, inDouble bool) string {
+	if !strings.Contains(text, `\`) {
+		return text
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\\' && i+1 < len(text) &&
+			(strings.IndexByte("\\`$", text[i+1]) >= 0 || inDouble && text[i+1] == '"') {
+			i++
+		}
+		b.WriteByte(text[i])
+	}
+	return b.String()
+}
+
+// dollarParen is what a `$(` opens.
+type dollarParen struct {
+	// inner is the text of the expression or of the command.
+	inner string
+	// next is the index one past the span.
+	next int
+	// arithmetic is whether it is `$((…))` and not a command substitution.
+	arithmetic bool
+}
+
+// scanDollarParen reads the `$(` at start to its end and says what it is. It is
+// the one place that tells `$((1))` from `$((ls) )`. An error means the span
+// does not close, and the caller refuses rather than misparse.
 //
-// The inner text is returned rather than discarded, and that is the whole
-// point of this function. Arithmetic is not the inert construct it looks like:
+// `$((` is arithmetic only when the two parentheses that close it stand
+// together and close the two that open it. Otherwise it is a command
+// substitution that begins with a subshell, and sh runs what is in it: this
+// scanner used to look at the opening alone, so `echo $((cat .env) )` was judged
+// as an `echo` of a number.
+//
+// The inner text of arithmetic is returned as well, because it is not inert.
 // `echo $(( $(touch f)0 ))` runs touch. A command substitution nested inside an
 // arithmetic expansion executes exactly as it would outside one, and so does
 // one in an array subscript — `$(( a[$(cmd)] ))`. Both measured against sh and
-// bash rather than recalled. This scanner used to skip the whole span on the
-// stated ground that arithmetic "cannot execute commands", which meant the
-// ladder judged `echo` and never saw the touch: a command denied on its own
-// was allowed by wrapping it in two parentheses.
+// bash rather than recalled.
 //
 // What arithmetic cannot do is reach code through a variable. `x='$(cmd)';
 // echo $(( x ))` is a syntax error in sh and bash alike — operand expected —
 // so every execution path in here is lexically present in the text, and
 // descending into that text is sufficient. Refusing the construct outright,
 // which is the other available answer, would break `$(( i + 1 ))` for no gain.
-//
-// Quotes are tracked while counting parentheses, because `$(( $(echo "(") ))`
-// otherwise closes the span in the wrong place — and a span that ends in the
-// wrong place hands its caller the wrong contents, which is worse than not
-// looking at all.
-func scanArithmetic(runes []rune, start int) (string, int, bool) {
-	n := len(runes)
-	if start+2 >= n || runes[start] != '$' || runes[start+1] != '(' || runes[start+2] != '(' {
-		return "", 0, false
+func scanDollarParen(runes []rune, start int) (dollarParen, error) {
+	span, err := matchParens(runes, start+1, true)
+	if err != nil {
+		return dollarParen{}, err
 	}
-	depth := 2
-	quote := rune(0)
-	for j := start + 3; j < n; {
-		if next, nq, handled := shellQuoteStep(runes, j, quote); handled {
-			quote = nq
-			j = next
-			continue
-		}
-		r := runes[j]
-		if quote != 0 {
-			switch {
-			case r == '$' && j+2 < n && runes[j+1] == '(' && runes[j+2] == '(':
-				_, next, ok := scanArithmetic(runes, j)
-				if !ok {
-					return "", 0, false
-				}
-				j = next
-			case r == '$' && j+1 < n && runes[j+1] == '(':
-				_, next, err := scanParenSpan(runes, j+1)
-				if err != nil {
-					return "", 0, false
-				}
-				j = next
-			case r == '`':
-				_, next, err := scanBacktickSpan(runes, j)
-				if err != nil {
-					return "", 0, false
-				}
-				j = next
-			default:
-				j++
-			}
-			continue
-		}
-		switch {
-		case r == '#' && (j == start+3 || isShellCommentBoundary(runes[j-1])):
-			for j < n && runes[j] != '\n' {
-				j++
-			}
-		case r == '`':
-			_, next, err := scanBacktickSpan(runes, j)
-			if err != nil {
-				return "", 0, false
-			}
-			j = next
-		case r == '(':
-			depth++
-			j++
-		case r == ')':
-			depth--
-			if depth == 0 {
-				// start+3 steps over `$((`; j-1 is the first of the two
-				// closing parentheses. `$(())` has no inner text at all.
-				if j-1 <= start+3 {
-					return "", j + 1, true
-				}
-				return string(runes[start+3 : j-1]), j + 1, true
-			}
-			j++
-		default:
-			j++
-		}
+	opened := dollarParen{next: span.close + 1, arithmetic: span.arithmetic}
+	from, to := start+2, span.close
+	if span.arithmetic {
+		from, to = from+1, to-1
 	}
-	return "", 0, false
+	opened.inner = string(runes[from:to])
+	return opened, nil
 }
 
 // hasHeredoc reports whether the command carries a heredoc introducer outside
@@ -1803,11 +1919,15 @@ func hasHeredoc(command string) bool {
 			// operator. A heredoc inside a nested substitution is reached when
 			// the substitution rung extracts that text and evaluates it, which
 			// runs this function again against it.
-			_, next, ok := scanArithmetic(runes, i)
-			if !ok {
-				return false // malformed arithmetic; the substitution rung refuses it
+			opened, err := scanDollarParen(runes, i)
+			if err != nil {
+				return false // never closed; the substitution rung refuses it
 			}
-			i = next
+			if !opened.arithmetic {
+				i++ // commands, and a `<<` among them is a heredoc
+				break
+			}
+			i = opened.next
 		case r == '<' && i+1 < n && runes[i+1] == '<':
 			return true
 		default:

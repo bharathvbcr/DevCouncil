@@ -73,6 +73,67 @@ FROM items;
 }
 
 #[test]
+fn sql_resolves_call_statements_schema_qualified_and_case_insensitive_routines() {
+    let funcs = r#"
+CREATE FUNCTION add_one(n integer) RETURNS integer AS $$
+  SELECT n + 1;
+$$ LANGUAGE sql;
+
+CREATE PROCEDURE refresh_all() LANGUAGE sql AS $$
+  SELECT public.add_one(1);
+  SELECT ADD_ONE(3);
+$$;
+"#;
+    let jobs = r#"
+CREATE PROCEDURE run_job() LANGUAGE sql AS $$
+  CALL refresh_all();
+  CALL public.refresh_all();
+  SELECT public.add_one(4);
+  SELECT ADD_ONE(5);
+$$;
+"#;
+    let result = resolve(&[("funcs.sql", funcs), ("jobs.sql", jobs)]);
+
+    let has_edge = |src_sym: &str, dst_sym: &str| {
+        result.edges.iter().any(|edge| {
+            edge.edge_kind == devmap_extract::model::EdgeKind::Calls
+                && edge.source_symbol == src_sym
+                && edge.target_symbol == dst_sym
+        })
+    };
+
+    assert!(
+        has_edge("funcs.sql::refresh_all", "funcs.sql::add_one"),
+        "expected refresh_all -> add_one (same-file public.add_one and ADD_ONE), edges: {:?}, unresolved: {:?}",
+        result.edges,
+        result.unresolved
+    );
+    assert!(
+        has_edge("jobs.sql::run_job", "funcs.sql::refresh_all"),
+        "expected run_job -> refresh_all (cross-file CALL refresh_all and CALL public.refresh_all), edges: {:?}, unresolved: {:?}",
+        result.edges,
+        result.unresolved
+    );
+    assert!(
+        has_edge("jobs.sql::run_job", "funcs.sql::add_one"),
+        "expected run_job -> add_one (cross-file public.add_one and ADD_ONE), edges: {:?}, unresolved: {:?}",
+        result.edges,
+        result.unresolved
+    );
+    assert!(
+        !result.unresolved.iter().any(|row| {
+            row.kind == UnresolvedKind::Call
+                && matches!(
+                    row.callee_name.as_str(),
+                    "add_one" | "ADD_ONE" | "refresh_all"
+                )
+        }),
+        "all SQL routine calls should resolve without unresolved/uninferred_receiver entries: {:?}",
+        result.unresolved
+    );
+}
+
+#[test]
 fn field_and_method_declarations_do_not_veto_host_global_objects() {
     // Member declarations (Field and Method) sharing host-global names must NOT
     // veto HOST_GLOBAL_OBJECTS globally.

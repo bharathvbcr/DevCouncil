@@ -1,0 +1,49 @@
+{
+  "corpus": "GitPulse",
+  "edit_file": "apps/mobile/app/_layout.tsx",
+  "files_indexed": 6317,
+  "rounds": 4,
+  "noise_rounds": 2,
+  "cold_build_seconds": {
+    "warm_daemon": 199.6524,
+    "uncached": 191.9255
+  },
+  "resting_warm_memory": {
+    "n": 7,
+    "min_mib": 3228.99,
+    "median_mib": 3437.48,
+    "max_mib": 3550.51,
+    "min_gib": 3.153,
+    "spread_mib": 321.52
+  },
+  "peak_warm_rss": {
+    "hwm_mib": 6692.96,
+    "hwm_gib": 6.536
+  },
+  "line_moving_edit_seconds": {
+    "warm_daemon": {
+      "n": 4,
+      "min": 6.6943,
+      "median": 7.276,
+      "max": 10.1988,
+      "spread": 3.5045,
+      "spread_pct": 48.17
+    },
+    "uncached": {
+      "n": 4,
+      "min": 20.3095,
+      "median": 21.1459,
+      "max": 29.2046,
+      "spread": 8.8951,
+      "spread_pct": 42.07
+    },
+    "speedup_min": 3.03,
+    "speedup_median": 2.91
+  },
+  "noise_floor": {
+    "aa_diff_ms": 95.55,
+    "aa_diff_pct": 1.43,
+    "arm1_median_s": 6.7211,
+    "arm2_median_s": 6.6256
+  }
+}

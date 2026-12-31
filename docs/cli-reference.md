@@ -203,7 +203,8 @@ registry `devcouncil mcp` builds and calls the named tool once, in this process:
 the same argument checks (an undeclared argument is refused), the same per-tool
 time budget (`DEVCOUNCIL_MCP_CALL_TIMEOUT_MS` overrides both), and stdout is
 byte-for-byte the text an MCP client receives — one renderer serves both. The
-write gate is built only for `devcouncil_policy_check_write`. `--args -` reads
+write gate is built only for `devcouncil_policy_check_write` and
+`devcouncil_policy_check_command`. `--args -` reads
 the object from stdin (at most 4 MiB, the server's frame cap). `tool list --json`
 is the server's `tools/list` result.
 
@@ -338,7 +339,8 @@ Verifies the working-tree diff for `TASK_ID` through Go `verify.Run()`: no-work,
 
 `devcouncil pr-gate` judges a commit range. Exit 0 is a pass, 1 a blocking finding, 2 a check that could not run (`degraded`). `notices` in the report never change the outcome.
 
-- **A changed file that cannot be read** at the merge base degrades its preview, and changed lines that cannot be read degrade breaking-check. What was found is still reported.
+- **A changed file that cannot be read** at the merge base degrades its preview, and changed lines that cannot be read degrade breaking-check. What was found is still reported. `route_scan_incomplete` means that a changed file, or a handler with clients of a route that the change touches, was not searched to the end. When the change touches a handler's file, any other indexed file that was not searched gives this code as well, because it may hold an unchanged client that reads a key the handler no longer returns. For an unchanged file past the limit on files or bytes, the calls that the index holds are used.
+- **Response fields** are compared for every route whose handler file or client file changed. A field that a client starts to read blocks when the handler writes out what it returns and does not mention the field. If the field was already missing and another client stops reading it in the same change but still calls the route, the check cannot tell whether that client moved, and gives no verdict. It also blocks when a changed client goes on reading a field that the handler wrote out before the change. A field that was already missing before the change never makes breaking-check block. The diff-check and shape-check steps of the gate do not compare with the state before the change, and still report such a field. A field that an unchanged client reads and that a changed handler seems to have lost gives no verdict, with the code `route_shape_unproven`: both sides are read by pattern, so the check cannot prove that the field is gone. A handler has lost a field when it no longer names it, or when it wrote the field out in a `return` and now writes out all that it returns without it. When a changed file gives the route to another handler, the new handler is compared with the earlier one in the same way. The earlier one is looked up in the file that the import names and in those that it passes the name on from (`export .. from`, or an import in a Python package), in the class of an object that the file makes (`const users = new Users()`), and for Go in the package of the file or in one that its `go.mod` names. If it cannot be found there, any field that a client reads and the new one does not return is reported with this code. Some such changes are not noticed: a handler inside a wrapper call that becomes another one in the same wrapper, one inline function that replaces another, a method of the same name on another local object whose class the file does not write out, and a handler that only a re-export file points elsewhere. A field that it still names in any other case, or that a function it calls removed, is not noticed. `devmap breaking-check` names the route and the field. Files over 1 MiB are not in the index and are left out of this comparison without a message.
 - **Another base commit.** When diff-check compared against a commit other than the merge base, the gate degrades with `diff_check_base_mismatch` and keeps the findings.
 - **Merge results** withhold secret-spelled paths.
 
@@ -519,7 +521,7 @@ devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept
 ### Complete `devmap` Subcommand Reference
 
 <!-- BEGIN GENERATED: devmap-commands -->
-Live `devmap` CLI subcommands (69 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+Live `devmap` CLI subcommands (68 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
 
 | Subcommand | Aliases | Summary |
 |---|---|---|
@@ -529,7 +531,6 @@ Live `devmap` CLI subcommands (69 commands from `Cli::command()` in `rust/devmap
 | `devmap search` | — | Find symbols by name (FTS5 prefix or `--semantic` TF-IDF). |
 | `devmap ask` | — | Plain-language find over names, docstrings, and the call graph. |
 | `devmap ask-evidence` | — | Alias for `ask --evidence` matching MCP `devmap_ask_evidence`. |
-| `devmap context-pack` | — | Experimental graph-guided context packing (requires `DEVMAP_EXP_CONTEXT_PACK=1`). |
 | `devmap deps` | `dependencies` | Outbound dependencies of a file or symbol. |
 | `devmap impact` | — | Inbound callers and blast radius of a file or symbol. |
 | `devmap neighbors` | — | Callers and callees for several targets in one invocation. |

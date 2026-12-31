@@ -53,6 +53,8 @@ mod affected_counts_inline_tests;
 #[cfg(feature = "parse")]
 mod ambiguous_impact_seeds;
 #[cfg(feature = "parse")]
+mod an_export_records_only_what_it_wrote;
+#[cfg(feature = "parse")]
 mod an_import_must_reach_the_defining_package;
 #[cfg(feature = "parse")]
 mod answers_agree_with_each_other;
@@ -71,6 +73,8 @@ mod attack3_verdict_pin;
 mod baseline_delta_engine;
 #[cfg(feature = "parse")]
 mod bloat_and_graph_intel;
+#[cfg(feature = "parse")]
+mod cold_edge_facts_parity;
 mod common;
 #[cfg(feature = "parse")]
 mod coupling_spans_inheritance;
@@ -105,6 +109,8 @@ mod git_is_bounded_on_the_artifact_path;
 #[cfg(feature = "parse")]
 mod graph_intel_is_emitted;
 mod guide_write_security;
+#[cfg(feature = "parse")]
+mod honesty_contracts_query_reports;
 #[cfg(feature = "parse")]
 mod honesty_envelope_clones_and_trace;
 #[cfg(feature = "parse")]

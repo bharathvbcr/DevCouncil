@@ -1,0 +1,72 @@
+{
+  "binaries": {
+    "a": "ba86aa072d724259ff74c8a2ffe7c528ab7e04f7e0aea1657574a067184be67e",
+    "b": "97edca3254560f1a4c78633fe07c61c320ffb948ec4013b66eb49e7924894120"
+  },
+  "store_bytes": 399638528,
+  "symbol": "rust/devmap-store/src/db.rs::lock_conn",
+  "rounds": 4,
+  "calls": 20,
+  "tools": {
+    "devmap_impact": {
+      "a": {
+        "first": {
+          "n": 4,
+          "min_ms": 91.33,
+          "median_ms": 92.58,
+          "max_ms": 93.53
+        },
+        "rest": {
+          "n": 76,
+          "min_ms": 32.94,
+          "median_ms": 34.29,
+          "max_ms": 36.92
+        }
+      },
+      "b": {
+        "first": {
+          "n": 4,
+          "min_ms": 93.73,
+          "median_ms": 94.32,
+          "max_ms": 100.42
+        },
+        "rest": {
+          "n": 76,
+          "min_ms": 32.82,
+          "median_ms": 34.36,
+          "max_ms": 37.11
+        }
+      }
+    },
+    "devmap_explore": {
+      "a": {
+        "first": {
+          "n": 4,
+          "min_ms": 95.73,
+          "median_ms": 98.26,
+          "max_ms": 102.11
+        },
+        "rest": {
+          "n": 76,
+          "min_ms": 35.84,
+          "median_ms": 37.77,
+          "max_ms": 41.59
+        }
+      },
+      "b": {
+        "first": {
+          "n": 4,
+          "min_ms": 92.82,
+          "median_ms": 100.17,
+          "max_ms": 103.16
+        },
+        "rest": {
+          "n": 76,
+          "min_ms": 36.34,
+          "median_ms": 39.41,
+          "max_ms": 42.63
+        }
+      }
+    }
+  }
+}

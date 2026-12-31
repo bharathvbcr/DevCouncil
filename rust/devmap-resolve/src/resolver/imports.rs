@@ -23,9 +23,9 @@ pub enum GoImport {
 
 /// Resolve `spec`, imported by the file `importer`, the way the go command
 /// does: `replace` directives, then the longest module path that prefixes it,
-/// then `vendor/`. An import none of them maps, written in a file that a
-/// declared module covers, is outside the repository, whatever its path
-/// happens to end with.
+/// then, for the standard library's own source, its packages, then `vendor/`.
+/// An import none of them maps, written in a file that a declared module
+/// covers, is outside the repository, whatever its path happens to end with.
 ///
 /// `holds_go` says whether a repo-relative directory has importable Go files.
 /// The full build and the stacked lane both answer through this function, so
@@ -56,17 +56,27 @@ pub fn go_import(
         }
     }
     if let Some((module, rel)) = best {
-        let module_is_root = module.dir.is_empty() || module.dir == ".";
-        let dir = if rel.is_empty() {
-            module.dir.clone()
-        } else if module_is_root {
-            rel.to_string()
-        } else {
-            format!("{}/{rel}", module.dir)
-        };
+        let dir = go_dir_in_module(module, rel);
         if holds_go(&dir) {
             return GoImport::Package(dir);
         }
+    }
+
+    let covers = |module: &GoModule| {
+        module.dir != INFERRED_GO_MODULE_DIR
+            && (module.dir.is_empty() || go_path_under(importer, &module.dir).is_some())
+    };
+    // The standard library's own source: its module is called `std`, and yet
+    // its packages, and those of `cmd` below it, are imported as `net/http`.
+    let std = modules
+        .iter()
+        .filter(|module| module.prefix == "std" && covers(module))
+        .max_by_key(|module| module.dir.len());
+    if let Some(dir) = std
+        .map(|std| go_dir_in_module(std, spec))
+        .filter(|dir| holds_go(dir))
+    {
+        return GoImport::Package(dir);
     }
 
     let vendored = format!("vendor/{spec}");
@@ -74,14 +84,22 @@ pub fn go_import(
         return GoImport::Package(vendored);
     }
 
-    let covered = modules.iter().any(|module| {
-        module.dir != INFERRED_GO_MODULE_DIR
-            && (module.dir.is_empty() || go_path_under(importer, &module.dir).is_some())
-    });
-    if covered {
+    if modules.iter().any(covers) {
         GoImport::Outside
     } else {
         GoImport::Undeclared
+    }
+}
+
+/// The directory of the package at `rel` in `module`.
+fn go_dir_in_module(module: &GoModule, rel: &str) -> String {
+    let module_is_root = module.dir.is_empty() || module.dir == ".";
+    if rel.is_empty() {
+        module.dir.clone()
+    } else if module_is_root {
+        rel.to_string()
+    } else {
+        format!("{}/{rel}", module.dir)
     }
 }
 
@@ -508,10 +526,8 @@ impl Resolver {
         }
         let (type_name, type_file) = if let [only] = parts.as_slice() {
             let imported = self
-                .import_bindings
-                .get(file)
-                .and_then(|bindings| bindings.get(*only))
-                .map(|(target, _)| target.clone())
+                .import_bindings_get(file, only)
+                .map(|(target, _)| target.to_string())
                 .filter(|target| target.ends_with(".java") || target.ends_with(".kt"));
             let same_package = || {
                 let package = self.jvm_package_by_file.get(file)?;
@@ -547,33 +563,33 @@ impl Resolver {
         receiver: &str,
         name: &str,
     ) -> Option<(String, String)> {
-        let hits = self.symbol_index.get(name)?;
+        let hits = self.symbol_index_get(name)?;
         let own = format!("{receiver}.{name}");
         let nested = format!(".{own}");
         let scoped = format!("::{own}");
         let root = Self::path_root(receiver);
         let imported = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(root))
-            .map(|(target, _)| target.as_str());
+            .import_bindings_get(file, root)
+            .map(|(target, _)| target);
         let package = self.jvm_package_by_file.get(file);
         let mut found: Vec<(&str, &str)> = hits
             .iter()
-            .filter(|(path, kind, family, identity)| {
-                *family == LangFamily::Kotlin
+            .filter_map(|&(path_id, kind, family, identity_id)| {
+                let path = self.resolve_path(path_id);
+                let identity = self.resolve_str(identity_id);
+                (family == LangFamily::Kotlin
                     && matches!(
                         kind,
                         SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum
                     )
-                    && (identity.as_ref() == own
+                    && (identity == own
                         || identity.ends_with(&nested)
                         || identity.ends_with(&scoped))
                     && (path == file
-                        || imported == Some(path.as_str())
-                        || (package.is_some() && self.jvm_package_by_file.get(path) == package))
+                        || imported == Some(path)
+                        || (package.is_some() && self.jvm_package_by_file.get(path) == package)))
+                    .then_some((path, identity))
             })
-            .map(|(path, _, _, identity)| (path.as_str(), identity.as_ref()))
             .collect();
         found.sort_unstable();
         found.dedup();
@@ -590,20 +606,22 @@ impl Resolver {
         type_name: &str,
         member: &str,
     ) -> Option<String> {
-        let hits = self.symbol_index.get(member)?;
+        let hits = self.symbol_index_get(member)?;
         let own = format!("{type_name}.{member}");
         let nested = format!(".{own}");
         let scoped = format!("::{own}");
         let mut found: Vec<&str> = hits
             .iter()
-            .filter(|(path, kind, _, identity)| {
-                path == file
+            .filter_map(|&(path_id, kind, _, identity_id)| {
+                let path = self.resolve_path(path_id);
+                let identity = self.resolve_str(identity_id);
+                (path == file
                     && matches!(kind, SymbolKind::Method | SymbolKind::Function)
-                    && (identity.as_ref() == own
+                    && (identity == own
                         || identity.ends_with(&nested)
-                        || identity.ends_with(&scoped))
+                        || identity.ends_with(&scoped)))
+                .then_some(identity)
             })
-            .map(|(_, _, _, identity)| identity.as_ref())
             .collect();
         found.sort_unstable();
         found.dedup();
@@ -678,7 +696,7 @@ impl Resolver {
         specifier: &str,
         anchor_up: Option<u32>,
     ) -> Option<String> {
-        let indexed = |path: &str| self.file_symbols.contains_key(path);
+        let indexed = |path: &str| self.file_symbols_contains(path);
         let dir = Self::parent_dir(current_file);
         if let Some(up) = anchor_up {
             let mut base = dir;
@@ -807,7 +825,7 @@ impl Resolver {
             candidates
                 .iter()
                 .filter_map(|candidate| Self::normalize_rel(directory, candidate))
-                .filter(|path| self.file_symbols.contains_key(path))
+                .filter(|path| self.file_symbols_contains(path))
                 .collect::<Vec<_>>()
         };
         let mut hits: BTreeSet<String> = BTreeSet::new();
@@ -852,7 +870,7 @@ impl Resolver {
                     .iter()
                     .filter(|(inserted, _)| *inserted < at)
                     .filter_map(|(_, directory)| Self::normalize_rel(directory, candidate))
-                    .any(|path| self.file_symbols.contains_key(&path) && !found.contains(&path))
+                    .any(|path| self.file_symbols_contains(&path) && !found.contains(&path))
             })
     }
 

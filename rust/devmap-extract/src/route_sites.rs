@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 
 use regex::Regex;
 
+#[cfg(feature = "parse")]
+mod axios;
+
 /// Lines of context read after a call site when looking for response keys.
 const SCAN_WINDOW: usize = 40;
 
@@ -16,6 +19,30 @@ const SCAN_WINDOW: usize = 40;
 /// unbalanced bracket in it.
 const CALL_TEXT_LINES: usize = 12;
 const CALL_TEXT_BYTES: usize = 2_048;
+
+/// The names that a response of `fetch` or axios has itself. Read off a value
+/// that is not known to be the body, they say nothing about its fields.
+const RESPONSE_MEMBERS: &[&str] = &[
+    "arrayBuffer",
+    "blob",
+    "body",
+    "bodyUsed",
+    "bytes",
+    "clone",
+    "config",
+    "data",
+    "formData",
+    "headers",
+    "json",
+    "ok",
+    "redirected",
+    "request",
+    "status",
+    "statusText",
+    "text",
+    "type",
+    "url",
+];
 
 struct SitePatterns {
     fetch_open: Regex,
@@ -37,11 +64,11 @@ fn patterns() -> &'static SitePatterns {
         )
         .unwrap(),
         verbed: Regex::new(
-            r#"(?i)\b(?:axios(?:\.default)?|requests|httpx)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]"#,
+            r"(?i)\b(?:axios(?:\.default)?|requests|httpx)\.(get|post|put|patch|delete)\s*(?:<[^()]*>)?\s*\(",
         )
         .unwrap(),
         resp_var: Regex::new(
-            r"(?i)(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?(?:fetch|axios|requests|httpx)",
+            r"(?i)(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?(fetch|axios|requests|httpx)",
         )
         .unwrap(),
         json_var: Regex::new(r"(?i)(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?(\w+)\.json\s*\(")
@@ -83,6 +110,8 @@ pub struct ScannedRouteSites {
 /// through [`withhold_site`]; `scan_source` alone sees the text as written.
 pub fn scan_file(path: &str, text: &str) -> ScannedRouteSites {
     let mut scanned = scan_source(text);
+    #[cfg(feature = "parse")]
+    axios::add_body_fields(path, text, &mut scanned.rows);
     for row in &mut scanned.rows {
         withhold_site(path, row);
     }
@@ -176,12 +205,18 @@ pub fn scan_source(text: &str) -> ScannedRouteSites {
                 None => unreadable += 1,
             }
         }
+        let mut verbed = Vec::new();
         for caps in pat.verbed.captures_iter(line) {
-            found.push((caps[2].to_string(), caps[1].to_ascii_uppercase()));
+            let open = caps.get(0).expect("group 0").end();
+            let call = call_text(&lines, index, open);
+            if let Some((url, _)) = first_string_argument(&call) {
+                found.push((url, caps[1].to_ascii_uppercase()));
+                verbed.push(open);
+            }
         }
         for caps in pat.wrapper_open.captures_iter(line) {
             let whole = caps.get(0).expect("group 0");
-            if pat.verbed.is_match(&line[whole.start()..]) {
+            if verbed.contains(&whole.end()) {
                 // Already read as axios / requests / httpx above.
                 continue;
             }
@@ -209,14 +244,17 @@ pub fn scan_source(text: &str) -> ScannedRouteSites {
                 unreadable_count: unreadable,
             });
         }
+        if found.is_empty() {
+            continue;
+        }
+        let (response_var, accessed_keys) = extract_response_keys(line_no, &lines);
         for (url, verb) in found {
-            let (response_var, accessed_keys) = extract_response_keys(line_no, &lines);
             rows.push(ScannedRouteSiteRow {
                 line: line_no,
                 url: url.trim().to_string(),
                 verb,
-                response_var,
-                accessed_keys,
+                response_var: response_var.clone(),
+                accessed_keys: accessed_keys.clone(),
                 unreadable_count: 0,
             });
         }
@@ -309,64 +347,288 @@ fn fetch_verb(after_url: &str) -> String {
     }
 }
 
+/// The path that `text` starts with, as `r.data`, and what comes after it within
+/// [`CALL_TEXT_BYTES`].
+fn path_and_rest(text: &str) -> (&str, &str) {
+    let mut end = text.len().min(CALL_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
+    let is_path = |c: char| c.is_alphanumeric() || "_$.?".contains(c);
+    text.split_at(text.find(|c: char| !is_path(c)).unwrap_or(text.len()))
+}
+
+/// Whether `text` starts with what a function makes of the response, as
+/// `parse(r)`, or with `JSON.parse(..)`.
+fn is_made_of_response(text: &str, response_var: &str) -> bool {
+    let (function, rest) = path_and_rest(text);
+    let given = match rest.trim_start().chars().next() {
+        Some('(' | '<') if !function.is_empty() => rest.split_once('('),
+        _ => None,
+    };
+    given.is_some_and(|(_, given)| {
+        let (first, rest) = path_and_rest(given.trim_start());
+        let is_whole = rest.trim_start().starts_with([',', ')']);
+        function == "JSON.parse" || (is_whole && !first.is_empty() && first == response_var)
+    })
+}
+
+/// Whether the expression that `text` starts with is known to be the body of a
+/// response: `body_var`, `r.data`, `r.json()`, or a request whose response is
+/// turned into it, as in `fetch(url).then(r => r.json())`. An expression that is
+/// longer than [`CALL_TEXT_BYTES`] is not known to be one.
+fn is_body(text: &str, body_var: &str) -> bool {
+    let (path, rest) = path_and_rest(text);
+    let rest = rest.trim_start();
+    let last = path.rsplit('.').next().unwrap_or_default();
+    // The type arguments of a call come before its parens.
+    let mut arguments = match rest.chars().next() {
+        Some('(' | '<') => rest.split_once('(').map(|(_, rest)| rest),
+        _ if path.is_empty() => return false,
+        _ => return path == body_var || (last == "data" && path != last),
+    };
+    let mut method = last;
+    while let Some(text) = arguments {
+        if method == "json" {
+            return true;
+        }
+        let lines: Vec<&str> = text.lines().take(CALL_TEXT_LINES).collect();
+        let call = call_text(&lines, 0, 0);
+        if method == "then" && (call.contains(".json(") || call.contains(".data")) {
+            return true;
+        }
+        let after = text.get(call.len()..).and_then(|t| t.strip_prefix(')'));
+        let Some(chained) = after.and_then(|t| t.trim_start().strip_prefix('.')) else {
+            return false;
+        };
+        let end = chained.find(|c: char| !c.is_alphanumeric());
+        let (name, rest) = chained.split_at(end.unwrap_or(chained.len()));
+        method = name;
+        arguments = rest.trim_start().strip_prefix('(');
+    }
+    false
+}
+
 fn extract_response_keys(line: usize, lines: &[&str]) -> (String, Vec<String>) {
     let pat = patterns();
     let end = (line - 1 + SCAN_WINDOW).min(lines.len());
     let window = &lines[line - 1..end];
 
+    let text = window.join("\n");
+
     let mut response_var = String::new();
-    for text in window {
-        if let Some(caps) = pat.resp_var.captures(text) {
+    let mut request = "";
+    let mut line_start = 0;
+    for line in window {
+        if let Some(caps) = pat.resp_var.captures(line) {
             response_var = caps[1].to_string();
+            let start = caps.get(2).map_or(0, |request| request.start());
+            request = &text[line_start + start..];
             break;
         }
+        line_start += line.len() + 1;
     }
-    let mut data_var = response_var.clone();
-    for text in window {
-        if let Some(caps) = pat.json_var.captures(text) {
+    let mut body_var = String::new();
+    for line in window {
+        if let Some(caps) = pat.json_var.captures(line) {
             if response_var.is_empty() || caps[2] == response_var {
-                data_var = caps[1].to_string();
+                body_var = caps[1].to_string();
                 break;
             }
         }
     }
-    let var = if data_var.is_empty() {
+    if body_var.is_empty() && is_body(request, "") {
+        body_var.clone_from(&response_var);
+    }
+    let keys = consumer_keys(&text, &response_var, &body_var);
+    let var = if body_var.is_empty() {
         response_var
     } else {
-        data_var
+        body_var
     };
-    let keys = consumer_keys(window, &var);
     (var, keys)
 }
 
 /// Keys a consumer reads off the response, by any of the three spellings.
-fn consumer_keys(window: &[&str], response_var: &str) -> Vec<String> {
+/// `body_var` holds its body, and is empty when no variable is known to.
+fn consumer_keys(text: &str, response_var: &str, body_var: &str) -> Vec<String> {
     let pat = patterns();
-    let text = window.join("\n");
     let mut keys: BTreeSet<String> = BTreeSet::new();
 
-    if !response_var.is_empty() {
-        let quoted = regex::escape(response_var);
+    let var = if body_var.is_empty() {
+        response_var
+    } else {
+        body_var
+    };
+    if !var.is_empty() {
+        let quoted = regex::escape(var);
         if let Ok(dot) = Regex::new(&format!(r"\b{quoted}\.(\w+)")) {
-            for caps in dot.captures_iter(&text) {
+            for caps in dot.captures_iter(text) {
                 keys.insert(caps[1].to_string());
             }
         }
         if let Ok(bracket) = Regex::new(&format!(r#"\b{quoted}\s*\[\s*['"](\w+)['"]\s*\]"#)) {
-            for caps in bracket.captures_iter(&text) {
+            for caps in bracket.captures_iter(text) {
                 keys.insert(caps[1].to_string());
             }
         }
+        if body_var.is_empty() {
+            keys.retain(|name| !RESPONSE_MEMBERS.contains(&name.as_str()));
+        }
     }
-    for caps in pat.destructure.captures_iter(&text) {
+    for caps in pat.destructure.captures_iter(text) {
+        let source = &text[caps.get(0).map_or(0, |whole| whole.end())..];
+        let mut from_body = None;
         for part in caps[1].split(',') {
             let name = part.split(':').next().unwrap_or("").trim();
-            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            if !name.is_empty()
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && (!RESPONSE_MEMBERS.contains(&name)
+                    || *from_body.get_or_insert_with(|| {
+                        is_body(source, body_var) || is_made_of_response(source, response_var)
+                    }))
+            {
                 keys.insert(name.to_string());
             }
         }
     }
     keys.into_iter().collect()
+}
+
+#[cfg(test)]
+mod response_key_tests {
+    use super::*;
+
+    /// The keys that each request in `source` is taken to read.
+    fn keys(source: &str) -> Vec<Vec<String>> {
+        let rows = scan_source(source).rows.into_iter();
+        rows.map(|row| row.accessed_keys).collect()
+    }
+
+    /// A response has names of its own, and reading one is reading no field.
+    #[test]
+    fn a_member_of_the_response_is_no_field() {
+        for source in [
+            "const r = await fetch('/a');\nif (!r.ok) throw new Error(r.statusText);\n",
+            "const r = await fetch('/a');\nreturn r.json();\n",
+            "const r = await fetch('/a')\nif (r['status'] === 404) return null\nreturn r.json()\n",
+            "const r = await fetch('/a', {\n  headers: h(),\n});\nawait r.text();\n",
+            "const r = await fetch('/a').catch(() => null);\nr.ok;\n",
+            "const r = await fetch('/a').then(check);\nr.ok;\n",
+            "const r: Response = await fetch('/a');\nconst { ok } = r;\n",
+            "let r;\nr = await fetch('/a');\nconst { ok, status: code } = r;\n",
+            "const { ok, status: code } = await window.fetch('/a');\n",
+            "fetch('/a').then(async (r) => {\n  const { ok } = r;\n});\n",
+            "const r = await axios.get('/a');\nif (r.status !== 200) throw r.headers;\n",
+            "const r = await axios.get('/a');\nreturn r.data.name;\n",
+            "const { data, status } = await axios.get('/a');\nreturn data.name;\n",
+            "const { data } = await api.get('/a');\n",
+            "const { data } = await this.$http.get<User>('/a');\n",
+            "const r = await api.get('/a');\nconst { data } = r;\n",
+            "fetch('/a');\nconst { data } = {};\n",
+            "try {\n  const { data } = await axios.get('/a');\n} catch (e) {\n  e.response.data.message;\n}\n",
+        ] {
+            assert_eq!(keys(source), [Vec::<String>::new()], "{source}");
+        }
+        let two = "const a = await fetch('/a');\na.ok;\nconst { ok } = await fetch('/b');\n";
+        assert_eq!(keys(two), [Vec::<String>::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn a_call_is_found_with_a_type_and_on_two_lines() {
+        let calls = |source| {
+            let rows = scan_source(source).rows.into_iter();
+            let calls = rows.map(|row| (row.line, row.verb, row.url));
+            calls.collect::<Vec<_>>()
+        };
+        let call = |line, verb: &str, url: &str| (line, verb.to_string(), url.to_string());
+        for source in [
+            "axios.get<User>('/a');\n",
+            "axios.get<Page<User>[]>('/a', { params });\n",
+            "axios.get<{ name: string }>(`/a`);\n",
+            "axios.default.get<User>(\n  '/a',\n  { params },\n);\n",
+            "axios.get(\n  '/a',\n);\n",
+            "requests.get(\n    \"/a\",\n)\n",
+        ] {
+            assert_eq!(calls(source), [call(1, "GET", "/a")], "{source}");
+        }
+        assert_eq!(calls("axios.get<User>(url);\n"), []);
+        // Each call on a line is found once, whichever is first.
+        assert_eq!(
+            calls("api.post('/a'); axios.get<User>('/b'); requests.put('/c');\n"),
+            [
+                call(1, "GET", "/b"),
+                call(1, "PUT", "/c"),
+                call(1, "POST", "/a")
+            ]
+        );
+    }
+
+    /// Off the body the same names are fields, and any other name always is.
+    #[test]
+    fn a_field_of_the_body_is_read_whatever_its_name() {
+        for source in [
+            "const r = await fetch('/a');\nif (!r.ok) throw 1;\nconst d = await r.json();\nd.name + d.status;\n",
+            "const d = await fetch('/a').then(r => r.json());\nd.name + d['status'];\n",
+            "const d = await fetch('/a', { method: 'GET' })\n  .catch(retry)\n  .then((r) => r.json());\nd.name + d.status;\n",
+            "const d = await axios.get('/a').then((r) => r.data);\nd.name + d.status;\n",
+            "const { name, status } = await fetch('/a').then((r) => r.json());\n",
+            "const { name, status } = await api.get<User>('/a').json();\n",
+            "const r = await fetch('/a');\nconst { name, status } = await r.json();\n",
+            "const r = await fetch('/a');\nconst d = await r.json();\nconst { name, status } = d;\n",
+            "const r = await axios.get('/a');\nconst { name, status } = r.data;\n",
+        ] {
+            assert_eq!(keys(source), [["name", "status"]], "{source}");
+        }
+    }
+
+    /// A function that is given the response gives back something made of it, and
+    /// what is parsed of its text is the body.
+    #[test]
+    fn a_field_of_what_is_made_of_the_response_is_read() {
+        for source in [
+            "const r = await fetch('/a');\nconst { data, status } = await parse(r);\n",
+            "const r = await fetch('/a');\nconst { data, status } = await parse<User>( r, true );\n",
+            "const r = await fetch('/a');\nconst { data, status } = JSON.parse(await r.text());\n",
+        ] {
+            assert_eq!(keys(source), [["data", "status"]], "{source}");
+        }
+        for other in ["parse(rows)", "parse(q, r)", "useR()"] {
+            let source = format!("const r = await fetch('/a');\nconst {{ data }} = {other};\n");
+            assert_eq!(keys(&source), [Vec::<String>::new()], "{source}");
+        }
+    }
+
+    /// The text after a line is the same for every call on it.
+    #[test]
+    fn many_calls_on_a_long_line_are_read_in_time() {
+        let source = "const r=await axios.get('/a');r.name;".repeat(6_000);
+        let started = std::time::Instant::now();
+        let found = keys(&source);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(found.len(), 6_000);
+        assert!(found.iter().all(|keys| *keys == ["name"]));
+    }
+
+    /// The index holds these keys, and an unchanged file is not read again.
+    #[test]
+    fn the_keys_of_an_index_of_schema_160_are_not_used() {
+        let schema: u32 = crate::cache::EXTRACTION_SCHEMA_VERSION.parse().unwrap();
+        assert!(schema > 160, "{schema}");
+    }
+
+    /// The body can be meant here, so only the names that a response has too are
+    /// left out.
+    #[test]
+    fn a_source_that_can_be_the_response_gives_its_other_names() {
+        for source in [
+            "const { name, status } = await api.get('/a');\n",
+            "const r = await fetch('/a');\nr.name + r.status;\n",
+        ] {
+            assert_eq!(keys(source), [["name"]], "{source}");
+        }
+    }
 }
 
 #[cfg(test)]

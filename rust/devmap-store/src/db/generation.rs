@@ -3,11 +3,13 @@ use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
     stored_symbol_from_row, validate_head_sha, BuildHistoryRow, CachedSourceFreshness,
     CachedStoreHealth, ConnectionStamp, FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage,
-    QuerySourceFreshness, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    QuerySourceFreshness, SharedGenerationCaches, SourceTreeDelta, Store, StoreHealthSummary,
+    StoreStatus, StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL,
+    MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
+use crate::index_origin::IndexOrigin;
 use crate::schema::BUILD_HISTORY_RETENTION;
 use devmap_analyze::model::{AnalysisStatus, AnalysisSummary};
 use rusqlite::OptionalExtension;
@@ -292,6 +294,10 @@ type StampRow = (
 /// The `(language, grammar, extractor)` a payload was stored under.
 type PayloadIdentity = (String, Option<String>, Option<String>);
 
+/// Characters of a stored resolver epoch a reader takes, so that a hostile stamp
+/// costs no more to read or to keep than a real one.
+const RESOLVER_EPOCH_PREFIX_CHARS: u32 = 24;
+
 /// An epoch as an unsigned integer, only when it is plain digits (no sign, no
 /// padding) and short enough to be one; anything else is not orderable.
 fn unsigned_epoch(text: &str) -> Option<u64> {
@@ -303,14 +309,24 @@ fn unsigned_epoch(text: &str) -> Option<u64> {
 
 struct ParsedAnalysisStatusFields {
     resolver_stamp: ResolverStamp,
+    resolver_epoch: Option<String>,
     analysis_status: Option<AnalysisStatus>,
     resolution_rate: Option<Option<devmap_analyze::ResolutionRate>>,
+    /// `dead_symbols`, `communities` and `status` follow each other as the
+    /// writer puts them, and no field a summary row stands for is repeated.
+    /// `Store::analysis_excerpt_in` cuts from the first to the last without
+    /// looking at what is between them.
+    laid_out_as_written: bool,
 }
 
 /// Extract `resolver_epoch`, `status`, and `resolution_rate` from
 /// `generations.analysis_json` in a single streaming JSON pass, skipping large
 /// fields such as `dead_symbols` and `communities` without allocating them.
 fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
+    /// What a summary row stands for, besides the epoch counted on its own.
+    const SUMMARISED_FIELDS: [&str; 4] =
+        ["dead_symbols", "communities", "status", "resolution_rate"];
+
     struct TopLevelVisitor;
 
     impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
@@ -361,8 +377,20 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
             let mut epoch_non_string = false;
             let mut analysis_status: Option<AnalysisStatus> = None;
             let mut resolution_rate: Option<Option<devmap_analyze::ResolutionRate>> = Some(None);
+            let mut laid_out_as_written = true;
+            let mut previous: Option<std::borrow::Cow<'de, str>> = None;
+            let mut seen = [false; SUMMARISED_FIELDS.len()];
 
             while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                let after = previous.as_deref();
+                laid_out_as_written &= match key.as_ref() {
+                    "communities" => after == Some("dead_symbols"),
+                    "status" => after == Some("communities"),
+                    _ => !matches!(after, Some("dead_symbols" | "communities")),
+                };
+                if let Some(field) = SUMMARISED_FIELDS.iter().position(|field| *field == key) {
+                    laid_out_as_written &= !std::mem::replace(&mut seen[field], true);
+                }
                 match key.as_ref() {
                     "resolver_epoch" => {
                         epoch_count += 1;
@@ -391,33 +419,25 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
                     }
                 }
+                previous = Some(key);
             }
 
-            let resolver_stamp = match (epoch_count, epoch_non_string, epoch_string) {
-                (0, _, _) => ResolverStamp::Unrecorded,
-                (1, false, Some(stored)) => {
-                    let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
-                    if stored == current {
-                        ResolverStamp::Current
-                    } else {
-                        match (unsigned_epoch(&stored), unsigned_epoch(current)) {
-                            (Some(stored), Some(current)) if stored < current => {
-                                ResolverStamp::Older
-                            }
-                            (Some(stored), Some(current)) if stored > current => {
-                                ResolverStamp::Newer
-                            }
-                            _ => ResolverStamp::Different,
-                        }
+            let (resolver_stamp, resolver_epoch) =
+                match (epoch_count, epoch_non_string, epoch_string) {
+                    (0, _, _) => (ResolverStamp::Unrecorded, None),
+                    (1, false, Some(stored)) => {
+                        let stamp = Store::classify_resolver_epoch(&stored);
+                        (stamp, Some(stored))
                     }
-                }
-                _ => ResolverStamp::Malformed,
-            };
+                    _ => (ResolverStamp::Malformed, None),
+                };
 
             Ok(ParsedAnalysisStatusFields {
                 resolver_stamp,
+                resolver_epoch,
                 analysis_status,
                 resolution_rate,
+                laid_out_as_written,
             })
         }
     }
@@ -425,8 +445,10 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
     fn non_object_fields() -> ParsedAnalysisStatusFields {
         ParsedAnalysisStatusFields {
             resolver_stamp: ResolverStamp::Unrecorded,
+            resolver_epoch: None,
             analysis_status: None,
             resolution_rate: None,
+            laid_out_as_written: false,
         }
     }
 
@@ -444,8 +466,10 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
         Ok(Wrapper(fields)) => fields,
         Err(_) => ParsedAnalysisStatusFields {
             resolver_stamp: ResolverStamp::Unreadable,
+            resolver_epoch: None,
             analysis_status: None,
             resolution_rate: None,
+            laid_out_as_written: false,
         },
     }
 }
@@ -1259,6 +1283,74 @@ impl Store {
         }
     }
 
+    /// Repopulate `generation_analysis_meta` for `generation_id` from
+    /// `generations.analysis_json`, or delete the row when `analysis_json` is
+    /// missing or malformed so readers fall back and report the error. An epoch
+    /// longer than a reader takes from the document is not copied either, and a
+    /// document in another order than the writer's has no row: with one, a
+    /// reader would cut it by position ([`Self::analysis_excerpt_in`]).
+    pub(super) fn refresh_generation_analysis_meta_locked(
+        conn: &rusqlite::Connection,
+        generation_id: u32,
+    ) -> Result<()> {
+        if !Self::relation_is_table(conn, "generation_analysis_meta")? {
+            return Ok(());
+        }
+        // A value that is not UTF-8 text is a malformed document and not an error:
+        // the stamp this row goes with is about the index.
+        let parsed = conn
+            .query_row(
+                "SELECT analysis_json FROM generations WHERE id = ?1",
+                params![generation_id],
+                |row| {
+                    Ok(match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Text(raw) => std::str::from_utf8(raw)
+                            .ok()
+                            .map(parse_analysis_status_fields),
+                        _ => None,
+                    })
+                },
+            )
+            .optional()?
+            .flatten()
+            .filter(|parsed| parsed.laid_out_as_written);
+        if let Some(parsed) = parsed {
+            if let (Some(status), Some(resolver_epoch), Some(resolution_rate)) = (
+                parsed.analysis_status,
+                parsed
+                    .resolver_epoch
+                    .filter(|epoch| epoch.chars().count() <= RESOLVER_EPOCH_PREFIX_CHARS as usize),
+                parsed.resolution_rate,
+            ) {
+                if let Ok(status_json) = serde_json::to_string(&status) {
+                    let resolution_rate_json = match resolution_rate {
+                        Some(rate) => serde_json::to_string(&rate).ok().map(Some),
+                        None => Some(None),
+                    };
+                    if let Some(resolution_rate_json) = resolution_rate_json {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO generation_analysis_meta
+                                (generation_id, status_json, resolver_epoch, resolution_rate_json)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                generation_id,
+                                status_json,
+                                resolver_epoch,
+                                resolution_rate_json,
+                            ],
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        conn.execute(
+            "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+            params![generation_id],
+        )?;
+        Ok(())
+    }
+
     /// The latest generation's resolver epoch from `generation_analysis_meta`,
     /// when that row can be trusted.
     fn trusted_meta_epoch(&self, conn: &rusqlite::Connection) -> Result<Option<String>> {
@@ -1291,9 +1383,9 @@ impl Store {
             None => conn
                 .query_row(
                     "SELECT CASE WHEN json_valid(analysis_json) THEN
-                            substr(json_extract(analysis_json, '$.resolver_epoch'), 1, 24) END
+                            substr(json_extract(analysis_json, '$.resolver_epoch'), 1, ?1) END
                        FROM generations WHERE id = (SELECT max(id) FROM generations)",
-                    [],
+                    [RESOLVER_EPOCH_PREFIX_CHARS],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -1331,11 +1423,11 @@ impl Store {
                         CASE WHEN json_valid(analysis_json) THEN
                              json_type(analysis_json, '$.resolver_epoch') END,
                         CASE WHEN json_valid(analysis_json) THEN
-                             substr(json_extract(analysis_json, '$.resolver_epoch'), 1, 24) END,
+                             substr(json_extract(analysis_json, '$.resolver_epoch'), 1, ?1) END,
                         CASE WHEN json_valid(analysis_json) THEN
                              length(json_extract(analysis_json, '$.resolver_epoch')) END
                    FROM generations WHERE id = (SELECT max(id) FROM generations)",
-                [],
+                [RESOLVER_EPOCH_PREFIX_CHARS],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -1845,7 +1937,7 @@ impl Store {
         snapshot: &rusqlite::Transaction<'_>,
         generation: u32,
     ) -> Result<(usize, usize)> {
-        if let Ok(cache) = self.generation_counts.lock() {
+        if let Ok(cache) = self.caches.generation_counts.lock() {
             if let Some((cached, nodes, edges)) = *cache {
                 if cached == generation {
                     return Ok((nodes, edges));
@@ -1883,7 +1975,7 @@ impl Store {
                 (nodes, edges)
             }
         };
-        if let Ok(mut cache) = self.generation_counts.lock() {
+        if let Ok(mut cache) = self.caches.generation_counts.lock() {
             *cache = Some((generation, nodes, edges));
         }
         Ok((nodes, edges))
@@ -2360,8 +2452,12 @@ impl Store {
             #[cfg(test)]
             super::integrity::fire_stamp_interleave(super::integrity::StampStep::Checked);
             if whole {
-                let _ =
-                    self.vouch_for_fts(&conn, generation, stamp.data_version, StoredSummary::Drop);
+                let _ = self.vouch_for_fts(
+                    &conn,
+                    generation,
+                    stamp.data_version,
+                    StoredSummary::Refresh,
+                );
             } else {
                 let _ = Self::record_fts_watermark(
                     &conn,
@@ -2369,7 +2465,7 @@ impl Store {
                     generation,
                     false,
                     stamp.data_version,
-                    StoredSummary::Drop,
+                    StoredSummary::Refresh,
                 );
             }
         }
@@ -2662,10 +2758,20 @@ impl Store {
     /// Used by one-shot CLI queries so small repositories verify freshness
     /// inline while larger trees cancel cleanly at the CLI latency bound.
     pub fn enable_lazy_source_verification_with_budget(&self, budget: std::time::Duration) {
-        if let Ok(mut gate) = self.lazy_walk.lock() {
+        if let Ok(mut gate) = self.caches.lazy_walk.lock() {
             gate.budget = Some(budget);
         }
         self.enable_lazy_source_verification();
+    }
+
+    /// Number of lazy source-freshness walks started on this store's shared
+    /// cache container.
+    pub fn lazy_walk_count(&self) -> usize {
+        self.caches
+            .lazy_walk
+            .lock()
+            .map(|gate| gate.walks)
+            .unwrap_or(0)
     }
 
     /// Whether [`Self::enable_lazy_source_verification`] has been called.
@@ -2720,6 +2826,7 @@ impl Store {
             }
         }
         let cache = self
+            .caches
             .source_freshness_cache
             .lock()
             .ok()
@@ -2840,7 +2947,7 @@ generation {latest}; run `devmap status` to re-verify",
         // The gate is held only to read and write the walk bookkeeping, never
         // across the walk, so no query is turned away because another is
         // merely checking the clock.
-        let mut gate = match self.lazy_walk.lock() {
+        let mut gate = match self.caches.lazy_walk.lock() {
             Ok(gate) => gate,
             Err(_) => return fallback,
         };
@@ -2893,10 +3000,7 @@ generation {latest}; run `devmap status` to re-verify",
         gate.last_attempt = Some(now);
         gate.in_flight = true;
         gate.last_failure = None;
-        #[cfg(test)]
-        {
-            gate.walks += 1;
-        }
+        gate.walks += 1;
         #[cfg(test)]
         let (budget, probe, max_source_bytes, fail_spawn) = (
             gate.budget
@@ -2915,7 +3019,7 @@ generation {latest}; run `devmap status` to re-verify",
         drop(gate);
         // Ends the walk's bookkeeping on every exit, a panic included.
         let mut ending = EndLazyWalk {
-            gate: &self.lazy_walk,
+            gate: &self.caches.lazy_walk,
             failure: None,
         };
         let was_poisoned = self.conn.is_poisoned();
@@ -3035,27 +3139,41 @@ generation {latest}; run `devmap status` to re-verify",
     /// edit the watcher sees ends the verdict through the pending queue. A
     /// store nothing watches never sets it, and its verdicts age out.
     pub fn set_watcher_live(&self, live: bool) {
-        self.source_freshness_watcher_live
+        self.caches
+            .source_freshness_watcher_live
             .store(live, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether [`Self::set_watcher_live`] is currently set.
     pub fn watcher_live(&self) -> bool {
-        self.source_freshness_watcher_live
+        self.caches
+            .source_freshness_watcher_live
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Share the in-memory source-freshness verdict cache and live-watcher flag
-    /// with `other`.
+    /// Return a handle to this store's [`SharedGenerationCaches`] container so
+    /// sibling handles opened on the same store file can attach to it.
+    pub fn shared_caches(&self) -> std::sync::Arc<SharedGenerationCaches> {
+        std::sync::Arc::clone(&self.caches)
+    }
+
+    /// Attach this store to an existing [`SharedGenerationCaches`] container.
     ///
-    /// Used by pooled read-only `Store` handles in the daemon so `WatcherLive`,
-    /// post-drain freshness walks, and watcher-driven cache clears on the
-    /// daemon's primary writer handle are observed consistently by every pooled
-    /// reader handle without diverging.
-    pub fn share_freshness_state_from(&mut self, other: &Store) {
-        self.source_freshness_cache = std::sync::Arc::clone(&other.source_freshness_cache);
-        self.source_freshness_watcher_live =
-            std::sync::Arc::clone(&other.source_freshness_watcher_live);
+    /// Both handles must have the same file open: a container is keyed by
+    /// generation id, which says nothing about which file it was read from.
+    /// Memos keyed by a `ConnectionStamp` remain private to this handle.
+    pub fn attach_shared_caches(&mut self, shared: std::sync::Arc<SharedGenerationCaches>) {
+        self.caches = shared;
+    }
+
+    /// Share all per-generation decoded graph/query caches and source-freshness
+    /// state with `other`.
+    ///
+    /// Used by pooled read-only `Store` handles (e.g. `DaemonReaderPool`) so
+    /// sibling handles share one decoded copy of each generation's graph caches
+    /// and observe consistent freshness verdicts and `WatcherLive` state.
+    pub fn share_caches_from(&mut self, other: &Store) {
+        self.caches = std::sync::Arc::clone(&other.caches);
     }
 
     /// Why the latest generation's stored edges are not the ones this binary
@@ -3077,7 +3195,7 @@ generation {latest}; run `devmap status` to re-verify",
     }
 
     pub(super) fn clear_source_freshness_cache(&self) {
-        if let Ok(mut cache) = self.source_freshness_cache.lock() {
+        if let Ok(mut cache) = self.caches.source_freshness_cache.lock() {
             *cache = None;
         }
     }
@@ -3088,7 +3206,7 @@ generation {latest}; run `devmap status` to re-verify",
         fresh: Option<bool>,
         reason: Option<String>,
     ) {
-        if let Ok(mut cache) = self.source_freshness_cache.lock() {
+        if let Ok(mut cache) = self.caches.source_freshness_cache.lock() {
             *cache = Some(CachedSourceFreshness {
                 verified_at: crate::db::memo_now(),
                 watcher_backed: self.watcher_live(),
@@ -3483,6 +3601,10 @@ generation {latest}; run `devmap status` to re-verify",
         let policy_stamp_current = policy_rule_set
             .as_deref()
             .map(|stamp| stamp == devmap_extract::PathPolicy::from_env().rule_set_stamp());
+        // A record that cannot be read vouches for nothing, and must not cost the
+        // reader the rest of the status.
+        let index_origin =
+            Self::index_origin_in(&snapshot).unwrap_or_else(|_| IndexOrigin::unreadable());
         let status = StoreStatus {
             db_path: db_path.to_string(),
             latest_generation: latest,
@@ -3509,6 +3631,7 @@ generation {latest}; run `devmap status` to re-verify",
             policy_rule_set,
             policy_stamp_current,
             search_index_damaged,
+            index_origin,
         };
         drop(snapshot);
         if fts_needs_watermark_refresh && !self.read_only {
@@ -3521,7 +3644,7 @@ generation {latest}; run `devmap status` to re-verify",
                     generation,
                     true,
                     stamp.data_version,
-                    StoredSummary::Drop,
+                    StoredSummary::Refresh,
                 );
             }
         }
@@ -4989,7 +5112,7 @@ mod lazy_source_verification {
     }
 
     fn walks(store: &Store) -> usize {
-        store.lazy_walk.lock().expect("gate").walks
+        store.caches.lazy_walk.lock().expect("gate").walks
     }
 
     /// What `status` stamps for the tree as it is now.
@@ -5079,7 +5202,7 @@ mod lazy_source_verification {
         let saw_cancel = Arc::new(AtomicBool::new(false));
         {
             let seen = Arc::clone(&saw_cancel);
-            let mut gate = f.store.lazy_walk.lock().expect("gate");
+            let mut gate = f.store.caches.lazy_walk.lock().expect("gate");
             gate.budget = Some(std::time::Duration::ZERO);
             // A walk that does not finish until it is told to stop.
             gate.probe = Some(Arc::new(move |cancel: &AtomicBool| {
@@ -5128,7 +5251,7 @@ mod lazy_source_verification {
         budget: std::time::Duration,
         probe: impl Fn(&AtomicBool) + Send + Sync + 'static,
     ) {
-        let mut gate = store.lazy_walk.lock().expect("gate");
+        let mut gate = store.caches.lazy_walk.lock().expect("gate");
         gate.budget = Some(budget);
         gate.probe = Some(Arc::new(probe));
     }
@@ -5145,7 +5268,7 @@ mod lazy_source_verification {
         let verdict = outcome.expect("a panicking walk must not panic the query");
         assert_eq!(verdict.fresh, None, "{verdict:?}");
         assert!(
-            f.store.lazy_walk.lock().is_ok(),
+            f.store.caches.lazy_walk.lock().is_ok(),
             "a panicking walk poisoned the gate"
         );
         let reason = verdict.reason.expect("reason");
@@ -5191,14 +5314,14 @@ mod lazy_source_verification {
     fn a_query_that_finds_the_gate_briefly_held_reads_the_cached_verdict() {
         let f = indexed("brief");
         verified_by_status(&f);
-        f.store.lazy_walk.lock().expect("gate").last_attempt = Some(crate::db::memo_now());
+        f.store.caches.lazy_walk.lock().expect("gate").last_attempt = Some(crate::db::memo_now());
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let verdict = std::thread::scope(|scope| {
             // Another query inside its "walked recently" check, holding the gate.
             let store = &f.store;
             let holder = scope.spawn(move || {
-                let _gate = store.lazy_walk.lock().expect("gate");
+                let _gate = store.caches.lazy_walk.lock().expect("gate");
                 held_tx.send(()).expect("held");
                 let _ = release_rx.recv();
             });
@@ -5250,7 +5373,7 @@ mod lazy_source_verification {
             "the walk's panic left every later query on this store refused"
         );
         // The next window walks for real and certifies the tree.
-        f.store.lazy_walk.lock().expect("gate").probe = None;
+        f.store.caches.lazy_walk.lock().expect("gate").probe = None;
         advance_clock(crate::db::SOURCE_FRESHNESS_MAX_AGE * 4);
         let after = f.store.query_source_freshness();
         assert_eq!(after.fresh, Some(true), "{after:?}");
@@ -5328,7 +5451,7 @@ mod lazy_source_verification {
             let reason = second.reason.expect("reason");
             assert!(reason.contains("already running"), "{reason}");
         });
-        let gate = f.store.lazy_walk.lock().expect("gate");
+        let gate = f.store.caches.lazy_walk.lock().expect("gate");
         assert!(!gate.in_flight, "the walk's bookkeeping did not end");
     }
 
@@ -5364,7 +5487,7 @@ mod lazy_source_verification {
         let b = indexed("cap-b");
         let slots = Arc::new(crate::db::WalkSlots::new(1));
         for store in [&a.store, &b.store] {
-            store.lazy_walk.lock().expect("gate").slots = Some(Arc::clone(&slots));
+            store.caches.lazy_walk.lock().expect("gate").slots = Some(Arc::clone(&slots));
         }
         let started = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
@@ -5400,7 +5523,12 @@ mod lazy_source_verification {
     #[test]
     fn a_tree_over_the_walks_memory_bound_is_not_walked_and_says_why() {
         let f = indexed("bounded");
-        f.store.lazy_walk.lock().expect("gate").max_source_bytes = Some(1);
+        f.store
+            .caches
+            .lazy_walk
+            .lock()
+            .expect("gate")
+            .max_source_bytes = Some(1);
         let verdict = f.store.query_source_freshness();
         assert_eq!(verdict.fresh, None, "{verdict:?}");
         let reason = verdict.reason.expect("reason");
@@ -5559,7 +5687,7 @@ mod lazy_source_verification {
         let f = indexed("no-thread");
         let slots = Arc::new(crate::db::WalkSlots::new(1));
         {
-            let mut gate = f.store.lazy_walk.lock().expect("gate");
+            let mut gate = f.store.caches.lazy_walk.lock().expect("gate");
             gate.fail_spawn = true;
             gate.slots = Some(Arc::clone(&slots));
         }
@@ -5568,7 +5696,7 @@ mod lazy_source_verification {
         let reason = verdict.reason.expect("reason");
         assert!(reason.contains("could not be started"), "{reason}");
         {
-            let gate = f.store.lazy_walk.lock().expect("gate");
+            let gate = f.store.caches.lazy_walk.lock().expect("gate");
             assert!(
                 !gate.in_flight,
                 "a walk that never started stayed in flight"
