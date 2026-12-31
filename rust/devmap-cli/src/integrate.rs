@@ -166,8 +166,8 @@ pub struct IntegrateReport {
     /// The caller's servers from `--servers-stdin`, one outcome each.
     pub servers: Vec<McpMergeOutcome>,
     pub notes: Vec<String>,
-    /// Files DevMap left alone because it did not generate them, so its own
-    /// asset is not installed there.
+    /// Files DevMap left alone because it did not generate them, or because
+    /// they were edited since, so its own asset is not installed there.
     pub kept: Vec<PathBuf>,
     /// Under `--check`, whether every asset already matched. The report is
     /// returned either way, so a caller can see *which* file differs.
@@ -194,6 +194,22 @@ impl IntegrateReport {
                 .map(|m| m.path.clone()),
         );
         paths
+    }
+
+    /// `err` with the list of what this apply had already written, if anything.
+    fn stopped_part_way(&self, err: anyhow::Error) -> anyhow::Error {
+        let written = self.written_paths();
+        if written.is_empty() {
+            return err;
+        }
+        err.context(format!(
+            "apply stopped part-way; already written: {}",
+            written
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
     }
 }
 
@@ -319,21 +335,7 @@ pub fn integrate_with_scope(
         &mut report,
     ) {
         Ok(()) => Ok(report),
-        Err(err) if writes => {
-            let written = report.written_paths();
-            if written.is_empty() {
-                Err(err)
-            } else {
-                Err(err.context(format!(
-                    "apply stopped part-way; already written: {}",
-                    written
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )))
-            }
-        }
+        Err(err) if writes => Err(report.stopped_part_way(err)),
         Err(err) => Err(err),
     }
 }
@@ -374,6 +376,39 @@ pub fn integrate_user_scope(
     check: bool,
     force: bool,
 ) -> anyhow::Result<IntegrateReport> {
+    let writes = !dry_run && !check;
+    if writes {
+        integrate_user_scope(host, executable, servers, servers_only, true, false, force)
+            .context("nothing was written: the plan was refused")?;
+    }
+    let mut report = IntegrateReport::default();
+    match integrate_user_scope_into(
+        host,
+        executable,
+        servers,
+        servers_only,
+        dry_run,
+        check,
+        force,
+        &mut report,
+    ) {
+        Ok(()) => Ok(report),
+        Err(err) if writes => Err(report.stopped_part_way(err)),
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn integrate_user_scope_into(
+    host: Host,
+    executable: Option<&Path>,
+    servers: &[ServerSpec],
+    servers_only: bool,
+    dry_run: bool,
+    check: bool,
+    force: bool,
+    report: &mut IntegrateReport,
+) -> anyhow::Result<()> {
     let home = dirs_home()?;
     let (user_path, user_doc) = host.user_document(&home).ok_or_else(|| {
         anyhow!(
@@ -381,12 +416,6 @@ pub fn integrate_user_scope(
             host.as_str()
         )
     })?;
-    let writes = !dry_run && !check;
-    if writes {
-        integrate_user_scope(host, executable, servers, servers_only, true, false, force)
-            .context("nothing was written: the plan was refused")?;
-    }
-    let mut report = IntegrateReport::default();
     let mut plugin_kept = false;
     let mut skills_check_ok = true;
 
@@ -423,7 +452,7 @@ pub fn integrate_user_scope(
 
         if host == Host::Antigravity {
             let user_assets =
-                sync_antigravity_user_assets(&home, exe, dry_run, check, force, &mut report)?;
+                sync_antigravity_user_assets(&home, exe, dry_run, check, force, report)?;
             plugin_kept |= user_assets.kept;
             skills_check_ok &= user_assets.skills_check_ok;
         }
@@ -443,7 +472,7 @@ pub fn integrate_user_scope(
         .chain(report.servers.iter())
         .any(|m| m.changed || m.needs_attention);
     report.check_ok = !(skills_dirty || mcp_dirty || !skills_check_ok || plugin_kept);
-    Ok(report)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4014,6 +4043,15 @@ fn sync_antigravity_user_assets(
     let user_skills = sync_antigravity_user_skills(home, dry_run, check)?;
     report.skills_written.extend(user_skills.written);
     report.skills_differing.extend(user_skills.differing);
+    for path in &user_skills.kept {
+        report.notes.push(format!(
+            "antigravity: {} is unmanaged, locally modified or behind a symlink and was left \
+             unchanged, so DevMap's copy of this skill is not installed; move it (or the \
+             symlink) aside to install it",
+            path.display()
+        ));
+    }
+    report.kept.extend(user_skills.kept);
     Ok(AntigravityUserAssetsOutcome {
         kept,
         skills_check_ok: user_skills.check_ok,
@@ -4119,7 +4157,8 @@ fn write_antigravity_sidecar_manifest(
     Ok(assets)
 }
 
-/// Sync the 5 embedded DevMap skills into `~/.gemini/antigravity/skills`.
+/// Sync the 5 embedded DevMap skills into `~/.gemini/antigravity/skills`,
+/// leaving an unmanaged or edited one as it is.
 fn sync_antigravity_user_skills(
     home: &Path,
     dry_run: bool,
@@ -4137,6 +4176,7 @@ fn sync_antigravity_user_skills(
                 matched: differing.len(),
                 differing,
                 written: Vec::new(),
+                kept: Vec::new(),
                 receipt: antigravity_dir.join(skills::RECEIPT_REL),
                 notes: Vec::new(),
             });
@@ -4144,7 +4184,7 @@ fn sync_antigravity_user_skills(
         fs::create_dir_all(&antigravity_dir)
             .with_context(|| format!("creating {}", antigravity_dir.display()))?;
     }
-    skills::install_devmap_skills(&antigravity_dir, &["skills"], dry_run, check)
+    skills::install_devmap_skills_keeping_foreign(&antigravity_dir, &["skills"], dry_run, check)
 }
 
 /// True when `document` has the shape [`claude::codex_plugin_manifest`] emits,

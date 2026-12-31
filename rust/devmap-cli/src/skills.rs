@@ -50,6 +50,9 @@ pub struct SkillInstallReport {
     pub differing: Vec<PathBuf>,
     /// Paths written on a successful apply.
     pub written: Vec<PathBuf>,
+    /// Unmanaged, locally modified or symlinked skills left as they are, under
+    /// [`ForeignSkills::Keep`]. None of them is installed, so `check_ok` is false.
+    pub kept: Vec<PathBuf>,
     pub receipt: PathBuf,
     pub check_ok: bool,
     /// Number of skill targets matched for installation or refresh.
@@ -57,6 +60,17 @@ pub struct SkillInstallReport {
     /// Informational notes (e.g., skipping `.claude/skills` when an enabled
     /// Claude plugin already provides DevMap skills).
     pub notes: Vec<String>,
+}
+
+/// What an install does with a skill file that is unmanaged or was edited
+/// since it was installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignSkills {
+    /// Refuse the whole install.
+    Refuse,
+    /// Leave the file as it is, report it in `kept`, and install the others.
+    /// This covers a symlink, a directory or an oversized file at its place too.
+    Keep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +240,7 @@ pub(crate) fn refresh_devmap_skills_with_plugin_status(
                 check_ok: true,
                 differing: Vec::new(),
                 written: Vec::new(),
+                kept: Vec::new(),
                 receipt,
                 matched: 0,
                 notes: Vec::new(),
@@ -277,6 +292,7 @@ pub(crate) fn refresh_devmap_skills_with_plugin_status(
             check_ok: true,
             differing: Vec::new(),
             written: Vec::new(),
+            kept: Vec::new(),
             receipt,
             matched: 0,
             notes,
@@ -289,6 +305,7 @@ pub(crate) fn refresh_devmap_skills_with_plugin_status(
         &rendered,
         dry_run,
         check,
+        ForeignSkills::Refuse,
         matched,
         notes,
         LOCK_TIMEOUT,
@@ -302,14 +319,36 @@ pub fn install_devmap_skills(
     dry_run: bool,
     check: bool,
 ) -> anyhow::Result<SkillInstallReport> {
-    let skills: Vec<Skill> = PLUGIN_SKILLS
+    install_skills(project_root, destinations, &devmap_skills(), dry_run, check)
+}
+
+/// [`install_devmap_skills`] that leaves an unmanaged or edited skill as it is,
+/// reports it in `kept`, and installs the others.
+pub fn install_devmap_skills_keeping_foreign(
+    project_root: &Path,
+    destinations: &[&str],
+    dry_run: bool,
+    check: bool,
+) -> anyhow::Result<SkillInstallReport> {
+    install_skills_waiting(
+        project_root,
+        destinations,
+        &devmap_skills(),
+        dry_run,
+        check,
+        ForeignSkills::Keep,
+        LOCK_TIMEOUT,
+    )
+}
+
+fn devmap_skills() -> Vec<Skill> {
+    PLUGIN_SKILLS
         .iter()
         .map(|(name, body)| Skill {
             name: (*name).to_string(),
             content: devmap_skill_content(body),
         })
-        .collect();
-    install_skills(project_root, destinations, &skills, dry_run, check)
+        .collect()
 }
 
 /// Verify every file recorded in `.devcouncil-skills.json` against its recorded
@@ -378,6 +417,7 @@ pub fn install_skills(
         skills,
         dry_run,
         check,
+        ForeignSkills::Refuse,
         LOCK_TIMEOUT,
     )
 }
@@ -390,6 +430,7 @@ fn install_skills_waiting(
     skills: &[Skill],
     dry_run: bool,
     check: bool,
+    foreign: ForeignSkills,
     lock_timeout: Duration,
 ) -> anyhow::Result<SkillInstallReport> {
     let root = project_root
@@ -409,8 +450,14 @@ fn install_skills_waiting(
     }
 
     let mut rendered: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+    // Under `Keep` a symlink on the way is not refused here: the plan reports
+    // the skill behind it as kept.
+    let resolve = |relative: &str| match foreign {
+        ForeignSkills::Refuse => validate_relative(&root, relative),
+        ForeignSkills::Keep => Ok(join_parts(&root, &relative_parts(relative)?)),
+    };
     for rel in destinations {
-        validate_relative(&root, rel)?;
+        resolve(rel)?;
     }
     let mut names = std::collections::BTreeSet::new();
     for Skill { name, content } in skills {
@@ -423,8 +470,7 @@ fn install_skills_waiting(
         }
         for rel in destinations {
             let relative = format!("{rel}/{name}/SKILL.md");
-            let target = validate_relative(&root, &relative)?;
-            rendered.insert(target, content.clone());
+            rendered.insert(resolve(&relative)?, content.clone());
         }
     }
     let batch: usize = rendered.values().map(Vec::len).sum();
@@ -440,6 +486,7 @@ fn install_skills_waiting(
         &rendered,
         dry_run,
         check,
+        foreign,
         matched,
         Vec::new(),
         lock_timeout,
@@ -453,18 +500,20 @@ fn apply_rendered_skills(
     rendered: &BTreeMap<PathBuf, Vec<u8>>,
     dry_run: bool,
     check: bool,
+    foreign: ForeignSkills,
     matched: usize,
     notes: Vec<String>,
     lock_timeout: Duration,
 ) -> anyhow::Result<SkillInstallReport> {
-    let (plan, _hashes) = scaffold_plan(root, rendered, receipt, dry_run || check)?;
-    let differing: Vec<PathBuf> = plan.iter().map(|p| p.target.clone()).collect();
+    let planned = scaffold_plan(root, rendered, receipt, dry_run || check, foreign)?;
 
     if dry_run || check || rendered.is_empty() {
+        let differing: Vec<PathBuf> = planned.steps.iter().map(|p| p.target.clone()).collect();
         return Ok(SkillInstallReport {
-            check_ok: differing.is_empty(),
+            check_ok: differing.is_empty() && planned.kept.is_empty(),
             differing,
             written: Vec::new(),
+            kept: planned.kept,
             receipt: receipt.to_path_buf(),
             matched,
             notes,
@@ -474,9 +523,32 @@ fn apply_rendered_skills(
     let lock = root.join(LOCK_REL);
     acquire_lock(&lock, lock_timeout)?;
     let result = (|| -> anyhow::Result<SkillInstallReport> {
-        let (plan, hashes) = scaffold_plan(root, rendered, receipt, false)?;
-        let mut written = Vec::with_capacity(plan.len());
-        for step in &plan {
+        let planned = scaffold_plan(root, rendered, receipt, false, foreign)?;
+        let written = write_scaffold(root, receipt, &planned)?;
+        Ok(SkillInstallReport {
+            check_ok: planned.kept.is_empty(),
+            differing: written.clone(),
+            written,
+            kept: planned.kept,
+            receipt: receipt.to_path_buf(),
+            matched,
+            notes,
+        })
+    })();
+    let _ = fs::remove_dir(&lock);
+    result
+}
+
+/// Write the planned skills and then the receipt. An error after the first
+/// write names the skills already written.
+fn write_scaffold(
+    root: &Path,
+    receipt: &Path,
+    planned: &ScaffoldPlan,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut written = Vec::with_capacity(planned.steps.len());
+    let result = (|| -> anyhow::Result<()> {
+        for step in &planned.steps {
             validate_relative(root, &step.relative)?;
             if read_bounded(&step.target, SKILL_FILE_LIMIT)? != step.previous {
                 bail!(
@@ -490,7 +562,7 @@ fn apply_rendered_skills(
             write_atomic_bytes(&step.target, &step.content)?;
             written.push(step.target.clone());
         }
-        let document = json!({"schema": 1, "files": hashes});
+        let document = json!({"schema": 1, "files": planned.hashes});
         let encoded = serde_json::to_vec_pretty(&document)?;
         let prior = read_bounded(receipt, SKILL_RECEIPT_LIMIT)?;
         if prior.as_deref() != Some(encoded.as_slice()) {
@@ -499,17 +571,20 @@ fn apply_rendered_skills(
             }
             write_atomic_bytes(receipt, &encoded)?;
         }
-        Ok(SkillInstallReport {
-            check_ok: true,
-            differing: written.clone(),
-            written,
-            receipt: receipt.to_path_buf(),
-            matched,
-            notes,
-        })
+        Ok(())
     })();
-    let _ = fs::remove_dir(&lock);
-    result
+    match result {
+        Ok(()) => Ok(written),
+        Err(err) if written.is_empty() => Err(err),
+        Err(err) => Err(err.context(format!(
+            "skill install stopped part-way; skills already written: {}",
+            written
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
 }
 
 /// Find existing project copies of `PLUGIN_SKILLS` under `destinations`.
@@ -679,7 +754,8 @@ fn validate_skill_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+/// The components of a skill destination, refused if any could leave the root.
+fn relative_parts(relative: &str) -> anyhow::Result<Vec<&str>> {
     if relative.is_empty()
         || relative.contains('\\')
         || relative.contains(':')
@@ -694,6 +770,39 @@ fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     {
         bail!("Invalid skill destination: {relative:?}");
     }
+    Ok(parts)
+}
+
+fn join_parts(root: &Path, parts: &[&str]) -> PathBuf {
+    let mut path = root.to_path_buf();
+    path.extend(parts);
+    path
+}
+
+/// Whether something DevMap never installs stands at `relative`: a symlink or
+/// a file on the way to it, or a skill that is not a regular file of legal size.
+fn foreign_destination(root: &Path, relative: &str) -> anyhow::Result<bool> {
+    let parts = relative_parts(relative)?;
+    for end in 1..=parts.len() {
+        let meta = match join_parts(root, &parts[..end]).symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let expected = if end < parts.len() {
+            meta.is_dir()
+        } else {
+            meta.is_file() && meta.len() <= SKILL_FILE_LIMIT as u64
+        };
+        if !expected {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn validate_relative(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    let parts = relative_parts(relative)?;
     let mut path = root.to_path_buf();
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
@@ -751,36 +860,56 @@ fn read_receipt_hashes(root: &Path, receipt: &Path) -> anyhow::Result<BTreeMap<S
     Ok(hashes)
 }
 
+/// What an install would write, and what it leaves alone.
+struct ScaffoldPlan {
+    steps: Vec<SkillInstallPlan>,
+    kept: Vec<PathBuf>,
+    /// The receipt's digests once every step is written.
+    hashes: BTreeMap<String, String>,
+}
+
 fn scaffold_plan(
     root: &Path,
     rendered: &BTreeMap<PathBuf, Vec<u8>>,
     receipt: &Path,
     check_only: bool,
-) -> anyhow::Result<(Vec<SkillInstallPlan>, BTreeMap<String, String>)> {
+    foreign: ForeignSkills,
+) -> anyhow::Result<ScaffoldPlan> {
     let mut hashes = read_receipt_hashes(root, receipt)?;
 
-    let mut plan = Vec::new();
+    let mut steps = Vec::new();
+    let mut kept = Vec::new();
     for (target, content) in rendered {
         let key = target
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| target.display().to_string());
+        if foreign == ForeignSkills::Keep && foreign_destination(root, &key)? {
+            kept.push(target.clone());
+            continue;
+        }
         let _ = validate_relative(root, &key)?;
         let current = read_bounded(target, SKILL_FILE_LIMIT)?;
         if current.as_deref() != Some(content.as_slice()) {
-            if !check_only {
-                if let Some(existing) = &current {
-                    let prior = hashes.get(&key).map(String::as_str);
-                    let actual = sha256_hex(existing);
-                    if prior != Some(actual.as_str()) {
-                        bail!(
+            if let Some(existing) = &current {
+                let prior = hashes.get(&key).map(String::as_str);
+                if prior != Some(sha256_hex(existing).as_str()) {
+                    match foreign {
+                        // Its receipt entry stays too: undoing the edit makes
+                        // the file DevMap's again.
+                        ForeignSkills::Keep => {
+                            kept.push(target.clone());
+                            continue;
+                        }
+                        ForeignSkills::Refuse if !check_only => bail!(
                             "{}: unmanaged or locally modified skill; preserve or move it before installing",
                             target.display()
-                        );
+                        ),
+                        ForeignSkills::Refuse => {}
                     }
                 }
             }
-            plan.push(SkillInstallPlan {
+            steps.push(SkillInstallPlan {
                 target: target.clone(),
                 relative: key.clone(),
                 content: content.clone(),
@@ -796,7 +925,11 @@ fn scaffold_plan(
             receipt.display()
         );
     }
-    Ok((plan, hashes))
+    Ok(ScaffoldPlan {
+        steps,
+        kept,
+        hashes,
+    })
 }
 
 /// Whether a failed `create_dir` of the lock means another installer holds it.
@@ -1019,6 +1152,115 @@ mod tests {
     }
 
     #[test]
+    fn keeping_foreign_skills_installs_the_others_and_plans_the_same() {
+        let dir = scratch("keep-foreign");
+        let install = |dry_run, check| {
+            install_devmap_skills_keeping_foreign(&dir, &["skills"], dry_run, check).unwrap()
+        };
+        assert_eq!(install(false, false).written.len(), 5);
+        let root = dir.canonicalize().unwrap();
+        let edited = root.join("skills/devmap/SKILL.md");
+        let shipped = fs::read(&edited).unwrap();
+        fs::write(&edited, "locally edited\n").unwrap();
+        let removed = root.join("skills/devmap-impact/SKILL.md");
+        fs::remove_file(&removed).unwrap();
+        let receipt = fs::read(dir.join(RECEIPT_REL)).unwrap();
+
+        for (dry_run, check) in [(true, false), (false, true), (false, false)] {
+            let report = install(dry_run, check);
+            assert_eq!(report.kept, std::slice::from_ref(&edited), "{report:?}");
+            assert_eq!(
+                report.differing,
+                std::slice::from_ref(&removed),
+                "{report:?}"
+            );
+            assert!(!report.check_ok, "{report:?}");
+        }
+        assert!(removed.is_file());
+        assert_eq!(fs::read(&edited).unwrap(), b"locally edited\n");
+        // The receipt still names the shipped text, so undoing the edit is
+        // enough to make the file current again.
+        assert_eq!(fs::read(dir.join(RECEIPT_REL)).unwrap(), receipt);
+        fs::write(&edited, shipped).unwrap();
+        assert!(install(false, true).check_ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink, a directory or an oversized file is as much the user's own as
+    /// a plain file is, so it does not stop the others either.
+    #[test]
+    fn keeping_foreign_skills_keeps_what_is_not_a_plain_file() {
+        let dir = scratch("keep-odd").canonicalize().unwrap();
+        let skill = |name: &str| dir.join("skills").join(name).join("SKILL.md");
+        fs::create_dir_all(skill("devmap")).unwrap();
+        fs::create_dir_all(skill("devmap-impact").parent().unwrap()).unwrap();
+        fs::write(skill("devmap-impact"), vec![b'x'; SKILL_FILE_LIMIT + 1]).unwrap();
+        let mut expected = vec![skill("devmap"), skill("devmap-impact")];
+        #[cfg(unix)]
+        {
+            let own = dir.join("own");
+            fs::create_dir(&own).unwrap();
+            std::os::unix::fs::symlink(&own, dir.join("skills/devmap-refactoring")).unwrap();
+            expected.push(skill("devmap-refactoring"));
+        }
+        for (dry_run, check) in [(true, false), (false, true), (false, false)] {
+            let report =
+                install_devmap_skills_keeping_foreign(&dir, &["skills"], dry_run, check).unwrap();
+            assert_eq!(report.kept, expected, "{report:?}");
+            assert_eq!(report.differing.len(), 5 - expected.len(), "{report:?}");
+            assert!(!report.check_ok, "{report:?}");
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::read_dir(dir.join("own")).unwrap().count(), 0);
+            // The whole skills directory may be a link, too.
+            let linked = scratch("keep-linked").canonicalize().unwrap();
+            std::os::unix::fs::symlink(dir.join("own"), linked.join("skills")).unwrap();
+            for dry_run in [true, false] {
+                let report =
+                    install_devmap_skills_keeping_foreign(&linked, &["skills"], dry_run, false)
+                        .unwrap();
+                assert_eq!(report.kept.len(), 5, "{report:?}");
+                assert!(report.written.is_empty(), "{report:?}");
+            }
+            assert_eq!(fs::read_dir(dir.join("own")).unwrap().count(), 0);
+            let _ = fs::remove_dir_all(&linked);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failure_after_the_first_skill_names_what_was_written() {
+        let dir = scratch("part-way");
+        let step = |name: &str, previous: Option<Vec<u8>>| SkillInstallPlan {
+            target: dir.join(format!("skills/{name}/SKILL.md")),
+            relative: format!("skills/{name}/SKILL.md"),
+            content: b"new\n".to_vec(),
+            previous,
+        };
+        // The second file is not what the plan saw.
+        let mut planned = ScaffoldPlan {
+            steps: vec![step("first", None), step("second", Some(b"old\n".to_vec()))],
+            kept: Vec::new(),
+            hashes: BTreeMap::new(),
+        };
+        let err = write_scaffold(&dir, &dir.join(RECEIPT_REL), &planned).unwrap_err();
+        let text = format!("{err:#}");
+        let first = planned.steps[0].target.display().to_string();
+        assert!(
+            text.contains(&format!("skills already written: {first}: ")),
+            "{text}"
+        );
+        assert!(text.contains("modified while installing skills"), "{text}");
+
+        // With nothing written there is nothing to list.
+        planned.steps.remove(0);
+        let err = write_scaffold(&dir, &dir.join(RECEIPT_REL), &planned).unwrap_err();
+        assert!(!format!("{err:#}").contains("already written"), "{err:#}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_delete_pending_lock_is_contended_on_windows_only() {
         use std::io::{Error, ErrorKind};
         let denied = Error::from(ErrorKind::PermissionDenied);
@@ -1232,10 +1474,18 @@ mod tests {
             let workers: Vec<_> = (0..36)
                 .map(|_| {
                     scope.spawn(|| {
-                        install_skills_waiting(&root, HOSTS, &chosen, false, false, queue_wait)
-                            .unwrap()
-                            .written
-                            .len()
+                        install_skills_waiting(
+                            &root,
+                            HOSTS,
+                            &chosen,
+                            false,
+                            false,
+                            ForeignSkills::Refuse,
+                            queue_wait,
+                        )
+                        .unwrap()
+                        .written
+                        .len()
                     })
                 })
                 .collect();

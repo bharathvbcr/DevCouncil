@@ -240,8 +240,14 @@ repository from the directory it is started in.
 user sidecar, and the DevMap skills under `~/.gemini/antigravity/skills`. With
 `--servers-only` it writes neither the sidecar nor the skills. A sidecar DevMap
 did not generate is left alone and reported; `--force` saves it beside itself and
-replaces it. Sidecars installed before the project form named its repository
-read as out of date under `--check` until `integrate` runs again.
+replaces it. A skill there that DevMap did not install, that was edited since,
+or that is reached through a symlink is also left alone, with `--force` too: the
+report names it under `kept_foreign` and in a note, `--check` fails, and the
+other skills and the caller's servers are still installed. Move the file or the
+symlink aside to install DevMap's copy. If an apply fails after its first write,
+the error lists the files already written. Sidecars installed before the project
+form named its repository read as out of date under `--check` until `integrate`
+runs again.
 
 ## Content-bearing JSON keys
 
