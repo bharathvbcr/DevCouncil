@@ -1239,7 +1239,7 @@ func TestValidateAndPostArtifactsPRReviewV1Contract(t *testing.T) {
 		}
 	})
 
-	t.Run("request_changes_event_preserved_through_post", func(t *testing.T) {
+	t.Run("request_changes_event_is_posted_as_comment", func(t *testing.T) {
 		dir := t.TempDir()
 		writeValidArtifacts(t, dir, headSHA, baseSHA, 42, 500, 100)
 		reviewBytes, err := json.Marshal(map[string]any{
@@ -1270,8 +1270,13 @@ func TestValidateAndPostArtifactsPRReviewV1Contract(t *testing.T) {
 			t.Fatalf("reviewCalls = %d, want 1", len(client.reviewCalls))
 		}
 		got := client.reviewCalls[0].req
-		if got.Event != "REQUEST_CHANGES" {
-			t.Fatalf("event = %q, want REQUEST_CHANGES", got.Event)
+		// The commit status carries the verdict; nothing withdraws a
+		// REQUEST_CHANGES review.
+		if got.Event != "COMMENT" {
+			t.Fatalf("event = %q, want COMMENT", got.Event)
+		}
+		if kept, err := os.ReadFile(filepath.Join(dir, "pr-review.json")); err != nil || !bytes.Equal(kept, reviewBytes) {
+			t.Fatalf("pr-review.json changed: %s (%v)", kept, err)
 		}
 		if got.Body != "Blocking security issue found." {
 			t.Fatalf("body = %q, want blocking summary", got.Body)

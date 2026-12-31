@@ -580,16 +580,16 @@ func cleanReviewBody(body string, scrub func(string) (string, error)) (string, e
 // see CleanReviewMarkdown. The review body is cut to
 // MaxPullRequestReviewBodyBytes. A comment's Fingerprint marker is appended
 // after scrubbing; scrubbing an already scrubbed request changes nothing.
+//
+// The result always has the event COMMENT. The commit status carries the verdict,
+// and nothing withdraws a REQUEST_CHANGES review once its findings are fixed.
+// APPROVE is refused.
 func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewRequest, scrubber *redact.Scrubber) (PullRequestReviewRequest, error) {
 	if !gitrev.IsSHA40(req.CommitID) {
 		return PullRequestReviewRequest{}, fmt.Errorf("refusing to post pull request review without a valid 40-hex commit_id (got %q)", req.CommitID)
 	}
-	event := strings.TrimSpace(req.Event)
-	if event == "" {
-		event = "COMMENT"
-	}
-	switch event {
-	case "COMMENT", "APPROVE", "REQUEST_CHANGES":
+	switch event := strings.TrimSpace(req.Event); event {
+	case "", "COMMENT", "REQUEST_CHANGES":
 	default:
 		return PullRequestReviewRequest{}, fmt.Errorf("refusing invalid pull request review event %q", event)
 	}
@@ -664,7 +664,7 @@ func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewReq
 	return PullRequestReviewRequest{
 		CommitID: req.CommitID,
 		Body:     body,
-		Event:    event,
+		Event:    "COMMENT",
 		Comments: scrubbedComments,
 	}, nil
 }

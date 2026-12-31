@@ -953,6 +953,28 @@ func TestRunPRGateActionManviReviewExitCodes10And11AdvisoryAndEnforce(t *testing
 		wantWarning    bool
 	}{
 		{
+			name:           "advisory_exit0_same_repo",
+			mode:           "advisory",
+			manviExit:      0,
+			verdict:        "no_concerns_found",
+			summary:        "No concerns",
+			fork:           false,
+			wantExitCode:   prgate.ExitPass,
+			wantOutcome:    prgate.OutcomeSuccess,
+			wantReviewPost: true,
+		},
+		{
+			name:           "enforce_exit0_same_repo",
+			mode:           "enforce",
+			manviExit:      0,
+			verdict:        "no_concerns_found",
+			summary:        "No concerns in enforce",
+			fork:           false,
+			wantExitCode:   prgate.ExitPass,
+			wantOutcome:    prgate.OutcomeSuccess,
+			wantReviewPost: true,
+		},
+		{
 			name:           "advisory_exit10_same_repo",
 			mode:           "advisory",
 			manviExit:      10,
@@ -1071,7 +1093,8 @@ func TestRunPRGateActionManviReviewExitCodes10And11AdvisoryAndEnforce(t *testing
 			if report.Outcome != tc.wantOutcome || report.ExitCode != tc.wantExitCode || report.StatusState != tc.wantOutcome {
 				t.Fatalf("pr-gate.json = %+v, want outcome and status %q, exit %d", report, tc.wantOutcome, tc.wantExitCode)
 			}
-			if !strings.Contains(report.StatusDescription, "manvi review") {
+			// A clean review leaves the static gate's own description.
+			if tc.manviExit != 0 && !strings.Contains(report.StatusDescription, "manvi review") {
 				t.Fatalf("status description %q does not name the review", report.StatusDescription)
 			}
 			if tc.fork {
@@ -1100,6 +1123,13 @@ func TestRunPRGateActionManviReviewExitCodes10And11AdvisoryAndEnforce(t *testing
 			if gotHead, _ := decoded["head_sha"].(string); gotHead != headSHA {
 				t.Fatalf("head_sha = %q, want %q", gotHead, headSHA)
 			}
+			wantArtifactEvent := "COMMENT"
+			if tc.manviExit == 10 {
+				wantArtifactEvent = "REQUEST_CHANGES"
+			}
+			if gotEvent, _ := decoded["event"].(string); gotEvent != wantArtifactEvent {
+				t.Fatalf("artifact event = %q, want %q", gotEvent, wantArtifactEvent)
+			}
 
 			ghOutBytes, err := os.ReadFile(ghOut)
 			if err != nil {
@@ -1119,6 +1149,10 @@ func TestRunPRGateActionManviReviewExitCodes10And11AdvisoryAndEnforce(t *testing
 			if tc.wantReviewPost {
 				if len(reviewPosts) != 1 {
 					t.Fatalf("reviewPosts = %d, want 1", len(reviewPosts))
+				}
+				// The commit status carries the verdict, also in enforce mode.
+				if reviewPosts[0].Event != "COMMENT" {
+					t.Fatalf("posted review event = %q, want COMMENT", reviewPosts[0].Event)
 				}
 				if strings.Contains(reviewPosts[0].Body, secretToken) {
 					t.Fatalf("posted review body leaked secret token: %s", reviewPosts[0].Body)

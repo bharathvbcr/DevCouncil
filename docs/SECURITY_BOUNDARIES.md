@@ -408,6 +408,13 @@ DevCouncil never posts them. Manvi redacts them before sending them to a model,
 under the same egress consent as the diff. The review has its own timeout, `review-timeout`
 (`DEVCOUNCIL_PR_GATE_REVIEW_TIMEOUT`, default `15m`).
 
+Every review that DevCouncil posts on GitHub is a `COMMENT`, in `advisory` and
+`enforce` mode and from the `pr-gate post` job. The commit status carries the
+verdict. A `REQUEST_CHANGES` review could block the merge after its findings are
+fixed, because nothing withdraws it, and DevCouncil never approves a pull
+request. The `event` in the `pr-review.json` artifact can still be
+`REQUEST_CHANGES`; one that asks for `APPROVE` is refused.
+
 Manvi reports how far it has got by appending to a file
 (`MANVI_REVIEW_PROGRESS_FILE`) that DevCouncil creates in a new private directory
 outside the repository. Its content is not trusted. DevCouncil reads at most 64
