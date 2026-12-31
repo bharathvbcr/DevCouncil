@@ -10539,12 +10539,12 @@ impl<'a> BaseHistory<'a> {
         self.policy.evaluate(path) != devmap_extract::languages::PathVerdict::NotSource
     }
 
-    /// Runs git for at most half of the time that is left, so that a slow answer
-    /// for one merge base leaves time for the other targets.
+    /// Runs git for at most two thirds of the time that is left, so that a slow
+    /// answer for one merge base leaves time for the other targets.
     fn ask(&self, args: &[&str]) -> std::result::Result<Vec<u8>, String> {
         use devmap_extract::subprocess::{git_with_program, run_bounded_with_stdin_until, Bounds};
         let deadline = match self.deadline {
-            Some(deadline) => deadline.saturating_duration_since(std::time::Instant::now()) / 2,
+            Some(deadline) => deadline.saturating_duration_since(std::time::Instant::now()) * 2 / 3,
             None => GIT_BOUNDS.deadline,
         };
         if deadline.is_zero() {
