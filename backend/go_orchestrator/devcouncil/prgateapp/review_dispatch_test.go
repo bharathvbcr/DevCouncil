@@ -1046,6 +1046,9 @@ func TestReviewCallbackEnforcesIsolationAndQuorum(t *testing.T) {
 				HeadSHA:        headSHA,
 				ReviewRecord:   makeCustomRecord(t, tc.isolation, tc.reviewers),
 				Redaction:      "dcredact",
+
+				VerdictRecommendation: "no_concerns_found",
+				Summary:               "Nothing to report.",
 			}
 
 			raw, err := json.Marshal(payload)
@@ -1094,6 +1097,29 @@ func TestReviewCallbackEnforcesIsolationAndQuorum(t *testing.T) {
 			for _, sub := range tc.wantSummarySubs {
 				if !strings.Contains(upd.Req.Output.Summary, sub) {
 					t.Errorf("check run summary %q missing substring %q", upd.Req.Output.Summary, sub)
+				}
+			}
+			// The record says passed in every case. Only a review that counts may
+			// show that, and its recommendation, as the outcome.
+			counted := []string{"- **Verdict:** `passed`", "- **Recommendation:** `no_concerns_found`", "#### Summary\n"}
+			uncounted := []string{
+				"- **Gate failure:** this review does not count: ",
+				"- **Reported verdict (does not count):** `passed`",
+				"- **Reported recommendation (does not count):** `no_concerns_found`",
+				"#### Reported summary (does not count)\n",
+			}
+			want, unwanted := counted, uncounted
+			if tc.wantConclusion == "failure" {
+				want, unwanted = uncounted, counted
+			}
+			for _, sub := range want {
+				if !strings.Contains(upd.Req.Output.Summary, sub) {
+					t.Errorf("check run summary %q missing %q", upd.Req.Output.Summary, sub)
+				}
+			}
+			for _, sub := range unwanted {
+				if strings.Contains(upd.Req.Output.Summary, sub) {
+					t.Errorf("check run summary %q contains %q", upd.Req.Output.Summary, sub)
 				}
 			}
 			for _, forbid := range tc.forbidSummary {

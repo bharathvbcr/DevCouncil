@@ -463,18 +463,9 @@ func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallb
 
 	var b strings.Builder
 	b.WriteString("### DevCouncil Manvi PR Review\n\n")
-	fmt.Fprintf(&b, "- **Verdict:** `%s`\n", sanitizeCode(string(rec.Verdict)))
-	if recStr := sanitizeCode(payload.VerdictRecommendation); recStr != "" {
-		fmt.Fprintf(&b, "- **Recommendation:** `%s`\n", recStr)
-	}
-	b.WriteString(scope)
-	fmt.Fprintf(&b, "- **Reviewers:** %d of %d completed (minimum %d)\n", quorum.completed, quorum.total, dc.MinIndependentReviewers)
-	if isolationDetail != "" {
-		fmt.Fprintf(&b, "- **Isolation:** `%s` (%s)\n", probe, isolationDetail)
-	} else {
-		fmt.Fprintf(&b, "- **Isolation:** `%s`\n", probe)
-	}
-	if conclusion == "failure" {
+	verdictLabel, recommendationLabel, summaryLabel := "Verdict", "Recommendation", "Summary"
+	if !quorum.met() {
+		// The record can say passed all the same. That is not an outcome here.
 		var gateFailures []string
 		if !quorum.isolated {
 			reason := fmt.Sprintf("isolation probe `%s` did not pass", probe)
@@ -486,9 +477,19 @@ func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallb
 		if !quorum.enough() {
 			gateFailures = append(gateFailures, fmt.Sprintf("reviewer quorum not met: %d of %d completed (minimum %d independent reviewers required)", quorum.completed, quorum.total, dc.MinIndependentReviewers))
 		}
-		if len(gateFailures) > 0 {
-			fmt.Fprintf(&b, "- **Gate failure:** %s\n", strings.Join(gateFailures, "; "))
-		}
+		fmt.Fprintf(&b, "- **Gate failure:** this review does not count: %s\n", strings.Join(gateFailures, "; "))
+		verdictLabel, recommendationLabel, summaryLabel = "Reported verdict (does not count)", "Reported recommendation (does not count)", "Reported summary (does not count)"
+	}
+	fmt.Fprintf(&b, "- **%s:** `%s`\n", verdictLabel, sanitizeCode(string(rec.Verdict)))
+	if recStr := sanitizeCode(payload.VerdictRecommendation); recStr != "" {
+		fmt.Fprintf(&b, "- **%s:** `%s`\n", recommendationLabel, recStr)
+	}
+	b.WriteString(scope)
+	fmt.Fprintf(&b, "- **Reviewers:** %d of %d completed (minimum %d)\n", quorum.completed, quorum.total, dc.MinIndependentReviewers)
+	if isolationDetail != "" {
+		fmt.Fprintf(&b, "- **Isolation:** `%s` (%s)\n", probe, isolationDetail)
+	} else {
+		fmt.Fprintf(&b, "- **Isolation:** `%s`\n", probe)
 	}
 	fmt.Fprintf(&b, "- **Findings:** %d total (%d open blocker, %d open major)\n", len(rec.Findings), openBlockers, openMajors)
 	fmt.Fprintf(&b, "- **Attestation key:** `%s` (verified)\n", sanitizeCode(rec.KeyID))
@@ -528,7 +529,7 @@ func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallb
 	// Last, because an oversized summary loses its end and this part is the only
 	// one the signature does not cover.
 	if summary := clean.markdown(payload.Summary, maxReviewSummaryBytes); summary != "" {
-		b.WriteString("\n#### Summary\n\n")
+		fmt.Fprintf(&b, "\n#### %s\n\n", summaryLabel)
 		b.WriteString(summary)
 		b.WriteString("\n")
 	}
