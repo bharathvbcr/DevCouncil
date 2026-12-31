@@ -811,7 +811,7 @@ print(json.dumps({
 		if _, ok := DefaultAllowFields()["lappi_first_pass_sha256"]; !ok {
 			t.Fatalf("DefaultAllowFields() missing lappi_first_pass_sha256")
 		}
-		lappiHash := "sha256:" + customSecret // allowlisted field must NOT be touched even if it matches a rule
+		lappiHash := "sha256:" + strings.Repeat("ab", 32)
 		p := payload{
 			Schema:               "devcouncil.test/v1",
 			HeadSHA:              headSHA,
@@ -875,6 +875,55 @@ print(json.dumps({
 		lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n")
 		if len(lines) != 2 {
 			t.Fatalf("expected 2 batched dcredact invocations, got %d", len(lines))
+		}
+	})
+
+	t.Run("a_digest_field_keeps_a_digest_and_nothing_else", func(t *testing.T) {
+		sha1, sha256 := strings.Repeat("0a", 20), strings.Repeat("1b", 32)
+		type cases struct{ keeps, scrubs []string }
+		values := map[string]cases{}
+		for _, name := range []string{"base_sha", "head_sha", "merge_base_sha", "reviewed_head_sha", "incremental_from_sha", "commit_sha"} {
+			values[name] = cases{
+				keeps:  []string{sha1, sha256, strings.ToUpper(sha1)},
+				scrubs: []string{customSecret, "sha256:" + customSecret, sha1 + customSecret, sha1 + "\n" + customSecret, ghpTok},
+			}
+		}
+		for _, name := range []string{"sha256", "criterion_sha256", "pr_gate_sha256", "lappi_first_pass_sha256", "learnings_sha256", "rubric_sha256"} {
+			values[name] = cases{
+				keeps:  []string{sha256, "sha256:" + sha256},
+				scrubs: []string{customSecret, "sha256:" + customSecret, sha256 + customSecret, "sha256:" + sha256 + "\n" + customSecret, awsKey},
+			}
+		}
+		payload := map[string]any{}
+		for name, want := range values {
+			var fields []any
+			for _, v := range append(slices.Clone(want.keeps), want.scrubs...) {
+				fields = append(fields, map[string]any{name: v})
+			}
+			payload[name+"_values"] = fields
+			payload[name] = []any{want.keeps[0], customSecret}
+		}
+		if err := scrubber.ScrubStructured(ctx, &payload, StructuredOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range values {
+			for i, field := range payload[name+"_values"].([]any) {
+				got := field.(map[string]any)[name].(string)
+				if i < len(want.keeps) {
+					if got != want.keeps[i] {
+						t.Errorf("%s: the digest %q became %q", name, want.keeps[i], got)
+					}
+					continue
+				}
+				for _, secret := range []string{customSecret, awsKey, ghpTok} {
+					if strings.Contains(got, secret) {
+						t.Errorf("%s: %q was left as it is", name, got)
+					}
+				}
+			}
+			if got := payload[name].([]any); got[0] != want.keeps[0] || got[1] == customSecret {
+				t.Errorf("%s: a list of values became %v", name, got)
+			}
 		}
 	})
 

@@ -522,7 +522,8 @@ func ResolveStrict(opts StrictOptions) (*Scrubber, error) {
 type StructuredOptions struct {
 	// AllowFields specifies exact JSON object field names whose string values
 	// are preserved untouched (for example cryptographic signatures, commit
-	// SHAs, and schema version identifiers). When nil, DefaultAllowFields() is
+	// SHAs, and schema version identifiers). A name in digestFields is
+	// preserved only while it holds a digest. When nil, DefaultAllowFields() is
 	// used.
 	AllowFields map[string]struct{}
 	// ExtraAllowFields adds additional JSON field names on top of AllowFields
@@ -532,7 +533,8 @@ type StructuredOptions struct {
 
 // DefaultAllowFields returns a fresh copy of the structural and cryptographic
 // JSON field names preserved by ScrubStructured so signatures, hashes, commit
-// SHAs, and schema identifiers are not corrupted during egress scrubbing.
+// SHAs, and schema identifiers are not corrupted during egress scrubbing. The
+// names in digestFields are preserved only while they hold a digest.
 func DefaultAllowFields() map[string]struct{} {
 	return map[string]struct{}{
 		"schema":                  {},
@@ -558,6 +560,41 @@ func DefaultAllowFields() map[string]struct{} {
 		"public_key":              {},
 		"key_id":                  {},
 	}
+}
+
+// digestFields are the allowlisted names that only ever hold a digest: a commit id
+// (40 or 64 hex digits), or a SHA-256 (64, after an optional "sha256:"). Whoever
+// writes the document chooses its values, so any other text there is scrubbed.
+var digestFields = map[string]func(string) bool{
+	"base_sha":                isCommitID,
+	"head_sha":                isCommitID,
+	"merge_base_sha":          isCommitID,
+	"reviewed_head_sha":       isCommitID,
+	"incremental_from_sha":    isCommitID,
+	"commit_sha":              isCommitID,
+	"criterion_sha256":        isSHA256,
+	"pr_gate_sha256":          isSHA256,
+	"lappi_first_pass_sha256": isSHA256,
+	"learnings_sha256":        isSHA256,
+	"rubric_sha256":           isSHA256,
+	"sha256":                  isSHA256,
+}
+
+func isCommitID(s string) bool { return isHex(s, 40) || isHex(s, 64) }
+
+func isSHA256(s string) bool { return isHex(strings.TrimPrefix(s, "sha256:"), 64) }
+
+func isHex(s string, digits int) bool {
+	return len(s) == digits && strings.Trim(s, "0123456789abcdefABCDEF") == ""
+}
+
+// preserved reports whether value is left as it is under the field name.
+func preserved(name, value string, allow map[string]struct{}) bool {
+	if _, ok := allow[name]; !ok || name == "" {
+		return false
+	}
+	isDigest, ok := digestFields[name]
+	return !ok || isDigest(value)
 }
 
 type structuredLeaf struct {
@@ -690,10 +727,8 @@ func collectStructuredLeaves(node *any, fieldName string, allow map[string]struc
 		if v == "" {
 			return
 		}
-		if fieldName != "" {
-			if _, ok := allow[fieldName]; ok {
-				return
-			}
+		if preserved(fieldName, v, allow) {
+			return
 		}
 		ptr := node
 		*leaves = append(*leaves, structuredLeaf{
@@ -710,11 +745,6 @@ func collectStructuredLeaves(node *any, fieldName string, allow map[string]struc
 		}
 		sortStrings(keys)
 		for _, k := range keys {
-			if _, ok := allow[k]; ok {
-				if _, isStr := v[k].(string); isStr {
-					continue
-				}
-			}
 			child := v[k]
 			key := k
 			parent := v
@@ -724,7 +754,8 @@ func collectStructuredLeaves(node *any, fieldName string, allow map[string]struc
 		}
 	case []any:
 		if fieldName != "" {
-			if _, ok := allow[fieldName]; ok {
+			// A list of digests is checked one by one.
+			if _, ok := allow[fieldName]; ok && digestFields[fieldName] == nil {
 				return
 			}
 		}
@@ -745,10 +776,8 @@ func collectStructuredChild(child *any, fieldName string, allow map[string]struc
 		if val == "" {
 			return
 		}
-		if fieldName != "" {
-			if _, ok := allow[fieldName]; ok {
-				return
-			}
+		if preserved(fieldName, val, allow) {
+			return
 		}
 		*leaves = append(*leaves, structuredLeaf{
 			value: val,
