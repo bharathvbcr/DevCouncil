@@ -20,7 +20,9 @@ pub(crate) struct Args {
     /// Config scope to manage: `all` (default: user + project), `project`, or
     /// `user` (user-level MCP config only; skips guides, skills, hooks, and
     /// project files). For Antigravity, `user` also writes the sidecar and the
-    /// DevMap skills under `~/.gemini/antigravity`.
+    /// DevMap skills under `~/.gemini/antigravity`. A skill there that is
+    /// unmanaged or was edited is left unchanged and reported, also with
+    /// `--force`.
     #[arg(long, value_enum, default_value_t = integrate::IntegrateScope::All)]
     pub(crate) scope: integrate::IntegrateScope,
     /// Report what would change without writing.

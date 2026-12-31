@@ -583,6 +583,111 @@ fn a_kept_foreign_codex_manifest_fails_check_and_force_plans_a_backup() {
     std::fs::remove_dir_all(&home).ok();
 }
 
+/// A skill of the user's own under `~/.gemini/antigravity/skills`, or one of
+/// DevMap's they edited, is kept and reported. The other skills and the
+/// caller's server are still installed, and the dry run says the same.
+#[test]
+fn a_kept_antigravity_user_skill_does_not_stop_the_other_assets() {
+    let request = serde_json::to_vec(&json!({"servers": [{
+        "name": "mine", "command": server_command(), "args": ["x"],
+    }]}))
+    .unwrap();
+    let root = scratch("agy-kept-skill-root");
+    for scope in ["user", "all"] {
+        for edited in [false, true] {
+            let home = scratch("agy-kept-skill-home");
+            let run = |extra: &[&str]| {
+                let mut args = vec!["--json", "integrate", "antigravity", "--servers-stdin"];
+                args.extend(["--project-root", root.to_str().unwrap(), "--scope", scope]);
+                args.extend_from_slice(extra);
+                let run = devmap(&args, &request, &home);
+                let report: Value = serde_json::Deserializer::from_str(&run.stdout)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                (run, report)
+            };
+            let base = home.join(".gemini/antigravity");
+            let skill = base.join("skills/devmap/SKILL.md");
+            let other = base.join("skills/devmap-impact/SKILL.md");
+            if edited {
+                let (first, _) = run(&[]);
+                assert_eq!(first.status, Some(0), "{}", first.stderr);
+                std::fs::remove_file(&other).unwrap();
+                std::fs::remove_file(home.join(".gemini/config/mcp_config.json")).unwrap();
+            } else {
+                std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            }
+            std::fs::write(&skill, "my own skill\n").unwrap();
+
+            let (plan, planned) = run(&["--dry-run", "--force"]);
+            assert_eq!(plan.status, Some(0), "{}", plan.stderr);
+            assert!(!other.exists());
+            let (apply, applied) = run(&["--force"]);
+            assert_eq!(apply.status, Some(0), "{scope}: {}", apply.stderr);
+
+            let kept = skill.canonicalize().unwrap().display().to_string();
+            for report in [&planned, &applied] {
+                assert_eq!(report["kept_foreign"], json!([kept]), "{scope}: {report}");
+                assert_eq!(report["check_ok"], json!(false), "{scope}: {report}");
+                assert!(
+                    report["notes"].as_array().unwrap().iter().any(|note| {
+                        let note = note.as_str().unwrap();
+                        note.contains(&kept) && note.contains("was left unchanged")
+                    }),
+                    "{scope}: {report}"
+                );
+            }
+            assert_eq!(planned["skills_differing"], applied["skills_differing"]);
+            assert_eq!(std::fs::read_to_string(&skill).unwrap(), "my own skill\n");
+            assert!(other.is_file(), "{scope}: the other skills are installed");
+            let registered = if scope == "user" {
+                home.join(".gemini/config/mcp_config.json")
+            } else {
+                root.join(".agents/mcp_config.json")
+            };
+            let document: Value =
+                serde_json::from_str(&std::fs::read_to_string(registered).unwrap()).unwrap();
+            for name in ["devmap", "mine"] {
+                assert!(document["mcpServers"].get(name).is_some(), "{document}");
+            }
+
+            let (check, checked) = run(&["--check"]);
+            assert_ne!(check.status, Some(0), "{scope}: {}", check.stdout);
+            assert_eq!(checked["kept_foreign"], json!([kept]), "{checked}");
+            assert_eq!(checked["skills_differing"], json!([]), "{checked}");
+            std::fs::remove_dir_all(&home).ok();
+        }
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A `--scope user` apply that fails after its first write names the files it
+/// had already written. The held skill lock is what a dry run does not see.
+#[test]
+fn a_user_scope_apply_that_stops_part_way_lists_what_it_wrote() {
+    let home = scratch("agy-part-way-home");
+    let base = home.join(".gemini/antigravity");
+    std::fs::create_dir_all(base.join(".devcouncil-skills.lock")).unwrap();
+    let run = devmap(&["integrate", "antigravity", "--scope", "user"], b"", &home);
+    assert_ne!(run.status, Some(0), "{}", run.stdout);
+    assert!(run.stderr.contains("busy"), "{}", run.stderr);
+    let list = run
+        .stderr
+        .split_once("already written: ")
+        .unwrap_or_else(|| panic!("no list of written files: {}", run.stderr))
+        .1;
+    for path in [
+        home.join(".gemini/config/mcp_config.json"),
+        base.join("sidecars/devmap/sidecar.json"),
+    ] {
+        assert!(path.is_file());
+        assert!(list.contains(path.to_str().unwrap()), "{}", run.stderr);
+    }
+    std::fs::remove_dir_all(&home).ok();
+}
+
 /// `--scope user --servers-only --servers-stdin` is the contract Waylode Connect
 /// (`OV-INTEGRATE-01`) uses to register/remove user-level servers without
 /// touching guides, skills, hooks, or DevMap's own entry, and without needing a
