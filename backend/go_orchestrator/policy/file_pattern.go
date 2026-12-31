@@ -8,26 +8,25 @@ import (
 
 // runsForFiles reports whether runes, which follow a bracket behind before, are
 // the qualifiers of a file pattern with a command among them: zsh runs what
-// `e:…:` holds, or the one word behind `+`, for every file. atEnd is that for a
-// bracket that means it only when it ends its word (endsWord).
+// `e:…:` holds, or the one word behind `+`, for every file.
 //
-// Two readings answer. looksRun knows a command by the signs around it, wherever
-// the bracket stands. qualifiersRun reads the list as zsh does, letter by letter.
-func runsForFiles(before rune, runes []rune) (runs, atEnd bool) {
-	text, special, ok := patternQualifiers(runes)
+// Two readings answer. By its looks (looksRun) a command is known from the signs
+// around it, wherever the bracket stands. atEnd is what qualifiersRun says, which
+// reads the list as zsh does, letter by letter, and counts only for a bracket that
+// ends its word (endsWord).
+func runsForFiles(before rune, runes []rune) (looks, atEnd bool) {
+	text, special, spaced, ok := patternQualifiers(runes)
 	if !ok {
 		return false, false
 	}
-	if looksRun(text, special) {
-		return true, false
-	}
+	looks = !spaced && looksRun(text, special)
 	// In bash these begin a choice of names, and `!(tests)` or `!(.eslintrc.js)`
 	// is an everyday one, though zsh finds a command in both. It runs that only
 	// for a file whose own name ends in the sign.
 	if strings.ContainsRune("!@+", before) && onlyNames(text) {
-		return false, false
+		return looks, false
 	}
-	return false, qualifiersRun(text)
+	return looks, qualifiersRun(text)
 }
 
 // onlyNames is whether text holds nothing that names and patterns seldom hold.
@@ -270,10 +269,13 @@ func isDigitRange(sign, next rune) bool {
 // special is where the last sign stands that names seldom hold: a quote that
 // opens, a space, a variable, or what the shell would read.
 //
+// spaced is whether a space stands in them outside quotes. To zsh it is one more
+// character there. Of a list written with one the signs say nothing.
+//
 // ok is false when runes cannot be qualifiers: with a `|` or a bracket outside
 // quotes they are a pattern, unless `#q` says otherwise. One bracket in another
 // is read then, and no deeper, so a line of brackets is not read again for each.
-func patternQualifiers(runes []rune) (text []rune, special int, ok bool) {
+func patternQualifiers(runes []rune) (text []rune, special int, spaced, ok bool) {
 	quote, choice, inner := rune(0), false, false
 	for i := 0; i < len(runes); {
 		next, now, handled := shellQuoteStep(runes, i, quote)
@@ -295,32 +297,33 @@ func patternQualifiers(runes []rune) (text []rune, special int, ok bool) {
 		i++
 		switch {
 		case r == '`' || r == '$' && i < len(runes) && runes[i] == '(':
-			return append(text, '`'), special, true
+			return append(text, '`'), special, spaced, true
 		case r == '$':
 			special, text = len(text), append(text, '$')
 			end, ends := afterVariable(runes, i)
 			if !ends {
-				return append(text, '`'), special, true
+				return append(text, '`'), special, spaced, true
 			}
 			i = end
 		case quote == 0 && r == ')' && inner, quote == 0 && r == '(' && !inner && explicitQualifiers(text):
 			inner, text = !inner, append(text, r)
 		case quote == 0 && r == ')':
 			if choice && !explicitQualifiers(text) {
-				return nil, 0, false
+				return nil, 0, false, false
 			}
-			return text, special, len(text) > 0
-		case quote == 0 && (r == '(' || unicode.IsSpace(r)):
-			return nil, 0, false
+			return text, special, spaced, len(text) > 0
+		case quote == 0 && r == '(':
+			return nil, 0, false, false
 		default:
 			choice = choice || quote == 0 && r == '|'
+			spaced = spaced || quote == 0 && unicode.IsSpace(r)
 			if strings.ContainsRune(" \t\n;&|<>", r) {
 				special = len(text)
 			}
 			text = append(text, r)
 		}
 	}
-	return nil, 0, false
+	return nil, 0, false, false
 }
 
 // afterVariable returns the end of the variable whose `$` stands before i. ends
