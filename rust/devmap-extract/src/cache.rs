@@ -1350,7 +1350,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 160 also marks a Rust test function by the span of its item, so a production
 /// function of the same name is no longer marked, and records the declaration's
 /// own name of a JS/TS const that is exported under two names.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "160";
+///
+/// 161 records other keys for a client call: the names that a response of `fetch`
+/// or axios has itself are none, the fields under the `data` of axios are, and a
+/// call with type arguments or with its URL on the next line is found. An earlier
+/// payload has the old keys, by which breaking-check blocks a correct client.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "161";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -942,6 +942,239 @@ fn an_express_handler_is_looked_up_in_the_module_that_it_is_imported_from() {
     }
 }
 
+/// A client that reads the fields of the body off a response of axios is held to
+/// them, and one that asks the response itself reads no field.
+#[test]
+fn the_fields_of_an_axios_body_are_compared_and_the_names_of_the_response_are_not() {
+    let client = |read: &str| {
+        format!(
+            "import axios from 'axios';\nexport async function load() {{\n  \
+             const res = await axios.get('/api/me');\n  {read}\n}}\n"
+        )
+    };
+    let whole = flask_app("{'name': 1, 'age': 2}");
+    let less = flask_app("{'name': 1}");
+    let check = |tag: &str, from: &str, to: &str, handler: [&str; 2]| {
+        let (from, to) = (client(from), client(to));
+        let base = [("app.py", handler[0]), ("web.ts", from.as_str())];
+        let head = [("app.py", handler[1]), ("web.ts", to.as_str())];
+        let head = Vec::from_iter(head.into_iter().zip(base).filter(|(new, old)| new != old));
+        let head = Vec::from_iter(head.into_iter().map(|(new, _)| new));
+        verdict_of(&format!("axios-{tag}"), &base, &head)
+    };
+    let name = "return res.data.name;";
+    for (n, age) in [
+        "return res.data.age;",
+        "const { age } = unwrap(res);\n  return age;",
+        "const user = res.data;\n  user.age = Number(user.age);\n  return user;",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let starts = check(&format!("starts-{n}"), name, age, [&less, &less]);
+        assert_eq!(starts, "blocking", "{age}");
+        let lost = check(&format!("lost-{n}"), age, age, [&whole, &less]);
+        assert_eq!(lost, UNPROVEN, "{age}");
+    }
+    let asks = "if (res.status !== 200) throw res.statusText;\n  return res.data.name;";
+    assert_eq!(check("asks", name, asks, [&less, &less]), "pass");
+}
+
+/// The earlier handler is in the repository, and the file with the route does not
+/// name the file that declares it. It is found all the same: a field that neither
+/// handler returned is no loss, and one that a changed client goes on reading is.
+#[test]
+fn an_earlier_handler_is_found_where_its_name_leads() {
+    let app = |setup: &str, handler: &str| {
+        format!(
+            "import express from 'express';\n{setup}\nconst app = express();\n\
+             app.get('/api/me', {handler});\n"
+        )
+    };
+    let me = "export function getMe() {\n  return { name: 1, age: 2 };\n}\n";
+    let v2 = "export function getMeV2() {\n  return { name: 1 };\n}\n";
+    let class = "export class Users {\n  getMe() {\n    return { name: 1, age: 2 };\n  }\n\
+                 \x20 getMeV2() {\n    return { name: 1 };\n  }\n}\n";
+    // Another function of the name, which is not meant by any of these.
+    let namesake = "export function getMe() {\n  return { zip: 1 };\n}\n\
+                    export class Teams {\n  getMe() {\n    return { zip: 1 };\n  }\n}\n";
+    let two = |module: &str| format!("import {{ getMe, getMeV2 }} from '{module}';");
+    let urls = |name: &str| {
+        format!(
+            "from django.urls import path\nfrom app import views\n\
+             urlpatterns = [path('api/me', views.{name})]\n"
+        )
+    };
+    let go = |import: &str, handler: &str| {
+        format!(
+            "package main\n\nimport (\n\t\"github.com/gin-gonic/gin\"\n{import})\n\n\
+             func main() {{\n\tr := gin.Default()\n\tr.GET(\"/api/me\", {handler})\n}}\n"
+        )
+    };
+    let gin = "import \"github.com/gin-gonic/gin\"\n";
+    let go_me = |package: &str| {
+        format!(
+            "package {package}\n\n{gin}\nfunc GetMe(c *gin.Context) {{\n\
+             \tc.JSON(200, gin.H{{\"name\": 1, \"age\": 2}})\n}}\n"
+        )
+    };
+    let go_v2 = |package: &str| {
+        go_me(package)
+            .replace("GetMe", "GetMeV2")
+            .replace(", \"age\": 2", "")
+    };
+    let py = "def me(request):\n    return {'name': 1, 'age': 2}\n";
+    let py_v2 = "def me_v2(request):\n    return {'name': 1}\n";
+    let users = "\t\"example.com/shop/api/users\"\n";
+    let new = |import: &str| format!("{import}\nconst users = new Users();");
+    type Files<'a> = Vec<(&'a str, String)>;
+    let cases: Vec<(&str, &str, [String; 2], Files)> = vec![
+        (
+            "names",
+            "s.ts",
+            [app(&two("./handlers"), "getMe"), app(&two("./handlers"), "getMeV2")],
+            vec![
+                ("handlers/index.ts", "export { load as getMe } from './me';\nimport { getMeV2 } from './v2';\nexport { getMeV2 };\n".into()),
+                ("handlers/me.ts", me.replace("getMe", "load")),
+                ("handlers/v2.ts", v2.into()),
+            ],
+        ),
+        (
+            "stars",
+            "s.ts",
+            [app(&two("./handlers"), "getMe"), app(&two("./handlers"), "getMeV2")],
+            vec![
+                ("handlers/index.ts", "export * from './all';\n".into()),
+                ("handlers/all.ts", "export * from './v2';\nexport * from './me';\nexport * from './index';\n".into()),
+                ("handlers/me.ts", me.into()),
+                ("handlers/v2.ts", v2.into()),
+            ],
+        ),
+        (
+            "default",
+            "s.ts",
+            [app("import show from './handlers';", "show"), app(&two("./handlers/v2"), "getMeV2")],
+            vec![
+                ("handlers/index.ts", "export { default } from './me';\n".into()),
+                ("handlers/me.ts", format!("{}export default getMe;\n", me.replace("export ", ""))),
+                ("handlers/v2.ts", v2.into()),
+            ],
+        ),
+        (
+            "object",
+            "s.ts",
+            [app(&new("import { Users } from './users';"), "users.getMe"), app(&new("import { Users } from './users';"), "users.getMeV2")],
+            vec![("users.ts", class.into())],
+        ),
+        (
+            "object-index",
+            "s.ts",
+            [app(&new("import { Users } from './users';"), "users.getMe"), app(&new("import { Users } from './users';"), "users.getMeV2")],
+            vec![("users/index.ts", "export * from './users';\n".into()), ("users/users.ts", class.into())],
+        ),
+        (
+            "object-here",
+            "s.ts",
+            [app(&new(&format!("{class}{namesake}")), "users.getMe"), app(&new(&format!("{class}{namesake}")), "users.getMeV2")],
+            vec![],
+        ),
+        (
+            "init",
+            "app/urls.py",
+            [urls("me"), urls("me_v2")],
+            vec![
+                ("app/views/__init__.py", "from .me import *\nfrom .v2 import me_v2\n".into()),
+                ("app/views/me.py", py.into()),
+                ("app/views/v2.py", py_v2.into()),
+                ("other/me.py", "def me(request):\n    return {'zip': 1}\n".into()),
+            ],
+        ),
+        (
+            "go",
+            "api/main.go",
+            [go(users, "users.GetMe"), go(users, "users.GetMeV2")],
+            vec![
+                ("go.mod", "// the shop\nmodule example.com/shop // v1\n\ngo 1.27\n".into()),
+                ("api/users/me.go", go_me("users")),
+                ("api/users/v2.go", go_v2("users")),
+                ("teams/me.go", go_me("teams").replace("name", "zip")),
+            ],
+        ),
+        (
+            "go-same",
+            "api/main.go",
+            [go("", "GetMe"), go("", "GetMeV2")],
+            vec![
+                ("go.mod", "module example.com/shop\n".into()),
+                ("api/me.go", go_me("main")),
+                ("api/v2.go", go_v2("main")),
+                ("teams/me.go", go_me("teams").replace("name", "zip")),
+            ],
+        ),
+    ];
+    for (tag, file, [from, to], files) in &cases {
+        let check = |key: &str, changes: bool| {
+            let client = web_client(key);
+            let mut base = vec![(*file, from.as_str()), ("web.ts", client.as_str())];
+            base.push(("svc/other.ts", namesake));
+            base.extend(files.iter().map(|(path, text)| (*path, text.as_str())));
+            let edited = format!("// Edited.\n{client}");
+            let head = [(*file, to.as_str()), ("web.ts", edited.as_str())];
+            let name = format!("leads-{tag}-{key}-{changes}");
+            verdict_of(&name, &base, &head[..if changes { 2 } else { 1 }])
+        };
+        let found = [
+            check("age", false),
+            check("age", true),
+            check("size", false),
+            check("size", true),
+        ];
+        // Gin is given what to answer and returns nothing, so there no loss is proven.
+        let goes_on = if tag.starts_with("go") {
+            UNPROVEN
+        } else {
+            "blocking"
+        };
+        assert_eq!(found, [UNPROVEN, goes_on, "pass", "pass"], "{tag}");
+    }
+}
+
+/// The package of the import is not the folder of its name in the repository.
+#[test]
+fn a_go_package_of_another_module_is_not_found_here() {
+    let app = |import: &str, handler: &str| {
+        format!(
+            "package main\n\nimport (\n\t\"github.com/gin-gonic/gin\"\n\t\"{import}\"\n)\n\n\
+             func main() {{\n\tr := gin.Default()\n\tr.GET(\"/api/me\", {handler})\n}}\n"
+        )
+    };
+    let handler = |package: &str, name: &str, fields: &str| {
+        format!(
+            "package {package}\n\nimport \"github.com/gin-gonic/gin\"\n\n\
+             func {name}(c *gin.Context) {{\n\tc.JSON(200, gin.H{{{fields}}})\n}}\n"
+        )
+    };
+    let (from, to) = (
+        app("example.com/other/users", "users.GetMe"),
+        app("example.com/shop/v2", "v2.GetMeV2"),
+    );
+    let (me, v2) = (
+        handler("users", "GetMe", "\"name\": 1, \"zip\": 1"),
+        handler("v2", "GetMeV2", "\"name\": 1"),
+    );
+    let client = web_client("zip");
+    let edited = format!("// Edited.\n{client}");
+    let base = [
+        ("go.mod", "module example.com/shop\n"),
+        ("main.go", from.as_str()),
+        ("users/me.go", me.as_str()),
+        ("v2/me.go", v2.as_str()),
+        ("web.ts", client.as_str()),
+    ];
+    let head = [("main.go", to.as_str()), ("web.ts", edited.as_str())];
+    assert_eq!(verdict_of("leads-other-go", &base, &head), UNPROVEN);
+}
+
 /// The earlier handler is in a package that is not in the repository. The one
 /// function of its name here is another one: what that wrote out is a guess, which
 /// can withhold the verdict and never blocks.
