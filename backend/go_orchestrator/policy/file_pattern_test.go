@@ -21,6 +21,8 @@ func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
 		"echo *(e'(git reset --hard HEAD)')", "echo *(e'xgit reset --hard HEADx')", "ls *(#qZ)",
 		// Unquoted paired '(', executable sort qualifiers, dotted-filename smuggling, and disallowed modifiers.
 		"echo *(e(id))", "echo *(e(x))", "ls *(oe:date:)", "ls *(oe'id')", "ls *(ne.id.ts)", "ls *(some.id.ts)", "ls *(Z)", "ls *(:s/a/b/)",
+		// Escaped `${(` and qualifiers after `${(...)...}` or brace expansion still fail closed.
+		`echo \${(e:date:)}`, "echo ${(f)a}(e:date:)", "echo a{(e:date:),b}",
 	} {
 		if d := gate.EvaluateCommand(line, nil); d.Rule != RuleCommandSubstitution || d.Severity != Hard {
 			t.Errorf("%q: %+v", line, d)
@@ -28,7 +30,7 @@ func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
 	}
 	for _, line := range []string{
 		"a=(e-x +y)", "ls 'a(e:x:)'", `ls a\(e:x:\)`, "if(ls);then ls;fi", "[[ $x =~ a(e-|b+) ]]", "echo $((e-1))", "f() ls", "ls ':(exclude,top)x'",
-		"diff <(node_modules) x", "tee 2>(node_x)",
+		"diff <(node_modules) x", "tee 2>(node_x)", `lines=(${(f)"$(ls)"})`, "echo ${(j:,:)arr}",
 	} {
 		if _, runs := groupedCommands(line); runs {
 			t.Errorf("%q is taken for a pattern that runs a command", line)

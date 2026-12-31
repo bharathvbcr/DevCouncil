@@ -192,7 +192,7 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 
 // endsPattern reports whether the bracket at i can hold the qualifiers of a file
 // pattern: behind a part of a word (glued), or behind another bracket. That of
-// `a=(`, `<(` and `>(` is none, unless the `>` ends a range of numbers (`<->`).
+// `a=(`, `<(`, `${(` and `>(` is none, unless the `>` ends a range of numbers (`<->`).
 func endsPattern(runes []rune, wordAt, i int, glued bool) bool {
 	if i == 0 {
 		return false
@@ -202,6 +202,10 @@ func endsPattern(runes []rune, wordAt, i int, glued bool) bool {
 		return true
 	case '=', '<':
 		return false
+	case '{':
+		if i >= 2 && runes[i-2] == '$' && !isEscaped(runes, i-2) {
+			return false
+		}
 	case '>':
 		if !glued || i <= wordAt+2 || (runes[i-2] != '-' && !unicode.IsDigit(runes[i-2])) {
 			return false
@@ -217,6 +221,14 @@ func endsPattern(runes []rune, wordAt, i int, glued bool) bool {
 		return false
 	}
 	return glued
+}
+
+func isEscaped(runes []rune, i int) bool {
+	slashes := 0
+	for j := i - 1; j >= 0 && runes[j] == '\\'; j-- {
+		slashes++
+	}
+	return slashes%2 == 1
 }
 
 // isRedirection reports whether the `&` or `|` at i belongs to a redirection, as
