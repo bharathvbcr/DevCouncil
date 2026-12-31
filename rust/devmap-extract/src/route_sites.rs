@@ -611,6 +611,13 @@ mod response_key_tests {
         assert!(found.iter().all(|keys| *keys == ["name"]));
     }
 
+    /// The index holds these keys, and an unchanged file is not read again.
+    #[test]
+    fn the_keys_of_an_index_of_schema_160_are_not_used() {
+        let schema: u32 = crate::cache::EXTRACTION_SCHEMA_VERSION.parse().unwrap();
+        assert!(schema > 160, "{schema}");
+    }
+
     /// The body can be meant here, so only the names that a response has too are
     /// left out.
     #[test]

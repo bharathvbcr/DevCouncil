@@ -942,6 +942,44 @@ fn an_express_handler_is_looked_up_in_the_module_that_it_is_imported_from() {
     }
 }
 
+/// A client that reads the fields of the body off a response of axios is held to
+/// them, and one that asks the response itself reads no field.
+#[test]
+fn the_fields_of_an_axios_body_are_compared_and_the_names_of_the_response_are_not() {
+    let client = |read: &str| {
+        format!(
+            "import axios from 'axios';\nexport async function load() {{\n  \
+             const res = await axios.get('/api/me');\n  {read}\n}}\n"
+        )
+    };
+    let whole = flask_app("{'name': 1, 'age': 2}");
+    let less = flask_app("{'name': 1}");
+    let check = |tag: &str, from: &str, to: &str, handler: [&str; 2]| {
+        let (from, to) = (client(from), client(to));
+        let base = [("app.py", handler[0]), ("web.ts", from.as_str())];
+        let head = [("app.py", handler[1]), ("web.ts", to.as_str())];
+        let head = Vec::from_iter(head.into_iter().zip(base).filter(|(new, old)| new != old));
+        let head = Vec::from_iter(head.into_iter().map(|(new, _)| new));
+        verdict_of(&format!("axios-{tag}"), &base, &head)
+    };
+    let name = "return res.data.name;";
+    for (n, age) in [
+        "return res.data.age;",
+        "const { age } = unwrap(res);\n  return age;",
+        "const user = res.data;\n  user.age = Number(user.age);\n  return user;",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let starts = check(&format!("starts-{n}"), name, age, [&less, &less]);
+        assert_eq!(starts, "blocking", "{age}");
+        let lost = check(&format!("lost-{n}"), age, age, [&whole, &less]);
+        assert_eq!(lost, UNPROVEN, "{age}");
+    }
+    let asks = "if (res.status !== 200) throw res.statusText;\n  return res.data.name;";
+    assert_eq!(check("asks", name, asks, [&less, &less]), "pass");
+}
+
 /// The earlier handler is in the repository, and the file with the route does not
 /// name the file that declares it. It is found all the same: a field that neither
 /// handler returned is no loss, and one that a changed client goes on reading is.
