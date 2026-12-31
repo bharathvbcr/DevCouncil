@@ -171,16 +171,11 @@ func (q gitQuestion) firstCheckoutWord() string {
 	if q.sub != "checkout" {
 		return ""
 	}
-	first := ""
-	for _, arg := range q.args {
-		name, _, _ := strings.Cut(arg.text, "=")
-		switch {
-		case slices.Contains([]string{"--", "-b", "-B", "--orphan", "--detach"}, name):
-			return ""
-		case first == "" && !strings.HasPrefix(name, "-"):
-			first = arg.text
-		}
+	p := parseGitOptArgs(q.args, gitCheckoutSpec)
+	if p.dashdash >= 0 || p.has("-b", "-B", "--orphan", "-d", "--detach") || len(p.operands) == 0 {
+		return ""
 	}
+	first := p.operands[0]
 	if first == "" || hasWildcard(first) || strings.HasPrefix(first, ":") {
 		return first
 	}
@@ -469,11 +464,18 @@ type gitQuestion struct {
 // protected one. An answer that did not come, or was cut short, is a refusal:
 // nobody knows what the command would touch.
 func (q gitQuestion) reached() (RuleID, string) {
-	if source := q.source(); source != "" {
-		// Files of the revision they are restored from count too. A word that
-		// is no revision is a path, or an error git reports itself.
+	if source, explicit := q.source(); source != "" || explicit {
+		if explicit && (source == "" || hasExpansion(source)) {
+			return q.unchecked(gitListedNothing)
+		}
+		// Files of the revision they are restored from count too. An explicit
+		// source that git cannot resolve fails closed; an ambiguous checkout
+		// word that is no revision is a path, or an error git reports itself.
 		if rule, reason, answered := q.list("--with-tree=" + source); answered || rule != "" {
 			return rule, reason
+		}
+		if explicit {
+			return q.unchecked(gitListedNothing)
 		}
 		q.operands = append(q.operands, source)
 	}
@@ -493,27 +495,35 @@ func (q gitQuestion) named() string {
 }
 
 // source is the revision checkout or restore takes the files from, when the
-// line spells one.
-func (q gitQuestion) source() string {
-	word := ""
+// line spells one, and whether that revision was supplied explicitly
+// (`restore -s`/`--source` or `checkout <tree-ish> -- <paths>`) rather than
+// ambiguously (`checkout <word> <path>` without `--`).
+func (q gitQuestion) source() (word string, explicit bool) {
 	switch q.sub {
 	case "restore":
-		p := parseOptArgs(q.args, "s", "source", "conflict", "unmerged")
-		word = p.opts["-s"] + p.opts["--source"]
-	case "checkout":
-		for _, arg := range q.args {
-			if !strings.HasPrefix(arg.text, "-") {
-				word = arg.text
-			}
-			if word != "" || arg.text == "--" {
-				break
+		p := parseGitOptArgs(q.args, gitRestoreSpec)
+		for _, occ := range p.seen {
+			if occ.name == "-s" || occ.name == "--source" {
+				word = occ.value
+				explicit = true
 			}
 		}
+		if p.hasAmbiguous("--source") {
+			return "", true
+		}
+	case "checkout":
+		p := parseGitOptArgs(q.args, gitCheckoutSpec)
+		if p.dashdash > 0 {
+			word = p.operands[0]
+			explicit = true
+		} else if p.dashdash < 0 && len(p.operands) > 0 {
+			word = p.operands[0]
+		}
 	}
-	if hasExpansion(word) || slices.Contains(q.operands, word) {
-		return ""
+	if !explicit && (hasExpansion(word) || slices.Contains(q.operands, word)) {
+		return "", false
 	}
-	return word
+	return word, explicit
 }
 
 // list runs `git ls-files` for the operands and stops at the first protected

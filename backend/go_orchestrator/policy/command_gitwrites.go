@@ -25,12 +25,12 @@ func gitWrites(args []shellWord) argWrites {
 	case "restore":
 		return gitRestoreWrites(rest)
 	case "rm":
-		p := parseOptArgs(rest, "", "pathspec-from-file")
+		p := parseGitOptArgs(rest, gitRmSpec)
 		if p.has("--cached", "-n", "--dry-run") {
 			return argWrites{}
 		}
 		w := literalDeletes(p.operands)
-		if p.has("--pathspec-from-file") {
+		if p.hasOrAmbiguous("--pathspec-from-file") {
 			w.unjudged = "`git rm --pathspec-from-file` takes its paths from a file"
 		}
 		return w
@@ -85,11 +85,9 @@ func siblingGitUnjudged(args []shellWord) string {
 	sub, rest := args[at].text, args[at+1:]
 	switch sub {
 	case "commit":
-		p := parseOptArgs(rest, "mCcF", "message", "file", "author", "date", "reuse-message", "reedit-message", "fixup", "squash", "template", "cleanup", "trailer")
-		for opt := range p.opts {
-			if len(opt) >= len("--am") && strings.HasPrefix("--amend", opt) {
-				return siblingGitRefusal(sub+" --amend", "rewrites a commit")
-			}
+		p := parseGitOptArgs(rest, gitCommitSpec)
+		if p.hasOrAmbiguous("--amend") {
+			return siblingGitRefusal(sub+" --amend", "rewrites a commit")
 		}
 		return ""
 	case "branch":
@@ -164,36 +162,225 @@ func gitSubcommandAt(words []shellWord) int {
 	return -1
 }
 
-func gitCheckoutWrites(args []shellWord) argWrites {
-	var words []string
-	dashdash := -1
-	for _, a := range args {
-		text := a.text
-		if text == "--" && dashdash < 0 {
-			dashdash = len(words)
-			continue
-		}
-		if dashdash < 0 && strings.HasPrefix(text, "-") && text != "-" {
-			name, _, _ := strings.Cut(text, "=")
-			switch name {
-			case "-b", "-B", "--orphan":
-				return argWrites{} // creates a branch; what follows is a start point
-			case "--pathspec-from-file":
-				return argWrites{unjudged: "`git checkout --pathspec-from-file` takes its paths from a file"}
-			}
-			continue
-		}
-		words = append(words, text)
+// gitSubcommandSpec describes a git subcommand's option catalog for
+// prefix-matching long options according to git's parse-options rules.
+type gitSubcommandSpec struct {
+	shortValue string   // short option letters that take a value
+	longFlags  []string // known boolean / optional-value long option names (without "--")
+	longValues []string // known valued long option names taking the next word (without "--")
+}
+
+// resolveLong resolves a raw long option name (without "--" or "=value")
+// against the catalog. Exact matches win; otherwise a unique prefix match
+// returns its canonical name and arity. Multiple prefix matches return the
+// candidate names in ambiguous so callers can fail closed without normalizing
+// to a single flag.
+func (s gitSubcommandSpec) resolveLong(raw string) (canonical string, arity int, ambiguous []string) {
+	if raw == "" {
+		return "", 0, nil
 	}
-	if dashdash >= 0 {
-		return literalWrites(words[dashdash:])
+	for _, name := range s.longValues {
+		if name == raw {
+			return name, 1, nil
+		}
+	}
+	for _, name := range s.longFlags {
+		if name == raw {
+			return name, 0, nil
+		}
+	}
+	var matches []string
+	var matchedArity int
+	for _, name := range s.longValues {
+		if strings.HasPrefix(name, raw) {
+			matches = append(matches, name)
+			matchedArity = 1
+		}
+	}
+	for _, name := range s.longFlags {
+		if strings.HasPrefix(name, raw) {
+			matches = append(matches, name)
+			if len(matches) == 1 {
+				matchedArity = 0
+			}
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], matchedArity, nil
+	}
+	if len(matches) > 1 {
+		return "", 0, matches
+	}
+	return "", 0, nil
+}
+
+// gitOptArgs is optArgs extended with git-specific metadata: ambiguous long
+// option prefixes and the operand index where "--" appeared (-1 if absent).
+type gitOptArgs struct {
+	optArgs
+	ambiguous map[string][]string // raw "--prefix" -> candidate canonical "--name"s
+	dashdash  int
+}
+
+func (o gitOptArgs) hasAmbiguous(names ...string) bool {
+	for _, candidates := range o.ambiguous {
+		for _, c := range candidates {
+			for _, n := range names {
+				if c == n {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (o gitOptArgs) hasOrAmbiguous(names ...string) bool {
+	return o.has(names...) || o.hasAmbiguous(names...)
+}
+
+// parseGitOptArgs parses args for a git subcommand using spec, normalizing
+// unambiguous long-option prefixes to their canonical "--name" before storing
+// keys in optArgs and before skipping option values.
+func parseGitOptArgs(args []shellWord, spec gitSubcommandSpec) gitOptArgs {
+	out := gitOptArgs{
+		optArgs:  optArgs{opts: map[string]string{}, all: map[string][]string{}},
+		dashdash: -1,
+	}
+	record := func(name string, at, valueAt int, value string) {
+		out.opts[name] = value
+		out.all[name] = append(out.all[name], value)
+		out.seen = append(out.seen, optOccurrence{name: name, at: at, valueAt: valueAt, value: value})
+	}
+	endOfOptions := false
+	for k := 0; k < len(args); k++ {
+		w := args[k].text
+		if endOfOptions || w == "-" || !strings.HasPrefix(w, "-") {
+			out.operands = append(out.operands, w)
+			out.operandAt = append(out.operandAt, k)
+			continue
+		}
+		if w == "--" {
+			endOfOptions = true
+			out.dashdash = len(out.operands)
+			continue
+		}
+		if long, ok := strings.CutPrefix(w, "--"); ok {
+			at := k
+			rawName, value, hasValue := strings.Cut(long, "=")
+			canonical, arity, ambig := spec.resolveLong(rawName)
+			name := rawName
+			if canonical != "" {
+				name = canonical
+			} else if len(ambig) > 0 {
+				if out.ambiguous == nil {
+					out.ambiguous = map[string][]string{}
+				}
+				prefixed := make([]string, len(ambig))
+				for i, c := range ambig {
+					prefixed[i] = "--" + c
+				}
+				out.ambiguous["--"+rawName] = prefixed
+			}
+			valueAt := -1
+			if hasValue {
+				valueAt = at
+			} else if arity > 0 {
+				if k+arity >= len(args) {
+					out.missing = true
+					k = len(args) - 1
+				} else {
+					k += arity
+					valueAt = k
+					value = args[k].text
+				}
+			}
+			record("--"+name, at, valueAt, value)
+			continue
+		}
+		cluster := w[1:]
+		for c := 0; c < len(cluster); c++ {
+			name := "-" + string(cluster[c])
+			if strings.IndexByte(spec.shortValue, cluster[c]) < 0 {
+				record(name, k, -1, "")
+				continue
+			}
+			at, valueAt := k, k
+			value := cluster[c+1:]
+			if value == "" {
+				if k+1 >= len(args) {
+					out.missing = true
+					valueAt = -1
+				} else {
+					k++
+					valueAt = k
+					value = args[k].text
+				}
+			}
+			record(name, at, valueAt, value)
+			break
+		}
+	}
+	return out
+}
+
+var (
+	gitRmSpec = gitSubcommandSpec{
+		longFlags:  []string{"dry-run", "quiet", "cached", "force", "ignore-unmatch", "sparse", "pathspec-file-nul"},
+		longValues: []string{"pathspec-from-file"},
+	}
+	gitCheckoutSpec = gitSubcommandSpec{
+		shortValue: "bBU",
+		longFlags: []string{
+			"guess", "overlay", "auto-advance", "quiet", "recurse-submodules", "progress",
+			"merge", "detach", "track", "force", "overwrite-ignore", "ignore-other-worktrees",
+			"ours", "theirs", "patch", "ignore-skip-worktree-bits", "pathspec-file-nul",
+		},
+		longValues: []string{"conflict", "orphan", "unified", "inter-hunk-context", "pathspec-from-file"},
+	}
+	gitRestoreSpec = gitSubcommandSpec{
+		shortValue: "sU",
+		longFlags: []string{
+			"staged", "worktree", "ignore-unmerged", "overlay", "quiet", "recurse-submodules",
+			"progress", "merge", "ours", "theirs", "patch", "ignore-skip-worktree-bits",
+			"pathspec-file-nul",
+		},
+		longValues: []string{"source", "conflict", "unmerged", "unified", "inter-hunk-context", "pathspec-from-file"},
+	}
+	gitCommitSpec = gitSubcommandSpec{
+		shortValue: "mCcFtU",
+		longFlags: []string{
+			"quiet", "verbose", "reset-author", "signoff", "edit", "status", "gpg-sign",
+			"all", "include", "interactive", "patch", "only", "no-verify", "verify",
+			"dry-run", "short", "branch", "ahead-behind", "porcelain", "long", "null",
+			"amend", "no-post-rewrite", "post-rewrite", "untracked-files", "pathspec-file-nul",
+			"allow-empty", "allow-empty-message", "no-edit", "no-status", "no-gpg-sign",
+		},
+		longValues: []string{
+			"message", "file", "author", "date", "reuse-message", "reedit-message",
+			"fixup", "squash", "template", "cleanup", "trailer", "unified",
+			"inter-hunk-context", "pathspec-from-file",
+		},
+	}
+)
+
+func gitCheckoutWrites(args []shellWord) argWrites {
+	p := parseGitOptArgs(args, gitCheckoutSpec)
+	if p.hasOrAmbiguous("--pathspec-from-file") {
+		return argWrites{unjudged: "`git checkout --pathspec-from-file` takes its paths from a file"}
+	}
+	if p.has("-b", "-B", "--orphan") {
+		return argWrites{} // creates a branch; what follows is a start point
+	}
+	if p.dashdash >= 0 {
+		return literalWrites(p.operands[p.dashdash:])
 	}
 	// No `--`: the first word may be a tree-ish and the rest can only be
 	// paths, but a lone word is a branch or a path and the line does not say.
 	// A word is judged when it is not the first, or when its spelling is one
 	// the hard rules refuse whichever it is.
 	var written []string
-	for i, word := range words {
+	for i, word := range p.operands {
 		if i > 0 || protectedSpelling(word) {
 			written = append(written, word)
 		}
@@ -202,12 +389,12 @@ func gitCheckoutWrites(args []shellWord) argWrites {
 }
 
 func gitRestoreWrites(args []shellWord) argWrites {
-	p := parseOptArgs(args, "s", "source", "pathspec-from-file", "conflict", "unmerged")
-	if p.has("--pathspec-from-file") {
+	p := parseGitOptArgs(args, gitRestoreSpec)
+	if p.hasOrAmbiguous("--pathspec-from-file") {
 		return argWrites{unjudged: "`git restore --pathspec-from-file` takes its paths from a file"}
 	}
 	// --staged alone restores the index, not the working tree.
-	if (p.has("-S", "--staged")) && !p.has("-W", "--worktree") {
+	if p.has("-S", "--staged") && !p.hasOrAmbiguous("-W", "--worktree") {
 		return argWrites{}
 	}
 	return literalWrites(p.operands)

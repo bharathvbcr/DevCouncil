@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 )
 
 // patternRepo is a repository that tracks src/main.go, docs/a.md and the given
@@ -245,6 +247,52 @@ func TestAFileOfTheRevisionRestoredFromCounts(t *testing.T) {
 	} {
 		if d := judgeLine(root, line); (d.Rule == RuleSecretPath) != refused {
 			t.Errorf("%s: got %s %s, want refused=%v", line, d.Action, d.Rule, refused)
+		}
+	}
+}
+
+func TestGitPrefixOptionsAndExplicitSourceFailClosed(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "src/.env")
+	patternGit(t, root, "rm", "-q", "src/.env")
+	patternGit(t, root, "commit", "-q", "-m", "drop it")
+
+	for _, line := range []string{
+		"git restore --staged --workt -- '.e*'",
+		"git restore --staged --workt --source=HEAD~1 -- '*'",
+		"git restore --sou=HEAD~1 -- '*'",
+		"git restore -s HEAD --source=HEAD~1 -- '*'",
+		"git restore --source=HEAD -s HEAD~1 -- '*'",
+		"git checkout --conflict merge HEAD~1 -- '*'",
+		"git restore --source=nonexistent-rev -- '*'",
+	} {
+		d := judgeLine(root, line)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s %s (%s), want hard %s denial", line, d.Action, d.Severity, d.Rule, d.Reason, RuleSecretPath)
+		}
+	}
+
+	// Literal protected path with abbreviated --worktree is reported by
+	// RedirectWrites and denied as hard RuleSecretPath by FileGate.
+	set, err := RedirectWritesInRoot("git restore --staged --workt -- .env", root)
+	if err != nil {
+		t.Fatalf("RedirectWritesInRoot: %v", err)
+	}
+	if len(set.Targets) != 1 || set.Targets[0] != ".env" {
+		t.Fatalf("git restore --staged --workt -- .env: got targets %q, want [\".env\"]", set.Targets)
+	}
+	if d := (FileGate{HardRules: true, Root: root}).EvaluateFileChange(set.Targets[0], nil, dc.OpWrite, false); d.Action != Deny || d.Severity != Hard || d.Rule != RuleSecretPath {
+		t.Errorf("FileGate(.env): got %s %s %s (%s), want hard %s denial", d.Action, d.Severity, d.Rule, d.Reason, RuleSecretPath)
+	}
+
+	// Valid abbreviated flag on an allowed tracked file and directory-only
+	// checkout without `--` must not be hard-denied.
+	for _, line := range []string{
+		"git restore --staged --workt -- src/main.go",
+		"git checkout src docs",
+	} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s: unexpected hard denial %s: %s", line, d.Rule, d.Reason)
 		}
 	}
 }
