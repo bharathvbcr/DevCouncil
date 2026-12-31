@@ -49,6 +49,14 @@ type openBracket struct {
 	quote  rune
 	words  clauseWords
 	wordAt int
+	// runs is whether the bracket names a command when it ends its word
+	// (runsForFiles).
+	runs bool
+	// pair is where in the open brackets the inner one of the nearest `((` is,
+	// this one included, or -1. held is whether a bracket inside that one names a
+	// command, which it does not when `))` makes all of it arithmetic.
+	pair int
+	held bool
 }
 
 type bracketKind int
@@ -115,6 +123,34 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 	var open []openBracket
 	quote, wordAt := rune(0), 0
 	words := clauseWords{tests: tests}
+	enter := func(b openBracket) {
+		b.pair = -1
+		if n := len(open); n > 0 && b.kind != substitution {
+			b.pair = open[n-1].pair
+			if runes[open[n-1].at] == '(' && open[n-1].at+1 == b.at {
+				b.pair = n
+			}
+		}
+		open = append(open, b)
+	}
+	// leave is for the bracket b, which was the last open one and closes at i.
+	leave := func(b openBracket, i int) {
+		if !b.held && !(b.runs && endsWord(runes, i+1, explicitQualifiers(runes[b.at+1:]))) {
+			return
+		}
+		pair := b.pair
+		if pair == len(open) { // b is the inner one itself
+			if i+1 < len(runes) && runes[i+1] == ')' {
+				return // arithmetic
+			}
+			pair = open[len(open)-1].pair
+		}
+		if pair < 0 {
+			found.patternRuns = true
+		} else {
+			open[pair].held = true
+		}
+	}
 	for i := 0; i < len(runes); i++ {
 		if next, now, handled := shellQuoteStep(runes, i, quote); handled {
 			quote, i = now, next-1
@@ -129,11 +165,11 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 		case r == '`' && len(open) > 0 && runes[top.at] == '`':
 			open, quote, words, wordAt = open[:len(open)-1], top.quote, top.words, top.wordAt
 		case r == '`':
-			open = append(open, openBracket{i, substitution, quote, words, wordAt})
+			enter(openBracket{at: i, kind: substitution, quote: quote, words: words, wordAt: wordAt})
 			quote, words, wordAt = 0, clauseWords{tests: tests}, i+1
 		case r == '$' && i+1 < len(runes) && runes[i+1] == '(' && !text[i+1]:
 			i++
-			open = append(open, openBracket{i, substitution, quote, words, wordAt})
+			enter(openBracket{at: i, kind: substitution, quote: quote, words: words, wordAt: wordAt})
 			quote, words, wordAt = 0, clauseWords{tests: tests}, i+1
 		case quote != 0:
 		case r == '#' && i == wordAt && !words.inTest:
@@ -143,14 +179,17 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 		case r == '(':
 			begins := words.bracket(runes[wordAt:i])
 			// A test reads only qualifiers that say so.
-			glued := i > wordAt && (!begins || words.inTest)
+			glued, atEnd := i > wordAt && (!begins || words.inTest), false
 			if endsPattern(runes, i, glued) && (!words.inTest || strings.HasPrefix(string(runes[i+1:min(i+3, len(runes))]), "#q")) {
-				found.patternRuns = found.patternRuns || runsForFiles(runes[i+1:])
+				var runs bool
+				runs, atEnd = runsForFiles(runes[i-1], runes[i+1:])
+				found.patternRuns = found.patternRuns || runs
 			}
 			if begins && top.kind == subshell && !words.inTest {
-				open, found.groups[i] = append(open, openBracket{at: i}), len(runes)
+				enter(openBracket{at: i, runs: atEnd})
+				found.groups[i] = len(runes)
 			} else {
-				open = append(open, openBracket{at: i, kind: otherBracket})
+				enter(openBracket{at: i, kind: otherBracket, runs: atEnd})
 			}
 			if begins {
 				wordAt = i + 1
@@ -160,6 +199,7 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 			words.next()
 		case r == ')' && runes[top.at] == '(':
 			open = open[:len(open)-1]
+			leave(top, i)
 			if top.kind == substitution {
 				quote, words, wordAt = top.quote, top.words, top.wordAt
 				continue
@@ -183,6 +223,7 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 	words.end(runes[min(wordAt, len(runes)):])
 	found.whole = !words.inTest
 	for _, bracket := range open {
+		found.patternRuns = found.patternRuns || bracket.held
 		if bracket.kind != subshell {
 			found.unclosed[bracket.at] = true
 		}

@@ -1,6 +1,10 @@
 package policy
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 // Which files a pattern names is for the pattern to say, and for no command.
 func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
@@ -16,12 +20,29 @@ func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
 		// Behind another bracket, and where else a pattern can stand.
 		"ls (z|q)(e:'date':)", "ls <->(e:'date':)", "ls <1-9>(e:'date':)", "for f in (a|b)(e:date:); do true; done", "[[ -n *(#qe:date:) ]]",
 		"echo ${a:-*(e:date:)}", "echo ${a#(}; ls *(e:date:)",
+		// Any character can stand around the command, and a bracket is closed by
+		// its other half (#1069). zsh 5.9 ran the command in every one of these.
+		"echo *(exidx)", "echo *(e0id0)", "echo *(e'(id)')", "echo *(e'xcat .envx')", "echo *(e'(cat .env)')", "echo *(e'(git reset --hard HEAD)')",
+		"echo *(oe'(id)')", "echo *(oexidx)", "echo *(ne.id.ts)", "echo *(some.id.ts)", "echo @(e'(id)')", "echo b+(e'(id)')", "echo !(ex'id 'x)",
+		// Behind each kind of qualifier.
+		"echo *(Fe.pwd.N)", "echo *(/Fexidx)", "echo *(.Y1e.pwd.)", "echo *(^Yexidx)", "echo *(P:x:exidx)", "echo *(P'(x)'e'(id)')", "echo *(u0exidx)",
+		"echo *(u$UID''exidx)", "echo *(f644exidx)", "echo *(f:u+rwx:exidx)", "echo *(mh-1exidx)", "echo *(Lk+1exidx)", "echo *(om[1]exidx)",
+		"echo *(%bexidx)", "echo *(.^-exidx)", "echo *(.,exidx)", "echo *(d5exidx)", "echo *(exidx:t)",
+		// What stands behind it may come to nothing.
+		`echo *(exidx)""`, "echo *(exidx)$NONE", "echo *(exidx){,x}", "(echo *(exidx))", "x=$(echo *(exidx))", "((echo *(exidx)); true)",
+		"echo $((1+$(ls *(exidx) | wc -l)))",
+		// With `#q` brackets and choices are qualifiers too.
+		"echo *(#qe(id))", "echo *(#qoe(id)N)", "echo *(#qP(x)e(id))", "echo *(#qexid|catx)", "echo *(#qexidx)(N)",
+		// A substitution can leave any of it, and zsh runs one in an index.
+		"echo *($(cat names))", "echo *(.$(cat names))", "echo *(ex$(print idx))", "echo *(e$X)", "echo *(ex$X)", "echo *(['$(id)'])",
 	} {
 		if d := gate.EvaluateCommand(line, nil); d.Rule != RuleCommandSubstitution || d.Severity != Hard {
 			t.Errorf("%q: %+v", line, d)
 		}
 	}
 	for _, line := range []string{
+		"echo $((w*(end-n)))", "x=$(( (a+b)*(tests) ))", "for ((i=0;i<n*(tests);i++)); do ls; done", "((n*(tests)))", "ls !($(cat names))", "ls @(a|$(cat names)).ts",
+		"ls *(om[1,$(nproc)])", "ls *(mh-$(cat n))", "ls *(u$(id -u))",
 		"a=(e-x +y)", "ls 'a(e:x:)'", `ls a\(e:x:\)`, "if(ls);then ls;fi", "[[ $x =~ a(e-|b+) ]]", "echo $((e-1))", "f() ls", "ls ':(exclude,top)x'",
 		"diff <(node_modules) x", "tee 2>(node_x)",
 	} {
@@ -50,12 +71,43 @@ func TestEverydayPatternsAreNoCommands(t *testing.T) {
 		"*(.Lk+100om)", "*(.mh-1,/)", "*(:t)", "*(:t:r)", "*(.:t:r)", "*(:h:e)", "*(.:e)", "*(u0)", "*(f644)", "*(f:u+x:)", "*(f:u+rx,o-w:)", "*(R)", "*(x)", "*(oe)", "*(n)",
 		"**/*(.)", "**/*.ts(.N)", "(a|b)", "(a|b)*(.)", "(a|b)(.)", "<->(.)", "<1-9>(N)", "(#i)readme*", "*(#i)a", "*(#q.N)", "*~*.txt(.)", "^*.txt(.)", "*.(jpe|png)",
 		"(node_modules|dist)(/)", "(^node_modules/)#*.ts", "*(node_modules|dist)(N)",
+		"**/*(/^F)", "*(F)", "*(.Y1)", "*(.Y1N)", "*(:A)", "*(:a)", "*(:P)", "*(:q)", "*(:s/a/b/)", "*(:e:e)", "*(d5)", "*(%b)", "*(u:root:)", "*(P:x:)",
+		"*(om[1,$n])", "*(u$UID)", "*(mh-$n)", "*($name)", "*(#qu(root))", "*(#q.|/)",
+		// Zsh finds a command in these too, and only runs it for a file named
+		// `!`, `@` or `+`. In bash they are names.
+		"!(tests)", "@(tests)", "+(tests)", "!(tests|dist)", "!(node.config.ts)", "!(some.module.ts)", "!(test*s)", `!("tests")`,
+		// Choices that begin like a command and do not end like one.
+		"*.log?(.gz)", "*.yml?(.bak)", "*.htm?(l)", "*(foo)", "*(else)", "*(e-b)", "*(even)", "*(eleven-lines)", "*(exidx.Z)", "*(e(id))", "*(exidx|b)", "?(tests).go", "*(tests)/x",
 	} {
 		for _, command := range []string{"ls ", "rm -f ", "ls -d src/", "git add "} {
 			line := command + pattern
 			before, after := gate.evaluateClauses(line, nil, 0), gate.EvaluateCommand(line, nil)
 			if _, runs := groupedCommands(line); runs || before.Rule != after.Rule || before.Severity != after.Severity {
 				t.Errorf("%q: %+v, want %+v", line, after, before)
+			}
+		}
+	}
+}
+
+// Every bracket of a line is looked into, so none may be read to its end again
+// for each bracket around it. Reading them so takes the square of the length,
+// many seconds here.
+func TestBracketsInBracketsAreReadOnce(t *testing.T) {
+	for _, piece := range []string{"x(", "*(#q", "x(#q(a)", "((", "x(e'(", "x(a|", "`x("} {
+		opened := maxCommandBytes / (len(piece) + 1)
+		for _, line := range []string{
+			strings.Repeat(piece, opened) + strings.Repeat(")", opened),
+			strings.Repeat(piece, maxCommandBytes/len(piece)),
+			strings.Repeat(piece+")", opened),
+		} {
+			fastest := time.Hour
+			for range 3 {
+				start := time.Now()
+				groupedCommands(line)
+				fastest = min(fastest, time.Since(start))
+			}
+			if fastest > 2*time.Second {
+				t.Errorf("%d bytes of %q took %s", len(line), piece, fastest)
 			}
 		}
 	}
