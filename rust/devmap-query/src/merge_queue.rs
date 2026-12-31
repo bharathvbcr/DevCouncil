@@ -56,6 +56,14 @@ pub struct ExternalConflictPair {
     pub paths: Vec<String>,
 }
 
+/// A target that fails to cleanly merge into `base_head_sha` via `git merge-tree`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BaseMergeConflict {
+    pub target: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
 fn default_external_conflict_source() -> String {
     "git_merge_tree".to_string()
 }
@@ -73,6 +81,10 @@ pub struct MergeQueuePlanOptions {
     pub budget_ms: u64,
     #[serde(default)]
     pub external_conflicts: Vec<ExternalConflictPair>,
+    /// Optional base-branch merge conflicts (e.g. from quarantined `git merge-tree`
+    /// against `base_sha`).
+    #[serde(default)]
+    pub base_conflicts: Vec<BaseMergeConflict>,
     /// Optional explicit hot-file paths per target (keyed by target identifier).
     #[serde(default)]
     pub hot_files: BTreeMap<String, Vec<String>>,
@@ -114,6 +126,7 @@ impl Default for MergeQueuePlanOptions {
             max_targets: DEFAULT_MERGE_QUEUE_MAX_TARGETS,
             budget_ms: DEFAULT_MERGE_QUEUE_BUDGET_MS,
             external_conflicts: Vec::new(),
+            base_conflicts: Vec::new(),
             hot_files: BTreeMap::new(),
             include_merge_tree: true,
             block_on_1hop: false,
@@ -163,10 +176,18 @@ pub struct MergeQueueTargetRisk {
     pub conflict_degree: usize,
     pub touched_symbols: usize,
     pub hot_file_overlap: usize,
-    /// 0-based index in `compatible_batches`.
+    /// 0-based index in `compatible_batches`. When `conflicts_with_base` is `true`,
+    /// the target is excluded from `compatible_batches` and this is set to
+    /// `compatible_batches.len()`.
     pub batch_index: usize,
     /// 1-based rank in `recommended_order` (1 = lowest risk, land first).
     pub rank: usize,
+    /// `true` when this target fails to cleanly merge into `base_head_sha`.
+    #[serde(default)]
+    pub conflicts_with_base: bool,
+    /// Conflicting paths reported by `git merge-tree` against `base_head_sha`.
+    #[serde(default)]
+    pub base_conflict_paths: Vec<String>,
 }
 
 /// One zero-conflict compatible batch of targets that can be verified and landed together.
@@ -209,6 +230,9 @@ pub struct MergeQueuePlanReport {
     pub recommended_order: Vec<String>,
     #[serde(default)]
     pub conflict_matrix: Vec<MergeQueueConflictEdge>,
+    /// Targets whose merge into `base_head_sha` conflicts in `git merge-tree`.
+    #[serde(default)]
+    pub base_conflicts: Vec<BaseMergeConflict>,
     /// Soft 1-hop caller-callee ordering advisories when `block_on_1hop` is `false`.
     #[serde(default)]
     pub advisory_links: Vec<MergeQueueConflictEdge>,
@@ -240,6 +264,7 @@ impl MergeQueuePlanReport {
             targets: Vec::new(),
             recommended_order: Vec::new(),
             conflict_matrix: Vec::new(),
+            base_conflicts: Vec::new(),
             advisory_links: Vec::new(),
             compatible_batches: Vec::new(),
         }
@@ -472,7 +497,6 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     let lookup = CsrDigestLookup::from_reader(&csr_reader);
     let mut precollected: Vec<PrecollectedMergeTarget> = Vec::with_capacity(unique_targets.len());
     let mut resolved_commits: Vec<Option<String>> = Vec::with_capacity(unique_targets.len());
-    let mut skipped_worktree_targets: Vec<String> = Vec::new();
 
     for target in &unique_targets {
         if Instant::now() >= deadline {
@@ -526,9 +550,6 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
         if col.truncated {
             truncated = true;
         }
-        if col.commit_sha.is_none() {
-            skipped_worktree_targets.push(target.clone());
-        }
         resolved_commits.push(col.commit_sha);
         precollected.push(PrecollectedMergeTarget {
             target: target.clone(),
@@ -562,50 +583,33 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
 
     let mut merged_opts = opts.clone();
     if opts.include_merge_tree {
-        if !skipped_worktree_targets.is_empty() {
-            notes.push(format!(
-                "native git merge-tree skipped local worktree target(s) without a commit SHA: {}",
-                skipped_worktree_targets.join(", ")
-            ));
-        }
-        let mut commit_pairs: Vec<(usize, usize, &str, &str)> = Vec::new();
-        for (i, commit_a) in resolved_commits.iter().enumerate() {
-            let Some(sha_a) = commit_a.as_deref() else {
-                continue;
-            };
-            for (j, commit_b) in resolved_commits.iter().enumerate().skip(i + 1) {
-                let Some(sha_b) = commit_b.as_deref() else {
-                    continue;
-                };
-                commit_pairs.push((i, j, sha_a, sha_b));
+        match run_native_git_merge_tree_with_program(
+            merge_tree_git_program,
+            repo_root,
+            &base_sha,
+            &precollected,
+            &resolved_commits,
+            deadline,
+            engine.cancel(),
+            quarantine_temp_dir,
+        ) {
+            Ok(outcome) => {
+                merged_opts.base_conflicts.extend(outcome.base_conflicts);
+                merged_opts
+                    .external_conflicts
+                    .extend(outcome.pairwise_conflicts);
             }
-        }
-        if !commit_pairs.is_empty() {
-            match run_native_git_merge_tree_with_program(
-                merge_tree_git_program,
-                repo_root,
-                &precollected,
-                &commit_pairs,
-                deadline,
-                engine.cancel(),
-                quarantine_temp_dir,
-            ) {
-                Ok(native_conflicts) => {
-                    merged_opts.external_conflicts.extend(native_conflicts);
+            Err(reason) => {
+                // A caller that stopped waiting is not a degraded plan.
+                engine.cancel().check()?;
+                let mut report = MergeQueuePlanReport::degraded(targets, Some(base_sha), reason);
+                report.csr_graph_available = true;
+                report.csr_generation = Some(csr_reader.generation());
+                if !notes.is_empty() {
+                    report.diagnostic_note = Some(notes.join("; "));
                 }
-                Err(reason) => {
-                    // A caller that stopped waiting is not a degraded plan.
-                    engine.cancel().check()?;
-                    let mut report =
-                        MergeQueuePlanReport::degraded(targets, Some(base_sha), reason);
-                    report.csr_graph_available = true;
-                    report.csr_generation = Some(csr_reader.generation());
-                    if !notes.is_empty() {
-                        report.diagnostic_note = Some(notes.join("; "));
-                    }
-                    apply_head_drift(&mut report);
-                    return Ok(report);
-                }
+                apply_head_drift(&mut report);
+                return Ok(report);
             }
         }
     } else {
@@ -751,15 +755,262 @@ fn parse_merge_tree_stdin_output(
     Ok(outcomes)
 }
 
+struct NativeMergeTreeOutcome {
+    base_conflicts: Vec<BaseMergeConflict>,
+    pairwise_conflicts: Vec<ExternalConflictPair>,
+}
+
+const SNAPSHOT_STDOUT_CAP: usize = 4 * 1024 * 1024;
+const SNAPSHOT_STDERR_CAP: usize = 64 * 1024;
+
+fn is_internal_state_path(path: &str) -> bool {
+    devmap_extract::paths::STATE_DIR_NAMES
+        .iter()
+        .any(|dir| path == *dir || path.starts_with(&format!("{dir}/")))
+        || path == ".gitpulse"
+        || path.starts_with(".gitpulse/")
+}
+
+struct QuarantinedGitStep<'a> {
+    quarantine: &'a devmap_extract::subprocess::ObjectQuarantine,
+    program: &'a OsStr,
+    root: &'a Path,
+    deadline: Instant,
+    cancel: &'a crate::cancel::Cancel,
+}
+
+impl<'a> QuarantinedGitStep<'a> {
+    fn run(
+        &self,
+        extra_args: &[&str],
+        index_file: Option<&Path>,
+        extra_env: &[(&str, &str)],
+        stdin: &[u8],
+        step_label: &str,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "worktree snapshot timed out: wall-clock budget exhausted before {step_label}"
+            ));
+        }
+
+        const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let hooks_cfg = format!("core.hooksPath={NULL_DEVICE}");
+        let mut args: Vec<&str> = Vec::with_capacity(10 + extra_args.len());
+        args.extend_from_slice(&[
+            "-c",
+            hooks_cfg.as_str(),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "core.quotePath=false",
+        ]);
+        args.extend_from_slice(extra_args);
+
+        let mut cmd = self
+            .quarantine
+            .git_with_program(self.program, self.root, args)
+            .map_err(|e| format!("worktree snapshot {step_label} setup failed: {e}"))?;
+        if let Some(idx_path) = index_file {
+            cmd.env(
+                "GIT_INDEX_FILE",
+                devmap_extract::subprocess::plain_path(idx_path),
+            );
+        }
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let bounds = devmap_extract::subprocess::Bounds {
+            deadline: remaining,
+            stdout_cap: SNAPSHOT_STDOUT_CAP,
+            stderr_cap: SNAPSHOT_STDERR_CAP,
+        };
+        let captured = devmap_extract::subprocess::run_bounded_with_stdin_until(
+            &mut cmd,
+            stdin,
+            bounds,
+            || self.cancel.is_cancelled(),
+        )
+        .map_err(|err| match err {
+            devmap_extract::subprocess::Failure::Deadline { .. } => {
+                format!("worktree snapshot {step_label} timed out within wall-clock budget")
+            }
+            other => format!("worktree snapshot {step_label} execution failed: {other}"),
+        })?;
+
+        if captured.stdout_truncated {
+            return Err(format!(
+                "worktree snapshot {step_label} stdout exceeded {SNAPSHOT_STDOUT_CAP} bytes; failing closed"
+            ));
+        }
+        if !captured.status.success() {
+            let stderr = String::from_utf8_lossy(&captured.stderr);
+            return Err(format!(
+                "worktree snapshot {step_label} exited with {} ({})",
+                captured.status,
+                stderr.trim()
+            ));
+        }
+        Ok(captured.stdout)
+    }
+}
+
+/// Snapshots a local worktree directory into an ephemeral commit inside `quarantine`
+/// using a temporary `GIT_INDEX_FILE` outside the repository. Never mutates
+/// `.git/objects`, `.git/refs`, or the worktree's `.git/index`.
+fn snapshot_worktree_in_quarantine(
+    quarantine: &devmap_extract::subprocess::ObjectQuarantine,
+    program: &OsStr,
+    worktree_path: &Path,
+    target_idx: usize,
+    deadline: Instant,
+    cancel: &crate::cancel::Cancel,
+) -> std::result::Result<String, String> {
+    let runner = QuarantinedGitStep {
+        quarantine,
+        program,
+        root: worktree_path,
+        deadline,
+        cancel,
+    };
+    let head_bytes = runner.run(
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        None,
+        &[],
+        &[],
+        "rev-parse HEAD",
+    )?;
+    let head_sha = String::from_utf8(head_bytes)
+        .map_err(|_| "worktree snapshot rev-parse HEAD returned non-UTF-8 output".to_string())?
+        .trim()
+        .to_string();
+    if !is_valid_commit_hex(&head_sha) {
+        return Err(format!(
+            "worktree snapshot rev-parse HEAD returned invalid commit SHA {head_sha:?}"
+        ));
+    }
+
+    let temp_index = quarantine
+        .path()
+        .join(format!("snapshot-{target_idx}.index"));
+
+    // Seed the temporary index from HEAD without touching the worktree's real index.
+    runner.run(
+        &["read-tree", &head_sha],
+        Some(&temp_index),
+        &[],
+        &[],
+        "read-tree HEAD",
+    )?;
+
+    // Stage all tracked modifications and deletions into the temporary index.
+    runner.run(&["add", "-u"], Some(&temp_index), &[], &[], "add -u")?;
+
+    // Discover non-ignored untracked files relative to the temporary index, excluding
+    // internal DevMap/DevCouncil/GitPulse state directories.
+    let untracked_bytes = runner.run(
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        Some(&temp_index),
+        &[],
+        &[],
+        "ls-files --others",
+    )?;
+    let mut untracked_stdin = Vec::new();
+    for raw in untracked_bytes.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        if let Ok(path) = std::str::from_utf8(raw) {
+            if is_internal_state_path(path) {
+                continue;
+            }
+        }
+        untracked_stdin.extend_from_slice(raw);
+        untracked_stdin.push(0);
+    }
+    if !untracked_stdin.is_empty() {
+        runner.run(
+            &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            Some(&temp_index),
+            &[],
+            &untracked_stdin,
+            "add untracked",
+        )?;
+    }
+
+    let tree_bytes = runner.run(&["write-tree"], Some(&temp_index), &[], &[], "write-tree")?;
+    let _ = std::fs::remove_file(&temp_index);
+    let tree_oid = String::from_utf8(tree_bytes)
+        .map_err(|_| "worktree snapshot write-tree returned non-UTF-8 output".to_string())?
+        .trim()
+        .to_string();
+    if !is_valid_commit_hex(&tree_oid) {
+        return Err(format!(
+            "worktree snapshot write-tree returned invalid tree OID {tree_oid:?}"
+        ));
+    }
+
+    let commit_bytes = runner.run(
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            &tree_oid,
+            "-p",
+            &head_sha,
+            "-m",
+            "devmap ephemeral worktree snapshot",
+        ],
+        None,
+        &[
+            ("GIT_AUTHOR_NAME", "devmap-snapshot"),
+            ("GIT_AUTHOR_EMAIL", "devmap-snapshot@local"),
+            ("GIT_COMMITTER_NAME", "devmap-snapshot"),
+            ("GIT_COMMITTER_EMAIL", "devmap-snapshot@local"),
+            ("GIT_AUTHOR_DATE", "1970-01-01T00:00:00Z"),
+            ("GIT_COMMITTER_DATE", "1970-01-01T00:00:00Z"),
+        ],
+        &[],
+        "commit-tree",
+    )?;
+    let commit_sha = String::from_utf8(commit_bytes)
+        .map_err(|_| "worktree snapshot commit-tree returned non-UTF-8 output".to_string())?
+        .trim()
+        .to_string();
+    if !is_valid_commit_hex(&commit_sha) {
+        return Err(format!(
+            "worktree snapshot commit-tree returned invalid commit SHA {commit_sha:?}"
+        ));
+    }
+    Ok(commit_sha)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_native_git_merge_tree_with_program(
     program: &OsStr,
     repo_root: &Path,
+    base_sha: &str,
     precollected: &[PrecollectedMergeTarget],
-    pairs: &[(usize, usize, &str, &str)],
+    resolved_commits: &[Option<String>],
     deadline: Instant,
     cancel: &crate::cancel::Cancel,
     quarantine_temp_dir: Option<&Path>,
-) -> std::result::Result<Vec<ExternalConflictPair>, String> {
+) -> std::result::Result<NativeMergeTreeOutcome, String> {
+    if precollected.is_empty() {
+        return Ok(NativeMergeTreeOutcome {
+            base_conflicts: Vec::new(),
+            pairwise_conflicts: Vec::new(),
+        });
+    }
+    if !is_valid_commit_hex(base_sha) {
+        return Err(format!(
+            "native git merge-tree refused non-commit base SHA {base_sha:?}"
+        ));
+    }
+
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(
@@ -768,26 +1019,64 @@ fn run_native_git_merge_tree_with_program(
         );
     }
 
-    let mut stdin_buf = String::with_capacity(pairs.len() * 84);
-    for &(_, _, sha_a, sha_b) in pairs {
-        if !is_valid_commit_hex(sha_a) || !is_valid_commit_hex(sha_b) {
-            return Err(format!(
-                "native git merge-tree refused non-commit SHA pair ({sha_a:?}, {sha_b:?})"
-            ));
-        }
-        stdin_buf.push_str(sha_a);
-        stdin_buf.push(' ');
-        stdin_buf.push_str(sha_b);
-        stdin_buf.push('\n');
-    }
-
-    // Fail closed: set up the object quarantine before spawning `git merge-tree`
-    // so read-only planning never writes loose trees or blobs into `.git/objects`.
+    // Fail closed: set up the object quarantine before spawning any git command
+    // so read-only planning never writes loose trees, blobs, or snapshot commits
+    // into `.git/objects`.
     let quarantine = match quarantine_temp_dir {
         Some(base) => devmap_extract::subprocess::ObjectQuarantine::new_in(repo_root, base),
         None => devmap_extract::subprocess::ObjectQuarantine::new(repo_root),
     }
     .map_err(|e| format!("native git merge-tree object quarantine setup failed: {e}"))?;
+
+    // Resolve every target to a commit SHA, snapshotting local dirty worktrees into
+    // ephemeral commits inside the same ObjectQuarantine.
+    let mut effective_commits: Vec<String> = Vec::with_capacity(precollected.len());
+    for (idx, (target, maybe_sha)) in precollected.iter().zip(resolved_commits.iter()).enumerate() {
+        let sha = match maybe_sha {
+            Some(sha) => {
+                if !is_valid_commit_hex(sha) {
+                    return Err(format!(
+                        "native git merge-tree refused non-commit SHA {sha:?} for target '{}'",
+                        target.target
+                    ));
+                }
+                sha.clone()
+            }
+            None => snapshot_worktree_in_quarantine(
+                &quarantine,
+                program,
+                Path::new(&target.target),
+                idx,
+                deadline,
+                cancel,
+            )
+            .map_err(|e| format!("failed to snapshot worktree '{}': {e}", target.target))?,
+        };
+        effective_commits.push(sha);
+    }
+
+    let n = effective_commits.len();
+    let mut pairwise_indices: Vec<(usize, usize)> = Vec::with_capacity(n.saturating_sub(1) * n / 2);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            pairwise_indices.push((i, j));
+        }
+    }
+    let total_checks = n + pairwise_indices.len();
+
+    let mut stdin_buf = String::with_capacity(total_checks * 84);
+    for sha in &effective_commits {
+        stdin_buf.push_str(base_sha);
+        stdin_buf.push(' ');
+        stdin_buf.push_str(sha);
+        stdin_buf.push('\n');
+    }
+    for &(i, j) in &pairwise_indices {
+        stdin_buf.push_str(&effective_commits[i]);
+        stdin_buf.push(' ');
+        stdin_buf.push_str(&effective_commits[j]);
+        stdin_buf.push('\n');
+    }
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -862,11 +1151,27 @@ fn run_native_git_merge_tree_with_program(
         ));
     }
 
-    let outcomes = parse_merge_tree_stdin_output(&captured.stdout, pairs.len())?;
-    let mut conflicts = Vec::new();
-    for (&(ia, ib, _, _), outcome) in pairs.iter().zip(outcomes) {
-        if outcome.has_conflict {
-            conflicts.push(ExternalConflictPair {
+    let outcomes = parse_merge_tree_stdin_output(&captured.stdout, total_checks)?;
+    let mut outcomes_iter = outcomes.into_iter();
+
+    let mut base_conflicts = Vec::new();
+    let mut is_base_conflicting = vec![false; n];
+    for i in 0..n {
+        if let Some(outcome) = outcomes_iter.next() {
+            if outcome.has_conflict {
+                is_base_conflicting[i] = true;
+                base_conflicts.push(BaseMergeConflict {
+                    target: precollected[i].target.clone(),
+                    paths: outcome.paths,
+                });
+            }
+        }
+    }
+
+    let mut pairwise_conflicts = Vec::new();
+    for (&(ia, ib), outcome) in pairwise_indices.iter().zip(outcomes_iter) {
+        if outcome.has_conflict && !is_base_conflicting[ia] && !is_base_conflicting[ib] {
+            pairwise_conflicts.push(ExternalConflictPair {
                 target_a: precollected[ia].target.clone(),
                 target_b: precollected[ib].target.clone(),
                 source: default_external_conflict_source(),
@@ -874,7 +1179,10 @@ fn run_native_git_merge_tree_with_program(
             });
         }
     }
-    Ok(conflicts)
+    Ok(NativeMergeTreeOutcome {
+        base_conflicts,
+        pairwise_conflicts,
+    })
 }
 
 fn collect_blast_seeds(
@@ -935,6 +1243,15 @@ pub fn plan_merge_queue_from_targets(
             }
         }
     }
+    let mut base_conflicts_by_idx: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for bc in &opts.base_conflicts {
+        if let Some(&idx) = index_by_name.get(bc.target.as_str()) {
+            let entry = base_conflicts_by_idx.entry(idx).or_default();
+            for p in &bc.paths {
+                entry.insert(p.clone());
+            }
+        }
+    }
 
     // Track hot files: files explicitly marked in `opts.hot_files` OR touched by 2+ targets.
     let mut file_touch_counts: HashMap<&str, usize> = HashMap::new();
@@ -969,7 +1286,13 @@ pub fn plan_merge_queue_from_targets(
     let mut any_truncated = targets.iter().any(|t| t.truncated);
 
     for i in 0..n {
+        if base_conflicts_by_idx.contains_key(&i) {
+            continue;
+        }
         for j in (i + 1)..n {
+            if base_conflicts_by_idx.contains_key(&j) {
+                continue;
+            }
             let a = &targets[i];
             let b = &targets[j];
             let pair_report = compare_dirty_bitmaps_with_csr_and_deltas(
@@ -1208,10 +1531,14 @@ pub fn plan_merge_queue_from_targets(
 
     // Deterministic greedy independent-set partitioning into compatible batches,
     // constrained to preserve hard topological prerequisite ordering across batches.
+    // Targets that conflict with `base_head_sha` are excluded from `compatible_batches`.
     let mut batch_members: Vec<Vec<usize>> = Vec::new();
     let mut assigned_batch: Vec<usize> = vec![0; n];
     let mut is_assigned: Vec<bool> = vec![false; n];
     for item in &scored {
+        if base_conflicts_by_idx.contains_key(&item.idx) {
+            continue;
+        }
         let min_batch = prereqs[item.idx]
             .iter()
             .filter(|&&u| is_assigned[u])
@@ -1237,6 +1564,10 @@ pub fn plan_merge_queue_from_targets(
         };
         assigned_batch[item.idx] = b_idx;
         is_assigned[item.idx] = true;
+    }
+    let excluded_batch_sentinel = batch_members.len();
+    for &idx in base_conflicts_by_idx.keys() {
+        assigned_batch[idx] = excluded_batch_sentinel;
     }
 
     let risk_by_idx: HashMap<usize, u64> = scored.iter().map(|s| (s.idx, s.risk_score)).collect();
@@ -1271,24 +1602,39 @@ pub fn plan_merge_queue_from_targets(
         .map(|s| targets[s.idx].target.clone())
         .collect();
 
-    let target_risks: Vec<MergeQueueTargetRisk> = scored
-        .into_iter()
-        .enumerate()
-        .map(|(pos, s)| MergeQueueTargetRisk {
-            target: targets[s.idx].target.clone(),
-            merge_base: targets[s.idx].merge_base.clone(),
-            risk_score: s.risk_score,
-            risk_tier: s.risk_tier,
-            blast_radius: s.blast_radius,
-            conflict_degree: s.conflict_degree,
-            touched_symbols: s.touched_symbols,
-            hot_file_overlap: s.hot_file_overlap,
-            batch_index: assigned_batch[s.idx],
-            rank: pos + 1,
+    let base_conflicts: Vec<BaseMergeConflict> = base_conflicts_by_idx
+        .iter()
+        .map(|(&idx, paths)| BaseMergeConflict {
+            target: targets[idx].target.clone(),
+            paths: paths.iter().take(cap).cloned().collect(),
         })
         .collect();
 
-    let has_conflicts = !conflict_matrix.is_empty();
+    let target_risks: Vec<MergeQueueTargetRisk> = scored
+        .into_iter()
+        .enumerate()
+        .map(|(pos, s)| {
+            let base_paths = base_conflicts_by_idx.get(&s.idx);
+            MergeQueueTargetRisk {
+                target: targets[s.idx].target.clone(),
+                merge_base: targets[s.idx].merge_base.clone(),
+                risk_score: s.risk_score,
+                risk_tier: s.risk_tier,
+                blast_radius: s.blast_radius,
+                conflict_degree: s.conflict_degree,
+                touched_symbols: s.touched_symbols,
+                hot_file_overlap: s.hot_file_overlap,
+                batch_index: assigned_batch[s.idx],
+                rank: pos + 1,
+                conflicts_with_base: base_paths.is_some(),
+                base_conflict_paths: base_paths
+                    .map(|set| set.iter().take(cap).cloned().collect())
+                    .unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    let has_conflicts = !conflict_matrix.is_empty() || !base_conflicts.is_empty();
 
     #[cfg(feature = "parse")]
     let (status, verified, degraded_reason) = (
@@ -1324,6 +1670,7 @@ pub fn plan_merge_queue_from_targets(
         targets: target_risks,
         recommended_order,
         conflict_matrix,
+        base_conflicts,
         advisory_links,
         compatible_batches,
     }
@@ -2479,11 +2826,16 @@ pub fn beta() -> i32 {
 
     #[cfg(feature = "parse")]
     #[test]
-    fn native_git_merge_tree_skips_dirty_worktree_target_with_diagnostic_note() {
+    fn native_git_merge_tree_snapshots_dirty_worktree_and_splits_conflicting_batches() {
         let repo = scratch_path("native-merge-tree-worktree");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
         std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
         run_git_ok(&repo, &["init", "-b", "main"]);
         run_git_ok(&repo, &["add", "."]);
         run_git_ok(&repo, &["commit", "-m", "base"]);
@@ -2494,8 +2846,360 @@ pub fn beta() -> i32 {
         run_git_ok(&repo, &["commit", "-am", "branch-a"]);
         run_git_ok(&repo, &["checkout", "main"]);
 
-        // Create a linked dirty worktree directory target.
-        let wt_dir = scratch_path("native-merge-tree-wt-dir");
+        // Create two linked dirty worktrees:
+        // - wt1 edits README.md (conflicts with branch-a) and Cargo.toml (conflicts with wt2)
+        // - wt2 edits Cargo.toml (conflicts with wt1)
+        let wt1_dir = scratch_path("native-merge-tree-wt1");
+        let wt2_dir = scratch_path("native-merge-tree-wt2");
+        let _ = std::fs::remove_dir_all(&wt1_dir);
+        let _ = std::fs::remove_dir_all(&wt2_dir);
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt1_dir.to_str().unwrap(),
+                &base_sha,
+            ],
+        );
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt2_dir.to_str().unwrap(),
+                &base_sha,
+            ],
+        );
+        std::fs::write(wt1_dir.join("README.md"), "dirty-worktree-1\n").unwrap();
+        std::fs::write(
+            wt1_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt2_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.3.0\"\n",
+        )
+        .unwrap();
+
+        let store = Store::open(&db_path).expect("open store");
+        let wt1_str = wt1_dir.to_string_lossy().into_owned();
+        let wt2_str = wt2_dir.to_string_lossy().into_owned();
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &["branch-a".to_string(), wt1_str.clone(), wt2_str.clone()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+
+        let _ = std::fs::remove_dir_all(&wt1_dir);
+        let _ = std::fs::remove_dir_all(&wt2_dir);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert!(report.verified, "report={report:?}");
+        assert_eq!(report.has_conflicts, Some(true));
+        assert!(
+            report.base_conflicts.is_empty(),
+            "no target conflicts with base: {:?}",
+            report.base_conflicts
+        );
+        // branch-a <-> wt1 must conflict on README.md.
+        assert!(
+            report.conflict_matrix.iter().any(|e| {
+                ((e.target_a == "branch-a" && e.target_b == wt1_str)
+                    || (e.target_a == wt1_str && e.target_b == "branch-a"))
+                    && e.git_merge_tree_conflict
+                    && e.merge_tree_paths.contains(&"README.md".to_string())
+            }),
+            "expected README.md conflict between branch-a and wt1: {:?}",
+            report.conflict_matrix
+        );
+        // wt1 <-> wt2 must conflict on Cargo.toml.
+        assert!(
+            report.conflict_matrix.iter().any(|e| {
+                ((e.target_a == wt1_str && e.target_b == wt2_str)
+                    || (e.target_a == wt2_str && e.target_b == wt1_str))
+                    && e.git_merge_tree_conflict
+                    && e.merge_tree_paths.contains(&"Cargo.toml".to_string())
+            }),
+            "expected Cargo.toml conflict between wt1 and wt2: {:?}",
+            report.conflict_matrix
+        );
+        // Conflicting pairs must be split into separate batches.
+        assert!(
+            report.compatible_batches.len() >= 2,
+            "expected at least 2 batches: {:?}",
+            report.compatible_batches
+        );
+        for batch in &report.compatible_batches {
+            assert!(
+                !(batch.targets.contains(&"branch-a".to_string())
+                    && batch.targets.contains(&wt1_str)),
+                "branch-a and wt1 must not share a batch: {:?}",
+                report.compatible_batches
+            );
+            assert!(
+                !(batch.targets.contains(&wt1_str) && batch.targets.contains(&wt2_str)),
+                "wt1 and wt2 must not share a batch: {:?}",
+                report.compatible_batches
+            );
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn single_stale_branch_conflicting_with_base_sha_reports_base_conflict() {
+        let repo = scratch_path("single-stale-base-conflict");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("README.md"), "version = 0\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "initial"]);
+        let old_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Advance main on README.md.
+        std::fs::write(repo.join("README.md"), "version = main\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "main advances README"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        // Create a stale branch from old_sha that also modifies README.md.
+        run_git_ok(&repo, &["checkout", "-b", "stale-pr", &old_sha]);
+        std::fs::write(repo.join("README.md"), "version = stale\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "stale edits README"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &["stale-pr".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert!(report.verified, "report={report:?}");
+        assert_eq!(report.has_conflicts, Some(true));
+        assert_eq!(report.base_conflicts.len(), 1, "report={report:?}");
+        assert_eq!(report.base_conflicts[0].target, "stale-pr");
+        assert!(
+            report.base_conflicts[0]
+                .paths
+                .contains(&"README.md".to_string()),
+            "expected README.md in base_conflicts: {:?}",
+            report.base_conflicts
+        );
+        assert!(
+            report.compatible_batches.is_empty(),
+            "base-conflicting target must not appear in compatible_batches: {:?}",
+            report.compatible_batches
+        );
+        let stale_risk = report
+            .targets
+            .iter()
+            .find(|t| t.target == "stale-pr")
+            .expect("stale-pr in targets");
+        assert!(stale_risk.conflicts_with_base);
+        assert!(stale_risk
+            .base_conflict_paths
+            .contains(&"README.md".to_string()));
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stale_branch_conflicting_with_base_does_not_blame_clean_sibling() {
+        let repo = scratch_path("stale-vs-healthy-sibling");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("README.md"), "status = initial\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "initial"]);
+        let old_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Advance main on README.md.
+        std::fs::write(repo.join("README.md"), "status = main\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "main advances README"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        // Stale PR branched from old_sha conflicts with main on README.md.
+        run_git_ok(&repo, &["checkout", "-b", "stale-pr", &old_sha]);
+        std::fs::write(repo.join("README.md"), "status = stale\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "stale edits README"]);
+
+        // Healthy PR branched from current main touches an unrelated file.
+        run_git_ok(&repo, &["checkout", "-b", "healthy-pr", &base_sha]);
+        std::fs::write(repo.join("NOTES.md"), "clean change\n").unwrap();
+        run_git_ok(&repo, &["add", "NOTES.md"]);
+        run_git_ok(&repo, &["commit", "-m", "healthy adds NOTES.md"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &["stale-pr".to_string(), "healthy-pr".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert!(report.verified, "report={report:?}");
+        assert_eq!(report.has_conflicts, Some(true));
+        assert_eq!(report.base_conflicts.len(), 1);
+        assert_eq!(report.base_conflicts[0].target, "stale-pr");
+        assert!(
+            report.conflict_matrix.is_empty(),
+            "stale PR must not generate pairwise blame against healthy sibling: {:?}",
+            report.conflict_matrix
+        );
+
+        let healthy = report
+            .targets
+            .iter()
+            .find(|t| t.target == "healthy-pr")
+            .expect("healthy-pr in targets");
+        assert_eq!(healthy.conflict_degree, 0, "healthy={healthy:?}");
+        assert!(!healthy.conflicts_with_base);
+        assert_eq!(healthy.batch_index, 0);
+
+        let stale = report
+            .targets
+            .iter()
+            .find(|t| t.target == "stale-pr")
+            .expect("stale-pr in targets");
+        assert!(stale.conflicts_with_base);
+
+        assert_eq!(report.compatible_batches.len(), 1);
+        assert_eq!(
+            report.compatible_batches[0].targets,
+            vec!["healthy-pr".to_string()]
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn dirty_worktree_conflicting_with_base_reports_base_conflict_and_preserves_git_state() {
+        let repo = scratch_path("dirty-wt-base-conflict-readonly");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "version = \"0.1.0\"\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "initial"]);
+        let old_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Advance main on Cargo.toml.
+        std::fs::write(repo.join("Cargo.toml"), "version = \"0.2.0\"\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "main bumps version"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        // Create a linked worktree checked out at old_sha with dirty Cargo.toml + untracked file.
+        let wt_dir = scratch_path("dirty-wt-base-conflict-wt");
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_dir.to_str().unwrap(),
+                &old_sha,
+            ],
+        );
+        std::fs::write(wt_dir.join("Cargo.toml"), "version = \"0.9.0\"\n").unwrap();
+        std::fs::write(wt_dir.join("UNTRACKED.md"), "untracked note\n").unwrap();
+
+        let objects_dir = repo.join(".git").join("objects");
+        let wt_git_dir = PathBuf::from(run_git_ok(&wt_dir, &["rev-parse", "--git-dir"]));
+        let wt_index_path = if wt_git_dir.is_absolute() {
+            wt_git_dir.join("index")
+        } else {
+            wt_dir.join(&wt_git_dir).join("index")
+        };
+
+        let before_loose = count_loose_objects(&objects_dir);
+        let before_fsck = run_git_ok(&repo, &["fsck", "--dangling", "--no-progress"]);
+        let before_wt_index = std::fs::read(&wt_index_path).expect("read worktree index before");
+
+        let store = Store::open(&db_path).expect("open store");
+        let wt_str = wt_dir.to_string_lossy().into_owned();
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            std::slice::from_ref(&wt_str),
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+
+        let after_loose = count_loose_objects(&objects_dir);
+        let after_fsck = run_git_ok(&repo, &["fsck", "--dangling", "--no-progress"]);
+        let after_wt_index = std::fs::read(&wt_index_path).expect("read worktree index after");
+
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert!(report.verified, "report={report:?}");
+        assert_eq!(report.has_conflicts, Some(true));
+        assert_eq!(report.base_conflicts.len(), 1);
+        assert_eq!(report.base_conflicts[0].target, wt_str);
+        assert!(
+            report.base_conflicts[0]
+                .paths
+                .contains(&"Cargo.toml".to_string()),
+            "expected Cargo.toml in base_conflicts: {:?}",
+            report.base_conflicts
+        );
+        assert!(report.compatible_batches.is_empty());
+        assert_eq!(
+            after_loose, before_loose,
+            "worktree snapshot + merge-tree must add zero loose objects to .git/objects"
+        );
+        assert_eq!(
+            after_fsck, before_fsck,
+            "worktree snapshot + merge-tree must leave git fsck --dangling unchanged"
+        );
+        assert_eq!(
+            after_wt_index, before_wt_index,
+            "worktree snapshot must never mutate the worktree's .git/index"
+        );
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn worktree_snapshot_failure_and_budget_timeout_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = scratch_path("wt-snapshot-fail-closed");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        let wt_dir = scratch_path("wt-snapshot-fail-wt");
         let _ = std::fs::remove_dir_all(&wt_dir);
         run_git_ok(
             &repo,
@@ -2507,32 +3211,87 @@ pub fn beta() -> i32 {
                 &base_sha,
             ],
         );
-        std::fs::write(wt_dir.join("README.md"), "dirty-worktree\n").unwrap();
+        std::fs::write(wt_dir.join("README.md"), "dirty\n").unwrap();
+
+        let bin_dir = scratch_path("wt-snapshot-fake-git");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // 1. Failing git double during snapshot.
+        let failing_git = bin_dir.join("git-snapshot-fail");
+        std::fs::write(
+            &failing_git,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    version) echo \"git version 2.45.0\"; exit 0 ;;\n    config) exit 0 ;;\n  esac\ndone\necho \"fatal: simulated snapshot error\" >&2\nexit 128\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&failing_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2. Slow git double that exceeds budget_ms during snapshot.
+        let slow_git = bin_dir.join("git-snapshot-slow");
+        std::fs::write(
+            &slow_git,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    version) echo \"git version 2.45.0\"; exit 0 ;;\n    config) exit 0 ;;\n  esac\ndone\nsleep 5\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let store = Store::open(&db_path).expect("open store");
+        let engine = StoreQueryEngine::new(&store);
         let wt_str = wt_dir.to_string_lossy().into_owned();
-        let report = plan_merge_queue(
+        let targets = vec![wt_str];
+
+        let fail_report = plan_merge_queue_inner_with_git_program(
+            &engine,
             &repo,
-            &store,
-            &["branch-a".to_string(), wt_str.clone()],
+            &targets,
             &MergeQueuePlanOptions {
-                base_ref: Some(base_sha),
+                base_ref: Some(base_sha.clone()),
                 ..Default::default()
             },
+            failing_git.as_os_str(),
         )
-        .expect("plan_merge_queue");
+        .expect("failing snapshot plan");
+        assert_eq!(fail_report.status, "degraded", "report={fail_report:?}");
+        assert!(!fail_report.verified);
+        assert_eq!(fail_report.has_conflicts, None);
+        assert!(
+            fail_report
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("snapshot")),
+            "expected snapshot failure in degraded_reason: {:?}",
+            fail_report.degraded_reason
+        );
 
+        let timeout_report = plan_merge_queue_inner_with_git_program(
+            &engine,
+            &repo,
+            &targets,
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                budget_ms: 250,
+                ..Default::default()
+            },
+            slow_git.as_os_str(),
+        )
+        .expect("timeout snapshot plan");
+
+        let _ = std::fs::remove_dir_all(&bin_dir);
         let _ = std::fs::remove_dir_all(&wt_dir);
         let _ = std::fs::remove_dir_all(&repo);
 
-        assert!(report.verified, "report={report:?}");
+        assert_eq!(
+            timeout_report.status, "degraded",
+            "report={timeout_report:?}"
+        );
+        assert!(!timeout_report.verified);
+        assert_eq!(timeout_report.has_conflicts, None);
         assert!(
-            report
-                .diagnostic_note
+            timeout_report
+                .degraded_reason
                 .as_deref()
-                .is_some_and(|n| n.contains("skipped") && n.contains(&wt_str)),
-            "expected diagnostic_note mentioning skipped worktree target: {:?}",
-            report.diagnostic_note
+                .is_some_and(|r| r.contains("timed out")),
+            "expected timeout in degraded_reason: {:?}",
+            timeout_report.degraded_reason
         );
     }
 

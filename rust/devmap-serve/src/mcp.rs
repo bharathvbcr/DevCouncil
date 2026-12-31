@@ -4300,6 +4300,7 @@ Candidate list to verify, not a delete list.",
                 "targets": {"type": "array"},
                 "recommended_order": {"type": "array", "items": {"type": "string"}},
                 "conflict_matrix": {"type": "array"},
+                "base_conflicts": {"type": "array"},
                 "compatible_batches": {"type": "array"}
             },
             "required": [

@@ -231,18 +231,43 @@ fn emit_human(report: &devmap_query::MergeQueuePlanReport) {
         outln!("  note: {note}");
     }
     for t in &report.targets {
-        outln!(
-            "  #{} {} risk={} ({}) blast={} conflicts={} symbols={} hot={} batch={}",
-            t.rank,
-            t.target,
-            t.risk_score,
-            t.risk_tier,
-            t.blast_radius,
-            t.conflict_degree,
-            t.touched_symbols,
-            t.hot_file_overlap,
-            t.batch_index,
-        );
+        if t.conflicts_with_base {
+            outln!(
+                "  #{} {} risk={} ({}) blast={} conflicts={} symbols={} hot={} batch=excluded(base-conflict)",
+                t.rank,
+                t.target,
+                t.risk_score,
+                t.risk_tier,
+                t.blast_radius,
+                t.conflict_degree,
+                t.touched_symbols,
+                t.hot_file_overlap,
+            );
+        } else {
+            outln!(
+                "  #{} {} risk={} ({}) blast={} conflicts={} symbols={} hot={} batch={}",
+                t.rank,
+                t.target,
+                t.risk_score,
+                t.risk_tier,
+                t.blast_radius,
+                t.conflict_degree,
+                t.touched_symbols,
+                t.hot_file_overlap,
+                t.batch_index,
+            );
+        }
+    }
+    for bc in &report.base_conflicts {
+        if bc.paths.is_empty() {
+            outln!("  [BASE-CONFLICT] {} <-> base", bc.target);
+        } else {
+            outln!(
+                "  [BASE-CONFLICT] {} <-> base (paths={})",
+                bc.target,
+                bc.paths.join(", "),
+            );
+        }
     }
     for edge in &report.conflict_matrix {
         if edge.merge_tree_paths.is_empty() {
