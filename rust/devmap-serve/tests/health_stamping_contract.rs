@@ -15,6 +15,12 @@ use serde_json::{json, Value};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Held by every test here that asks a store whether its sources changed. A
+/// process runs at most `devmap_store::db::MAX_CONCURRENT_LAZY_WALKS` of those
+/// checks at once, and a query past the cap answers "not checked" instead of
+/// "stale", so tests running side by side could take each other's answer.
+static SOURCE_WALKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn scratch_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
@@ -113,6 +119,7 @@ fn four_surfaces() -> [(&'static str, Value); 4] {
 
 #[tokio::test]
 async fn stale_store_never_reports_ready_across_four_surfaces() {
+    let _walks = SOURCE_WALKS.lock().await;
     let root = scratch_dir("stale");
     let db = build_fixture(&root, json!([]));
 
@@ -157,6 +164,7 @@ def get_users():\n\
 
 #[tokio::test]
 async fn degraded_store_never_reports_ready_across_four_surfaces() {
+    let _walks = SOURCE_WALKS.lock().await;
     let root = scratch_dir("degraded");
     let db = build_fixture(&root, json!([]));
 
@@ -231,6 +239,7 @@ async fn unbuilt_store_reports_unbuilt_and_is_error_across_four_surfaces() {
 
 #[tokio::test]
 async fn graph_health_with_unavailable_panels_reports_degraded_even_on_fresh_store() {
+    let _walks = SOURCE_WALKS.lock().await;
     let root = scratch_dir("graph-health-unavailable");
     let db = build_fixture(&root, json!(["hotspots"]));
 
@@ -261,6 +270,7 @@ async fn graph_health_with_unavailable_panels_reports_degraded_even_on_fresh_sto
 
 #[tokio::test]
 async fn graph_health_from_an_older_generation_reports_stale() {
+    let _walks = SOURCE_WALKS.lock().await;
     let root = scratch_dir("graph-health-old-generation");
     let db = build_fixture(&root, json!([]));
 
@@ -314,6 +324,7 @@ async fn graph_health_from_an_older_generation_reports_stale() {
 
 #[tokio::test]
 async fn healthy_fresh_store_reports_ready_without_recovery_action_across_four_surfaces() {
+    let _walks = SOURCE_WALKS.lock().await;
     let root = scratch_dir("healthy-fresh");
     let db = build_fixture(&root, json!([]));
 

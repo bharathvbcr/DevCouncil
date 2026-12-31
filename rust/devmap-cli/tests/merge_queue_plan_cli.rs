@@ -885,3 +885,127 @@ pub mod caller;
         "expected validation error mentioning budget_ms, got stderr={bad_stderr}"
     );
 }
+
+/// A worktree git cannot stage is named with its cause, is in no batch, and the
+/// branch beside it keeps its place.
+#[test]
+fn devmap_merge_queue_plan_cli_names_a_worktree_it_could_not_check() {
+    let scratch = ScratchArea::new("unverified");
+    let repo = scratch.0.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let build = Command::new(bin)
+        .args(["--root", repo.to_str().unwrap(), "build", "--json"])
+        .output()
+        .expect("run devmap build");
+    assert!(build.status.success());
+    run_git(&repo, &["checkout", "-b", "healthy"]);
+    fs::write(repo.join("NOTES.md"), "notes\n").unwrap();
+    run_git(&repo, &["add", "NOTES.md"]);
+    run_git(&repo, &["commit", "-m", "notes"]);
+    run_git(&repo, &["checkout", "main"]);
+    let wt = scratch.0.join("wt");
+    let wt_str = wt.to_str().unwrap();
+    run_git(&repo, &["worktree", "add", "--detach", wt_str]);
+    fs::create_dir_all(wt.join("nested")).unwrap();
+    run_git(&wt.join("nested"), &["init"]);
+
+    let out = Command::new(bin)
+        .args([
+            "--root",
+            repo.to_str().unwrap(),
+            "merge-queue-plan",
+            wt_str,
+            "healthy",
+            "--base-ref",
+            "main",
+        ])
+        .output()
+        .expect("run merge-queue-plan");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains(&format!("[UNVERIFIED] {wt_str}: ")), "{text}");
+    assert!(text.contains("batch=excluded(unverified)"), "{text}");
+    assert!(text.contains("[BATCH 0] healthy (max_risk="), "{text}");
+}
+
+/// The snapshot of a worktree goes through `git add`, which runs the
+/// operator's own clean filters (git-lfs is one), and what a filter writes is
+/// not in the quarantine. A file the worktree did not change must not go
+/// through one: that is also what keeps a snapshot from hashing every file.
+#[cfg(unix)]
+#[test]
+fn devmap_merge_queue_plan_runs_the_operators_clean_filter_on_changed_files_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchArea::new("filter");
+    let repo = scratch.0.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    fs::write(repo.join(".gitattributes"), "*.txt filter=mark\n").unwrap();
+    fs::write(repo.join("same.txt"), "same\n").unwrap();
+    fs::write(repo.join("edited.txt"), "one\n").unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let build = Command::new(bin)
+        .args(["--root", repo.to_str().unwrap(), "build", "--json"])
+        .output()
+        .expect("run devmap build");
+    assert!(build.status.success());
+
+    let wt = scratch.0.join("wt");
+    run_git(
+        &repo,
+        &["worktree", "add", "--detach", wt.to_str().unwrap()],
+    );
+    // Git compares a file as new as the index by content, through its filter, so
+    // the unchanged file is made older than any index this test writes.
+    fs::File::options()
+        .write(true)
+        .open(wt.join("same.txt"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    run_git(&wt, &["update-index", "--refresh"]);
+    fs::write(wt.join("edited.txt"), "one and two\n").unwrap();
+
+    let ran = scratch.0.join("filter-ran");
+    let filter = scratch.0.join("filter.sh");
+    fs::write(
+        &filter,
+        format!("#!/bin/sh\necho \"$1\" >> '{}'\ncat\n", ran.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = scratch.0.join("operator.gitconfig");
+    fs::write(
+        &config,
+        format!("[filter \"mark\"]\n\tclean = {} %f\n", filter.display()),
+    )
+    .unwrap();
+
+    let out = Command::new(bin)
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .args([
+            "--root",
+            repo.to_str().unwrap(),
+            "merge-queue-plan",
+            wt.to_str().unwrap(),
+            "--base-ref",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("run merge-queue-plan");
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse plan");
+    assert_eq!(plan["status"], "clean", "{plan}");
+    let ran = fs::read_to_string(&ran).expect("the operator's filter ran");
+    assert!(ran.contains("edited.txt"), "{ran}");
+    assert!(!ran.contains("same.txt"), "{ran}");
+}

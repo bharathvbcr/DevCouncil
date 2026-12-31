@@ -2299,7 +2299,7 @@
           },
           "include_merge_tree": {
             "default": true,
-            "description": "When true (default), run a quarantined git merge-tree pass over commit-resolvable target pairs and merge textual conflicts into the conflict matrix.",
+            "description": "When true (default), run git merge-tree over every target against the base and over every pair of targets. A worktree directory is first snapshotted as a temporary commit, tracked edits and untracked non-ignored files included. A target that conflicts with the base is listed in `base_conflicts`, and one that could not be checked in `unverified_targets`, which leaves the plan unverified; neither is in a batch. Pair conflicts go to the conflict matrix. Git's own objects go to a temporary directory that is removed; a clean filter the operator configured, such as git-lfs, runs on changed files and may write its own.",
             "type": "boolean"
           },
           "limit": {

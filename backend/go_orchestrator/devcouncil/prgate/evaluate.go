@@ -797,7 +797,7 @@ func Evaluate(in EvalInput) Report {
 		DiffCheck:               diffCheckQ,
 		Structural:              structuralSummary,
 		MergeTree:               redactMergeTree(in.MergeTree),
-		MergeQueuePlan:          redactMergeQueuePlan(in.MergeQueuePlan),
+		MergeQueuePlan:          RedactMergeQueuePlan(in.MergeQueuePlan),
 		MergeQueueLabels:        in.MergeQueueLabels,
 		MergeQueueExternalScope: in.MergeQueueExternalScope,
 		Findings:                findings,
@@ -1074,13 +1074,22 @@ func redactBlast(q BlastQualification) BlastQualification {
 	return q
 }
 
-// redactMergeQueuePlan is redactMergeTree for the merge-queue plan, whose
-// conflict matrix names files and the symbols in them.
-func redactMergeQueuePlan(in *devmap.MergeQueuePlanReport) *devmap.MergeQueuePlanReport {
+// RedactMergeQueuePlan is redactMergeTree for the merge-queue plan, whose
+// conflict matrix names files and the symbols in them, and whose base conflicts
+// name files. The App's dedup report renders the same plan, so it calls this too.
+func RedactMergeQueuePlan(in *devmap.MergeQueuePlanReport) *devmap.MergeQueuePlanReport {
 	if in == nil {
 		return nil
 	}
 	out := *in
+	out.Targets = slices.Clone(in.Targets)
+	for i := range out.Targets {
+		out.Targets[i].BaseConflictPaths = redactPathList(out.Targets[i].BaseConflictPaths)
+	}
+	out.BaseConflicts = slices.Clone(in.BaseConflicts)
+	for i := range out.BaseConflicts {
+		out.BaseConflicts[i].Paths = redactPathList(out.BaseConflicts[i].Paths)
+	}
 	out.ConflictMatrix = slices.Clone(in.ConflictMatrix)
 	for i := range out.ConflictMatrix {
 		edge := &out.ConflictMatrix[i]
@@ -1347,7 +1356,7 @@ func buildPRGateChecks(
 			add("merge_queue_plan", verify.CheckStatusNotRun, "merge_queue_plan_degraded")
 		case !in.MergeQueuePlan.Verified || in.MergeQueuePlan.Status == "degraded":
 			add("merge_queue_plan", verify.CheckStatusNotRun, "merge_queue_plan_degraded")
-		case in.MergeQueuePlan.Status == "conflicts":
+		case in.MergeQueuePlan.Status == "conflicts" && !in.MergeQueuePlan.OnlyOtherBaseConflicts(in.HeadSHA):
 			add("merge_queue_plan", verify.CheckStatusFailed, "merge_queue_conflicts")
 		default:
 			add("merge_queue_plan", verify.CheckStatusPassed, "")

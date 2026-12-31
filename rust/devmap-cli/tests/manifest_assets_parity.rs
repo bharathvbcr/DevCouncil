@@ -390,15 +390,29 @@ fn antigravity_integrate_matches_sidecar_manifest_and_syncs_user_skills() {
         );
     }
 
-    for sidecar_path in [
-        project.join(".agents/sidecars/devmap/sidecar.json"),
-        home.join(".gemini/antigravity/sidecars/devmap/sidecar.json"),
+    // The project sidecar names its repository, because Antigravity need not
+    // start it there; after that it is the static manifest. The user sidecar
+    // serves whichever repository it is started in and is the manifest exactly.
+    let canonical_project = project.canonicalize().unwrap();
+    let pinned_root = ["--root", canonical_project.to_str().unwrap()];
+    for (sidecar_path, root_args) in [
+        (
+            project.join(".agents/sidecars/devmap/sidecar.json"),
+            &pinned_root[..],
+        ),
+        (
+            home.join(".gemini/antigravity/sidecars/devmap/sidecar.json"),
+            &[][..],
+        ),
     ] {
         let doc: Value = serde_json::from_str(
             &std::fs::read_to_string(&sidecar_path).expect("read installed sidecar.json"),
         )
         .expect("parse installed sidecar.json");
-        assert_eq!(doc["args"], static_sidecar["args"]);
+        let args = doc["args"].as_array().expect("sidecar args");
+        let (root, rest) = args.split_at(root_args.len());
+        assert_eq!(root, root_args, "{}", sidecar_path.display());
+        assert_eq!(rest, static_sidecar["args"].as_array().unwrap());
         assert_eq!(doc["display_name"], static_sidecar["display_name"]);
         assert_eq!(doc["has_web_ui"], static_sidecar["has_web_ui"]);
         assert_eq!(doc["ui_config"], static_sidecar["ui_config"]);

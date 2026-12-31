@@ -182,9 +182,10 @@ pub use map_preview::{
     FileAttribution,
 };
 pub use merge_queue::{
-    plan_merge_queue, plan_merge_queue_from_targets, CompatibleBatch, ExternalConflictPair,
-    MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
-    PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
+    plan_merge_queue, plan_merge_queue_from_targets, BaseMergeConflict, CompatibleBatch,
+    ExternalConflictPair, MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport,
+    MergeQueueTargetRisk, PrecollectedMergeTarget, UnverifiedMergeTarget,
+    DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
     DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_BUDGET_MS, MAX_MERGE_QUEUE_TARGETS,
 };
 pub use model::*;
