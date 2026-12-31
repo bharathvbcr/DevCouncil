@@ -231,6 +231,7 @@ fn run_integrate(
             servers_only,
             dry_run,
             check,
+            force,
         )?;
         (report, executable)
     } else if servers_only {
