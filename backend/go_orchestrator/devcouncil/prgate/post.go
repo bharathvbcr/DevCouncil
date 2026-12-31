@@ -521,9 +521,30 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return failClosed("devcouncil pr-gate: unable to inspect review artifact")
 	}
 
+	// Scrub the sticky PR comment markdown and commit status description
+	// fail-closed before any GitHub write API call.
+	scrubbedMD, err := ScrubMarkdown(ctx, mdText, cfg.Scrubber)
+	if err != nil {
+		return failClosed("devcouncil pr-gate: markdown egress scrubbing failed")
+	}
+	scrubbedStatusDesc, err := cfg.Scrubber.Scrub(ctx, rep.StatusDescription)
+	if err != nil {
+		return failClosed("devcouncil pr-gate: commit status egress scrubbing failed")
+	}
+	// GitHubClient redacts what it is given, which would start dcredact again for
+	// the same text. That is skipped only if its scrubber is the one used above, and
+	// its marker the one that ScrubMarkdown has checked line 1 for.
+	upsertComment, createStatus := client.UpsertStickyComment, client.CreateCommitStatus
+	if gh, ok := client.(*GitHubClient); ok && gh.Scrubber == cfg.Scrubber && gh.marker() == StickyMarker {
+		upsertComment = gh.upsertStickyComment
+		createStatus = func(ctx context.Context, owner, repo, sha, state, description string) error {
+			return gh.postCommitStatus(ctx, owner, repo, sha, state, description, "")
+		}
+	}
+
 	// Post or update the bot-authored sticky PR comment (both same-repo and fork PRs)
 	// before posting the commit status so any failure can fail closed.
-	if _, _, err := client.UpsertStickyComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, mdText); err != nil {
+	if _, _, err := upsertComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, scrubbedMD); err != nil {
 		return failClosed("devcouncil pr-gate: upsert sticky comment failed")
 	}
 
@@ -551,7 +572,7 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 
 	// Post commit status on the verified PR head SHA last so branch protection
 	// only sees a success status after all artifacts and reviews publish cleanly.
-	if err := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, rep.StatusDescription); err != nil {
+	if err := createStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, scrubbedStatusDesc); err != nil {
 		return fmt.Errorf("devcouncil pr-gate: post commit status: %w", err)
 	}
 

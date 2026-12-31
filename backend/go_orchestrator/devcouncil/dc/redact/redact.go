@@ -53,6 +53,9 @@ const (
 	maxStderr       = 64 << 10
 	waitDelay       = 2 * time.Second
 	stderrEchoLimit = 256
+
+	// maxScrubPasses bounds how often Scrub starts dcredact for one text.
+	maxScrubPasses = 5
 )
 
 // ErrNoBinary is returned when a dcredact binary is required but not configured.
@@ -341,19 +344,42 @@ type Scrubber struct {
 //   - Even after `dcredact` succeeds (or when no binary is configured and
 //     RequireBinary is false), the pure-Go fallback scrubber runs and verifies
 //     convergence so high-confidence secret patterns can never slip through.
+//   - What the fallback takes out can uncover a secret that only `dcredact`
+//     knows, so both run again until that changes nothing. A pass in which the
+//     fallback changed nothing is the last one, because `dcredact` refuses to
+//     return text in which it still finds a secret. Each can also rewrite the
+//     other's marker, so a pass that gives back its input is the last one too.
+//     Text that is still changing after maxScrubPasses fails closed. All the passes
+//     together get the time that one `dcredact` run may take.
 func (s *Scrubber) Scrub(ctx context.Context, text string) (string, error) {
+	if s == nil || s.Client == nil {
+		if s != nil && s.RequireBinary {
+			return "", fmt.Errorf("egress redaction failed: %w", ErrNoBinary)
+		}
+		return scrubFallbackPass(text)
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.Client.effectiveTimeout())
+	defer cancel()
 	current := text
-	if s != nil && s.Client != nil {
+	for range maxScrubPasses {
 		res, err := s.Client.Redact(ctx, current)
 		if err != nil {
 			return "", fmt.Errorf("egress redaction via dcredact failed: %w", err)
 		}
-		current = res.Text
-	} else if s != nil && s.RequireBinary {
-		return "", fmt.Errorf("egress redaction failed: %w", ErrNoBinary)
+		next, err := scrubFallbackPass(res.Text)
+		if err != nil {
+			return "", err
+		}
+		if next == res.Text || next == current {
+			return next, nil
+		}
+		current = next
 	}
+	return "", fmt.Errorf("egress redaction failed: the text was still changing after %d passes", maxScrubPasses)
+}
 
-	scrubbed, err := ScrubFallback(current)
+func scrubFallbackPass(text string) (string, error) {
+	scrubbed, err := ScrubFallback(text)
 	if err != nil {
 		return "", fmt.Errorf("egress fallback redaction failed: %w", err)
 	}

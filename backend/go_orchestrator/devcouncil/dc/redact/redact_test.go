@@ -332,6 +332,66 @@ sleep 5
 	})
 }
 
+// dcredact and the fallback do not know the same secrets, so what one takes out
+// can uncover a secret that only the other knows.
+func TestScrubRepeatsUntilNothingChanges(t *testing.T) {
+	const reply = `
+size() { bare=${1#?}; printf '%b' "${bare%?}" | wc -c | tr -d ' '; }
+printf '{"ok":true,"id":"dcredact","component":"dc-redact","schema_version":1,"redaction_ran":true,"input_bytes":%d,"output_bytes":%d,"text":%s}' "$(size "$in")" "$(size "$out")" "$out"
+`
+	const start = "#!/bin/sh\necho run >> \"$0.runs\"\nin=$(sed -e 's/^{\"text\"://' -e 's/}$//')\n"
+	runs := func(bin string) int {
+		raw, err := os.ReadFile(bin + ".runs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(raw), "run")
+	}
+	pemEnd := "-----END " + "RSA PRIVATE KEY-----"
+
+	// It misses a key that directly follows a PEM line, as dcredact once did.
+	bin := makeFakeDCRedact(t, start+`out=$(printf '%s' "$in" | sed -e '/-----END/!s/token=[a-z0-9]*/token=masked/')`+reply)
+	for text, want := range map[string]struct {
+		hidden string
+		runs   int
+	}{
+		pemEnd + "--" + "token=abcdef123": {"abcdef123", 2},
+		"token=abcdef123":                 {"abcdef123", 1},
+		"nothing to hide":                 {"RSA", 1},
+	} {
+		_ = os.Remove(bin + ".runs")
+		out, err := (&Scrubber{Client: New(bin), RequireBinary: true}).Scrub(t.Context(), text)
+		if err != nil || out == "" || strings.Contains(out, want.hidden) || runs(bin) != want.runs {
+			t.Errorf("%q: got %q, %v after %d runs, want %d", text, out, err, runs(bin), want.runs)
+		}
+	}
+
+	// Two that mask each other's marker have settled when a pass gives back the
+	// text it was given.
+	bin = makeFakeDCRedact(t, start+`out=$(printf '%s' "$in" | sed -e 's/password=[^ "]*/password=masked0value/')`+reply)
+	out, err := (&Scrubber{Client: New(bin), RequireBinary: true}).Scrub(t.Context(), "password=hunter2xyz")
+	if err != nil || !strings.Contains(out, "password=[REDACTED") || runs(bin) != 2 {
+		t.Errorf("masks each other's marker: got %q, %v after %d runs", out, err, runs(bin))
+	}
+
+	// This one puts a secret back every time, next to a longer text.
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	bin = makeFakeDCRedact(t, start+"out=$(printf '%s' \"$in\" | sed -e 's/\"$/ "+awsKey+"\"/')\n"+reply)
+	out, err = (&Scrubber{Client: New(bin), RequireBinary: true}).Scrub(t.Context(), "x")
+	if err == nil || out != "" || strings.Contains(err.Error(), awsKey) || runs(bin) != maxScrubPasses {
+		t.Errorf("never settles: got %q, %v after %d runs", out, err, runs(bin))
+	}
+
+	// All the passes together get the time that one run may take.
+	bin = makeFakeDCRedact(t, start+"sleep 0.6\nout=$(printf '%s' \"$in\" | sed -e 's/\"$/ "+awsKey+"\"/')\n"+reply)
+	client := New(bin)
+	client.Timeout = time.Second
+	out, err = (&Scrubber{Client: client, RequireBinary: true}).Scrub(t.Context(), "x")
+	if err == nil || out != "" || !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("slow: got %q, %v", out, err)
+	}
+}
+
 func TestResolveOutsideRefusesRepoLocalBinary(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")
@@ -714,14 +774,15 @@ print(json.dumps({
 			t.Fatalf("benign fields altered: items=%+v tags=%+v", p.Items, p.Tags)
 		}
 
-		// Verify all strings were batched into a single dcredact invocation.
+		// All strings go to dcredact in one batch: once, and once more because the
+		// fallback changed the result.
 		rawCount, err := os.ReadFile(countFile)
 		if err != nil {
 			t.Fatalf("read count file: %v", err)
 		}
 		lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n")
-		if len(lines) != 1 {
-			t.Fatalf("expected 1 batched dcredact invocation, got %d", len(lines))
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 batched dcredact invocations, got %d", len(lines))
 		}
 	})
 
