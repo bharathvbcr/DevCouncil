@@ -336,6 +336,7 @@ reviewers completed. The triage model is not a reviewer, so a review by it alone
 review that does not meet this resolves no thread, and the next push is reviewed in full.
 A reviewer that failed beside two that completed does not fail the check, but it shows in
 the count (`2 of 3`), no thread is resolved and the next review does not start from that commit.
+A failed triage beside two that completed does the same, but is not in the count.
 Open findings that name a line become annotations, blockers first,
 at most 50, and the check says how many were left out. With
 `--enable-inline-review-comments` (which requests `pull_requests: write`) they are

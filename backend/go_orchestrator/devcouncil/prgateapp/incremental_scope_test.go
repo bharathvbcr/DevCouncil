@@ -301,6 +301,7 @@ func TestAReviewThatDoesNotCountNeitherAdvancesNorResolves(t *testing.T) {
 		"triage, one of two":       {dc.IsolationPassed, []dc.ReviewerRun{triage, security, failed}, "failure", "", false},
 		"two of three":             {dc.IsolationPassed, []dc.ReviewerRun{security, correctness, failed}, "success", head1, false},
 		"triage and two reviewers": {dc.IsolationPassed, []dc.ReviewerRun{triage, security, correctness}, "success", head2, true},
+		"failed triage, two more":  {dc.IsolationPassed, []dc.ReviewerRun{run(prgate.ManviTriagePersona, dc.ReviewerFailed), security, correctness}, "success", head1, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			change := func(h *incrementalHarness) func(*ReviewCallbackPayload) {
