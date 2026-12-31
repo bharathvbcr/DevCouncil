@@ -46,6 +46,11 @@ func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
 		// Around a case, whose patterns are none.
 		"(case x in a) true;; esac; ls *(exidx))", `find . -exec ls {} \;;*(exidx)`, "(case x in a) ls *(exidx);; esac)", "$( (case x in a) ls *(exidx);; esac) )", "$(case x in (a) ls *(exidx);; esac)",
 		"case x in a) ls *(exidx);; esac", "case x in (a) ls *(exidx);; esac", "case x in a) ls;; esac | ls *(exidx)", "case x in a) ls;; b) ls *(exidx);; esac", "case x in a|b) ls | ls *(exidx);; esac",
+		"case x in\na) ls *(exidx);; esac", "case x in\na)\nls *(exidx);; esac", "case x in\na) ls;;\nesac\nls *(exidx)", "case x in\na) ls;;\n\nesac\n*(exidx)", "case x in\nesac\n*(exidx)",
+		"case x in esac\n*(exidx)", "case x in esac | *(exidx)", "case x { a) ls;; }\n*(exidx)", "case x { a) ls;;\n}\n*(exidx)", "case x { a) ls;; } | *(exidx)",
+		"(case x in\na) *(exidx);; esac)", "time(case x in a) *(exidx);; esac)", "time(case x in\na) *(exidx);; esac)", "!(case x in a) *(exidx);; esac)",
+		"case x in\n(a|b) *(exidx);; esac", "case x in\na(b)) *(exidx);; esac", "find . -exec ls {} \\;;\n*(exidx)", "case x in a) ls;\n*(exidx);; esac",
+		"case x {}\n*(exidx)", "case x in a) ls;; b) *(exidx);; esac", "case x in a) ls;; b|c)\n*(exidx);; esac", "(case x in a) ls;; b) *(exidx);; esac)", "case x in a) ls;; esac || *(exidx)", "for ((;;))\n*(exidx)",
 	} {
 		if d := gate.EvaluateCommand(line, nil); d.Rule != RuleCommandSubstitution || d.Severity != Hard {
 			t.Errorf("%q: %+v", line, d)
@@ -63,6 +68,9 @@ func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
 	for _, line := range []string{
 		// No pattern stands here, whatever its letters say.
 		"case $x in *(tests)) ls;; esac", "case $x in a) ls;; *(tests)) ls;; esac", "case $x in *(tests)|b*(tests)) ls;; esac", "case $x in a) ls;; *(tests)|b) ls;; esac", "case $x in a) ls ;& *(tests)) ls;; esac", "case $x in(tests) ls;; esac",
+		"case $x in\n*(tests)) ls;; esac", "case $x in\n\n\t*(tests)) ls;; esac", "case $x in a) ls;;\n*(tests)) ls;; esac", "case $x in\n  a) ls ;;\n\n  *(tests)) ls ;;\nesac",
+		"case $x in # a note\n*(tests)) ls;; esac", "case $x in a) ls;; # a note\n*(tests)) ls;; esac", "case $x in a) ls;&\n*(tests)) ls;; esac", "case $x in\n*(tests)|\nb*(tests)) ls;; esac",
+		"case $x in\n(a) ls;;\n*(tests)) ls;; esac", "case $x in a) ls;; *(tests)|b*(tests)) ls;; esac",
 		"if(tests);then ls;fi", "while(tests);do ls;done", "for((i=0;i<3;i++));do ls;done", "for ((i=0; i < n*(tests - 1); i++)); do ls; done", "echo $((n * (tests + 1)))",
 		"a=(tests e:x y:)", "a+=(e:rm x:)", "declare -a a=(e:rm x:)", "f() { ls; }", "f()(ls -la)", "f () (e:rm x:)", "(e:rm x:)", "true && (tests a b)", "time(tests)",
 		"for f in *; do ls; done", "for f in *.go src/*.ts; do ls; done", "for f in $(ls); do ls; done", "for f in *(.N); do ls; done", "for f in !(tests|b); do ls; done",
