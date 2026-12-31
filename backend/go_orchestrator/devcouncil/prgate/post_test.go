@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
@@ -1021,6 +1023,56 @@ func TestValidateAndPostArtifactsCommentAndStatusScrubberFailClosed(t *testing.T
 			t.Fatalf("posted %v, want the fixed error", posted)
 		}
 	})
+}
+
+// A job cancelled before the result is posted must not leave the commit with an
+// older success, also when no dcredact is set and redaction itself goes on.
+func TestCancelledPostStillSetsErrorStatus(t *testing.T) {
+	headSHA, baseSHA := strings.Repeat("c", 40), strings.Repeat("b", 40)
+	dir := t.TempDir()
+	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+	for _, tc := range []struct{ request, want string }{
+		{"GET /repos/octo/repo/pulls/99", "devcouncil pr-gate: failed to verify live pull request"},
+		{"GET /repos/octo/repo/issues/99/comments", "devcouncil pr-gate: upsert sticky comment failed"},
+		{"POST /repos/octo/repo/issues/99/comments", "devcouncil pr-gate: upsert sticky comment failed"},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		var mu sync.Mutex
+		var posted []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch request := r.Method + " " + r.URL.Path; {
+			case request == tc.request:
+				_, _ = io.Copy(io.Discard, r.Body) // or the server does not see the client go
+				cancel()
+				<-r.Context().Done()
+			case request == "GET /repos/octo/repo/pulls/99":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"number": 99,
+					"state":  "open",
+					"head":   map[string]any{"sha": headSHA, "repo": map[string]any{"id": 500}},
+					"base":   map[string]any{"sha": baseSHA, "repo": map[string]any{"id": 100}},
+				})
+			case r.Method == http.MethodGet:
+				_, _ = w.Write([]byte("[]"))
+			default:
+				var payload struct{ State, Description string }
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				mu.Lock()
+				posted = append(posted, payload.State+" "+payload.Description)
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+			}
+		}))
+		err := ValidateAndPostArtifacts(ctx, &GitHubClient{APIBase: srv.URL, Token: "ghs_test"}, PostConfig{
+			ArtifactsDir: dir, Owner: "octo", Repo: "repo", BaseRepoID: 100,
+			WorkflowRunHeadSHA: headSHA, WorkflowRunHeadRepoID: 500, AnalysisResult: "success",
+		})
+		cancel()
+		srv.Close()
+		if err == nil || err.Error() != tc.want || !reflect.DeepEqual(posted, []string{"error " + tc.want}) {
+			t.Errorf("cancelled at %s: %v; posted %q", tc.request, err, posted)
+		}
+	}
 }
 
 // Every redaction starts a dcredact process, so the comment and the status are
