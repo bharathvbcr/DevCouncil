@@ -3,10 +3,11 @@
 //! axios gives the body as `data`, so a field is two steps from the call, and only
 //! the scopes of the names on the way tell whose `data` it is. So the file is
 //! parsed, and the value of each call is followed to where it is read. A route
-//! check can block for a field that is recorded here: what is not certain is left
-//! out.
+//! check can block for a field that is recorded here, and passes a break for one that
+//! is not. So what the code shows to be no field is left out, and where the value goes
+//! on through code that is not followed, the text around the call is asked as well.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -17,9 +18,12 @@ use crate::syntax::{Node, Tree};
 const FILE_BYTES: usize = 512 * 1024;
 /// Far more than a file of that size takes, for one the parser cannot get past.
 const PARSE_TIME: Duration = Duration::from_secs(5);
-/// Names that are compared in one file, and names that are given on in a row.
+/// Names and nodes that are looked at in one file, and names that are given on in a
+/// row.
 const FILE_STEPS: usize = 20_000_000;
 const ALIASES: usize = 16;
+/// Longer than the name of a function that is known here, in bytes.
+const LONGEST_NAME: usize = 64;
 
 /// Texts of a file that can change what a response of axios holds.
 const CHANGES: [&str; 3] = ["interceptors.response", "transformResponse", "responseType"];
@@ -34,8 +38,8 @@ const FUNCTIONS: [&str; 6] = [
 ];
 
 /// Gives the rows of a file that are calls of axios the fields that are followed off
-/// the body. They take the place of what the text around a call seems to read, also
-/// when the value cannot be followed and there are none.
+/// the body. They take the place of what the text around a call seems to read, unless
+/// the value is lost on the way: then they are added to it.
 pub(super) fn add_body_fields(path: &str, text: &str, rows: &mut [ScannedRouteSiteRow]) {
     let is_changed = || CHANGES.iter().any(|change| text.contains(change));
     if rows.is_empty() || !text.contains("axios") || text.len() > FILE_BYTES || is_changed() {
@@ -45,7 +49,7 @@ pub(super) fn add_body_fields(path: &str, text: &str, rows: &mut [ScannedRouteSi
         return;
     };
     let mut file = File::new(text, tree.root_node());
-    let mut calls: HashMap<Site, Vec<Option<BTreeSet<String>>>> = HashMap::new();
+    let mut calls: HashMap<Site, Vec<Option<Fields>>> = HashMap::new();
     for (site, call) in file.calls() {
         let fields = file.body_fields(call);
         calls.entry(site).or_default().push(fields);
@@ -62,11 +66,26 @@ pub(super) fn add_body_fields(path: &str, text: &str, rows: &mut [ScannedRouteSi
             continue;
         }
         for (at, fields) in at.into_iter().zip(found) {
-            if let Some(fields) = fields {
-                rows[at].accessed_keys = fields.into_iter().collect();
+            let Some(mut fields) = fields else {
+                continue;
+            };
+            if fields.is_lost {
+                let text = rows[at].accessed_keys.drain(..);
+                let text = text.filter(|name| !fields.written.contains(name));
+                fields.read.extend(text);
             }
+            rows[at].accessed_keys = fields.read.into_iter().collect();
         }
     }
+}
+
+/// What a client does with the fields of one body.
+struct Fields {
+    read: BTreeSet<String>,
+    /// The ones that the client writes itself, and does not read before that.
+    written: BTreeSet<String>,
+    /// The body goes to code that is not followed, which can read others.
+    is_lost: bool,
 }
 
 /// The line, the verb and the URL of a request, as a row has them.
@@ -92,6 +111,16 @@ enum Value {
     Body,
 }
 
+/// What a method of a promise gives.
+enum Chained<'t> {
+    /// The call of the method, which is a promise of this.
+    Given(Node<'t>, Value),
+    /// Nothing of the response: it was followed in the function that got it.
+    Dropped,
+    /// Something that can be of the response.
+    Lost,
+}
+
 /// What a name is at one place.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role<'t> {
@@ -107,12 +136,14 @@ struct File<'t> {
     /// Where each name is, in the order of the text.
     names: HashMap<&'t str, Vec<(Node<'t>, Role<'t>)>>,
     steps: usize,
-    /// Of the call that is followed: the fields read, the ones that the client
-    /// writes itself, what each value on the way is, and whether the body is
+    /// Of the call that is followed: the fields read and where first, the ones that
+    /// the client writes itself and where that first ends, what each value on the way
+    /// is, the nodes where one goes on and is not followed, and whether the body is
     /// changed in a way that hides its fields.
-    read: BTreeSet<String>,
-    written: BTreeSet<String>,
+    read: HashMap<String, usize>,
+    written: HashMap<String, usize>,
     values: HashMap<u64, Value>,
+    lost: HashSet<u64>,
     is_changed: bool,
     /// The grammar has the `await` of `await axios.get<User>(url)` inside the call.
     is_awaited: bool,
@@ -125,9 +156,10 @@ impl<'t> File<'t> {
             root,
             names: HashMap::new(),
             steps: FILE_STEPS,
-            read: BTreeSet::new(),
-            written: BTreeSet::new(),
+            read: HashMap::new(),
+            written: HashMap::new(),
             values: HashMap::new(),
+            lost: HashSet::new(),
             is_changed: false,
             is_awaited: false,
         };
@@ -135,8 +167,9 @@ impl<'t> File<'t> {
             let is_name =
                 ["identifier", "shorthand_property_identifier_pattern"].contains(&node.kind());
             if is_name && !is_type(node) {
+                let role = role(node, &mut file.steps);
                 let names = file.names.entry(file.text(node)).or_default();
-                names.push((node, role(node)));
+                names.push((node, role));
             }
         }
         file
@@ -268,10 +301,14 @@ impl<'t> File<'t> {
 
     /// The fields that are followed off the body of `call`. `None` when the code
     /// around it does not parse or is too long, not when the value is lost.
-    fn body_fields(&mut self, call: Node<'t>) -> Option<BTreeSet<String>> {
+    fn body_fields(&mut self, call: Node<'t>) -> Option<Fields> {
+        if self.steps == 0 {
+            return None;
+        }
         self.read.clear();
         self.written.clear();
         self.values.clear();
+        self.lost.clear();
         self.is_changed = false;
         let function = call.child_by_field_name("function")?;
         self.is_awaited = function.kind() == "await_expression";
@@ -282,10 +319,21 @@ impl<'t> File<'t> {
         if self.steps == 0 {
             return None;
         }
-        if self.is_changed {
-            return Some(BTreeSet::new());
-        }
-        Some(self.read.difference(&self.written).cloned().collect())
+        let read = std::mem::take(&mut self.read);
+        let mut written = std::mem::take(&mut self.written);
+        written.retain(|name, end| read.get(name).is_none_or(|at| at >= end));
+        let mut read: BTreeSet<String> = read.into_keys().collect();
+        read.retain(|name| !self.is_changed && !written.contains_key(name));
+        Some(Fields {
+            read,
+            written: written.into_keys().collect(),
+            is_lost: self.is_changed || !self.lost.is_empty(),
+        })
+    }
+
+    /// Notes that a value goes on from `node` and is not followed there.
+    fn lose(&mut self, node: Node<'t>) {
+        self.lost.insert(node.id());
     }
 
     /// Follows the value of `node` to where it is read.
@@ -310,8 +358,10 @@ impl<'t> File<'t> {
                     value = awaited(is_body);
                 }
                 ("member_expression", Value::Promise(_)) if is_field(parent, "object", node) => {
-                    let Some((call, next)) = self.chained(parent, value, aliases) else {
-                        return;
+                    let (call, next) = match self.chained(parent, value, aliases) {
+                        Chained::Given(call, next) => (call, next),
+                        Chained::Dropped => return,
+                        Chained::Lost => return self.lose(node),
                     };
                     node = call;
                     value = next;
@@ -319,8 +369,9 @@ impl<'t> File<'t> {
                 }
                 ("variable_declarator", Value::Promise(_)) if is_field(parent, "value", node) => {
                     let name = parent.child_by_field_name("name");
-                    if let Some(name) = name.filter(|name| name.kind() == "identifier") {
-                        self.variable(name, value, aliases);
+                    match name.filter(|name| name.kind() == "identifier") {
+                        Some(name) => self.variable(name, value, aliases),
+                        None => self.lose(node),
                     }
                     return;
                 }
@@ -329,12 +380,18 @@ impl<'t> File<'t> {
                     if self.steps == 0 {
                         return;
                     }
-                    if let Some(name) = self.name_of_all(parent, node) {
-                        self.bind(name, awaited(is_body), aliases);
+                    match self.name_of_all(parent, node) {
+                        Some(name) => self.bind(name, awaited(is_body), aliases),
+                        None => self.lose(node),
                     }
                     return;
                 }
-                (_, Value::Promise(_)) => return,
+                (_, Value::Promise(_)) => {
+                    if !is_dropped(parent, node) {
+                        self.lose(node);
+                    }
+                    return;
+                }
                 // `r.data ?? {}`
                 ("binary_expression", _) if is_field(parent, "left", node) => {
                     let operator = parent.child_by_field_name("operator");
@@ -345,6 +402,9 @@ impl<'t> File<'t> {
                                 && right.named_child_count() == 0
                         });
                     if !is_default {
+                        if !is_dropped(parent, node) {
+                            self.lose(node);
+                        }
                         return;
                     }
                 }
@@ -371,11 +431,22 @@ impl<'t> File<'t> {
                         .parent()
                         .and_then(|c| c.child_by_field_name("function"));
                     let is_target = parent.named_child(0) == Some(node);
-                    let name = function.map_or("", |function| self.text(function));
-                    self.is_changed |= is_target && name == "Object.assign";
+                    let name = function
+                        .filter(|function| size(*function) < LONGEST_NAME)
+                        .map_or("", |function| self.text(function));
+                    if is_target && name == "Object.assign" {
+                        self.is_changed = true;
+                    } else if !name.starts_with("console.") {
+                        self.lose(node);
+                    }
                     return;
                 }
-                _ => return,
+                _ => {
+                    if !is_dropped(parent, node) {
+                        self.lose(node);
+                    }
+                    return;
+                }
             }
             node = parent;
         }
@@ -424,66 +495,109 @@ impl<'t> File<'t> {
         name.is_some_and(|name| ["then", "catch", "finally"].contains(&self.text(name)))
     }
 
-    /// Follows `method`, a member of a promise, and gives the call of it and what
-    /// that is a promise of.
-    fn chained(
-        &mut self,
-        method: Node<'t>,
-        value: Value,
-        aliases: usize,
-    ) -> Option<(Node<'t>, Value)> {
-        let call = method
-            .parent()
-            .filter(|call| is_field(*call, "function", method))?;
-        let method = self.text(method.child_by_field_name("property")?);
+    /// Follows `method`, a member of a promise, and says what the call of it gives.
+    fn chained(&mut self, method: Node<'t>, value: Value, aliases: usize) -> Chained<'t> {
+        let call = method.parent();
+        let call = call.filter(|call| is_field(*call, "function", method));
+        let name = method.child_by_field_name("property");
+        let (Some(call), Some(name)) = (call, name) else {
+            return Chained::Lost;
+        };
+        let method = self.text(name);
         if method == "finally" {
-            return Some((call, value));
+            return Chained::Given(call, value);
         }
-        let arguments = call.child_by_field_name("arguments")?;
-        let callback = arguments.named_child(0)?;
+        let arguments = call.child_by_field_name("arguments");
+        let Some((arguments, callback)) = arguments.and_then(|a| Some((a, a.named_child(0)?)))
+        else {
+            return Chained::Lost;
+        };
         if method == "catch" && self.text(callback).starts_with("console.") {
-            return Some((call, value));
+            return Chained::Given(call, value);
         }
         // What a second function of `then` returns takes the place of the response.
-        if !FUNCTIONS.contains(&callback.kind()) || arguments.named_child_count() > 1 {
-            return None;
+        let is_known = FUNCTIONS.contains(&callback.kind()) && arguments.named_child_count() == 1;
+        if method == "catch" || method == "then" {
+            let failed = arguments.named_child(u32::from(method == "then"));
+            self.marks(failed.filter(|failed| FUNCTIONS.contains(&failed.kind())));
         }
+        let body = callback.child_by_field_name("body");
+        let Some(body) = body.filter(|_| is_known && ["then", "catch"].contains(&method)) else {
+            return Chained::Lost;
+        };
+        let is_block = body.kind() == "statement_block";
         if method == "catch" {
             // What it returns takes the place of the response.
-            let body = callback.child_by_field_name("body")?;
-            let returns = body.kind() != "statement_block"
-                || nodes(body).any(|node| node.kind() == "return_statement");
-            return (!returns).then_some((call, value));
-        }
-        if method != "then" {
-            return None;
+            let returns = !is_block || !self.returns(body).is_empty();
+            return if returns {
+                Chained::Lost
+            } else {
+                Chained::Given(call, value)
+            };
         }
         let parameter = callback.child_by_field_name("parameter").or_else(|| {
             let first = callback.child_by_field_name("parameters")?.named_child(0)?;
             Some(first.child_by_field_name("pattern").unwrap_or(first))
-        })?;
+        });
+        let Some(parameter) = parameter else {
+            return Chained::Dropped;
+        };
         let given = match value {
             Value::Promise(true) => Value::Body,
             _ => Value::Response,
         };
         self.bind(parameter, given, aliases);
-        let mut result = callback.child_by_field_name("body")?;
-        if result.kind() == "statement_block" {
+        let mut result = Some(body);
+        if is_block {
             // The last statement, when nothing in the block returns before it.
-            let mut returns = nodes(result).filter(|node| node.kind() == "return_statement");
-            let only = returns
-                .next()
-                .filter(|only| only.parent() == Some(result))?;
-            if returns.next().is_some() {
-                return None;
+            let returns = self.returns(body);
+            let only = returns.first().filter(|_| returns.len() == 1);
+            let only = only.filter(|only| only.parent() == Some(body));
+            result = only.and_then(|only| only.named_child(0));
+        }
+        let result = result.map(|result| result.id());
+        let value = result.and_then(|id| self.values.get(&id).map(|value| (id, *value)));
+        // A value that is returned in any other way was lost there.
+        let (id, is_body) = match value {
+            Some((id, Value::Body)) => (id, true),
+            Some((id, Value::Response)) => (id, false),
+            _ => return Chained::Dropped,
+        };
+        self.lost.remove(&id);
+        Chained::Given(call, Value::Promise(is_body))
+    }
+
+    /// Notes the names by which `failed`, the function for a failed request, marks what
+    /// it gives, as in `({ offline: true })`. Any other value can stand in for a field
+    /// of the body.
+    fn marks(&mut self, failed: Option<Node<'t>>) {
+        let Some(failed) = failed else {
+            return;
+        };
+        for pair in nodes(failed).take(self.steps) {
+            self.steps -= 1;
+            let value = pair.child_by_field_name("value");
+            if pair.kind() == "pair" && value.is_some_and(|value| value.kind() == "true") {
+                let key = pair.child_by_field_name("key");
+                let name = key.map_or("", |key| self.text(key));
+                self.written.insert(name.to_string(), 0);
             }
-            result = only.named_child(0)?;
         }
-        match self.values.get(&result.id())? {
-            Value::Body => Some((call, Value::Promise(true))),
-            Value::Response => Some((call, Value::Promise(false))),
-            Value::Promise(_) => None,
+    }
+
+    /// The `return` statements of a function with this body, and not of one in it.
+    fn returns(&mut self, body: Node<'t>) -> Vec<Node<'t>> {
+        let mut found = Vec::new();
+        let mut stack = vec![body];
+        while let Some(node) = stack.pop() {
+            self.steps = self.steps.saturating_sub(1);
+            if node.kind() == "return_statement" {
+                found.push(node);
+            }
+            let parts = node.named_children(&mut node.walk());
+            stack.extend(parts.filter(|part| !FUNCTIONS.contains(&part.kind())));
         }
+        found
     }
 
     /// Follows `access`, a member of a response or of a body.
@@ -524,17 +638,25 @@ impl<'t> File<'t> {
                 self.follow(access, Value::Body, aliases);
             }
         } else if is_written {
-            self.written.insert(name.to_string());
-        } else if !(is_part("function") || kind.starts_with("jsx_") && kind != "jsx_expression") {
-            // A body is data, so a name that is called is none of its fields.
-            self.record(name);
+            // What is written can be made of what is read, as in `d.at = new Date(d.at)`.
+            let is_assigned = kind == "assignment_expression";
+            let end = parent.filter(|_| is_assigned).unwrap_or(access).end_byte();
+            let first = self.written.entry(name.to_string()).or_insert(end);
+            *first = end.min(*first);
+        } else if is_part("function") {
+            // A body is data, so a name that is called is none of its fields. What it
+            // is given can read the fields of an element, as in `data.map(f)`.
+            self.lose(access);
+        } else if !(kind.starts_with("jsx_") && kind != "jsx_expression") {
+            self.record(name, access.start_byte());
         }
     }
 
-    fn record(&mut self, name: &str) {
+    fn record(&mut self, name: &str, at: usize) {
         let is_name = name.chars().all(|c| c.is_alphanumeric() || c == '_');
         if is_name && !name.is_empty() && name != "length" {
-            self.read.insert(name.to_string());
+            let first = self.read.entry(name.to_string()).or_insert(at);
+            *first = at.min(*first);
         }
     }
 
@@ -559,32 +681,37 @@ impl<'t> File<'t> {
                         "string",
                     ];
                     if !is_name.contains(&key.kind()) {
+                        // `...rest` and `[key]: value`
+                        if part.is_named() && !part.is_extra() {
+                            self.lose(part);
+                        }
                         continue;
                     }
                     let name = self.text(key).trim_matches(['\'', '"']);
                     if value == Value::Body {
-                        self.record(name);
+                        self.record(name, key.start_byte());
                     } else if name == "data" {
                         let part = part.child_by_field_name("value").unwrap_or(part);
                         self.bind(part, Value::Body, aliases);
                     }
                 }
             }
-            _ => {}
+            _ => self.lose(pattern),
         }
     }
 
     /// Follows the value of a name that is declared with it at `name`.
     fn variable(&mut self, name: Node<'t>, value: Value, aliases: usize) {
-        if let Role::Declared(scope) = role(name) {
-            self.uses(name, scope, None, value, aliases);
+        match role(name, &mut self.steps) {
+            Role::Declared(scope) => self.uses(name, scope, None, value, aliases),
+            _ => self.lose(name),
         }
     }
 
     /// Follows a value that is given to `name`, when that is its only one.
     fn assign(&mut self, name: Node<'t>, value: Value, aliases: usize) {
         if name.kind() != "identifier" {
-            return;
+            return self.lose(name);
         }
         self.steps = self
             .steps
@@ -592,7 +719,7 @@ impl<'t> File<'t> {
         let declared = self.declarations(self.text(name));
         let declared = declared.filter(|(_, scope)| holds(*scope, name));
         let Some((declared, scope)) = declared.min_by_key(|(_, scope)| size(*scope)) else {
-            return;
+            return self.lose(name);
         };
         let is_empty = self.declarator(declared).is_some_and(|declarator| {
             let first = declarator.child_by_field_name("value");
@@ -600,6 +727,8 @@ impl<'t> File<'t> {
         });
         if is_empty {
             self.uses(name, scope, Some(name), value, aliases);
+        } else {
+            self.lose(name);
         }
     }
 
@@ -614,7 +743,7 @@ impl<'t> File<'t> {
         aliases: usize,
     ) {
         if aliases == 0 || self.steps == 0 || scope.has_error() {
-            return;
+            return self.lose(name);
         }
         let places = self.places(self.text(name));
         let from = places.partition_point(|(node, _)| node.start_byte() < scope.start_byte());
@@ -633,7 +762,7 @@ impl<'t> File<'t> {
         let steps = places.len().saturating_mul(others.len() + 1);
         if declarations != 1 || steps >= self.steps {
             self.steps = self.steps.saturating_sub(steps);
-            return;
+            return self.lose(name);
         }
         let mut reads = Vec::new();
         for (node, role) in places {
@@ -641,7 +770,10 @@ impl<'t> File<'t> {
                 continue;
             }
             match role {
-                Role::Written if given != Some(*node) => return,
+                Role::Written if given != Some(*node) => {
+                    self.lost.insert(name.id());
+                    return;
+                }
                 Role::Read => reads.push(*node),
                 _ => {}
             }
@@ -650,6 +782,9 @@ impl<'t> File<'t> {
         for read in reads {
             if given.is_none_or(|given| given.start_byte() < read.start_byte()) {
                 self.follow(read, value, aliases - 1);
+            } else {
+                // In a loop or a function it can be the value all the same.
+                self.lose(read);
             }
         }
     }
@@ -680,6 +815,29 @@ fn ancestors(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     std::iter::successors(node.parent(), |node| node.parent())
 }
 
+/// Whether `parent` only asks something of the value of `node`, or leaves it.
+fn is_dropped(parent: Node<'_>, node: Node<'_>) -> bool {
+    match parent.kind() {
+        "expression_statement"
+        | "unary_expression"
+        | "template_substitution"
+        | "if_statement"
+        | "while_statement"
+        | "do_statement"
+        | "switch_statement" => true,
+        "ternary_expression" => is_field(parent, "condition", node),
+        "binary_expression" => {
+            let operator = parent.child_by_field_name("operator");
+            operator.is_some_and(|operator| match operator.kind() {
+                "||" | "??" => false,
+                "&&" => is_field(parent, "left", node),
+                _ => true,
+            })
+        }
+        _ => false,
+    }
+}
+
 fn is_field(parent: Node<'_>, field: &str, child: Node<'_>) -> bool {
     parent.child_by_field_name(field) == Some(child)
 }
@@ -707,9 +865,16 @@ fn scope_of(node: Node<'_>) -> Option<Node<'_>> {
     ancestors(node).find(|node| is_scope(*node))
 }
 
-fn role(name: Node<'_>) -> Role<'_> {
+/// What `name` is where it stands. Each node on the way out of a pattern, and to the
+/// function that a `var` is in, is one of `steps`. A name is not followed when they
+/// are used up.
+fn role<'t>(name: Node<'t>, steps: &mut usize) -> Role<'t> {
     let mut node = name;
     while let Some(parent) = node.parent() {
+        *steps = steps.saturating_sub(1);
+        if *steps == 0 {
+            return Role::Written;
+        }
         let is = |field| is_field(parent, field, node);
         let scope = match parent.kind() {
             "object_pattern" | "array_pattern" | "rest_pattern" => {
@@ -743,7 +908,10 @@ fn role(name: Node<'_>) -> Role<'_> {
                     let is_outer = |node: &Node<'_>| {
                         node.kind() == "program" || FUNCTIONS.contains(&node.kind())
                     };
-                    ancestors(parent).find(is_outer)
+                    let mut outer = ancestors(parent).inspect(|_| {
+                        *steps = steps.saturating_sub(1);
+                    });
+                    outer.find(is_outer)
                 } else {
                     scope_of(parent)
                 }
@@ -853,8 +1021,10 @@ mod tests {
             ] {
                 assert_eq!(keys_in(path, source), [["name"]], "{source}");
             }
+            // `f` can give the body, and then a field of it is read.
+            let given = "const d = await axios.get<User>('/a').then(f);\nd.name;\n";
+            assert_eq!(keys_in(path, given), [["name"]]);
             for source in [
-                "const d = await axios.get<User>('/a').then(f);\nd.name;\n",
                 "const { data } = await axios.get<User>('/a').catch(() => ({ data: x }));\ndata.name;\n",
                 "const { name } = await axios.get<User>('/a');\n",
             ] {
@@ -995,8 +1165,7 @@ mod tests {
             "const all = await Promise.all([axios.get('/a')]);\nall.data.name;\n",
             "const [...all] = await Promise.all([axios.get('/a')]);\nall.data.name;\n",
             "const d = await axios.get('/a').then((r) => r.data, () => ({ offline: true }));\nd.offline;\n",
-            "const d = await axios.get('/a').then((r) => { if (!r) return x; return r.data; });\nd.name;\n",
-            "async function a() {\n  const { data } = await axios.get('/a');\n  return s.replace(/'/g, data); }\nfunction b() { return data.name; }\n",
+                        "async function a() {\n  const { data } = await axios.get('/a');\n  return s.replace(/'/g, data); }\nfunction b() { return data.name; }\n",
             "const save = async ({ form }: Props) => {\n  const { data } = await axios.get('/a');\n  return data;\n};\nform.data.name;\n",
             "const { data } = await axios.get('/a').catch(() => ({ data: { offline: true } }));\ndata.offline;\n",
             "const { data } = await axios.get('/a').catch(report);\ndata.offline;\n",
@@ -1022,6 +1191,58 @@ mod tests {
             "const { data } = await axios.get('/a');\nlet { user = new Map<string, number>() } = data;\n",
         ] {
             assert_eq!(keys(deeper), [["user"]], "{deeper}");
+        }
+    }
+
+    /// Where the value goes on through code that is not followed, the text around
+    /// the call still tells which fields a client reads. A field that is left out
+    /// lets a handler drop it unseen.
+    #[test]
+    fn a_field_read_past_where_the_value_is_lost_is_kept() {
+        for source in [
+            "const user = await axios.get('/a').then(unwrap);\nuser.name;\n",
+            "const d = await axios.get('/a').then((r) => r.data).catch(() => null);\nd.name;\n",
+            "const d = await axios.get('/a').then((r) => r.data).catch(() => ({ name: '' }));\nd.name;\n",
+            "const d = await axios.get('/a').then((r) => r.data, () => ({ name: '', bad: true }));\nd.name || d.bad;\n",
+            "const d = await axios.get('/a').then((r) => { if (!r) return null; return r.data; });\nd.name;\n",
+            "const d = await axios.get('/a').then((r) => { if (!r) return x; return r.data; });\nd.name;\n",
+            "const r = await axios.get('/a');\nconst { name } = unwrap(r);\n",
+            "const { data } = await axios.get('/a').catch(handle);\nconst { name } = data;\n",
+            "async function load() {\n  const { data } = await axios.get('/a');\n  return data;\n}\nconst { name } = await load();\n",
+            "const load = async () => (await axios.get('/a')).data;\nconst { name } = await load();\n",
+            "axios.get('/a').then((r) => setUser(r.data));\nconst { name } = user;\n",
+            "axios.get('/a').then((r) => { user = r.data; });\nconst { name } = user;\n",
+            "const r = await axios.get('/a');\nthis.user = r.data;\nconst { name } = this.user;\n",
+            "const q = useQuery(() => axios.get('/a'));\nconst { name } = q.data;\n",
+            "const p = axios.get('/a');\nconst r = await wait(p);\nconst { name } = r.data;\n",
+            "const { data } = await axios.get('/a');\nconst user = x ? data : null;\nconst { name } = user;\n",
+            "const { data } = await axios.get('/a');\nconst all = { ...data };\nconst { name } = all;\n",
+            "const { data } = await axios.get('/a');\nconst { name } = <User>data;\n",
+            "let d = await axios.get('/a').then((r) => r.data);\nd = clean(d);\nd.name;\n",
+            "const d = await axios.get('/a').then((r) => r.data);\nObject.assign(d, { x: 1 });\nd.name;\n",
+        ] {
+            assert_eq!(keys_in("src/client.ts", source), [["name"]], "{source}");
+        }
+        // What is followed all the way is not in need of the text.
+        for source in [
+            "const { data } = await axios.get('/a');\nif (!data || data === null) throw 1;\nconsole.log(data);\nconst { t } = useT();\ndata.name;\n",
+            "await axios.post('/a');\nconst { t } = useT();\n",
+            "axios.get('/a').then((r) => r.data).then((d) => { d.name; });\nconst { t } = useT();\n",
+        ] {
+            let found = keys(source).concat();
+            assert!(!found.contains(&"t".to_string()), "{source}: {found:?}");
+        }
+    }
+
+    /// A field that the client writes was the handler's when it is read before that.
+    #[test]
+    fn a_field_that_is_read_before_the_client_writes_it_is_kept() {
+        for source in [
+            "const { data } = await axios.get('/a');\ndata.name = data.name.trim();\nuse(data.name);\n",
+            "const d = await axios.get('/a').then((r) => r.data);\nd.name = new Date(d.name);\n",
+            "const { data } = await axios.get('/a');\nuse(data.name);\ndata.name = 'x';\ndata.old = 1;\n",
+        ] {
+            assert_eq!(keys(source), [["name"]], "{source}");
         }
     }
 

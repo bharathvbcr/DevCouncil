@@ -344,19 +344,39 @@ fn fetch_verb(after_url: &str) -> String {
     }
 }
 
-/// Whether the expression that `text` starts with is known to be the body of a
-/// response: `body_var`, `r.data`, `r.json()`, or a request whose response is
-/// turned into it, as in `fetch(url).then(r => r.json())`. An expression that is
-/// longer than [`CALL_TEXT_BYTES`] is not known to be one.
-fn is_body(text: &str, body_var: &str) -> bool {
+/// The path that `text` starts with, as `r.data`, and what comes after it within
+/// [`CALL_TEXT_BYTES`].
+fn path_and_rest(text: &str) -> (&str, &str) {
     let mut end = text.len().min(CALL_TEXT_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     let text = &text[..end];
     let is_path = |c: char| c.is_alphanumeric() || "_$.?".contains(c);
-    let end = text.find(|c: char| !is_path(c)).unwrap_or(text.len());
-    let (path, rest) = text.split_at(end);
+    text.split_at(text.find(|c: char| !is_path(c)).unwrap_or(text.len()))
+}
+
+/// Whether `text` starts with what a function makes of the response, as
+/// `parse(r)`, or with `JSON.parse(..)`.
+fn is_made_of_response(text: &str, response_var: &str) -> bool {
+    let (function, rest) = path_and_rest(text);
+    let given = match rest.trim_start().chars().next() {
+        Some('(' | '<') if !function.is_empty() => rest.split_once('('),
+        _ => None,
+    };
+    given.is_some_and(|(_, given)| {
+        let (first, rest) = path_and_rest(given.trim_start());
+        let is_whole = rest.trim_start().starts_with([',', ')']);
+        function == "JSON.parse" || (is_whole && !first.is_empty() && first == response_var)
+    })
+}
+
+/// Whether the expression that `text` starts with is known to be the body of a
+/// response: `body_var`, `r.data`, `r.json()`, or a request whose response is
+/// turned into it, as in `fetch(url).then(r => r.json())`. An expression that is
+/// longer than [`CALL_TEXT_BYTES`] is not known to be one.
+fn is_body(text: &str, body_var: &str) -> bool {
+    let (path, rest) = path_and_rest(text);
     let rest = rest.trim_start();
     let last = path.rsplit('.').next().unwrap_or_default();
     // The type arguments of a call come before its parens.
@@ -462,7 +482,9 @@ fn consumer_keys(text: &str, response_var: &str, body_var: &str) -> Vec<String> 
             if !name.is_empty()
                 && name.chars().all(|c| c.is_alphanumeric() || c == '_')
                 && (!RESPONSE_MEMBERS.contains(&name)
-                    || *from_body.get_or_insert_with(|| is_body(source, body_var)))
+                    || *from_body.get_or_insert_with(|| {
+                        is_body(source, body_var) || is_made_of_response(source, response_var)
+                    }))
             {
                 keys.insert(name.to_string());
             }
@@ -555,6 +577,23 @@ mod response_key_tests {
             "const r = await axios.get('/a');\nconst { name, status } = r.data;\n",
         ] {
             assert_eq!(keys(source), [["name", "status"]], "{source}");
+        }
+    }
+
+    /// A function that is given the response gives back something made of it, and
+    /// what is parsed of its text is the body.
+    #[test]
+    fn a_field_of_what_is_made_of_the_response_is_read() {
+        for source in [
+            "const r = await fetch('/a');\nconst { data, status } = await parse(r);\n",
+            "const r = await fetch('/a');\nconst { data, status } = await parse<User>( r, true );\n",
+            "const r = await fetch('/a');\nconst { data, status } = JSON.parse(await r.text());\n",
+        ] {
+            assert_eq!(keys(source), [["data", "status"]], "{source}");
+        }
+        for other in ["parse(rows)", "parse(q, r)", "useR()"] {
+            let source = format!("const r = await fetch('/a');\nconst {{ data }} = {other};\n");
+            assert_eq!(keys(&source), [Vec::<String>::new()], "{source}");
         }
     }
 
