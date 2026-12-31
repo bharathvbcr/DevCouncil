@@ -1408,27 +1408,80 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 			return nil, nil, 0, fmt.Errorf("exit error: %w", err)
 		}
 	}
+	if !gitrev.IsSHA40(opts.HeadSHA) {
+		return nil, nil, 0, fmt.Errorf("pr-review.json head_sha %q is not a valid 40-hex SHA", opts.HeadSHA)
+	}
 	raw := stdout.Bytes()
-	_, reviewedHeadSHA, parseErr := prgate.ParseManviReviewArtifact(raw, opts.HeadSHA)
+	rawArt, parseErr := decodeRawManviReviewArtifact(raw)
 	if parseErr != nil {
 		return nil, nil, 0, parseErr
 	}
-	if reviewedHeadSHA != "" && reviewedHeadSHA != opts.HeadSHA {
+	if reviewedHeadSHA := strings.TrimSpace(rawArt.ReviewedHeadSHA); reviewedHeadSHA != "" && reviewedHeadSHA != opts.HeadSHA {
 		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", reviewedHeadSHA, opts.HeadSHA)
 	}
 	scrubbedRaw, scrubErr := scrubManviReviewArtifact(reviewCtx, opts.Scrubber, raw)
 	if scrubErr != nil {
 		return nil, nil, 0, scrubErr
 	}
-	req, scrubbedHeadSHA, parseErr := prgate.ParseManviReviewArtifactWithSource(scrubbedRaw, opts.HeadSHA,
+	scrubbedArt, parseErr := decodeRawManviReviewArtifact(scrubbedRaw)
+	if parseErr != nil {
+		return nil, nil, 0, parseErr
+	}
+	if scrubbedHeadSHA := strings.TrimSpace(scrubbedArt.ReviewedHeadSHA); scrubbedHeadSHA != "" && scrubbedHeadSHA != opts.HeadSHA {
+		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", scrubbedHeadSHA, opts.HeadSHA)
+	}
+	event := "COMMENT"
+	if manviExitCode == manviReviewExitChangesRequired {
+		event = "REQUEST_CHANGES"
+	}
+	v1Art := prgate.PRReviewArtifact{
+		Schema:             prgate.ReviewSchemaVersion,
+		HeadSHA:            opts.HeadSHA,
+		Event:              event,
+		Body:               scrubbedArt.Summary,
+		Comments:           scrubbedArt.Comments,
+		IncrementalFromSHA: scrubbedArt.IncrementalFromSHA,
+		FilesReviewed:      scrubbedArt.FilesReviewed,
+		UnanchoredFindings: scrubbedArt.UnanchoredFindings,
+		ReviewRecord:       scrubbedArt.ReviewRecord,
+		FilesOmitted:       scrubbedArt.FilesOmitted,
+		FilesSkipped:       scrubbedArt.FilesSkipped,
+		FindingsOverCap:    scrubbedArt.FindingsOverCap,
+		ReviewersAtCap:     scrubbedArt.ReviewersAtCap,
+		Degraded:           scrubbedArt.Degraded,
+	}
+	v1Bytes, marshalErr := prgate.MarshalPRReviewArtifact(v1Art)
+	if marshalErr != nil {
+		return nil, nil, 0, fmt.Errorf("encode pr-review.json: %w", marshalErr)
+	}
+	if int64(len(v1Bytes)) > prgate.MaxReviewArtifactBytes {
+		return nil, nil, 0, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
+	}
+	req, v1HeadSHA, parseErr := prgate.ParseManviReviewArtifactWithSource(v1Bytes, opts.HeadSHA,
 		headSourceLine(reviewCtx, opts.RepoRoot, opts.HeadSHA))
 	if parseErr != nil {
 		return nil, nil, 0, parseErr
 	}
-	if scrubbedHeadSHA != "" && scrubbedHeadSHA != opts.HeadSHA {
-		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", scrubbedHeadSHA, opts.HeadSHA)
+	if v1HeadSHA != opts.HeadSHA {
+		return nil, nil, 0, fmt.Errorf("pr-review.json head_sha %q does not match head %q", v1HeadSHA, opts.HeadSHA)
 	}
-	return &req, scrubbedRaw, manviExitCode, nil
+	return &req, v1Bytes, manviExitCode, nil
+}
+
+func decodeRawManviReviewArtifact(raw []byte) (prgate.ManviReviewArtifact, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return prgate.ManviReviewArtifact{}, errors.New("malformed pr-review.json")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return prgate.ManviReviewArtifact{}, errors.New("malformed pr-review.json")
+	}
+	var art prgate.ManviReviewArtifact
+	if err := json.Unmarshal(trimmed, &art); err != nil {
+		return prgate.ManviReviewArtifact{}, fmt.Errorf("malformed pr-review.json: %w", err)
+	}
+	return art, nil
 }
 
 // headSourceLine returns a lookup of lines in headSHA. It reads the commit, not
