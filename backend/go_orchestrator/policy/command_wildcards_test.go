@@ -371,6 +371,22 @@ func TestAFolderIsAskedAboutInAnySpelling(t *testing.T) {
 	}
 }
 
+// A lone word of checkout is looked for where git looks for it. On Windows an
+// absolute one begins with a drive, and nothing else says that it is a path.
+func TestALoneWordOfCheckoutIsFoundInAnySpelling(t *testing.T) {
+	t.Parallel()
+	root := filepath.ToSlash(patternRepo(t))
+	for word, want := range map[string]bool{
+		"docs": true, "docs/": true, root + "/docs": true, root + "/a/../docs/": true, "a/../docs": true,
+		root + "/nosuch": false, "main": false, root + "/docs/a.md": false,
+	} {
+		q := gitQuestion{root: root, dir: root, sub: "checkout", args: []shellWord{{text: word}}}
+		if got := q.firstCheckoutWord() != ""; got != want {
+			t.Errorf("%s: taken for a folder = %v, want %v", word, got, want)
+		}
+	}
+}
+
 // Without a branch to go back to, `-` names nothing, and git says so itself.
 func TestNoEarlierBranchIsNoRefusal(t *testing.T) {
 	t.Parallel()

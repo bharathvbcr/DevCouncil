@@ -212,7 +212,7 @@ func (q gitQuestion) firstCheckoutWord() string {
 	if first == "" || hasWildcard(first) || strings.HasPrefix(first, ":") {
 		return first
 	}
-	if info, err := os.Stat(filepath.Join(q.dir, filepath.FromSlash(first))); err == nil && info.IsDir() {
+	if info, err := os.Stat(q.onDisk(first)); err == nil && info.IsDir() {
 		return first
 	}
 	return ""
