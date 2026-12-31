@@ -347,8 +347,10 @@ func TestValidateAndPostArtifactsPostsScrubbedInlineReview(t *testing.T) {
 	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
 
 	reviewBytes, err := json.Marshal(map[string]any{
-		"reviewed_head_sha": headSHA,
-		"summary":           "Manvi review summary " + ghpTok,
+		"schema":   ReviewSchemaVersion,
+		"head_sha": headSHA,
+		"event":    "COMMENT",
+		"body":     "Manvi review summary " + ghpTok,
 		"comments": []map[string]any{
 			{
 				"path":     "pkg/service.go",
@@ -467,8 +469,11 @@ func TestValidateAndPostArtifactsReviewFailClosedBeforeWrites(t *testing.T) {
 			name: "SHA-mismatched pr-review.json",
 			setup: func(t *testing.T, dir string) {
 				b, _ := json.Marshal(map[string]any{
-					"reviewed_head_sha": otherSHA,
-					"summary":           "stale review",
+					"schema":   ReviewSchemaVersion,
+					"head_sha": otherSHA,
+					"event":    "COMMENT",
+					"body":     "stale review",
+					"comments": []any{},
 				})
 				if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), b, 0o644); err != nil {
 					t.Fatal(err)
@@ -480,8 +485,11 @@ func TestValidateAndPostArtifactsReviewFailClosedBeforeWrites(t *testing.T) {
 			name: "unscrubbable pr-review.json",
 			setup: func(t *testing.T, dir string) {
 				b, _ := json.Marshal(map[string]any{
-					"reviewed_head_sha": headSHA,
-					"summary":           "needs strict dcredact scrubbing",
+					"schema":   ReviewSchemaVersion,
+					"head_sha": headSHA,
+					"event":    "COMMENT",
+					"body":     "needs strict dcredact scrubbing",
+					"comments": []any{},
 				})
 				if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), b, 0o644); err != nil {
 					t.Fatal(err)
@@ -542,8 +550,10 @@ func TestValidateAndPostArtifactsReviewAPIErrorFailsClosed(t *testing.T) {
 	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
 
 	reviewBytes, err := json.Marshal(map[string]any{
-		"reviewed_head_sha": headSHA,
-		"summary":           "Review summary",
+		"schema":   ReviewSchemaVersion,
+		"head_sha": headSHA,
+		"event":    "COMMENT",
+		"body":     "Review summary",
 		"comments": []map[string]any{
 			{"path": "pkg/service.go", "line": 10, "body": "Check error"},
 		},
@@ -590,8 +600,10 @@ func TestValidateAndPostArtifactsReviewAPIErrorFailsClosed(t *testing.T) {
 func TestParseManviReviewArtifactNoDoublePrefix(t *testing.T) {
 	headSHA := strings.Repeat("a", 40)
 	raw, err := json.Marshal(map[string]any{
-		"reviewed_head_sha": headSHA,
-		"summary":           "Review summary",
+		"schema":   ReviewSchemaVersion,
+		"head_sha": headSHA,
+		"event":    "COMMENT",
+		"body":     "Review summary",
 		"comments": []map[string]any{
 			{
 				"path":       "pkg/auth.go",
@@ -650,8 +662,10 @@ func TestParseManviReviewArtifactSuggestedPatch(t *testing.T) {
 	headSHA := strings.Repeat("b", 40)
 	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
 	raw, err := json.Marshal(map[string]any{
-		"reviewed_head_sha": headSHA,
-		"summary":           "Review summary",
+		"schema":   ReviewSchemaVersion,
+		"head_sha": headSHA,
+		"event":    "COMMENT",
+		"body":     "Review summary",
 		"comments": []map[string]any{
 			{
 				"path":            "pkg/cors.go",
@@ -763,7 +777,7 @@ func TestSuggestedPatchBlocks(t *testing.T) {
 			slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
 			defer slog.SetDefault(previous)
 
-			raw, err := json.Marshal(map[string]any{"reviewed_head_sha": headSHA, "comments": []map[string]any{{
+			raw, err := json.Marshal(map[string]any{"schema": ReviewSchemaVersion, "head_sha": headSHA, "event": "COMMENT", "comments": []map[string]any{{
 				"path": "a.go", "line": 3, "side": tc.side, "quote": tc.quote, "body": "Wrong check.", "suggested_patch": tc.patch,
 			}}})
 			if err != nil {
@@ -838,7 +852,7 @@ printf '{"ok":true,"id":"dcredact","component":"dc-redact","schema_version":1,"r
 	}
 	scrubber := &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	for word, shown := range map[string]bool{"hunter": false, "public": true} {
-		raw := []byte(`{"comments":[{"path":"a.go","line":3,"quote":"x","body":"Wrong.","persona":"p","suggested_patch":"\tuse ` + word + `\n"}]}`)
+		raw := []byte(`{"schema":"` + ReviewSchemaVersion + `","head_sha":"` + headSHA + `","event":"COMMENT","comments":[{"path":"a.go","line":3,"quote":"x","body":"Wrong.","persona":"p","suggested_patch":"\tuse ` + word + `\n"}]}`)
 		req, _, err := ParseManviReviewArtifact(raw, headSHA)
 		if err != nil {
 			t.Fatal(err)
@@ -1178,5 +1192,226 @@ printf '{"ok":true,"id":"dcredact","component":"dc-redact","schema_version":1,"r
 		if comment != StickyMarker+"\nfound "+tc.want+"\n" || status != "blocked by "+tc.want {
 			t.Errorf("%s: posted comment %q and status %q", tc.name, comment, status)
 		}
+	}
+}
+
+func TestValidateAndPostArtifactsPRReviewV1Contract(t *testing.T) {
+	headSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+
+	t.Run("summary_only_manvi_action_artifact_posts_review", func(t *testing.T) {
+		dir := t.TempDir()
+		writeValidArtifacts(t, dir, headSHA, baseSHA, 42, 500, 100)
+		reviewBytes, err := json.Marshal(map[string]any{
+			"schema":   "devcouncil.pr_review/v1",
+			"head_sha": headSHA,
+			"event":    "COMMENT",
+			"body":     "Summary-only review from Manvi action.",
+			"comments": []any{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), reviewBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		client := &fakePostClient{
+			livePR: &PullRequestInfo{Number: 42, State: "open", HeadSHA: headSHA, BaseSHA: baseSHA, HeadRepoID: 500, BaseRepoID: 100},
+		}
+		if err := ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+			ArtifactsDir: dir, Owner: "octo", Repo: "repo", BaseRepoID: 100,
+			WorkflowRunHeadSHA: headSHA, WorkflowRunHeadRepoID: 500, AnalysisResult: "success",
+		}); err != nil {
+			t.Fatalf("ValidateAndPostArtifacts: %v", err)
+		}
+		if len(client.reviewCalls) != 1 {
+			t.Fatalf("reviewCalls = %d, want 1", len(client.reviewCalls))
+		}
+		got := client.reviewCalls[0].req
+		if got.Event != "COMMENT" {
+			t.Fatalf("event = %q, want COMMENT", got.Event)
+		}
+		if got.Body != "Summary-only review from Manvi action." {
+			t.Fatalf("body = %q, want summary-only review text", got.Body)
+		}
+		if len(got.Comments) != 0 {
+			t.Fatalf("comments = %d, want 0", len(got.Comments))
+		}
+	})
+
+	t.Run("request_changes_event_preserved_through_post", func(t *testing.T) {
+		dir := t.TempDir()
+		writeValidArtifacts(t, dir, headSHA, baseSHA, 42, 500, 100)
+		reviewBytes, err := json.Marshal(map[string]any{
+			"schema":   "devcouncil.pr_review/v1",
+			"head_sha": headSHA,
+			"event":    "REQUEST_CHANGES",
+			"body":     "Blocking security issue found.",
+			"comments": []map[string]any{
+				{"path": "pkg/auth.go", "line": 12, "side": "RIGHT", "body": "Validate token signature."},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), reviewBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		client := &fakePostClient{
+			livePR: &PullRequestInfo{Number: 42, State: "open", HeadSHA: headSHA, BaseSHA: baseSHA, HeadRepoID: 500, BaseRepoID: 100},
+		}
+		if err := ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+			ArtifactsDir: dir, Owner: "octo", Repo: "repo", BaseRepoID: 100,
+			WorkflowRunHeadSHA: headSHA, WorkflowRunHeadRepoID: 500, AnalysisResult: "success",
+		}); err != nil {
+			t.Fatalf("ValidateAndPostArtifacts: %v", err)
+		}
+		if len(client.reviewCalls) != 1 {
+			t.Fatalf("reviewCalls = %d, want 1", len(client.reviewCalls))
+		}
+		got := client.reviewCalls[0].req
+		if got.Event != "REQUEST_CHANGES" {
+			t.Fatalf("event = %q, want REQUEST_CHANGES", got.Event)
+		}
+		if got.Body != "Blocking security issue found." {
+			t.Fatalf("body = %q, want blocking summary", got.Body)
+		}
+		if len(got.Comments) != 1 || got.Comments[0].Path != "pkg/auth.go" {
+			t.Fatalf("comments = %+v, want 1 comment on pkg/auth.go", got.Comments)
+		}
+	})
+
+	t.Run("empty_event_defaults_to_comment", func(t *testing.T) {
+		dir := t.TempDir()
+		writeValidArtifacts(t, dir, headSHA, baseSHA, 42, 500, 100)
+		reviewBytes, err := json.Marshal(map[string]any{
+			"schema":   "devcouncil.pr_review/v1",
+			"head_sha": headSHA,
+			"body":     "No event specified.",
+			"comments": []any{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), reviewBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		client := &fakePostClient{
+			livePR: &PullRequestInfo{Number: 42, State: "open", HeadSHA: headSHA, BaseSHA: baseSHA, HeadRepoID: 500, BaseRepoID: 100},
+		}
+		if err := ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+			ArtifactsDir: dir, Owner: "octo", Repo: "repo", BaseRepoID: 100,
+			WorkflowRunHeadSHA: headSHA, WorkflowRunHeadRepoID: 500, AnalysisResult: "success",
+		}); err != nil {
+			t.Fatalf("ValidateAndPostArtifacts: %v", err)
+		}
+		if len(client.reviewCalls) != 1 || client.reviewCalls[0].req.Event != "COMMENT" {
+			t.Fatalf("reviewCalls = %+v, want single COMMENT review", client.reviewCalls)
+		}
+	})
+}
+
+func TestValidateAndPostArtifactsPRReviewV1RejectsInvalidSchemaSHAAndEvent(t *testing.T) {
+	headSHA := strings.Repeat("d", 40)
+	baseSHA := strings.Repeat("e", 40)
+	otherSHA := strings.Repeat("f", 40)
+
+	cases := []struct {
+		name    string
+		payload map[string]any
+	}{
+		{
+			name: "missing_schema_legacy_raw_cli_format",
+			payload: map[string]any{
+				"reviewed_head_sha": headSHA,
+				"summary":           "Legacy unversioned payload",
+			},
+		},
+		{
+			name: "unknown_schema",
+			payload: map[string]any{
+				"schema":   "devcouncil.pr_review/v2",
+				"head_sha": headSHA,
+				"event":    "COMMENT",
+				"body":     "Unknown schema version",
+			},
+		},
+		{
+			name: "missing_head_sha",
+			payload: map[string]any{
+				"schema": "devcouncil.pr_review/v1",
+				"event":  "COMMENT",
+				"body":   "Missing head_sha",
+			},
+		},
+		{
+			name: "non_hex_head_sha",
+			payload: map[string]any{
+				"schema":   "devcouncil.pr_review/v1",
+				"head_sha": "not-a-40-hex-sha",
+				"event":    "COMMENT",
+				"body":     "Invalid head_sha",
+			},
+		},
+		{
+			name: "mismatched_head_sha",
+			payload: map[string]any{
+				"schema":   "devcouncil.pr_review/v1",
+				"head_sha": otherSHA,
+				"event":    "COMMENT",
+				"body":     "Mismatched head_sha",
+			},
+		},
+		{
+			name: "approve_event_forbidden",
+			payload: map[string]any{
+				"schema":   "devcouncil.pr_review/v1",
+				"head_sha": headSHA,
+				"event":    "APPROVE",
+				"body":     "Fork must never self-approve",
+			},
+		},
+		{
+			name: "unknown_event_forbidden",
+			payload: map[string]any{
+				"schema":   "devcouncil.pr_review/v1",
+				"head_sha": headSHA,
+				"event":    "DISMISS",
+				"body":     "Unknown event",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeValidArtifacts(t, dir, headSHA, baseSHA, 77, 500, 100)
+			b, err := json.Marshal(tc.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			client := &fakePostClient{
+				livePR: &PullRequestInfo{Number: 77, State: "open", HeadSHA: headSHA, BaseSHA: baseSHA, HeadRepoID: 500, BaseRepoID: 100},
+			}
+			err = ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+				ArtifactsDir: dir, Owner: "octo", Repo: "repo", BaseRepoID: 100,
+				WorkflowRunHeadSHA: headSHA, WorkflowRunHeadRepoID: 500, AnalysisResult: "success",
+			})
+			if err == nil {
+				t.Fatalf("expected fail-closed error for %s, got nil", tc.name)
+			}
+			if len(client.commentCalls) != 0 {
+				t.Fatalf("expected 0 sticky comment calls, got %+v", client.commentCalls)
+			}
+			if len(client.reviewCalls) != 0 {
+				t.Fatalf("expected 0 review calls, got %+v", client.reviewCalls)
+			}
+			if len(client.statusCalls) != 1 || client.statusCalls[0].state != "error" || client.statusCalls[0].sha != headSHA {
+				t.Fatalf("expected single fail-closed error status, got %+v", client.statusCalls)
+			}
+		})
 	}
 }

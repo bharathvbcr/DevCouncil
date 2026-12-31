@@ -579,9 +579,13 @@ func BoundPullRequestReview(req PullRequestReviewRequest) (PullRequestReviewRequ
 		// First, because an oversized body loses its end.
 		summary = fmt.Sprintf("_Note: %d additional review comment(s) were omitted due to limits or invalid paths._\n\n", omitted) + summary
 	}
+	event := strings.TrimSpace(req.Event)
+	if event == "" {
+		event = "COMMENT"
+	}
 	return PullRequestReviewRequest{
 		CommitID: req.CommitID,
-		Event:    "COMMENT",
+		Event:    event,
 		Body:     summary,
 		Comments: comments,
 		Unplaced: req.Unplaced,
