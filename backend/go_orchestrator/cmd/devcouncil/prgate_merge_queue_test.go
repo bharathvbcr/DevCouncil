@@ -286,9 +286,9 @@ func TestAttachStandaloneSiblingChecksReportsPartialPlans(t *testing.T) {
 			defer cancel()
 			var in prgate.EvalInput
 			notice := attachStandaloneSiblingChecks(ctx, prGateEvalOptions{
-				Root: repo, DevmapFlag: devmapBin, Timeout: 2 * time.Minute,
+				Root: repo, BaseSHA: base, DevmapFlag: devmapBin, Timeout: 2 * time.Minute,
 				MergeTree: true, MergeQueue: true, Siblings: tc.siblings,
-			}, git, base, head, &in)
+			}, git, head, &in)
 			if tc.wantErr == "" && notice != nil {
 				t.Fatalf("complete plan carries a notice: %+v", notice)
 			}
@@ -317,6 +317,34 @@ func TestAttachStandaloneSiblingChecksReportsPartialPlans(t *testing.T) {
 	}
 }
 
+// The base moved on after head branched and now edits the same line, so head
+// merges into its merge base but not into the base itself.
+func TestPRGateMergeQueuePlansAgainstBaseThatMovedOn(t *testing.T) {
+	devmapBin := testsupport.Devmap(t)
+	repo, mergeBase, head, clean := setupSiblingRepo(t, 1)
+	runGitMQTest(t, repo, "checkout", "-b", "moved-base", mergeBase)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 4 }\n")
+	runGitMQTest(t, repo, "commit", "-am", "base moves on")
+	base := runGitMQTest(t, repo, "rev-parse", "HEAD")
+	runGitMQTest(t, repo, "checkout", "pr-head")
+
+	rep, _ := runSiblingGate(t, repo, base, head, "--devmap", devmapBin, "--merge-queue", "--sibling", clean[0])
+	plan := rep.MergeQueuePlan
+	if plan == nil || !plan.Verified || plan.Status != "conflicts" {
+		t.Fatalf("plan = %+v, want verified conflicts", plan)
+	}
+	if len(plan.BaseConflicts) != 1 || plan.BaseConflicts[0].Target != head ||
+		!reflect.DeepEqual(plan.BaseConflicts[0].Paths, []string{"app.go"}) {
+		t.Fatalf("base_conflicts = %+v, want head on app.go", plan.BaseConflicts)
+	}
+	if len(plan.CompatibleBatches) != 1 || !reflect.DeepEqual(plan.CompatibleBatches[0].Targets, []string{clean[0]}) {
+		t.Fatalf("compatible_batches = %+v, want only the sibling", plan.CompatibleBatches)
+	}
+	if got := mergeQueueCheckStatus(rep); got != "failed" {
+		t.Fatalf("merge_queue_plan check = %q, want failed", got)
+	}
+}
+
 func TestAttachStandaloneSiblingChecksExpiredDeadlineFailsClosed(t *testing.T) {
 	repo, base, head, _ := setupSiblingRepo(t, 0)
 	git, err := proc.NewGitSession(repo)
@@ -327,8 +355,8 @@ func TestAttachStandaloneSiblingChecksExpiredDeadlineFailsClosed(t *testing.T) {
 	cancel()
 	var in prgate.EvalInput
 	attachStandaloneSiblingChecks(ctx, prGateEvalOptions{
-		Root: repo, Timeout: time.Minute, MergeQueue: true, Siblings: []string{"sib-conflict"},
-	}, git, base, head, &in)
+		Root: repo, BaseSHA: base, Timeout: time.Minute, MergeQueue: true, Siblings: []string{"sib-conflict"},
+	}, git, head, &in)
 	if in.MergeQueueErr == nil {
 		t.Fatal("a plan that never ran was not recorded")
 	}

@@ -141,11 +141,11 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	if siblingChecks := opts.MergeTree || opts.MergeQueue; siblingChecks && len(opts.Siblings) == 0 {
 		siblingNotice = noSiblingNotice()
 	} else if siblingChecks {
-		extraEval = func(runCtx context.Context, git *proc.GitSession, mergeBaseSHA, headSHA string, rangeGitErr error, in *prgate.EvalInput) {
+		extraEval = func(runCtx context.Context, git *proc.GitSession, _, headSHA string, rangeGitErr error, in *prgate.EvalInput) {
 			if rangeGitErr != nil {
 				return
 			}
-			siblingNotice = attachStandaloneSiblingChecks(runCtx, opts, git, mergeBaseSHA, headSHA, in)
+			siblingNotice = attachStandaloneSiblingChecks(runCtx, opts, git, headSHA, in)
 		}
 	}
 
@@ -273,7 +273,7 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&githubAPIBase, "github-api-base", os.Getenv("GITHUB_API_URL"), "GitHub REST API base URL")
 	fs.BoolVar(&deferExitCode, "defer-exit-code", false, "exit 0 after writing exit_code to GITHUB_OUTPUT so subsequent action steps run")
 	fs.StringVar(&mergeTreeFlag, "merge-tree", "false", "run hardened 3-way git merge-tree checks against sibling refs (true|false)")
-	fs.StringVar(&mergeQueueFlag, "merge-queue", "false", "run devmap merge-queue-plan across head and sibling refs (true|false)")
+	fs.StringVar(&mergeQueueFlag, "merge-queue", "false", "run devmap merge-queue-plan across head and sibling refs against the base commit (true|false)")
 	fs.StringVar(&siblingsFlag, "siblings", "", "optional comma- or newline-separated sibling commit SHAs or git refs")
 	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for merge-tree and merge-queue (repeatable)")
 
