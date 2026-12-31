@@ -244,14 +244,17 @@ pub fn scan_source(text: &str) -> ScannedRouteSites {
                 unreadable_count: unreadable,
             });
         }
+        if found.is_empty() {
+            continue;
+        }
+        let (response_var, accessed_keys) = extract_response_keys(line_no, &lines);
         for (url, verb) in found {
-            let (response_var, accessed_keys) = extract_response_keys(line_no, &lines);
             rows.push(ScannedRouteSiteRow {
                 line: line_no,
                 url: url.trim().to_string(),
                 verb,
-                response_var,
-                accessed_keys,
+                response_var: response_var.clone(),
+                accessed_keys: accessed_keys.clone(),
                 unreadable_count: 0,
             });
         }
@@ -595,6 +598,17 @@ mod response_key_tests {
             let source = format!("const r = await fetch('/a');\nconst {{ data }} = {other};\n");
             assert_eq!(keys(&source), [Vec::<String>::new()], "{source}");
         }
+    }
+
+    /// The text after a line is the same for every call on it.
+    #[test]
+    fn many_calls_on_a_long_line_are_read_in_time() {
+        let source = "const r=await axios.get('/a');r.name;".repeat(6_000);
+        let started = std::time::Instant::now();
+        let found = keys(&source);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(found.len(), 6_000);
+        assert!(found.iter().all(|keys| *keys == ["name"]));
     }
 
     /// The body can be meant here, so only the names that a response has too are

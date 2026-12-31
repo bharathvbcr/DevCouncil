@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::ScannedRouteSiteRow;
+use crate::model::LineIndex;
 use crate::syntax::{Node, Tree};
 
 /// Longest file that is parsed a second time for this, in bytes.
@@ -27,6 +28,9 @@ const LONGEST_NAME: usize = 64;
 
 /// Texts of a file that can change what a response of axios holds.
 const CHANGES: [&str; 3] = ["interceptors.response", "transformResponse", "responseType"];
+
+/// The verbs that a row can have.
+const VERBS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
 const FUNCTIONS: [&str; 6] = [
     "arrow_function",
@@ -181,18 +185,29 @@ impl<'t> File<'t> {
 
     /// The requests that axios answers, in the order of the file.
     fn calls(&self) -> Vec<(Site, Node<'t>)> {
+        let lines = LineIndex::new(self.text);
         let mut clients = HashMap::new();
         let mut found = Vec::new();
         for call in nodes(self.root).filter(|node| node.kind() == "call_expression") {
             let Some((client, verb)) = self.method(call) else {
                 continue;
             };
+            // Asked first: the text of a client can be all that is before it.
+            let is_name = match client.kind() {
+                "member_expression" => client
+                    .child_by_field_name("object")
+                    .is_some_and(|object| object.kind() == "identifier"),
+                kind => kind == "identifier",
+            };
+            if !is_name || !VERBS.contains(&self.text(verb)) {
+                continue;
+            }
             let is_axios = clients
                 .entry(self.text(client))
                 .or_insert_with(|| self.is_axios(client));
             if *is_axios {
                 found.extend(self.url(call).map(|url| {
-                    let line = verb.start_position().row + 1;
+                    let line = lines.line_at(verb.start_byte()) as usize;
                     ((line, self.text(verb).to_ascii_uppercase(), url), call)
                 }));
             }
@@ -1257,6 +1272,23 @@ mod tests {
         ] {
             assert_eq!(keys(source), [["name"], ["total"]], "{source}");
         }
+    }
+
+    /// The work of a call is not the size of the file, however the calls are nested.
+    #[test]
+    fn nested_calls_are_read_in_time() {
+        let started = std::time::Instant::now();
+        let nested = [
+            "axios.get('/a').then((r)=>{return ".repeat(5_000) + &"})".repeat(5_000),
+            "axios.get('/a')".to_string() + &".then((r)=>r.data)".repeat(10_000),
+            "{var a;".repeat(20_000) + "axios.get('/a')" + &"}".repeat(20_000),
+        ];
+        for source in nested {
+            assert!(!keys(&source).is_empty());
+        }
+        let clients = (0..200).map(|n| format!("const api{n}=axios.create();api{n}.get('/a');\n"));
+        assert_eq!(keys(&clients.collect::<String>()).len(), 200);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     /// Code that ends anywhere is read without a panic, and so is a long one.
