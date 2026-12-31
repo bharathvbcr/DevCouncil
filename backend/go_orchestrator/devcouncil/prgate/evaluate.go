@@ -2,7 +2,6 @@ package prgate
 
 import (
 	"fmt"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -1075,11 +1074,11 @@ func redactBlast(q BlastQualification) BlastQualification {
 	return q
 }
 
-var pathInText = regexp.MustCompile("[^\\s,;'\"`]+")
+var pathInText = lazyRegexp("[^\\s,;'\"`]+")
 
 // redactPathsInText withholds the secret-spelled paths a message names.
 func redactPathsInText(text string) string {
-	return pathInText.ReplaceAllStringFunc(text, redactSecretPath)
+	return pathInText().ReplaceAllStringFunc(text, redactSecretPath)
 }
 
 // RedactMergeQueuePlan is redactMergeTree for the merge-queue plan, whose
