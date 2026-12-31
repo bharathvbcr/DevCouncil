@@ -2,6 +2,7 @@ package prgate
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -1074,14 +1075,23 @@ func redactBlast(q BlastQualification) BlastQualification {
 	return q
 }
 
+var pathInText = regexp.MustCompile("[^\\s,;'\"`]+")
+
+// redactPathsInText withholds the secret-spelled paths a message names.
+func redactPathsInText(text string) string {
+	return pathInText.ReplaceAllStringFunc(text, redactSecretPath)
+}
+
 // RedactMergeQueuePlan is redactMergeTree for the merge-queue plan, whose
-// conflict matrix names files and the symbols in them, and whose base conflicts
-// name files. The App's dedup report renders the same plan, so it calls this too.
+// conflict matrix names files and the symbols in them, and whose base conflicts,
+// reason and note name files. The App's dedup report renders the same plan, so it calls this too.
 func RedactMergeQueuePlan(in *devmap.MergeQueuePlanReport) *devmap.MergeQueuePlanReport {
 	if in == nil {
 		return nil
 	}
 	out := *in
+	out.DegradedReason = redactPathsInText(in.DegradedReason)
+	out.DiagnosticNote = redactPathsInText(in.DiagnosticNote)
 	out.Targets = slices.Clone(in.Targets)
 	for i := range out.Targets {
 		out.Targets[i].BaseConflictPaths = redactPathList(out.Targets[i].BaseConflictPaths)

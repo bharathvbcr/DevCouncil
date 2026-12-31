@@ -143,7 +143,8 @@ func formatMergeQueueTitleMeta(plan *devmap.MergeQueuePlanReport, headSHA string
 		status = "unknown"
 	}
 	if mergeQueuePlanIsDegraded(plan) {
-		reason := strings.Join(strings.Fields(strings.ReplaceAll(plan.DegradedReason, "`", "")), " ")
+		reason := prgate.RedactMergeQueuePlan(plan).DegradedReason
+		reason = strings.Join(strings.Fields(strings.ReplaceAll(reason, "`", "")), " ")
 		if len(reason) > 80 {
 			reason = reason[:77] + "..."
 		}

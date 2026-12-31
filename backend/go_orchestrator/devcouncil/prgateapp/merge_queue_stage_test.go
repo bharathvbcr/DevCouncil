@@ -539,6 +539,100 @@ func TestCLIRunnerStage4ReceivesStage1MergeTreeConflictsAndSplitsBatches(t *test
 // What a sibling does to this pull request must not depend on whether the
 // sibling still merges into the base. The planner used not to look at the base,
 // so each case states the outcome its pair checks alone gave.
+// The plan is made on the base commit, and pull requests that started before it
+// name files and functions as they were called then.
+func TestMergeQueueStageFollowsWhatTheBaseChanged(t *testing.T) {
+	devmapBin := testsupport.Devmap(t)
+	lib := func(name string, first, last int) string {
+		return fmt.Sprintf("pub fn %s() -> i32 {\n    let a = %d;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let f = %d;\n    a + b + c + d + e + f\n}\n", name, first, last)
+	}
+	const other = "pub fn other() -> i32 { 7 }\n"
+	for _, tc := range []struct {
+		name           string
+		base           map[string]string // files of the base's last commit; "" deletes
+		head, sibling  map[string]string
+		siblingInBase  bool
+		blocks         bool
+		relation       string
+		siblingOffBase bool // the sibling conflicts with the base
+	}{
+		{name: "it moved the file", base: map[string]string{"src/lib.rs": "", "src/moved.rs": lib("alpha", 1, 6)},
+			head: map[string]string{"src/lib.rs": lib("alpha", 10, 6)}, sibling: map[string]string{"src/lib.rs": lib("alpha", 1, 60)}, blocks: true, relation: "same_csr_node"},
+		{name: "it moved the file to a folder", base: map[string]string{"src/lib.rs": "", "src/pkg/lib.rs": lib("alpha", 1, 6)},
+			head: map[string]string{"src/lib.rs": lib("alpha", 10, 6)}, sibling: map[string]string{"src/lib.rs": lib("alpha", 1, 60)}, blocks: true, relation: "same_csr_node"},
+		{name: "it renamed the function", base: map[string]string{"src/lib.rs": lib("omega", 1, 6)},
+			head: map[string]string{"src/lib.rs": strings.Replace(lib("alpha", 1, 6), "d = 4", "d = 40", 1)}, sibling: map[string]string{"src/lib.rs": lib("alpha", 1, 60)}, blocks: true, relation: "same_csr_node"},
+		{name: "it shifted the lines", base: map[string]string{"src/lib.rs": "pub fn early() -> i32 {\n    let x = 1;\n    x\n}\n\n" + lib("alpha", 1, 6)},
+			head: map[string]string{"src/lib.rs": lib("alpha", 10, 6)}, sibling: map[string]string{"src/lib.rs": lib("alpha", 1, 60)}, blocks: true, relation: "same_csr_node"},
+		{name: "both add one path", base: map[string]string{"src/lib.rs": "", "src/moved.rs": lib("alpha", 1, 6)},
+			head: map[string]string{"src/new.rs": other}, sibling: map[string]string{"src/new.rs": lib("beta", 1, 6)}, blocks: true, relation: "path_add_add_collision"},
+		{name: "it has the sibling already", base: map[string]string{"src/lib.rs": lib("alpha", 1, 60)}, siblingInBase: true,
+			head: map[string]string{"src/lib.rs": lib("alpha", 10, 6)}},
+		{name: "it deleted a file the sibling edits", base: map[string]string{"src/lib.rs": ""}, siblingOffBase: true,
+			head: map[string]string{"src/new.rs": other}, sibling: map[string]string{"src/lib.rs": lib("alpha", 1, 60)}},
+		{name: "the two edit different files", base: map[string]string{"src/lib.rs": "", "src/moved.rs": lib("alpha", 1, 6)},
+			head: map[string]string{"src/lib.rs": lib("alpha", 10, 6)}, sibling: map[string]string{"src/new.rs": other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newGitHTTPFixture(t, "")
+			commit := func(files map[string]string) string {
+				t.Helper()
+				sha := ""
+				for _, name := range slices.Sorted(maps.Keys(files)) {
+					if files[name] == "" {
+						runGit(t, fx.workDir, "rm", "-q", "--cached", name)
+						if err := os.Remove(filepath.Join(fx.workDir, name)); err != nil {
+							t.Fatal(err)
+						}
+						continue
+					}
+					sha = fx.commitFile(name, files[name], name)
+				}
+				if sha == "" {
+					runGit(t, fx.workDir, "commit", "-q", "-m", "delete")
+					sha = strings.TrimSpace(runGit(t, fx.workDir, "rev-parse", "HEAD"))
+				}
+				return sha
+			}
+			fork := commit(map[string]string{"src/lib.rs": lib("alpha", 1, 6), "src/main.rs": "fn main() {}\n"})
+			baseSHA := commit(tc.base)
+			runGit(t, fx.workDir, "checkout", "-q", "-b", "pr", fork)
+			headSHA := commit(tc.head)
+			sibSHA := baseSHA
+			if !tc.siblingInBase {
+				runGit(t, fx.workDir, "checkout", "-q", "-b", "sibling", fork)
+				sibSHA = commit(tc.sibling)
+			}
+			fx.pushAll()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			runner := &CLIRunner{DevMapBin: devmapBin, BuildIndex: true, Timeout: 2 * time.Minute}
+			req := RunRequest{Owner: "acme", Repo: "demo", CloneURL: fx.cloneURL, BaseRef: "main", BaseSHA: baseSHA, HeadSHA: headSHA, PullNumber: 60, EventType: "pull_request",
+				Siblings: []SiblingPR{{Number: 61, BaseSHA: baseSHA, HeadSHA: sibSHA}}}
+			checkout, err := runner.prepareCheckout(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer checkout.cleanup()
+			plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req, DedupReport{})
+			if plan == nil || !plan.Verified {
+				t.Fatalf("plan = %+v, want it verified", plan)
+			}
+			report := DedupReport{BaseSHA: baseSHA, HeadSHA: headSHA, MergeQueuePlan: plan}
+			if got := report.HasBlockingCollision(); got != tc.blocks {
+				t.Errorf("HasBlockingCollision() = %t, want %t (%+v)", got, tc.blocks, plan)
+			}
+			if got := len(plan.ConflictMatrix) == 1 && plan.ConflictMatrix[0].Relation == tc.relation; got != (tc.relation != "") {
+				t.Errorf("conflict matrix = %+v, want relation %q", plan.ConflictMatrix, tc.relation)
+			}
+			if tc.siblingOffBase != (len(plan.BaseConflicts) == 1 && plan.BaseConflicts[0].Target == sibSHA) {
+				t.Errorf("base conflicts = %+v, want the sibling there: %t", plan.BaseConflicts, tc.siblingOffBase)
+			}
+		})
+	}
+}
+
 func TestStaleSiblingBlocksOnlyThroughTheChecksItAlwaysHad(t *testing.T) {
 	devmapBin := testsupport.Devmap(t)
 	fx := newGitHTTPFixture(t, "")

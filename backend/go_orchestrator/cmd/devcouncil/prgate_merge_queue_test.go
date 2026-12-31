@@ -8,10 +8,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
@@ -342,6 +344,76 @@ func TestPRGateMergeQueuePlansAgainstBaseThatMovedOn(t *testing.T) {
 	}
 	if got := mergeQueueCheckStatus(rep); got != "failed" {
 		t.Fatalf("merge_queue_plan check = %q, want failed", got)
+	}
+}
+
+// Head and sibling both start from the commit before the base's last one, and
+// name app.go as it was called there.
+func TestPRGateMergeQueueFollowsWhatTheBaseChanged(t *testing.T) {
+	devmapBin := testsupport.Devmap(t)
+	app := func(name string, first, last int) string {
+		return fmt.Sprintf("package app\n\nfunc %s() int {\n\ta := %d\n\tb := 2\n\tc := 3\n\td := 4\n\te := 5\n\treturn a + b + c + d + e + %d\n}\n", name, first, last)
+	}
+	for name, tc := range map[string]struct {
+		base       [][]string // git commands that make the base's last commit
+		baseApp    string     // app.go in that commit, when it stays
+		sibling    string     // app.go in the sibling
+		status     string     // the merge_queue_plan check
+		pair       bool
+		siblingOld bool // the sibling conflicts with the base
+	}{
+		"the file was moved":               {base: [][]string{{"mv", "app.go", "moved.go"}}, sibling: app("Run", 1, 60), status: "failed", pair: true},
+		"the file was moved to a folder":   {base: [][]string{{"mv", "app.go", "pkg/app.go"}}, sibling: app("Run", 1, 60), status: "failed", pair: true},
+		"the function was renamed":         {baseApp: app("Start", 1, 6), sibling: app("Run", 1, 60), status: "failed", pair: true},
+		"the lines were shifted":           {baseApp: strings.Replace(app("Run", 1, 6), "func Run", "func Early() int {\n\tx := 1\n\treturn x\n}\n\nfunc Run", 1), sibling: app("Run", 1, 60), status: "failed", pair: true},
+		"the sibling edits something else": {base: [][]string{{"mv", "app.go", "moved.go"}}, status: "passed"},
+		"the sibling is stale":             {baseApp: app("Run", 1, 7), sibling: app("Run", 1, 60), status: "failed", pair: true, siblingOld: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, git := setupPRGateRepo(t)
+			writeRepoFile(t, repo, "app.go", app("Run", 1, 6))
+			writeRepoFile(t, repo, "pkg/doc.go", "package pkg\n")
+			git("add", ".")
+			git("commit", "-m", "fork point")
+			fork := git("rev-parse", "HEAD")
+			git("checkout", "-b", "moved-on")
+			for _, args := range tc.base {
+				git(args...)
+			}
+			if tc.baseApp != "" {
+				writeRepoFile(t, repo, "app.go", tc.baseApp)
+			}
+			git("commit", "-am", "base moves on")
+			base := git("rev-parse", "HEAD")
+			git("checkout", "-b", "sibling", fork)
+			if tc.sibling != "" {
+				writeRepoFile(t, repo, "app.go", tc.sibling)
+			} else {
+				writeRepoFile(t, repo, "pkg/doc.go", "package pkg\n\nfunc Doc() int { return 1 }\n")
+			}
+			git("commit", "-am", "sibling")
+			sibling := git("rev-parse", "HEAD")
+			git("checkout", "-b", "pr-head", fork)
+			writeRepoFile(t, repo, "app.go", app("Run", 10, 6))
+			git("commit", "-am", "head")
+			head := git("rev-parse", "HEAD")
+
+			rep, _ := runSiblingGate(t, repo, base, head, "--devmap", devmapBin, "--merge-queue", "--sibling", sibling)
+			plan := rep.MergeQueuePlan
+			if plan == nil || !plan.Verified {
+				t.Fatalf("plan = %+v, want it verified", plan)
+			}
+			if got := mergeQueueCheckStatus(rep); got != tc.status {
+				t.Errorf("merge_queue_plan check = %q, want %q (plan %+v)", got, tc.status, plan)
+			}
+			pair := slices.ContainsFunc(plan.ConflictMatrix, func(e devmap.MergeQueueConflictEdge) bool { return e.Relation == "same_csr_node" })
+			if pair != tc.pair {
+				t.Errorf("same_csr_node pair = %t, want %t: %+v", pair, tc.pair, plan.ConflictMatrix)
+			}
+			if tc.siblingOld != (len(plan.BaseConflicts) == 1 && plan.BaseConflicts[0].Target == sibling) {
+				t.Errorf("base_conflicts = %+v, want the sibling there: %t", plan.BaseConflicts, tc.siblingOld)
+			}
+		})
 	}
 }
 

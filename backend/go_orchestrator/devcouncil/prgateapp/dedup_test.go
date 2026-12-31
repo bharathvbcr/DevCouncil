@@ -215,8 +215,10 @@ func TestCheckRunFailsAndNamesAnUnverifiedSibling(t *testing.T) {
 	const sibling = "3333333333333333333333333333333333333333"
 	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
 	defer srv.Shutdown(context.Background())
+	const secret = "deploy/.env.production"
 	report := DedupReport{HeadSHA: testHeadSHA, MergeQueuePlan: &devmap.MergeQueuePlanReport{
 		Status:            "degraded",
+		DegradedReason:    "not in the index, in " + secret,
 		Targets:           []devmap.MergeQueueTargetRisk{{Target: testHeadSHA, Rank: 1}, {Target: sibling, Rank: 2, BatchIndex: 1, MergeUnverified: true}},
 		UnverifiedTargets: []devmap.MergeQueueUnverifiedTarget{{Target: sibling}},
 	}}
@@ -226,6 +228,9 @@ func TestCheckRunFailsAndNamesAnUnverifiedSibling(t *testing.T) {
 	cr := srv.buildDedupCheckRun(context.Background(), testHeadSHA, report)
 	if cr.Conclusion != "failure" || !strings.Contains(cr.Output.Summary, "- **Not checked:** `333333333333`") {
 		t.Errorf("conclusion = %q, summary:\n%s", cr.Conclusion, cr.Output.Summary)
+	}
+	if strings.Contains(cr.Output.Title+cr.Output.Summary, secret) {
+		t.Errorf("the check names a secret path: %q\n%s", cr.Output.Title, cr.Output.Summary)
 	}
 }
 

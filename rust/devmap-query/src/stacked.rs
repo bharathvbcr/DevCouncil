@@ -10292,6 +10292,7 @@ fn candidate_names_for_stored_symbol(rel_path: &str, row: &StoredSymbol) -> Vec<
     names
 }
 
+/// Marks every node of `rel_path`. `false` when the graph has none to mark.
 fn insert_file_wide_nodes(
     lookup: &crate::overlay::CsrDigestLookup,
     rel_path: &str,
@@ -10299,7 +10300,7 @@ fn insert_file_wide_nodes(
     dirty: &mut RoaringBitmap,
     declaration_changed: &mut RoaringBitmap,
     node_symbols: &mut HashMap<u32, crate::overlay::SemanticSymbolRef>,
-) {
+) -> bool {
     let mut all_names = Vec::with_capacity(rows.len() * 3);
     for row in rows {
         if row.kind.eq_ignore_ascii_case("file") {
@@ -10319,7 +10320,9 @@ fn insert_file_wide_nodes(
         }
         all_names.extend(candidates);
     }
-    for nid in lookup.matching_nodes_file_wide(rel_path, &all_names) {
+    let nodes = lookup.matching_nodes_file_wide(rel_path, &all_names);
+    let marked = !nodes.is_empty();
+    for nid in nodes {
         dirty.insert(nid);
         declaration_changed.insert(nid);
         node_symbols
@@ -10329,6 +10332,7 @@ fn insert_file_wide_nodes(
                 qualified_name: rel_path.to_string(),
             });
     }
+    marked
 }
 
 pub(crate) struct TargetDirtyCollection {
@@ -10339,11 +10343,217 @@ pub(crate) struct TargetDirtyCollection {
     pub(crate) node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
     pub(crate) delta: crate::overlay::TargetConflictDelta,
     pub(crate) touched_files: std::collections::BTreeSet<String>,
+    /// Changed symbols the base graph has no node for, by the file that holds
+    /// them at the merge base. They are in `delta` too, so two targets that
+    /// change one still meet; their callers cannot be looked up.
+    pub(crate) unindexed: BTreeMap<String, BTreeSet<String>>,
+    /// Changed files the index leaves out by its own rules.
+    pub(crate) excluded: BTreeSet<String>,
     pub(crate) truncated: bool,
+}
+
+/// Up to this many files are named in one message.
+const MAX_FILES_NAMED: usize = 5;
+
+pub(crate) fn name_some_files<'a>(files: impl ExactSizeIterator<Item = &'a String>) -> String {
+    let more = files.len().saturating_sub(MAX_FILES_NAMED);
+    let named: Vec<&str> = files.take(MAX_FILES_NAMED).map(String::as_str).collect();
+    match more {
+        0 => named.join(", "),
+        more => format!("{} and {more} more", named.join(", ")),
+    }
+}
+
+/// Why a target with `unindexed` changes cannot be called verified.
+pub(crate) fn unindexed_reason(unindexed: &BTreeMap<String, BTreeSet<String>>) -> String {
+    format!(
+        "{} changed symbol(s) are not in the index of the base commit, in {}",
+        unindexed.values().map(BTreeSet::len).sum::<usize>(),
+        name_some_files(unindexed.keys())
+    )
+}
+
+/// Whether the index should have held `graph_path`.
+enum IndexMiss {
+    /// It should have, so symbols that changed there are missing.
+    Missing,
+    /// A path policy or an ignore rule of the repository keeps it out.
+    Excluded,
+    /// It is not source.
+    NotSource,
+}
+
+fn index_miss(repo_root: &Path, graph_path: &str) -> IndexMiss {
+    use devmap_extract::languages::{PathPolicy, PathVerdict};
+    match PathPolicy::from_env().evaluate(graph_path) {
+        PathVerdict::NotSource => IndexMiss::NotSource,
+        PathVerdict::ExcludedByPolicy { .. } => IndexMiss::Excluded,
+        // A rule that cannot be read excludes nothing.
+        PathVerdict::Indexable => {
+            match devmap_extract::is_gitignored(repo_root, &repo_root.join(graph_path), false) {
+                Ok(true) => IndexMiss::Excluded,
+                Ok(false) | Err(_) => IndexMiss::Missing,
+            }
+        }
+    }
+}
+
+/// The files `base` holds under another path than `merge_base` did, old path to
+/// new. As many are compared as `git merge` compares, so both follow the same.
+fn paths_renamed_between(
+    repo_root: &Path,
+    merge_base: &str,
+    base: &str,
+) -> Result<HashMap<String, String>> {
+    let out = run_git_checked(
+        repo_root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--name-status",
+            "--diff-filter=R",
+            "-M",
+            "-l7000",
+            "-z",
+            merge_base,
+            base,
+            "--",
+        ],
+    )?;
+    let mut fields = out.split(|&b| b == 0).filter(|field| !field.is_empty());
+    let mut renamed = HashMap::new();
+    while let (Some(_score), Some(old), Some(new)) = (fields.next(), fields.next(), fields.next()) {
+        if let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) {
+            renamed.insert(old.to_string(), new.to_string());
+        }
+    }
+    Ok(renamed)
+}
+
+/// The merge-base lines `target` changed in `rel_path`, or `None` when git did
+/// not say.
+fn old_side_hunks(
+    git_dir: &Path,
+    is_worktree: bool,
+    merge_base: &str,
+    target: &str,
+    rel_path: &str,
+) -> Option<Vec<crate::overlay::OldSideHunk>> {
+    let mut args = vec!["diff", "--unified=0", "--no-color", merge_base];
+    if !is_worktree {
+        args.push(target);
+    }
+    args.extend(["--", rel_path]);
+    let diff = run_git_checked(git_dir, &args).ok()?;
+    let text = std::str::from_utf8(&diff).ok()?;
+    Some(crate::overlay::parse_old_side_ranges(text))
+}
+
+/// Every symbol a text declares, and the file itself. None for prose and data,
+/// which have no symbols.
+#[cfg(feature = "parse")]
+fn symbols_of_text(graph_path: &str, extraction: &Extraction) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = extraction
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind != SymbolKind::File)
+        .map(|symbol| {
+            if symbol.qualified_name.is_empty() {
+                symbol.name.clone()
+            } else {
+                symbol.qualified_name.clone()
+            }
+        })
+        .collect();
+    if !names.is_empty() {
+        names.insert(graph_path.to_string());
+    }
+    names
+}
+
+/// The names of the symbols `hunks` changed in a file the graph does not have,
+/// read from the file's own text. Every symbol of it when the text does not say
+/// which, and the file itself when there is no text.
+#[cfg(feature = "parse")]
+fn changed_symbols_by_text(
+    graph_path: &str,
+    base_source: Option<&str>,
+    extractions: Option<&(Extraction, Extraction)>,
+    hunks: Option<&[crate::overlay::OldSideHunk]>,
+) -> BTreeSet<String> {
+    let Some(base_source) = base_source else {
+        return BTreeSet::from([graph_path.to_string()]);
+    };
+    let (Some((base_ext, target_ext)), Some(hunks)) = (extractions, hunks) else {
+        let base_ext = devmap_extract::extract_file(graph_path, base_source);
+        return symbols_of_text(graph_path, &base_ext);
+    };
+    let Some(symbols) = crate::overlay::respan_stored_symbols_on_base(&[], base_ext) else {
+        return symbols_of_text(graph_path, base_ext);
+    };
+    let resolved = crate::overlay::resolve_hunk_touched_symbols_detailed(
+        base_source,
+        &symbols.unplaced,
+        hunks,
+    );
+    if resolved.has_unparsed
+        || (resolved.has_outside_span && crate::overlay::has_removed_import(base_ext, target_ext))
+    {
+        return symbols_of_text(graph_path, base_ext);
+    }
+    crate::overlay::filter_semantically_unchanged_symbols_from_extractions(
+        base_ext,
+        target_ext,
+        resolved.matched,
+    )
+    .into_iter()
+    .map(|row| {
+        if row.qualified_name.is_empty() {
+            row.name.clone()
+        } else {
+            row.qualified_name.clone()
+        }
+    })
+    .collect()
+}
+
+/// Whether the graph has a node of `graph_path` or of a symbol in `rows`.
+fn file_has_nodes(
+    lookup: &crate::overlay::CsrDigestLookup,
+    graph_path: &str,
+    rows: &[StoredSymbol],
+) -> bool {
+    let names: Vec<String> = rows
+        .iter()
+        .filter(|row| !row.kind.eq_ignore_ascii_case("file"))
+        .flat_map(|row| candidate_names_for_stored_symbol(graph_path, row))
+        .collect();
+    !lookup
+        .matching_nodes_file_wide(graph_path, &names)
+        .is_empty()
+}
+
+/// Puts changed symbols the graph has no node for in `delta`, where two targets
+/// that change one still meet.
+fn compare_by_name(
+    graph_path: &str,
+    names: &BTreeSet<String>,
+    delta: &mut crate::overlay::TargetConflictDelta,
+) {
+    delta
+        .delta_symbols
+        .extend(names.iter().map(|name| crate::overlay::SemanticSymbolRef {
+            file_path: graph_path.to_string(),
+            qualified_name: name.clone(),
+        }));
 }
 
 /// The nodes of the base graph `target` dirties relative to its merge base
 /// with `base_ref`, and the symbols and edges it adds.
+///
+/// The graph is of `base_ref`, and the target's change is against the merge
+/// base, which can be older. A file `base_ref` renamed since is looked up under
+/// its new path, and a changed symbol that has no node is in `unindexed`.
 ///
 /// Runs up to four git processes per changed file, for as many as
 /// [`MAX_CONFLICT_DELTA_FILES`] files. `cancel` is checked before the
@@ -10445,14 +10655,25 @@ pub(crate) fn collect_target_dirty_nodes(
     let mut declaration_changed = RoaringBitmap::new();
     let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
     let mut delta = crate::overlay::TargetConflictDelta::default();
-    let touched_files: std::collections::BTreeSet<String> =
-        deltas.iter().map(|(p, _)| p.clone()).collect();
+    let mut touched_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut unindexed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut excluded: BTreeSet<String> = BTreeSet::new();
+    let mut renamed_in_base: Option<HashMap<String, String>> = None;
+    let symbols_of = |path: &str| {
+        store
+            .latest_symbols_for_file(path)
+            .ok()
+            .flatten()
+            .map(|page| page.rows)
+            .unwrap_or_default()
+    };
 
     for (rel_path, kind) in deltas {
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
         cancel.check()?;
         if kind == ConflictDeltaKind::Added {
+            touched_files.insert(rel_path.clone());
             delta.added_files.insert(rel_path.clone());
             #[cfg(feature = "parse")]
             if let Some(target_source) =
@@ -10463,21 +10684,33 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         }
 
-        let rows = store
-            .latest_symbols_for_file(&rel_path)
-            .ok()
-            .flatten()
-            .map(|page| page.rows)
-            .unwrap_or_default();
-        if kind == ConflictDeltaKind::Deleted {
-            insert_file_wide_nodes(
+        // `rel_path` names the file in the merge base and the target,
+        // `graph_path` in the graph.
+        let mut graph_path = rel_path.clone();
+        let mut rows = symbols_of(&rel_path);
+        if rows.is_empty() && base_ref != merge_base_sha {
+            let renamed = match renamed_in_base.take() {
+                Some(renamed) => renamed,
+                None => paths_renamed_between(repo_root, &merge_base_sha, base_ref)?,
+            };
+            if let Some(new_path) = renamed.get(&rel_path) {
+                graph_path.clone_from(new_path);
+                rows = symbols_of(&graph_path);
+            }
+            renamed_in_base = Some(renamed);
+        }
+        touched_files.insert(graph_path.clone());
+
+        if kind == ConflictDeltaKind::Deleted
+            && insert_file_wide_nodes(
                 lookup,
-                &rel_path,
+                &graph_path,
                 &rows,
                 &mut dirty,
                 &mut declaration_changed,
                 &mut node_symbols,
-            );
+            )
+        {
             continue;
         }
 
@@ -10486,13 +10719,10 @@ pub(crate) fn collect_target_dirty_nodes(
         let base_identity = base_blob
             .as_deref()
             .map(devmap_extract::source_identity_bytes);
-        let base_source_opt = base_blob.and_then(|bytes| {
-            if bytes.contains(&0) {
-                None
-            } else {
-                String::from_utf8(bytes).ok()
-            }
-        });
+        let base_is_binary = base_blob.as_deref().is_some_and(|bytes| bytes.contains(&0));
+        let base_source_opt = base_blob
+            .filter(|_| !base_is_binary)
+            .and_then(|bytes| String::from_utf8(bytes).ok());
 
         #[cfg(feature = "parse")]
         let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
@@ -10501,10 +10731,10 @@ pub(crate) fn collect_target_dirty_nodes(
         let parsed_pair: Option<(Extraction, Extraction)> =
             match (base_source_opt.as_deref(), target_source_opt.as_deref()) {
                 (Some(base_source), Some(target_source)) => {
-                    let base_ext = devmap_extract::extract_file(&rel_path, base_source);
-                    let target_ext = devmap_extract::extract_file(&rel_path, target_source);
+                    let base_ext = devmap_extract::extract_file(&graph_path, base_source);
+                    let target_ext = devmap_extract::extract_file(&graph_path, target_source);
                     extract_target_delta_from_extractions(
-                        &rel_path,
+                        &graph_path,
                         &base_ext,
                         &target_ext,
                         &mut delta,
@@ -10512,28 +10742,62 @@ pub(crate) fn collect_target_dirty_nodes(
                     Some((base_ext, target_ext))
                 }
                 (None, Some(target_source)) => {
-                    extract_target_delta_for_added(&rel_path, target_source, &mut delta);
+                    extract_target_delta_for_added(&graph_path, target_source, &mut delta);
                     None
                 }
                 _ => None,
             };
 
-        if rows.is_empty() {
-            insert_file_wide_nodes(
+        // No row, or rows the graph has no node of: there is nothing to mark, so
+        // the changed symbols are kept by name.
+        if rows.is_empty() || !file_has_nodes(lookup, &graph_path, &rows) {
+            if insert_file_wide_nodes(
                 lookup,
-                &rel_path,
+                &graph_path,
                 &rows,
                 &mut dirty,
                 &mut declaration_changed,
                 &mut node_symbols,
-            );
+            ) || base_is_binary
+            {
+                continue;
+            }
+            cancel.check()?;
+            // A base that deleted the file too has nothing the index misses.
+            let in_base = format!("{base_ref}:{graph_path}");
+            let gone = kind == ConflictDeltaKind::Deleted
+                && run_git_checked(repo_root, &["cat-file", "-e", &in_base]).is_err();
+            match index_miss(repo_root, &graph_path) {
+                IndexMiss::NotSource => {}
+                IndexMiss::Excluded => {
+                    if !gone {
+                        excluded.insert(rel_path);
+                    }
+                }
+                IndexMiss::Missing => {
+                    #[cfg(feature = "parse")]
+                    let names = changed_symbols_by_text(
+                        &graph_path,
+                        base_source_opt.as_deref(),
+                        parsed_pair.as_ref(),
+                        old_side_hunks(git_dir, is_worktree, &merge_base_sha, target, &rel_path)
+                            .as_deref(),
+                    );
+                    #[cfg(not(feature = "parse"))]
+                    let names = BTreeSet::from([graph_path.clone()]);
+                    compare_by_name(&graph_path, &names, &mut delta);
+                    if !gone && !names.is_empty() {
+                        unindexed.insert(rel_path, names);
+                    }
+                }
+            }
             continue;
         }
 
         let Some(base_source) = base_source_opt.as_deref() else {
             insert_file_wide_nodes(
                 lookup,
-                &rel_path,
+                &graph_path,
                 &rows,
                 &mut dirty,
                 &mut declaration_changed,
@@ -10560,7 +10824,7 @@ pub(crate) fn collect_target_dirty_nodes(
             let Some(on_base) = on_base else {
                 insert_file_wide_nodes(
                     lookup,
-                    &rel_path,
+                    &graph_path,
                     &rows,
                     &mut dirty,
                     &mut declaration_changed,
@@ -10579,7 +10843,7 @@ pub(crate) fn collect_target_dirty_nodes(
             if !base_is_indexed_content {
                 insert_file_wide_nodes(
                     lookup,
-                    &rel_path,
+                    &graph_path,
                     &rows,
                     &mut dirty,
                     &mut declaration_changed,
@@ -10591,36 +10855,11 @@ pub(crate) fn collect_target_dirty_nodes(
         };
 
         cancel.check()?;
-        let diff_bytes = if is_worktree {
-            run_git_checked(
-                git_dir,
-                &[
-                    "diff",
-                    "--unified=0",
-                    "--no-color",
-                    &merge_base_sha,
-                    "--",
-                    &rel_path,
-                ],
-            )
-        } else {
-            run_git_checked(
-                repo_root,
-                &[
-                    "diff",
-                    "--unified=0",
-                    "--no-color",
-                    &merge_base_sha,
-                    target,
-                    "--",
-                    &rel_path,
-                ],
-            )
-        };
-        let Ok(diff_bytes) = diff_bytes else {
+        let Some(hunks) = old_side_hunks(git_dir, is_worktree, &merge_base_sha, target, &rel_path)
+        else {
             insert_file_wide_nodes(
                 lookup,
-                &rel_path,
+                &graph_path,
                 &rows,
                 &mut dirty,
                 &mut declaration_changed,
@@ -10628,19 +10867,6 @@ pub(crate) fn collect_target_dirty_nodes(
             );
             continue;
         };
-        let Ok(diff_text) = std::str::from_utf8(&diff_bytes) else {
-            insert_file_wide_nodes(
-                lookup,
-                &rel_path,
-                &rows,
-                &mut dirty,
-                &mut declaration_changed,
-                &mut node_symbols,
-            );
-            continue;
-        };
-
-        let hunks = crate::overlay::parse_old_side_ranges(diff_text);
         if hunks.is_empty() {
             continue;
         }
@@ -10659,7 +10885,7 @@ pub(crate) fn collect_target_dirty_nodes(
             if !on_unplaced.matched.is_empty() {
                 insert_file_wide_nodes(
                     lookup,
-                    &rel_path,
+                    &graph_path,
                     &rows,
                     &mut dirty,
                     &mut declaration_changed,
@@ -10674,7 +10900,7 @@ pub(crate) fn collect_target_dirty_nodes(
         if hunk_res.has_unparsed {
             insert_file_wide_nodes(
                 lookup,
-                &rel_path,
+                &graph_path,
                 &rows,
                 &mut dirty,
                 &mut declaration_changed,
@@ -10687,7 +10913,7 @@ pub(crate) fn collect_target_dirty_nodes(
         let clean_extractions = parsed_pair
             .as_ref()
             .filter(|(base_ext, target_ext)| {
-                devmap_extract::is_indexable_source(&rel_path)
+                devmap_extract::is_indexable_source(&graph_path)
                     && crate::overlay::is_clean_tree_sitter_pair(base_ext, target_ext)
             })
             .zip(target_source_opt.as_deref());
@@ -10700,7 +10926,7 @@ pub(crate) fn collect_target_dirty_nodes(
             {
                 insert_file_wide_nodes(
                     lookup,
-                    &rel_path,
+                    &graph_path,
                     &rows,
                     &mut dirty,
                     &mut declaration_changed,
@@ -10730,7 +10956,7 @@ pub(crate) fn collect_target_dirty_nodes(
         } else if hunk_res.has_outside_span {
             insert_file_wide_nodes(
                 lookup,
-                &rel_path,
+                &graph_path,
                 &rows,
                 &mut dirty,
                 &mut declaration_changed,
@@ -10745,7 +10971,7 @@ pub(crate) fn collect_target_dirty_nodes(
         let touched = if hunk_res.has_outside_span {
             insert_file_wide_nodes(
                 lookup,
-                &rel_path,
+                &graph_path,
                 &rows,
                 &mut dirty,
                 &mut declaration_changed,
@@ -10767,16 +10993,22 @@ pub(crate) fn collect_target_dirty_nodes(
             #[cfg(not(feature = "parse"))]
             let is_decl_changed = true;
 
-            let candidates = candidate_names_for_stored_symbol(&rel_path, row);
+            let candidates = candidate_names_for_stored_symbol(&graph_path, row);
             let sym_ref = crate::overlay::SemanticSymbolRef {
-                file_path: rel_path.clone(),
+                file_path: graph_path.clone(),
                 qualified_name: if row.qualified_name.is_empty() {
                     row.name.clone()
                 } else {
                     row.qualified_name.clone()
                 },
             };
-            for nid in lookup.matching_nodes(&rel_path, &candidates) {
+            let nodes = lookup.matching_nodes(&graph_path, &candidates);
+            if nodes.is_empty() {
+                let name = sym_ref.qualified_name.clone();
+                delta.delta_symbols.insert(sym_ref.clone());
+                unindexed.entry(rel_path.clone()).or_default().insert(name);
+            }
+            for nid in nodes {
                 dirty.insert(nid);
                 if is_decl_changed {
                     declaration_changed.insert(nid);
@@ -10794,6 +11026,8 @@ pub(crate) fn collect_target_dirty_nodes(
         node_symbols,
         delta,
         touched_files,
+        unindexed,
+        excluded,
         truncated,
     })
 }
@@ -11003,6 +11237,18 @@ pub(crate) fn query_semantic_conflicts_inner(
         col_a.truncated || col_b.truncated,
         diagnostic_note,
     );
+    // A conflict that was found stands. That there is none does not, when a
+    // changed symbol could not be looked up.
+    let mut missing = col_a.unindexed;
+    for (path, names) in col_b.unindexed {
+        missing.entry(path).or_default().extend(names);
+    }
+    if !missing.is_empty() && report.has_conflicts == Some(false) {
+        report.status = "degraded".to_string();
+        report.verified = false;
+        report.has_conflicts = None;
+        report.degraded_reason = Some(unindexed_reason(&missing));
+    }
     apply_head_drift(&mut report);
     Ok(report)
 }
@@ -23319,6 +23565,59 @@ pub fn alpha() -> i32 {
             "disjoint edits in a file whose symbols all kept their names stay disjoint: {report:?}"
         );
 
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// The indexed commit moved the file both lanes edit, or never held it. The
+    /// edits of one function still meet, and a lane whose changed function has no
+    /// node is not called clean.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn semantic_conflicts_follow_a_moved_file_and_do_not_vouch_for_a_missing_one() {
+        let root = temp_repo_dir("sem-moved-file");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let source = "pub fn alpha() -> i32 {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n";
+        for rel in ["src/old.rs", "src/unindexed.rs"] {
+            fs::write(anchor.join(rel), source).unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c1"]);
+        for (branch, rel, from, to) in [
+            ("moved-a", "src/old.rs", "a = 1", "a = 10"),
+            ("moved-b", "src/old.rs", "b = 2", "b = 20"),
+            ("missing", "src/unindexed.rs", "a = 1", "a = 10"),
+        ] {
+            run_git_ok(&anchor, &["checkout", "-b", branch, "main"]);
+            fs::write(anchor.join(rel), source.replace(from, to)).unwrap();
+            run_git_ok(&anchor, &["commit", "-am", branch]);
+        }
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["mv", "src/old.rs", "src/new.rs"]);
+        run_git_ok(&anchor, &["commit", "-m", "c2"]);
+        index_tree(&anchor, &["src/new.rs"]);
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let compare = |a: &str, b: &str| {
+            query_semantic_conflicts(&anchor, &store, a, b, Some("main"), 16).unwrap()
+        };
+
+        let moved = compare("moved-a", "moved-b");
+        assert_eq!(moved.status, "conflicts", "{moved:?}");
+        assert!(moved.verified, "{moved:?}");
+        assert_eq!(moved.direct_symbols[0].file_path, "src/new.rs", "{moved:?}");
+
+        let missing = compare("moved-a", "missing");
+        assert_eq!(missing.status, "degraded", "{missing:?}");
+        assert!(!missing.verified, "{missing:?}");
+        assert_eq!(missing.has_conflicts, None, "{missing:?}");
+        assert!(
+            missing
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("src/unindexed.rs")),
+            "{missing:?}"
+        );
         let _ = remove_readonly_tree(&root);
     }
 
