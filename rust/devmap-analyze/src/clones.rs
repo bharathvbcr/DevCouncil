@@ -86,7 +86,10 @@ impl Hasher for SignatureHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.state
+        // One more fold, by a fixed odd number. With some keys the last product
+        // alone puts small, regular values into few buckets.
+        let product = u128::from(self.state) * u128::from(0x9e37_79b9_7f4a_7c15_u64);
+        product as u64 ^ (product >> 64) as u64
     }
 }
 
@@ -1537,22 +1540,49 @@ mod ranking_regressions {
     use super::{group_clones, CloneCandidate, MAX_GROUP_MEMBERS};
     use devmap_extract::model::SymbolKind;
 
+    /// The fullest of 128 buckets that hold 100 small and regular keys each on
+    /// average, which are what candidate places are.
+    fn fullest_bucket(state: super::SignatureState, bits: u32) -> usize {
+        use std::hash::BuildHasher;
+        let mut buckets = vec![0usize; 128];
+        for place in 0..12_800usize {
+            let hash = state.hash_one((place % 7, place));
+            buckets[(hash >> bits) as usize & 127] += 1;
+        }
+        buckets.into_iter().max().unwrap()
+    }
+
     #[test]
     fn signature_hashes_spread_over_the_bits_a_map_uses() {
-        // Small and regular keys, which are what candidate places are.
         use std::hash::BuildHasher;
         let state = super::SignatureState::default();
         for bits in [0u32, 57] {
-            let mut buckets = vec![0usize; 128];
-            for place in 0..12_800usize {
-                let hash = state.hash_one((place % 7, place));
-                buckets[(hash >> bits) as usize & 127] += 1;
-            }
-            let most = buckets.iter().copied().max().unwrap();
+            let most = fullest_bucket(state, bits);
             assert!(most < 300, "a bucket of 100 on average holds {most}");
         }
         assert_eq!(state.hash_one((true, 5u64)), state.hash_one((true, 5u64)));
         assert_ne!(state.hash_one((true, 5u64)), state.hash_one((false, 5u64)));
+    }
+
+    /// The key is random, so a key that spreads badly shows up in one run out
+    /// of many. These are four that put more than 400 into one bucket when the
+    /// state itself was the hash.
+    #[test]
+    fn signature_hashes_spread_under_the_keys_that_spread_worst() {
+        for key in [
+            [0x94e7_9c37_b15f_2507, 0x13b1_f722_9694_52c5],
+            [0xc713_449b_9700_fa14, 0x5556_4e99_3de7_56f5],
+            [0x2a1f_40ff_cf2c_d0ed, 0x5555_1778_9bae_6b85],
+            [0x29d0_bab5_d5e8_dba5, 0x45d1_7e8a_4199_c529],
+        ] {
+            for bits in [0u32, 57] {
+                let most = fullest_bucket(super::SignatureState(key), bits);
+                assert!(
+                    most < 200,
+                    "key {key:x?}, bits {bits}: a bucket holds {most}"
+                );
+            }
+        }
     }
 
     // R4/R7: rank the population before applying the member sample cap.
