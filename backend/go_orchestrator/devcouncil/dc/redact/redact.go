@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -56,6 +57,15 @@ const (
 
 	// maxScrubPasses bounds how often Scrub starts dcredact for one text.
 	maxScrubPasses = 5
+
+	// maxBatchBytes leaves a batch room to grow: a marker can be longer than the
+	// secret it replaces, and the result goes to dcredact again.
+	maxBatchBytes = MaxTextBytes / 2
+
+	// cutSearchBytes is how far back a cut looks for a line break or a gap, and
+	// seamBytes how much on each side of a cut is redacted again as one text.
+	cutSearchBytes = 64 << 10
+	seamBytes      = 4 << 10
 )
 
 // ErrNoBinary is returned when a dcredact binary is required but not configured.
@@ -349,8 +359,10 @@ type Scrubber struct {
 //     fallback changed nothing is the last one, because `dcredact` refuses to
 //     return text in which it still finds a secret. Each can also rewrite the
 //     other's marker, so a pass that gives back its input is the last one too.
-//     Text that is still changing after maxScrubPasses fails closed. All the passes
-//     together get the time that one `dcredact` run may take.
+//     Text that is still changing after maxScrubPasses fails closed. All the runs
+//     of `dcredact` together get the time that one may take.
+//   - text may be at most MaxTextBytes. If a pass makes it longer than that, the
+//     next one gives it to `dcredact` in pieces.
 func (s *Scrubber) Scrub(ctx context.Context, text string) (string, error) {
 	if s == nil || s.Client == nil {
 		if s != nil && s.RequireBinary {
@@ -358,24 +370,93 @@ func (s *Scrubber) Scrub(ctx context.Context, text string) (string, error) {
 		}
 		return scrubFallbackPass(text)
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.Client.effectiveTimeout())
-	defer cancel()
-	current := text
-	for range maxScrubPasses {
-		res, err := s.Client.Redact(ctx, current)
+	current, left := text, s.Client.effectiveTimeout()
+	for pass := range maxScrubPasses {
+		redact := s.Client.redactText
+		if pass > 0 {
+			redact = s.Client.redactPieces
+		}
+		started := time.Now()
+		runCtx, cancel := context.WithTimeout(ctx, left)
+		redacted, err := redact(runCtx, current)
+		cancel()
 		if err != nil {
 			return "", fmt.Errorf("egress redaction via dcredact failed: %w", err)
 		}
-		next, err := scrubFallbackPass(res.Text)
+		left -= time.Since(started)
+		if pass > 0 && redacted == current {
+			return current, nil // the fallback has already seen it
+		}
+		next, err := scrubFallbackPass(redacted)
 		if err != nil {
 			return "", err
 		}
-		if next == res.Text || next == current {
+		if next == redacted || next == current {
 			return next, nil
 		}
 		current = next
 	}
 	return "", fmt.Errorf("egress redaction failed: the text was still changing after %d passes", maxScrubPasses)
+}
+
+func (c *Client) redactText(ctx context.Context, text string) (string, error) {
+	res, err := c.Redact(ctx, text)
+	if err != nil {
+		return "", err
+	}
+	return res.Text, nil
+}
+
+// redactPieces is redactText for a text of any length. Every piece but the last
+// is at least half as long as the limit, so their number stays small. The text
+// around each cut is redacted once more, for a secret that the cut went through.
+func (c *Client) redactPieces(ctx context.Context, text string) (string, error) {
+	var joined string
+	var seams []int
+	for {
+		n := cutBefore(text, MaxTextBytes)
+		redacted, err := c.redactText(ctx, text[:n])
+		if err != nil {
+			return "", err
+		}
+		joined += redacted
+		if text = text[n:]; text == "" {
+			break
+		}
+		seams = append(seams, len(joined))
+	}
+	// From the last one, so that the positions before it stay right.
+	for _, seam := range slices.Backward(seams) {
+		from := cutBefore(joined[:seam], max(seam-seamBytes, 0))
+		to := seam + cutBefore(joined[seam:], seamBytes)
+		redacted, err := c.redactText(ctx, joined[from:to])
+		if err != nil {
+			return "", err
+		}
+		joined = joined[:from] + redacted + joined[to:]
+	}
+	return joined, nil
+}
+
+// cutBefore returns where to cut text so that at most limit bytes come before:
+// after a line break if there is one near, or else after a gap, and never inside
+// a character.
+func cutBefore(text string, limit int) int {
+	if len(text) <= limit {
+		return len(text)
+	}
+	start := max(limit/2, limit-cutSearchBytes)
+	for _, gap := range []string{"\n", " ", ","} {
+		if i := strings.LastIndex(text[start:limit], gap); i >= 0 {
+			return start + i + 1
+		}
+	}
+	for cut := limit; cut > max(limit-utf8.UTFMax, 0); cut-- {
+		if utf8.RuneStart(text[cut]) {
+			return cut
+		}
+	}
+	return limit
 }
 
 func scrubFallbackPass(text string) (string, error) {
@@ -486,7 +567,8 @@ type structuredLeaf struct {
 // ScrubStructured recursively scrubs all non-allowlisted string fields inside
 // target (a non-nil pointer to a JSON-serializable value) using s.Scrub.
 //
-// Strings are batched into bounded chunks (<= MaxTextBytes) separated by a
+// Strings are batched into bounded chunks (<= maxBatchBytes, or one longer
+// string of up to MaxTextBytes) separated by a
 // collision-free multi-line boundary sentinel so dcredact subprocess overhead
 // stays bounded (typically one invocation per payload). Any scrubbing error,
 // missing required binary, or boundary mismatch fails closed without mutating
@@ -543,7 +625,7 @@ func (s *Scrubber) ScrubStructured(ctx context.Context, target any, opts Structu
 		batchBytes := len(leaves[start].value)
 		for end < len(leaves) {
 			nextBytes := batchBytes + len(sentinel) + len(leaves[end].value)
-			if nextBytes > MaxTextBytes {
+			if nextBytes > maxBatchBytes {
 				break
 			}
 			batchBytes = nextBytes

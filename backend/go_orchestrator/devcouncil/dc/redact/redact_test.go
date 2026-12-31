@@ -8,9 +8,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
@@ -389,6 +391,87 @@ printf '{"ok":true,"id":"dcredact","component":"dc-redact","schema_version":1,"r
 	out, err = (&Scrubber{Client: client, RequireBinary: true}).Scrub(t.Context(), "x")
 	if err == nil || out != "" || !strings.Contains(err.Error(), "timed out") {
 		t.Errorf("slow: got %q, %v", out, err)
+	}
+}
+
+// Redaction can make a text longer than dcredact takes at once.
+func TestScrubGoesOnWhenRedactionLengthensTheText(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 required for fake dcredact script")
+	}
+	// It knows one secret of its own, but misses it right after a PEM line.
+	bin := makeFakeDCRedact(t, "#!/bin/sh\nexec "+python+` -c '
+import json, re, sys
+t = json.loads(sys.stdin.read())["text"]
+n = len(t.encode("utf-8"))
+if n > 1048576:
+    sys.exit(3)
+out = re.sub(r"(?<!KEY-----)zebra: \d+", "zebra: ...", t)
+open("'"$0"'.runs", "a").write("run\n")
+print(json.dumps({"ok": True, "id": "dcredact", "component": "dc-redact", "schema_version": 1, "redaction_ran": True,
+    "text": out, "input_bytes": n, "output_bytes": len(out.encode("utf-8"))}))
+'`)
+	scrubber := &Scrubber{Client: New(bin), RequireBinary: true}
+	scrubber.Client.Timeout = time.Minute
+	const secret, own = "hunter2secret", "zebra: 1234567"
+	// Every password gets longer, and with the PEM line gone the other can be seen.
+	dirtyText := strings.Repeat("password="+secret+" ", 20) + "-----END " + "RSA PRIVATE KEY-----" + own
+
+	for _, tc := range []struct{ count, size, dirty, maxRuns int }{{20_000, 40, 3, 8}, {4_000, 400, 30, 12}} {
+		texts := make([]string, tc.count)
+		for i := range texts {
+			texts[i] = strings.Repeat("é", tc.size/2)
+			if i%(tc.count/tc.dirty) == 0 {
+				texts[i] = dirtyText
+			}
+		}
+		before := slices.Clone(texts)
+		_ = os.Remove(bin + ".runs")
+		if err := scrubber.ScrubStructured(t.Context(), &texts, StructuredOptions{}); err != nil {
+			t.Errorf("%d strings of %d bytes: %v", tc.count, tc.size, err)
+			continue
+		}
+		for i, text := range texts {
+			if dirty := i%(tc.count/tc.dirty) == 0; strings.Contains(text, secret) || strings.Contains(text, "1234567") || dirty == (text == before[i]) {
+				t.Fatalf("string %d is now %q", i, text)
+			}
+		}
+		if raw, err := os.ReadFile(bin + ".runs"); err != nil || strings.Count(string(raw), "run") > tc.maxRuns {
+			t.Errorf("%d strings of %d bytes: %v, %d runs, want at most %d", tc.count, tc.size, err, strings.Count(string(raw), "run"), tc.maxRuns)
+		}
+	}
+
+	for name, sep := range map[string]string{"lines": "\n", "one line": " ", "JSON": "\",\""} {
+		var b strings.Builder
+		for i := 0; b.Len() < MaxTextBytes-600; i++ {
+			if i%200 == 0 {
+				b.WriteString(sep + dirtyText)
+			}
+			b.WriteString(sep + strings.Repeat("a", 30))
+		}
+		out, err := scrubber.Scrub(t.Context(), b.String())
+		if err != nil || len(out) <= MaxTextBytes || strings.Contains(out, secret) || strings.Contains(out, "1234567") {
+			t.Errorf("%s: %v, %d bytes, left a secret = %v", name, err, len(out), strings.Contains(out, secret) || strings.Contains(out, "1234567"))
+		}
+		if got, want := strings.Count(out, strings.Repeat("a", 30)), strings.Count(b.String(), strings.Repeat("a", 30)); got != want || !utf8.ValidString(out) {
+			t.Errorf("%s: %d of %d other pieces are left", name, got, want)
+		}
+	}
+
+	// A cut between the name and the value of a secret, and one inside a character.
+	split := strings.Repeat("a", MaxTextBytes-7) + " " + own
+	if out, err := scrubber.Client.redactPieces(t.Context(), split); err != nil || strings.Contains(out, "1234567") {
+		t.Errorf("cut through a secret: %v, ends %q", err, out[max(len(out)-20, 0):])
+	}
+	split = "a" + strings.Repeat("é", MaxTextBytes/2+10)
+	if out, err := scrubber.Client.redactPieces(t.Context(), split); err != nil || out != split {
+		t.Errorf("cut inside a character: %v, %d bytes, want %d", err, len(out), len(split))
+	}
+
+	// The limit still holds for what a caller passes in.
+	if out, err := scrubber.Scrub(t.Context(), strings.Repeat("a", MaxTextBytes+1)); err == nil || out != "" {
+		t.Errorf("oversized input: %d bytes, %v", len(out), err)
 	}
 }
 
