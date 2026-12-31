@@ -97,11 +97,14 @@ func (r DedupReport) HasBlockingCollision() bool {
 			return true
 		}
 	}
-	return mergeQueuePlanHasConflicts(r.MergeQueuePlan) || mergeQueuePlanIsDegraded(r.MergeQueuePlan)
+	return mergeQueuePlanHasConflicts(r.MergeQueuePlan, r.HeadSHA) || mergeQueuePlanIsDegraded(r.MergeQueuePlan)
 }
 
-func mergeQueuePlanHasConflicts(plan *devmap.MergeQueuePlanReport) bool {
-	if plan == nil {
+// mergeQueuePlanHasConflicts reports a conflict that blocks headSHA. A sibling
+// that no longer merges into the base is shown but does not block by itself;
+// its conflicts with other targets do, like any pair's.
+func mergeQueuePlanHasConflicts(plan *devmap.MergeQueuePlanReport, headSHA string) bool {
+	if plan == nil || plan.OnlyOtherBaseConflicts(headSHA) {
 		return false
 	}
 	return plan.Status == "conflicts" || (plan.HasConflicts != nil && *plan.HasConflicts)
@@ -148,6 +151,9 @@ func formatMergeQueueTitleMeta(plan *devmap.MergeQueuePlanReport, headSHA string
 			return fmt.Sprintf(" [merge-queue: %s, verified=%t, reason=%s]", status, plan.Verified, reason)
 		}
 		return fmt.Sprintf(" [merge-queue: %s, verified=%t]", status, plan.Verified)
+	}
+	if plan.OnlyOtherBaseConflicts(headSHA) {
+		status = fmt.Sprintf("%d sibling(s) conflict with the base, not blocking", len(plan.BaseConflicts))
 	}
 	if rank, placement, ok := mergeQueueTargetPlacement(plan, headSHA); ok {
 		return fmt.Sprintf(" [merge-queue: %s, verified=%t, rank %d, %s]", status, plan.Verified, rank, placement)
@@ -753,7 +759,7 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 	}
 
 	planDegraded := mergeQueuePlanIsDegraded(report.MergeQueuePlan)
-	planHasConflicts := mergeQueuePlanHasConflicts(report.MergeQueuePlan)
+	planHasConflicts := mergeQueuePlanHasConflicts(report.MergeQueuePlan, headSHA)
 	planMeta := formatMergeQueueTitleMeta(report.MergeQueuePlan, headSHA)
 
 	conclusion := "success"

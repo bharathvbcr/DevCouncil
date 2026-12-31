@@ -250,6 +250,7 @@ pub struct MergeQueuePlanReport {
     #[serde(default)]
     pub conflict_matrix: Vec<MergeQueueConflictEdge>,
     /// Targets whose merge into `base_head_sha` conflicts in `git merge-tree`.
+    /// Their conflicts with other targets are in `conflict_matrix` like any pair's.
     #[serde(default)]
     pub base_conflicts: Vec<BaseMergeConflict>,
     /// Targets whose merge was not checked, with the cause. When there is one,
@@ -1286,11 +1287,9 @@ fn run_native_git_merge_tree_with_program(
     let mut outcomes_iter = outcomes.into_iter();
 
     let mut base_conflicts = Vec::new();
-    let mut is_base_conflicting = vec![false; n];
-    for (i, (idx, _)) in effective_commits.iter().enumerate() {
+    for (idx, _) in &effective_commits {
         if let Some(outcome) = outcomes_iter.next() {
             if outcome.has_conflict {
-                is_base_conflicting[i] = true;
                 base_conflicts.push(BaseMergeConflict {
                     target: precollected[*idx].target.clone(),
                     paths: outcome.paths,
@@ -1301,7 +1300,7 @@ fn run_native_git_merge_tree_with_program(
 
     let mut pairwise_conflicts = Vec::new();
     for (&(ia, ib), outcome) in pairwise_indices.iter().zip(outcomes_iter) {
-        if outcome.has_conflict && !is_base_conflicting[ia] && !is_base_conflicting[ib] {
+        if outcome.has_conflict {
             pairwise_conflicts.push(ExternalConflictPair {
                 target_a: precollected[effective_commits[ia].0].target.clone(),
                 target_b: precollected[effective_commits[ib].0].target.clone(),
@@ -1427,13 +1426,7 @@ pub fn plan_merge_queue_from_targets(
     let mut any_truncated = targets.iter().any(|t| t.truncated);
 
     for i in 0..n {
-        if base_conflicts_by_idx.contains_key(&i) {
-            continue;
-        }
         for j in (i + 1)..n {
-            if base_conflicts_by_idx.contains_key(&j) {
-                continue;
-            }
             let a = &targets[i];
             let b = &targets[j];
             let pair_report = compare_dirty_bitmaps_with_csr_and_deltas(
@@ -3179,7 +3172,7 @@ pub fn beta() -> i32 {
 
     #[cfg(feature = "parse")]
     #[test]
-    fn stale_branch_conflicting_with_base_does_not_blame_clean_sibling() {
+    fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {
         let repo = scratch_path("stale-vs-healthy-sibling");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 0 }\n").unwrap();
@@ -3224,18 +3217,18 @@ pub fn beta() -> i32 {
         assert_eq!(report.has_conflicts, Some(true));
         assert_eq!(report.base_conflicts.len(), 1);
         assert_eq!(report.base_conflicts[0].target, "stale-pr");
-        assert!(
-            report.conflict_matrix.is_empty(),
-            "stale PR must not generate pairwise blame against healthy sibling: {:?}",
-            report.conflict_matrix
-        );
+        // healthy-pr holds main's README, so the pair does conflict. A caller that
+        // blocks on pairs has to see it whether or not stale-pr merges into main.
+        assert_eq!(report.conflict_matrix.len(), 1, "report={report:?}");
+        assert!(report.conflict_matrix[0].git_merge_tree_conflict);
+        assert_eq!(report.conflict_matrix[0].merge_tree_paths, ["README.md"]);
 
         let healthy = report
             .targets
             .iter()
             .find(|t| t.target == "healthy-pr")
             .expect("healthy-pr in targets");
-        assert_eq!(healthy.conflict_degree, 0, "healthy={healthy:?}");
+        assert_eq!(healthy.conflict_degree, 1, "healthy={healthy:?}");
         assert!(!healthy.conflicts_with_base);
         assert_eq!(healthy.batch_index, 0);
 

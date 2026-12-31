@@ -101,6 +101,28 @@ func (t MergeQueueTargetRisk) Exclusion() string {
 	}
 }
 
+// OnlyOtherBaseConflicts reports whether the plan's conflict verdict rests
+// wholly on targets other than head not merging into the base: no pair of
+// targets conflicts, and head itself merges. That is those targets' problem,
+// not head's. It is false when the plan does not hold head, or gives no base
+// conflict to explain its verdict.
+func (r *MergeQueuePlanReport) OnlyOtherBaseConflicts(head string) bool {
+	if len(r.BaseConflicts) == 0 || len(r.ConflictMatrix) > 0 {
+		return false
+	}
+	for _, c := range r.BaseConflicts {
+		if c.Target == head {
+			return false
+		}
+	}
+	for _, t := range r.Targets {
+		if t.Target == head {
+			return !t.ConflictsWithBase
+		}
+	}
+	return false
+}
+
 // MergeQueueBaseConflict is a target that does not merge cleanly into the base.
 type MergeQueueBaseConflict struct {
 	Target string   `json:"target"`

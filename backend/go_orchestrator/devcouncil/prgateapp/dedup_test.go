@@ -182,6 +182,53 @@ func TestCheckRunShowsBaseConflictsAsExcludedAndWithholdsSecretPaths(t *testing.
 	}
 }
 
+func TestCheckRunNamesASiblingsBaseConflictWithoutBlocking(t *testing.T) {
+	const sibling = "3333333333333333333333333333333333333333"
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
+	defer srv.Shutdown(context.Background())
+	report := DedupReport{HeadSHA: testHeadSHA, MergeQueuePlan: &devmap.MergeQueuePlanReport{
+		Status: "conflicts", Verified: true, HasConflicts: boolPtr(true),
+		Targets: []devmap.MergeQueueTargetRisk{
+			{Target: testHeadSHA, Rank: 1},
+			{Target: sibling, Rank: 2, BatchIndex: 1, ConflictsWithBase: true},
+		},
+		BaseConflicts: []devmap.MergeQueueBaseConflict{{Target: sibling, Paths: []string{"Cargo.toml"}}},
+	}}
+	if report.HasBlockingCollision() {
+		t.Error("a sibling's base conflict blocks this pull request")
+	}
+	cr := srv.buildDedupCheckRun(context.Background(), testHeadSHA, report)
+	if cr.Conclusion != "success" {
+		t.Errorf("conclusion = %q (%s)", cr.Conclusion, cr.Output.Title)
+	}
+	if !strings.Contains(cr.Output.Title, "1 sibling(s) conflict with the base, not blocking") {
+		t.Errorf("title does not name the sibling's conflict: %q", cr.Output.Title)
+	}
+	if !strings.Contains(cr.Output.Summary, "| `333333333333` | `Cargo.toml` |") {
+		t.Errorf("summary does not list the base conflict:\n%s", cr.Output.Summary)
+	}
+}
+
+// A plan with a sibling nobody checked fails the check, as an unread sibling
+// always did, and names the sibling.
+func TestCheckRunFailsAndNamesAnUnverifiedSibling(t *testing.T) {
+	const sibling = "3333333333333333333333333333333333333333"
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
+	defer srv.Shutdown(context.Background())
+	report := DedupReport{HeadSHA: testHeadSHA, MergeQueuePlan: &devmap.MergeQueuePlanReport{
+		Status:            "degraded",
+		Targets:           []devmap.MergeQueueTargetRisk{{Target: testHeadSHA, Rank: 1}, {Target: sibling, Rank: 2, BatchIndex: 1, MergeUnverified: true}},
+		UnverifiedTargets: []devmap.MergeQueueUnverifiedTarget{{Target: sibling}},
+	}}
+	if !report.HasBlockingCollision() || isDedupReportCacheable(report) {
+		t.Error("an unchecked sibling must block and must not be cached as a verdict")
+	}
+	cr := srv.buildDedupCheckRun(context.Background(), testHeadSHA, report)
+	if cr.Conclusion != "failure" || !strings.Contains(cr.Output.Summary, "- **Not checked:** `333333333333`") {
+		t.Errorf("conclusion = %q, summary:\n%s", cr.Conclusion, cr.Output.Summary)
+	}
+}
+
 func TestHasBlockingCollisionAndCheckRunSucceedOnCleanVerifiedMergeQueuePlan(t *testing.T) {
 	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
 	defer srv.Shutdown(context.Background())

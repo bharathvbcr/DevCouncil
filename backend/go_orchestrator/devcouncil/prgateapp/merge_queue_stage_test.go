@@ -3,8 +3,10 @@ package prgateapp
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -531,5 +533,94 @@ func TestCLIRunnerStage4ReceivesStage1MergeTreeConflictsAndSplitsBatches(t *test
 	}
 	if !foundMergeTreeEdge {
 		t.Fatalf("expected git_merge_tree_conflict=true edge in conflict_matrix, got %+v", plan.ConflictMatrix)
+	}
+}
+
+// What a sibling does to this pull request must not depend on whether the
+// sibling still merges into the base. The planner used not to look at the base,
+// so each case states the outcome its pair checks alone gave.
+func TestStaleSiblingBlocksOnlyThroughTheChecksItAlwaysHad(t *testing.T) {
+	devmapBin := testsupport.Devmap(t)
+	fx := newGitHTTPFixture(t, "")
+	lib := func(first, last string) string {
+		return "pub fn alpha() -> i32 {\n    let a = " + first + ";\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let f = " + last + ";\n    a + b + c + d + e + f\n}\n"
+	}
+	fx.commitFile("src/lib.rs", lib("1", "6"), "lib")
+	oldSHA := fx.commitFile("README.md", "status = ready\n", "readme")
+	baseSHA := fx.commitFile("README.md", "status = main\n", "main advances")
+
+	commitOn := func(branch, from string, files map[string]string) string {
+		t.Helper()
+		runGit(t, fx.workDir, "checkout", "-b", branch, from)
+		sha := from
+		for _, name := range slices.Sorted(maps.Keys(files)) {
+			sha = fx.commitFile(name, files[name], branch+" "+name)
+		}
+		return sha
+	}
+	stale := commitOn("stale", oldSHA, map[string]string{"README.md": "status = stale\n"})
+	staleAlpha := commitOn("stale-alpha", oldSHA, map[string]string{"README.md": "status = stale\n", "src/lib.rs": lib("1", "60")})
+	otherAlpha := commitOn("other-alpha", oldSHA, map[string]string{"src/lib.rs": lib("10", "6")})
+	headBehind := commitOn("head-behind", oldSHA, map[string]string{"HEAD.md": "head\n"})
+	headCurrent := commitOn("head-current", baseSHA, map[string]string{"HEAD.md": "head\n"})
+	headAlpha := commitOn("head-alpha", oldSHA, map[string]string{"src/lib.rs": lib("11", "6")})
+	fx.pushAll()
+	const missing = "dddddddddddddddddddddddddddddddddddddddd"
+
+	for _, tc := range []struct {
+		name     string
+		head     string
+		siblings []string
+		blocks   bool
+		pair     [2]string // the edge that blocks, if one does
+		reason   string    // what an unverified plan says
+	}{
+		{name: "it conflicts with the base only", head: headBehind, siblings: []string{stale}},
+		{name: "it edits the same function", head: headAlpha, siblings: []string{staleAlpha}, blocks: true, pair: [2]string{headAlpha, staleAlpha}},
+		{name: "it conflicts with a head that holds the base", head: headCurrent, siblings: []string{stale}, blocks: true, pair: [2]string{headCurrent, stale}},
+		{name: "it conflicts with another sibling", head: headBehind, siblings: []string{staleAlpha, otherAlpha}, blocks: true, pair: [2]string{staleAlpha, otherAlpha}},
+		{name: "a sibling could not be read", head: headBehind, siblings: []string{stale, missing}, blocks: true, reason: missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			runner := &CLIRunner{DevMapBin: devmapBin, BuildIndex: true, Timeout: 2 * time.Minute}
+			req := RunRequest{Owner: "acme", Repo: "demo", CloneURL: fx.cloneURL, BaseRef: "main", BaseSHA: baseSHA, HeadSHA: tc.head, PullNumber: 60, EventType: "pull_request"}
+			for i, sha := range tc.siblings {
+				if sha != missing {
+					req.Siblings = append(req.Siblings, SiblingPR{Number: 61 + i, BaseSHA: baseSHA, HeadSHA: sha})
+				}
+			}
+			checkout, err := runner.prepareCheckout(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer checkout.cleanup()
+			if slices.Contains(tc.siblings, missing) {
+				checkout.fetchedSiblings = append(checkout.fetchedSiblings, SiblingPR{Number: 69, BaseSHA: baseSHA, HeadSHA: missing})
+			}
+			plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req, DedupReport{})
+			if plan == nil {
+				t.Fatal("no merge-queue plan")
+			}
+			if plan.Verified == (tc.reason != "") || !strings.Contains(plan.DegradedReason, tc.reason) {
+				t.Fatalf("verified=%t reason=%q, want a reason naming %q", plan.Verified, plan.DegradedReason, tc.reason)
+			}
+
+			report := DedupReport{BaseSHA: baseSHA, HeadSHA: tc.head, MergeQueuePlan: plan}
+			if got := report.HasBlockingCollision(); got != tc.blocks {
+				t.Errorf("HasBlockingCollision() = %t, want %t (status %s, matrix %+v)", got, tc.blocks, plan.Status, plan.ConflictMatrix)
+			}
+			srv := NewServer(ServerConfig{WebhookSecret: testSecret})
+			defer srv.Shutdown(context.Background())
+			if cr := srv.buildDedupCheckRun(ctx, tc.head, report); (cr.Conclusion == "failure") != tc.blocks {
+				t.Errorf("conclusion = %q, want blocking %t (%s)", cr.Conclusion, tc.blocks, cr.Output.Title)
+			}
+			if tc.pair != [2]string{} && !slices.ContainsFunc(plan.ConflictMatrix, func(e devmap.MergeQueueConflictEdge) bool {
+				return [2]string{e.TargetA, e.TargetB} == tc.pair || [2]string{e.TargetB, e.TargetA} == tc.pair
+			}) {
+				t.Errorf("the plan does not report the conflict between %v: %+v", tc.pair, plan.ConflictMatrix)
+			}
+		})
 	}
 }

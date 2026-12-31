@@ -3,6 +3,7 @@ package prgate
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -134,6 +135,49 @@ func TestMergeQueuePlanShowsAStaleSiblingAsExcludedWithItsCause(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(md), "batch 2") {
 		t.Errorf("markdown names a batch that does not exist:\n%s", md)
+	}
+}
+
+// Only the head's own conflict with the base fails the check. A sibling's is
+// shown, and leaves the check as it was before the planner looked at the base.
+func TestMergeQueueCheckFailsOnBaseConflictsOfTheHeadOnly(t *testing.T) {
+	edge := devmap.MergeQueueConflictEdge{TargetA: testHead, TargetB: "feat/stale", Relation: "same_csr_node", DirectSymbolOverlap: 1}
+	for _, tc := range []struct {
+		name    string
+		stale   []string
+		targets []string
+		matrix  []devmap.MergeQueueConflictEdge
+		want    string
+	}{
+		{name: "a sibling", stale: []string{"feat/stale"}, targets: []string{testHead, "feat/stale"}, want: verify.CheckStatusPassed},
+		{name: "a sibling that also conflicts with the head", stale: []string{"feat/stale"}, targets: []string{testHead, "feat/stale"}, matrix: []devmap.MergeQueueConflictEdge{edge}, want: verify.CheckStatusFailed},
+		{name: "the head", stale: []string{testHead}, targets: []string{testHead, "feat/ok"}, want: verify.CheckStatusFailed},
+		{name: "the head and a sibling", stale: []string{"feat/stale", testHead}, targets: []string{testHead, "feat/stale"}, want: verify.CheckStatusFailed},
+		{name: "a plan that does not hold the head", stale: []string{"feat/stale"}, targets: []string{"feat/stale"}, want: verify.CheckStatusFailed},
+		{name: "a verdict with no cause", targets: []string{testHead, "feat/ok"}, want: verify.CheckStatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hasConflicts := true
+			plan := &devmap.MergeQueuePlanReport{Status: "conflicts", Verified: true, HasConflicts: &hasConflicts, ConflictMatrix: tc.matrix}
+			for _, target := range tc.targets {
+				plan.Targets = append(plan.Targets, devmap.MergeQueueTargetRisk{Target: target, ConflictsWithBase: slices.Contains(tc.stale, target)})
+			}
+			for _, target := range tc.stale {
+				plan.BaseConflicts = append(plan.BaseConflicts, devmap.MergeQueueBaseConflict{Target: target, Paths: []string{"Cargo.toml"}})
+			}
+			in := minimalCleanEvalInput()
+			in.MergeQueuePlan = plan
+			rep := Evaluate(in)
+			if c := checkStatus(t, rep, "merge_queue_plan"); c.Status != tc.want {
+				t.Errorf("merge_queue_plan = %+v, want %s", c, tc.want)
+			}
+			if rep.Outcome != OutcomeSuccess {
+				t.Errorf("outcome = %s: a verified plan is advisory here", rep.Outcome)
+			}
+			if md := RenderMarkdown(rep); len(tc.stale) > 0 && !strings.Contains(md, "**Base Conflicts**") {
+				t.Errorf("markdown does not show the base conflict:\n%s", md)
+			}
+		})
 	}
 }
 

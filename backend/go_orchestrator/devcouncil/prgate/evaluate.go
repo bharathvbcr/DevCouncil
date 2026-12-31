@@ -1356,7 +1356,7 @@ func buildPRGateChecks(
 			add("merge_queue_plan", verify.CheckStatusNotRun, "merge_queue_plan_degraded")
 		case !in.MergeQueuePlan.Verified || in.MergeQueuePlan.Status == "degraded":
 			add("merge_queue_plan", verify.CheckStatusNotRun, "merge_queue_plan_degraded")
-		case in.MergeQueuePlan.Status == "conflicts":
+		case in.MergeQueuePlan.Status == "conflicts" && !in.MergeQueuePlan.OnlyOtherBaseConflicts(in.HeadSHA):
 			add("merge_queue_plan", verify.CheckStatusFailed, "merge_queue_conflicts")
 		default:
 			add("merge_queue_plan", verify.CheckStatusPassed, "")
