@@ -286,6 +286,10 @@ func (c *GitHubClient) postCommitStatus(ctx context.Context, owner, repo, sha, s
 	if !gitrev.IsSHA40(sha) {
 		return fmt.Errorf("refusing to post commit status without a valid 40-hex SHA (got %q)", sha)
 	}
+	scrubbedDesc, err := c.Scrubber.Scrub(ctx, description)
+	if err != nil {
+		return fmt.Errorf("scrub commit status description: %w", err)
+	}
 	if target, err := validateHTTPSOrLoopbackURL(targetURL, "target_url"); err == nil {
 		targetURL = target
 	} else {
@@ -304,7 +308,7 @@ func (c *GitHubClient) postCommitStatus(ctx context.Context, owner, repo, sha, s
 	}{
 		State:       state,
 		Context:     StatusContext,
-		Description: clampDescription(description),
+		Description: clampDescription(scrubbedDesc),
 		TargetURL:   targetURL,
 	}
 	// Posting the same status twice leaves the commit in the same state.
@@ -393,9 +397,9 @@ func (c *GitHubClient) CommentBody(ctx context.Context, owner, repo string, comm
 	return comment.Body, nil
 }
 
-// EditComment replaces the body of one existing comment. It returns an error
-// wrapping ErrCommentNotFound if the comment has been deleted, so the caller
-// can fall back to UpsertStickyComment.
+// EditComment replaces the body of one existing comment after fail-closed
+// egress scrubbing. It returns an error wrapping ErrCommentNotFound if the
+// comment has been deleted, so the caller can fall back to UpsertStickyComment.
 func (c *GitHubClient) EditComment(ctx context.Context, owner, repo string, commentID int64, body string) error {
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
 		return errors.New("owner and repo are required")
@@ -403,6 +407,14 @@ func (c *GitHubClient) EditComment(ctx context.Context, owner, repo string, comm
 	if commentID <= 0 {
 		return fmt.Errorf("invalid comment ID: %d", commentID)
 	}
+	scrubbedBody, err := c.Scrubber.Scrub(ctx, body)
+	if err != nil {
+		return fmt.Errorf("scrub comment body: %w", err)
+	}
+	return c.editComment(ctx, owner, repo, commentID, enforceCommentCap(scrubbedBody))
+}
+
+func (c *GitHubClient) editComment(ctx context.Context, owner, repo string, commentID int64, body string) error {
 	base, err := c.baseURL()
 	if err != nil {
 		return err
@@ -421,15 +433,41 @@ func (c *GitHubClient) EditComment(ctx context.Context, owner, repo string, comm
 	return nil
 }
 
-// UpsertStickyComment updates the comment FindStickyComment finds, or creates
-// one if there is none.
+func (c *GitHubClient) scrubStickyComment(ctx context.Context, body string) (string, error) {
+	marker := c.marker()
+	if marker == StickyMarker {
+		return ScrubMarkdown(ctx, body, c.Scrubber)
+	}
+	scrubbed, err := c.Scrubber.Scrub(ctx, body)
+	if err != nil {
+		return "", fmt.Errorf("scrub markdown: %w", err)
+	}
+	scrubbed = enforceCommentCap(scrubbed)
+	if !strings.HasPrefix(scrubbed, marker+"\n") && scrubbed != marker {
+		return "", errors.New("scrub markdown: sticky comment marker was lost after redaction")
+	}
+	return scrubbed, nil
+}
+
+// UpsertStickyComment scrubs body fail-closed and updates the comment
+// FindStickyComment finds, or creates one if there is none.
 func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return 0, false, errors.New("owner and repo are required")
+	}
+	if prNumber <= 0 {
+		return 0, false, fmt.Errorf("invalid pull request number: %d", prNumber)
+	}
+	scrubbedBody, err := c.scrubStickyComment(ctx, body)
+	if err != nil {
+		return 0, false, err
+	}
 	existingID, _, found, err := c.FindStickyComment(ctx, owner, repo, prNumber)
 	if err != nil {
 		return 0, false, err
 	}
 	if found {
-		err := c.EditComment(ctx, owner, repo, existingID, body)
+		err := c.editComment(ctx, owner, repo, existingID, scrubbedBody)
 		if err == nil {
 			return existingID, false, nil
 		}
@@ -444,7 +482,7 @@ func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo stri
 		return 0, false, err
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
-	raw, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, issueCommentPayload{Body: body})
+	raw, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, issueCommentPayload{Body: scrubbedBody})
 	if err != nil {
 		return 0, false, err
 	}
