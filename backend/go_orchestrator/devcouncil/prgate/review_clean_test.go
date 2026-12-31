@@ -89,11 +89,14 @@ func TestCleanReviewMarkdownScrubsCleanTextOnce(t *testing.T) {
 func TestPostedReviewHasNoLiveMarkdownBehindARedaction(t *testing.T) {
 	for name, text := range map[string]string{"token": hiddenToken, "key": hiddenKey, "password": hiddenPassword} {
 		t.Run(name, func(t *testing.T) {
+			head := strings.Repeat("b", 40)
 			raw, _ := json.Marshal(map[string]any{
-				"summary":  text,
+				"schema":   ReviewSchemaVersion,
+				"head_sha": head,
+				"event":    "COMMENT",
+				"body":     text,
 				"comments": []map[string]any{{"path": "a.go", "line": 1, "severity": "nit", "category": "c", "quote": "q", "body": text}},
 			})
-			head := strings.Repeat("b", 40)
 			req, _, err := ParseManviReviewArtifact(raw, head)
 			if err != nil {
 				t.Fatal(err)

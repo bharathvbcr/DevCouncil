@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -402,6 +403,39 @@ func TestCreatePullRequestReview(t *testing.T) {
 			t.Fatal("HTTP server must not be called on validation or scrubber failure")
 		}
 	})
+}
+
+// Whatever event a caller asks for, GitHub gets a COMMENT or nothing.
+func TestCreatePullRequestReviewPostsOnlyComments(t *testing.T) {
+	var events []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got PullRequestReviewRequest
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		events = append(events, got.Event)
+		_, _ = w.Write([]byte(`{"id":1}`))
+	}))
+	defer srv.Close()
+	client := &GitHubClient{APIBase: srv.URL, Token: "ghs_review"}
+	for _, tc := range []struct {
+		event string
+		want  []string
+	}{
+		{"", []string{"COMMENT"}},
+		{"COMMENT", []string{"COMMENT"}},
+		{"REQUEST_CHANGES", []string{"COMMENT"}},
+		{"APPROVE", nil},
+		{"approve", nil},
+	} {
+		events = nil
+		_, err := client.CreatePullRequestReview(t.Context(), "octo", "repo", 42, PullRequestReviewRequest{
+			CommitID: strings.Repeat("d", 40), Body: "summary", Event: tc.event,
+		})
+		if (err != nil) != (tc.want == nil) || !reflect.DeepEqual(events, tc.want) {
+			t.Errorf("event %q: posted %q (%v), want %q", tc.event, events, err, tc.want)
+		}
+	}
 }
 
 // postedReviewBody posts body through GitHubClient and returns what GitHub got.

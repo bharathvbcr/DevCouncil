@@ -361,17 +361,19 @@ func TestValidateAndPostArtifactsResolvesAddressedThreads(t *testing.T) {
 
 	t.Run("incremental_push_resolves_only_in_scope_addressed_threads", func(t *testing.T) {
 		reviewJSON := fmt.Sprintf(`{
-			"reviewed_head_sha": %q,
+			"schema": %q,
+			"head_sha": %q,
+			"event": "COMMENT",
 			"incremental_from_sha": %q,
 			"files_reviewed": ["file01.go", "file02.go"],
 			"review_record": {"reviewers": [{"id": "r1", "status": "completed"}]},
-			"summary": "Incremental review",
+			"body": "Incremental review",
 			"comments": [{
 				"path": "file01.go", "line": 10, "side": "RIGHT",
 				"severity": "major", "category": "bug", "quote": "still bad line",
 				"body": "Still broken"
 			}]
-		}`, headSHA, lastSHA)
+		}`, ReviewSchemaVersion, headSHA, lastSHA)
 
 		client := &threadAwarePostClient{
 			headSHA:    headSHA,
@@ -407,11 +409,13 @@ func TestValidateAndPostArtifactsResolvesAddressedThreads(t *testing.T) {
 
 	t.Run("clean_push_zero_findings_resolves_addressed_threads_without_empty_review", func(t *testing.T) {
 		reviewJSON := fmt.Sprintf(`{
-			"reviewed_head_sha": %q,
+			"schema": %q,
+			"head_sha": %q,
+			"event": "COMMENT",
 			"review_record": {"reviewers": [{"id": "r1", "status": "completed"}]},
-			"summary": "",
+			"body": "",
 			"comments": []
-		}`, headSHA)
+		}`, ReviewSchemaVersion, headSHA)
 
 		client := &threadAwarePostClient{
 			headSHA:    headSHA,
@@ -611,7 +615,7 @@ func TestPostKeepsThreadsOpenWhenAFindingCannotBeMatched(t *testing.T) {
 		"a reviewer failed":            {record("failed", "file01.go:3"), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			req, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{"reviewed_head_sha":"`+headSHA+`",`+tc.extra+`}`), headSHA, nil)
+			req, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{"schema":"`+ReviewSchemaVersion+`","head_sha":"`+headSHA+`","event":"COMMENT",`+tc.extra+`}`), headSHA, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -668,11 +672,12 @@ func TestReviewWithAGapResolvesNothing(t *testing.T) {
 		"findings over cap":    {reviewer + `,"findings_over_cap":32`, true},
 		"reviewers at cap":     {reviewer + `,"reviewers_at_cap":1`, true},
 		"degraded":             {reviewer + `,"degraded":[{"code":"response_format_dropped"}]`, true},
-		"no record":            {`"summary":"ok"`, true},
+		"no record":            {`"body":"ok"`, true},
 		"no reviewer":          {`"review_kind":"deterministic","review_record":{"reviewers":[]}`, true},
 		"only the triage step": {`"review_record":{"reviewers":[{"id":"t","persona":"lappi-pr-triage","status":"completed"}]}`, true},
 	} {
-		_, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{`+tc.extra+`}`), strings.Repeat("b", 40), nil)
+		head := strings.Repeat("b", 40)
+		_, _, scope, err := parseManviReviewArtifactWithScope([]byte(`{"schema":"`+ReviewSchemaVersion+`","head_sha":"`+head+`","event":"COMMENT",`+tc.extra+`}`), head, nil)
 		if err != nil || scope.Incomplete != tc.want {
 			t.Errorf("%s: incomplete = %v, want %v (%v)", name, scope.Incomplete, tc.want, err)
 		}
@@ -715,7 +720,7 @@ func TestRefusedThreadResolutionIsReportedOnce(t *testing.T) {
 			}{&fakePostClient{livePR: &PullRequestInfo{HeadSHA: head, HeadRepoID: 500, BaseRepoID: 100}}, &threadGraphQL{&GitHubClient{APIBase: srv.URL, Token: "test-token"}}}
 			dir := t.TempDir()
 			writeValidArtifacts(t, dir, head, base, 99, 500, 100)
-			review := `{"review_record":{"reviewers":[{"id":"r1","status":"completed"}]}}`
+			review := `{"schema":"` + ReviewSchemaVersion + `","head_sha":"` + head + `","event":"COMMENT","review_record":{"reviewers":[{"id":"r1","status":"completed"}]}}`
 			if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), []byte(review), 0o600); err != nil {
 				t.Fatal(err)
 			}

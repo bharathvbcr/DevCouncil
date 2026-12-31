@@ -164,7 +164,7 @@ func TestSelectNewFindings(t *testing.T) {
 func TestAnEarlierNitDoesNotHideABlocker(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	review := func(severity, body string) PullRequestReviewRequest {
-		raw, _ := json.Marshal(map[string]any{"summary": "S", "comments": []map[string]any{
+		raw, _ := json.Marshal(map[string]any{"schema": ReviewSchemaVersion, "head_sha": head, "event": "COMMENT", "body": "S", "comments": []map[string]any{
 			{"path": "a.go", "line": 3, "severity": severity, "category": "correctness", "quote": "return run(cmd)", "body": body},
 		}})
 		req, _, err := ParseManviReviewArtifact(raw, head)
@@ -333,15 +333,19 @@ func TestPreparePullRequestReview(t *testing.T) {
 // A long summary is cut at its end, and with it nothing that a reader can find
 // nowhere else.
 func TestLongFencedSummaryKeepsTheListedFindings(t *testing.T) {
+	head := strings.Repeat("a", 40)
 	raw, _ := json.Marshal(map[string]any{
-		"summary":  "Trace:\n\n```\n" + strings.Repeat("goroutine 1 [running]\n", 3000) + "```\n",
+		"schema":   ReviewSchemaVersion,
+		"head_sha": head,
+		"event":    "COMMENT",
+		"body":     "Trace:\n\n```\n" + strings.Repeat("goroutine 1 [running]\n", 3000) + "```\n",
 		"comments": []map[string]any{{"path": "a.go", "line": 3, "severity": "blocker", "category": "auth", "quote": "if admin", "body": "Auth bypass"}},
 		"review_record": map[string]any{"findings": []map[string]any{
 			{"id": "f-2", "severity": "blocker", "location": "b.go:9", "summary": "Nil map write"},
 		}},
 		"unanchored_findings": []string{"f-2"},
 	})
-	req, _, err := ParseManviReviewArtifact(raw, strings.Repeat("a", 40))
+	req, _, err := ParseManviReviewArtifact(raw, head)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,8 +375,18 @@ func TestUnplacedFindingsAreListedInTheReview(t *testing.T) {
 	}
 	prepare := func(artifact map[string]any) (PullRequestReviewRequest, bool) {
 		t.Helper()
+		head := strings.Repeat("a", 40)
+		if _, ok := artifact["schema"]; !ok {
+			artifact["schema"] = ReviewSchemaVersion
+		}
+		if _, ok := artifact["head_sha"]; !ok {
+			artifact["head_sha"] = head
+		}
+		if _, ok := artifact["event"]; !ok {
+			artifact["event"] = "COMMENT"
+		}
 		raw, _ := json.Marshal(artifact)
-		req, _, err := ParseManviReviewArtifact(raw, strings.Repeat("a", 40))
+		req, _, err := ParseManviReviewArtifact(raw, head)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -396,7 +410,7 @@ func TestUnplacedFindingsAreListedInTheReview(t *testing.T) {
 	// Text that starts without a fence shows its own first line, cleaned.
 	record[1]["summary"] = "Ask @octocat, " + token + " <img src=x>\nsecond line"
 	got, _ = prepare(map[string]any{
-		"summary": "S", "review_record": map[string]any{"findings": record}, "unanchored_findings": []string{"f-2"},
+		"body": "S", "review_record": map[string]any{"findings": record}, "unanchored_findings": []string{"f-2"},
 	})
 	if strings.Contains(got.Body, "Ab3Ab3") || strings.Contains(got.Body, "second line") || !strings.Contains(got.Body, "- blocker `dir/b.go`: Ask `@octocat`, ") ||
 		!strings.HasSuffix(got.Body, "\n\nS") {
@@ -411,7 +425,7 @@ func TestUnplacedFindingsAreListedInTheReview(t *testing.T) {
 		many = append(many, map[string]any{"id": ids[i], "severity": "nit", "location": strings.Repeat("d/", 1500) + "a.go:1", "summary": strings.Repeat("long ", 100)})
 	}
 	many[59]["severity"] = "blocker"
-	got, _ = prepare(map[string]any{"summary": "S", "review_record": map[string]any{"findings": many}, "unanchored_findings": ids})
+	got, _ = prepare(map[string]any{"body": "S", "review_record": map[string]any{"findings": many}, "unanchored_findings": ids})
 	if strings.Count(got.Body, "\n- ") != MaxPullRequestReviewComments+1 || !strings.Contains(got.Body, "instead._\n\n- blocker `") ||
 		!strings.Contains(got.Body, "- and 10 more\n") || !strings.HasSuffix(got.Body, "\n\nS") || len(got.Body) > 30_000 {
 		t.Errorf("%d bytes: %.300q", len(got.Body), got.Body)
@@ -420,10 +434,10 @@ func TestUnplacedFindingsAreListedInTheReview(t *testing.T) {
 	// An artifact without these fields, or with others in their place, gives the
 	// review it always did.
 	for name, artifact := range map[string]map[string]any{
-		"no fields":    {"summary": "S"},
-		"no record":    {"summary": "S", "unanchored_findings": []string{"f-1"}},
-		"no list":      {"summary": "S", "review_record": map[string]any{"findings": record}},
-		"other shapes": {"summary": "S", "review_record": "none", "unanchored_findings": map[string]any{}},
+		"no fields":    {"body": "S"},
+		"no record":    {"body": "S", "unanchored_findings": []string{"f-1"}},
+		"no list":      {"body": "S", "review_record": map[string]any{"findings": record}},
+		"other shapes": {"body": "S", "review_record": "none", "unanchored_findings": map[string]any{}},
 	} {
 		if got, ok := prepare(artifact); !ok || got.Body != "S" {
 			t.Errorf("%s: ok = %v, body = %q", name, ok, got.Body)
@@ -461,7 +475,7 @@ func TestScrubKeepsOneFindingMarkerLast(t *testing.T) {
 
 func TestParseManviReviewArtifactRendersFindings(t *testing.T) {
 	head := strings.Repeat("b", 40)
-	raw := `{"reviewed_head_sha":"` + head + `","summary":"Hi @octocat <img src=x> ` + "<!-- devcouncil:pr-gate -->" + `",
+	raw := `{"schema":"` + ReviewSchemaVersion + `","head_sha":"` + head + `","event":"COMMENT","body":"Hi @octocat <img src=x> ` + "<!-- devcouncil:pr-gate -->" + `",
 		"comments":[{"path":"a.go","line":3,"side":"RIGHT","severity":"major","persona":"security",
 		"category":"auth","confidence":"medium","quote":"if ok {","body":"**[security · major]** Missing check"}]}`
 	req, reviewed, err := ParseManviReviewArtifact([]byte(raw), head)
@@ -487,11 +501,15 @@ func TestParseManviReviewArtifactRedactsBeforeSanitizing(t *testing.T) {
 	if redacted, err := redact.ScrubFallback(dsn); err != nil || strings.Contains(redacted, secret) {
 		t.Skip("the built-in patterns do not cover connection strings")
 	}
+	head := strings.Repeat("b", 40)
 	raw, _ := json.Marshal(map[string]any{
-		"summary":  "uses " + dsn,
+		"schema":   ReviewSchemaVersion,
+		"head_sha": head,
+		"event":    "COMMENT",
+		"body":     "uses " + dsn,
 		"comments": []map[string]any{{"path": "a.go", "line": 1, "body": "uses " + dsn}},
 	})
-	req, _, err := ParseManviReviewArtifact(raw, strings.Repeat("b", 40))
+	req, _, err := ParseManviReviewArtifact(raw, head)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +580,7 @@ func TestValidateAndPostArtifactsSkipsRepeatsAndBounds(t *testing.T) {
 		})
 	}
 	comments[59]["severity"] = "blocker"
-	raw, _ := json.Marshal(map[string]any{"reviewed_head_sha": head, "summary": "S", "comments": comments})
+	raw, _ := json.Marshal(map[string]any{"schema": ReviewSchemaVersion, "head_sha": head, "event": "COMMENT", "body": "S", "comments": comments})
 	if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
