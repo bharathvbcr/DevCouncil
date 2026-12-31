@@ -33,6 +33,24 @@ impl std::fmt::Display for MergeQueuePlanExit {
 
 impl std::error::Error for MergeQueuePlanExit {}
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaneMode {
+    /// Partition targets into connected-component subsystem lanes (default).
+    Subsystem,
+    /// Pack all targets into a single flat lane.
+    Flat,
+}
+
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|e| format!("invalid --max-batch-size '{raw}': {e}"))?;
+    if val == 0 {
+        return Err("--max-batch-size must be at least 1".to_string());
+    }
+    Ok(val)
+}
+
 #[derive(clap::Args)]
 #[group(id = "MergeQueuePlan")]
 pub(crate) struct Args {
@@ -68,6 +86,17 @@ pub(crate) struct Args {
     /// the daemon stops a query after 30 seconds.
     #[arg(long, default_value_t = devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS)]
     pub(crate) budget_ms: u64,
+    /// Maximum number of targets per compatible batch (>= 1; unbounded if omitted).
+    #[arg(long, value_parser = parse_positive_usize)]
+    pub(crate) max_batch_size: Option<usize>,
+    /// Lane partitioning mode: `subsystem` isolates disjoint subsystems into parallel
+    /// lanes (default); `flat` packs all targets into a single lane.
+    #[arg(long, value_enum, default_value_t = LaneMode::Subsystem)]
+    pub(crate) lane_mode: LaneMode,
+    /// Resolve graph-reachable affected tests per batch (fails closed to
+    /// `full_suite_required = true` when unavailable, truncated, or touching build manifests).
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_affected_tests: bool,
 }
 
 fn load_external_conflicts_file(
@@ -186,6 +215,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         budget_ms: args.budget_ms,
         include_merge_tree: !args.no_merge_tree,
         block_on_1hop: args.block_on_1hop,
+        max_batch_size: args.max_batch_size,
+        group_by_subsystem: args.lane_mode == LaneMode::Subsystem,
+        include_affected_tests: args.include_affected_tests,
         external_conflicts,
         ..Default::default()
     };
@@ -271,11 +303,36 @@ fn emit_human(report: &devmap_query::MergeQueuePlanReport) {
         }
     }
     for batch in &report.compatible_batches {
+        let mut details = vec![format!("max_risk={}", batch.max_risk_score)];
+        if !batch.lane_id.is_empty() {
+            details.push(format!("lane={}", batch.lane_id));
+        }
+        if !batch.depends_on_batches.is_empty() {
+            let deps: Vec<String> = batch
+                .depends_on_batches
+                .iter()
+                .map(|d| d.to_string())
+                .collect();
+            details.push(format!("deps=[{}]", deps.join(",")));
+        }
+        if batch.full_suite_required {
+            if let Some(reason) = &batch.affected_tests_fallback_reason {
+                details.push(format!("full_suite_required=true ({reason})"));
+            } else {
+                details.push("full_suite_required=true".to_string());
+            }
+        } else if !batch.affected_tests.is_empty() {
+            details.push(format!(
+                "affected_tests={} [{}]",
+                batch.affected_tests.len(),
+                batch.affected_tests.join(", ")
+            ));
+        }
         outln!(
-            "  [BATCH {}] {} (max_risk={})",
+            "  [BATCH {}] {} ({})",
             batch.batch_index,
             batch.targets.join(", "),
-            batch.max_risk_score,
+            details.join(" "),
         );
     }
 }

@@ -885,3 +885,313 @@ pub mod caller;
         "expected validation error mentioning budget_ms, got stderr={bad_stderr}"
     );
 }
+
+#[test]
+fn devmap_merge_queue_plan_cli_scope_lanes_batch_caps_and_affected_tests() {
+    let scratch = ScratchArea::new("lanes-affected");
+    let repo = scratch.0.join("repo");
+    fs::create_dir_all(repo.join("api")).expect("mkdir api");
+    fs::create_dir_all(repo.join("docs")).expect("mkdir docs");
+    fs::create_dir_all(repo.join("web")).expect("mkdir web");
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"multi-sub\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    // 3 api modules + 1 api test file
+    fs::write(repo.join("api/auth.rs"), "pub fn api_auth() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        repo.join("api/orders.rs"),
+        "pub fn api_orders() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("api/billing.rs"),
+        "pub fn api_billing() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("api/api_test.rs"),
+        "\
+#[test]
+fn test_api_all() {
+    let _ = api_auth();
+    let _ = api_orders();
+    let _ = api_billing();
+}
+",
+    )
+    .unwrap();
+
+    // 2 docs modules + 1 docs test file
+    fs::write(
+        repo.join("docs/intro.rs"),
+        "pub fn docs_intro() -> i32 { 10 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("docs/guide.rs"),
+        "pub fn docs_guide() -> i32 { 20 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("docs/docs_test.rs"),
+        "\
+#[test]
+fn test_docs_all() {
+    let _ = docs_intro();
+    let _ = docs_guide();
+}
+",
+    )
+    .unwrap();
+
+    // 1 web module + 1 web test file
+    fs::write(repo.join("web/app.rs"), "pub fn web_app() -> i32 { 100 }\n").unwrap();
+    fs::write(
+        repo.join("web/web_test.rs"),
+        "\
+#[test]
+fn test_web_all() {
+    let _ = web_app();
+}
+",
+    )
+    .unwrap();
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init multi-subsystem repo"]);
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let root_str = repo.to_str().unwrap();
+
+    let build = Command::new(bin)
+        .args(["--root", root_str, "build", "--json"])
+        .output()
+        .expect("run devmap build");
+    assert!(
+        build.status.success(),
+        "devmap build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 6-branch fixture: 3 api/, 2 docs/, 1 web/
+    let edits = [
+        ("api-1", "api/auth.rs", "pub fn api_auth() -> i32 { 11 }\n"),
+        (
+            "api-2",
+            "api/orders.rs",
+            "pub fn api_orders() -> i32 { 22 }\n",
+        ),
+        (
+            "api-3",
+            "api/billing.rs",
+            "pub fn api_billing() -> i32 { 33 }\n",
+        ),
+        (
+            "docs-1",
+            "docs/intro.rs",
+            "pub fn docs_intro() -> i32 { 110 }\n",
+        ),
+        (
+            "docs-2",
+            "docs/guide.rs",
+            "pub fn docs_guide() -> i32 { 220 }\n",
+        ),
+        ("web-1", "web/app.rs", "pub fn web_app() -> i32 { 101 }\n"),
+    ];
+    for (branch, path, content) in edits {
+        run_git(&repo, &["checkout", "main"]);
+        run_git(&repo, &["checkout", "-b", branch]);
+        fs::write(repo.join(path), content).unwrap();
+        run_git(&repo, &["commit", "-am", branch]);
+    }
+    // 7th branch touching unindexed build manifest Cargo.toml for fail-closed test.
+    run_git(&repo, &["checkout", "main"]);
+    run_git(&repo, &["checkout", "-b", "manifest-1"]);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"multi-sub\"\nversion = \"0.2.0\"\n",
+    )
+    .unwrap();
+    run_git(&repo, &["commit", "-am", "manifest bump"]);
+    run_git(&repo, &["checkout", "main"]);
+
+    // 1. Subsystem lane mode + --max-batch-size 2 + --include-affected-tests --json
+    let out = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "api-1",
+            "api-2",
+            "api-3",
+            "docs-1",
+            "docs-2",
+            "web-1",
+            "--base-ref",
+            "main",
+            "--max-batch-size",
+            "2",
+            "--lane-mode",
+            "subsystem",
+            "--include-affected-tests",
+            "--json",
+        ])
+        .output()
+        .expect("run merge-queue-plan with lanes and affected tests");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0 for clean 6-branch plan, stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse 6-branch plan json");
+    let batches = json["compatible_batches"]
+        .as_array()
+        .expect("compatible_batches array");
+    assert_eq!(
+        batches.len(),
+        4,
+        "expected 4 batches (2 api + 1 docs + 1 web): {json}"
+    );
+
+    let mut lane_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let total_repo_tests = 3usize;
+    for batch in batches {
+        let lane = batch["lane_id"].as_str().expect("lane_id string");
+        lane_ids.insert(lane.to_string());
+        let targets = batch["targets"].as_array().expect("targets array");
+        assert!(
+            targets.len() <= 2,
+            "batch exceeded --max-batch-size 2: {batch}"
+        );
+        let scopes = batch["scopes"].as_array().expect("scopes array");
+        assert_eq!(
+            scopes.len(),
+            1,
+            "disjoint subsystem batch must have 0 unrelated drag-ins: {batch}"
+        );
+        assert_eq!(
+            batch["full_suite_required"], false,
+            "indexed disjoint batch should not require full suite: {batch}"
+        );
+        let affected = batch["affected_tests"]
+            .as_array()
+            .expect("affected_tests array");
+        assert!(
+            !affected.is_empty(),
+            "expected graph-reachable affected tests for lane {lane}: {batch}"
+        );
+        // At least 50% test reduction on disjoint subsystem batches (1 of 3 tests = 66.7% reduction).
+        assert!(
+            affected.len() * 2 <= total_repo_tests,
+            "expected >=50% test reduction on disjoint lane {lane}, got {affected:?}"
+        );
+        let expected_test = format!("{lane}/{lane}_test.rs");
+        assert!(
+            affected
+                .iter()
+                .any(|t| t.as_str() == Some(expected_test.as_str())),
+            "expected {expected_test} in affected_tests for lane {lane}, got {affected:?}"
+        );
+    }
+    assert_eq!(
+        lane_ids,
+        std::collections::BTreeSet::from([
+            "api".to_string(),
+            "docs".to_string(),
+            "web".to_string(),
+        ])
+    );
+
+    // 2. Flat lane mode with --max-batch-size 2 -> 3 batches, all lane_id == "flat".
+    let flat = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "api-1",
+            "api-2",
+            "api-3",
+            "docs-1",
+            "docs-2",
+            "web-1",
+            "--base-ref",
+            "main",
+            "--max-batch-size",
+            "2",
+            "--lane-mode",
+            "flat",
+            "--json",
+        ])
+        .output()
+        .expect("run flat merge-queue-plan");
+    assert_eq!(flat.status.code(), Some(0));
+    let flat_json: serde_json::Value =
+        serde_json::from_slice(&flat.stdout).expect("parse flat json");
+    let flat_batches = flat_json["compatible_batches"].as_array().unwrap();
+    assert_eq!(flat_batches.len(), 3);
+    for b in flat_batches {
+        assert_eq!(b["lane_id"], "flat");
+        assert!(b["targets"].as_array().unwrap().len() <= 2);
+    }
+
+    // 3. Fail-closed on build manifest (Cargo.toml) + human output check.
+    let manifest_out = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "manifest-1",
+            "--base-ref",
+            "main",
+            "--include-affected-tests",
+            "--json",
+        ])
+        .output()
+        .expect("run manifest merge-queue-plan");
+    assert_eq!(manifest_out.status.code(), Some(0));
+    let manifest_json: serde_json::Value =
+        serde_json::from_slice(&manifest_out.stdout).expect("parse manifest json");
+    let m_batch = &manifest_json["compatible_batches"][0];
+    assert_eq!(m_batch["full_suite_required"], true, "batch={m_batch}");
+    assert!(
+        m_batch["affected_tests_fallback_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected non-empty fallback reason: {m_batch}"
+    );
+
+    let human = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "api-1",
+            "manifest-1",
+            "--base-ref",
+            "main",
+            "--include-affected-tests",
+        ])
+        .output()
+        .expect("run human merge-queue-plan");
+    assert_eq!(human.status.code(), Some(0));
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human_stdout.contains("lane=api"),
+        "expected lane=api in human output:\n{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("affected_tests="),
+        "expected affected_tests summary in human output:\n{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("full_suite_required=true"),
+        "expected full_suite_required=true in human output:\n{human_stdout}"
+    );
+}

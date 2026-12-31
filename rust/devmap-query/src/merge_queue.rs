@@ -11,8 +11,8 @@
 //! returns `status = "degraded"`, `verified = false`, and `has_conflicts = None` so callers
 //! fall back safely to `git merge-tree` and FIFO ordering.
 
-use crate::engine::StoreQueryEngine;
-use crate::model::{IndexState, RecoveryAction, SourceFreshness};
+use crate::engine::{StoreQueryEngine, MAX_NEIGHBOR_TARGETS};
+use crate::model::{IndexState, RecoveryAction, ResolutionAvailability, SourceFreshness};
 use crate::overlay::{
     compare_dirty_bitmaps_with_csr_and_deltas, delta_target_matches_symbol, symbol_leaf_name,
     CsrDigestLookup, RoaringBitmap, SemanticSymbolLink, SemanticSymbolRef, TargetConflictDelta,
@@ -44,6 +44,9 @@ const BLAST_IMPACT_TOKEN_BUDGET: u32 = 4_000;
 const BLAST_IMPACT_MIN_CONFIDENCE: f32 = 0.5;
 const BLAST_IMPACT_MAX_DEPTH: usize = 3;
 const MAX_BLAST_SEEDS_PER_TARGET: usize = 64;
+const AFFECTED_TESTS_TOKEN_BUDGET: u32 = 8_000;
+const AFFECTED_TESTS_MIN_CONFIDENCE: f32 = 0.0;
+const AFFECTED_TESTS_MAX_DEPTH: usize = 3;
 
 /// External (non-CSR) conflict pair supplied by a caller such as `git merge-tree`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +91,20 @@ pub struct MergeQueuePlanOptions {
     /// ordering preferences in `recommended_order` without splitting batches.
     #[serde(default)]
     pub block_on_1hop: bool,
+    /// Optional cap on the number of targets placed into a single compatible batch.
+    /// `None` preserves unbounded greedy independent-set packing.
+    #[serde(default)]
+    pub max_batch_size: Option<usize>,
+    /// When `true`, partition targets into connected-component subsystem lanes
+    /// so disjoint subsystems land in parallel without unrelated drag-ins.
+    /// When `false` (default for library callers), pack all targets in a single `"flat"` lane.
+    #[serde(default)]
+    pub group_by_subsystem: bool,
+    /// When `true`, resolve graph-reachable affected tests per compatible batch
+    /// (failing closed to `full_suite_required = true` on unavailable, truncated,
+    /// timed-out, or unindexed-manifest batches).
+    #[serde(default)]
+    pub include_affected_tests: bool,
 }
 
 fn default_diagnostics_limit() -> usize {
@@ -117,6 +134,9 @@ impl Default for MergeQueuePlanOptions {
             hot_files: BTreeMap::new(),
             include_merge_tree: true,
             block_on_1hop: false,
+            max_batch_size: None,
+            group_by_subsystem: false,
+            include_affected_tests: false,
         }
     }
 }
@@ -176,6 +196,24 @@ pub struct CompatibleBatch {
     pub targets: Vec<String>,
     pub max_risk_score: u64,
     pub total_risk_score: u64,
+    /// Deterministic connected-component lane identifier (e.g. `"api"`, `"docs"`, `"web"`, `"flat"`).
+    #[serde(default)]
+    pub lane_id: String,
+    /// Sorted top-level subsystem prefixes touched by targets in this batch.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Batch indices that must land before this batch due to hard conflicts or prerequisites.
+    #[serde(default)]
+    pub depends_on_batches: Vec<usize>,
+    /// Graph-reachable affected test file paths for this batch when `include_affected_tests` is enabled.
+    #[serde(default)]
+    pub affected_tests: Vec<String>,
+    /// Fail-closed flag indicating the CI runner must execute the full repository test suite.
+    #[serde(default)]
+    pub full_suite_required: bool,
+    /// Human-readable reason explaining why `full_suite_required` was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_tests_fallback_reason: Option<String>,
 }
 
 /// Full N-by-N merge-queue plan returned by [`plan_merge_queue`].
@@ -276,6 +314,7 @@ pub struct PrecollectedMergeTarget {
     pub delta: TargetConflictDelta,
     pub touched_files: BTreeSet<String>,
     pub blast_radius: usize,
+    pub blast_radius_nodes: BTreeSet<String>,
     pub truncated: bool,
 }
 
@@ -509,8 +548,8 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
 
         // Compute layered blast radius once per target using `impact_layered_many`.
         let seeds = collect_blast_seeds(&col.node_symbols, &col.touched_files);
-        let blast_radius = if seeds.is_empty() {
-            0
+        let (blast_radius, blast_radius_nodes) = if seeds.is_empty() {
+            (0, BTreeSet::new())
         } else {
             match engine.impact_layered_many(
                 &seeds,
@@ -518,8 +557,16 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
                 BLAST_IMPACT_MIN_CONFIDENCE,
                 BLAST_IMPACT_MAX_DEPTH,
             ) {
-                Ok(layered) => layered.blast_radius.total_impacted as usize,
-                Err(_) => 0,
+                Ok(layered) => {
+                    let mut impacted_nodes = BTreeSet::new();
+                    for layer in &layered.blast_radius.layers.items {
+                        for node in &layer.nodes {
+                            impacted_nodes.insert(node.clone());
+                        }
+                    }
+                    (layered.blast_radius.total_impacted as usize, impacted_nodes)
+                }
+                Err(_) => (0, BTreeSet::new()),
             }
         };
 
@@ -539,6 +586,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             delta: col.delta,
             touched_files: col.touched_files,
             blast_radius,
+            blast_radius_nodes,
             truncated: col.truncated,
         });
     }
@@ -629,6 +677,9 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     report.truncated = report.truncated || truncated;
     report.fail_closed_when_truncated();
     apply_head_drift(&mut report);
+    if opts.include_affected_tests {
+        populate_batch_affected_tests(engine, &precollected, &mut report, deadline)?;
+    }
     Ok(report)
 }
 
@@ -1206,9 +1257,23 @@ pub fn plan_merge_queue_from_targets(
         }
     }
 
+    // Partition targets into connected-component subsystem lanes (or a single flat lane).
+    let target_scopes: Vec<BTreeSet<String>> = targets.iter().map(collect_target_scopes).collect();
+    let (target_lane, lane_names) = partition_targets_into_lanes(
+        targets,
+        &target_scopes,
+        &conflict_adj,
+        &order_topo_edges,
+        csr,
+        opts.group_by_subsystem,
+    );
+
     // Deterministic greedy independent-set partitioning into compatible batches,
-    // constrained to preserve hard topological prerequisite ordering across batches.
+    // constrained to preserve hard topological prerequisite ordering across batches,
+    // isolate disjoint subsystem lanes, and respect `max_batch_size`.
+    let max_batch_cap = opts.max_batch_size.map(|c| c.max(1));
     let mut batch_members: Vec<Vec<usize>> = Vec::new();
+    let mut batch_lanes: Vec<usize> = Vec::new();
     let mut assigned_batch: Vec<usize> = vec![0; n];
     let mut is_assigned: Vec<bool> = vec![false; n];
     for item in &scored {
@@ -1218,8 +1283,15 @@ pub fn plan_merge_queue_from_targets(
             .map(|&u| assigned_batch[u] + 1)
             .max()
             .unwrap_or(0);
+        let item_lane = target_lane[item.idx];
         let mut placed = None;
         for (b_idx, members) in batch_members.iter_mut().enumerate().skip(min_batch) {
+            if batch_lanes[b_idx] != item_lane {
+                continue;
+            }
+            if max_batch_cap.is_some_and(|cap| members.len() >= cap) {
+                continue;
+            }
             let compatible = members.iter().all(|m| !conflict_adj[item.idx].contains(m));
             if compatible {
                 members.push(item.idx);
@@ -1232,6 +1304,7 @@ pub fn plan_merge_queue_from_targets(
             None => {
                 let next = batch_members.len();
                 batch_members.push(vec![item.idx]);
+                batch_lanes.push(item_lane);
                 next
             }
         };
@@ -1253,6 +1326,25 @@ pub fn plan_merge_queue_from_targets(
                 .iter()
                 .filter_map(|i| risk_by_idx.get(i).copied())
                 .fold(0u64, u64::saturating_add);
+            let mut scopes_set: BTreeSet<String> = BTreeSet::new();
+            let mut deps_set: BTreeSet<usize> = BTreeSet::new();
+            for &member_idx in &members {
+                scopes_set.extend(target_scopes[member_idx].iter().cloned());
+                for &u in &prereqs[member_idx] {
+                    if assigned_batch[u] < batch_index {
+                        deps_set.insert(assigned_batch[u]);
+                    }
+                }
+                for &u in &conflict_adj[member_idx] {
+                    if assigned_batch[u] < batch_index {
+                        deps_set.insert(assigned_batch[u]);
+                    }
+                }
+            }
+            let lane_id = lane_names
+                .get(batch_lanes[batch_index])
+                .cloned()
+                .unwrap_or_else(|| "flat".to_string());
             let batch_targets = members
                 .into_iter()
                 .map(|i| targets[i].target.clone())
@@ -1262,6 +1354,12 @@ pub fn plan_merge_queue_from_targets(
                 targets: batch_targets,
                 max_risk_score,
                 total_risk_score,
+                lane_id,
+                scopes: scopes_set.into_iter().collect(),
+                depends_on_batches: deps_set.into_iter().collect(),
+                affected_tests: Vec::new(),
+                full_suite_required: false,
+                affected_tests_fallback_reason: None,
             }
         })
         .collect();
@@ -1327,6 +1425,440 @@ pub fn plan_merge_queue_from_targets(
         advisory_links,
         compatible_batches,
     }
+}
+
+fn extract_subsystem_scope(path: &str) -> String {
+    let trimmed = path.trim().trim_start_matches("./").trim_start_matches('/');
+    if trimmed.is_empty() {
+        return "root".to_string();
+    }
+    match trimmed.find(['/', '\\']) {
+        Some(idx) if idx > 0 => trimmed[..idx].to_string(),
+        _ => "root".to_string(),
+    }
+}
+
+fn collect_target_scopes(target: &PrecollectedMergeTarget) -> BTreeSet<String> {
+    let mut scopes = BTreeSet::new();
+    for path in target
+        .touched_files
+        .iter()
+        .chain(target.delta.added_files.iter())
+    {
+        if !path.trim().is_empty() {
+            scopes.insert(extract_subsystem_scope(path));
+        }
+    }
+    if scopes.is_empty() {
+        for sym in target.node_symbols.values() {
+            if !sym.file_path.trim().is_empty() {
+                scopes.insert(extract_subsystem_scope(&sym.file_path));
+            }
+        }
+    }
+    scopes
+}
+
+fn partition_targets_into_lanes(
+    targets: &[PrecollectedMergeTarget],
+    target_scopes: &[BTreeSet<String>],
+    conflict_adj: &[BTreeSet<usize>],
+    order_topo_edges: &[BTreeSet<usize>],
+    csr: &CsrGraphReader,
+    group_by_subsystem: bool,
+) -> (Vec<usize>, Vec<String>) {
+    let n = targets.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if !group_by_subsystem {
+        return (vec![0; n], vec!["flat".to_string()]);
+    }
+
+    struct DisjointSet {
+        parent: Vec<usize>,
+    }
+    impl DisjointSet {
+        fn new(n: usize) -> Self {
+            Self {
+                parent: (0..n).collect(),
+            }
+        }
+        fn find(&mut self, mut x: usize) -> usize {
+            while self.parent[x] != x {
+                let p = self.parent[x];
+                self.parent[x] = self.parent[p];
+                x = p;
+            }
+            x
+        }
+        fn union(&mut self, a: usize, b: usize) {
+            let ra = self.find(a);
+            let rb = self.find(b);
+            if ra != rb {
+                if ra < rb {
+                    self.parent[rb] = ra;
+                } else {
+                    self.parent[ra] = rb;
+                }
+            }
+        }
+    }
+
+    let mut dsu = DisjointSet::new(n);
+
+    // 1. Conflict edges and 1-hop dependency edges connect targets into one lane.
+    for i in 0..n {
+        for &j in &conflict_adj[i] {
+            dsu.union(i, j);
+        }
+        for &j in &order_topo_edges[i] {
+            dsu.union(i, j);
+        }
+    }
+
+    // 2. Shared top-level subsystem prefixes connect targets into one lane.
+    let mut first_by_scope: HashMap<&str, usize> = HashMap::new();
+    for (i, scopes) in target_scopes.iter().enumerate() {
+        for scope in scopes {
+            if let Some(&prev) = first_by_scope.get(scope.as_str()) {
+                dsu.union(prev, i);
+            } else {
+                first_by_scope.insert(scope.as_str(), i);
+            }
+        }
+    }
+
+    // 3. Shared blast-radius overlap (from layered impact or CSR reachability) connects targets.
+    let mut first_by_blast_node: HashMap<&str, usize> = HashMap::new();
+    let mut first_by_csr_node: HashMap<u32, usize> = HashMap::new();
+    for (i, target) in targets.iter().enumerate() {
+        for node in &target.blast_radius_nodes {
+            if let Some(&prev) = first_by_blast_node.get(node.as_str()) {
+                dsu.union(prev, i);
+            } else {
+                first_by_blast_node.insert(node.as_str(), i);
+            }
+        }
+        for dirty_node in target.dirty.to_vec() {
+            for reached in csr.bfs_reachability(dirty_node, BLAST_IMPACT_MAX_DEPTH) {
+                if let Some(&prev) = first_by_csr_node.get(&reached) {
+                    dsu.union(prev, i);
+                } else {
+                    first_by_csr_node.insert(reached, i);
+                }
+            }
+        }
+    }
+
+    let mut comp_scopes: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    let mut roots: Vec<usize> = Vec::with_capacity(n);
+    for (i, scopes) in target_scopes.iter().enumerate() {
+        let root = dsu.find(i);
+        roots.push(root);
+        comp_scopes
+            .entry(root)
+            .or_default()
+            .extend(scopes.iter().cloned());
+    }
+
+    let mut root_to_lane: HashMap<usize, usize> = HashMap::new();
+    let mut lane_names: Vec<String> = Vec::with_capacity(comp_scopes.len());
+    for (root, scopes) in comp_scopes {
+        let lane_idx = lane_names.len();
+        root_to_lane.insert(root, lane_idx);
+        let lane_name = if scopes.is_empty() {
+            format!("lane-{lane_idx}")
+        } else {
+            scopes.into_iter().collect::<Vec<_>>().join("+")
+        };
+        lane_names.push(lane_name);
+    }
+
+    let target_lane = roots.into_iter().map(|r| root_to_lane[&r]).collect();
+    (target_lane, lane_names)
+}
+
+/// Returns `true` when `path` is a build manifest, dependency lockfile, CI workflow,
+/// or configuration file that is not covered by the symbol call graph, requiring a
+/// fail-closed full-suite fallback for selective test execution.
+fn is_unindexed_build_or_config_file(path: &str) -> bool {
+    let normalized = path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    if normalized.starts_with(".github/workflows/")
+        || normalized.starts_with(".cargo/")
+        || normalized.starts_with(".circleci/")
+    {
+        return true;
+    }
+    let file_name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    matches!(
+        file_name,
+        "cargo.toml"
+            | "cargo.lock"
+            | "build.rs"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
+            | "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "tsconfig.json"
+            | "go.mod"
+            | "go.sum"
+            | "go.work"
+            | "go.work.sum"
+            | "pyproject.toml"
+            | "setup.py"
+            | "setup.cfg"
+            | "requirements.txt"
+            | "poetry.lock"
+            | "pipfile"
+            | "pipfile.lock"
+            | "makefile"
+            | "gnumakefile"
+            | "cmakelists.txt"
+            | "build"
+            | "build.bazel"
+            | "workspace"
+            | "workspace.bazel"
+            | "module.bazel"
+            | "dockerfile"
+            | "docker-compose.yml"
+            | "docker-compose.yaml"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gemfile"
+            | "gemfile.lock"
+    ) || file_name.ends_with(".toml")
+        || file_name.ends_with(".yaml")
+        || file_name.ends_with(".yml")
+        || file_name.ends_with(".json")
+        || file_name.ends_with(".mk")
+        || file_name.ends_with(".cmake")
+        || file_name.ends_with(".bazel")
+        || file_name.ends_with(".bzl")
+        || file_name.ends_with(".csproj")
+        || file_name.ends_with(".sln")
+}
+
+fn collect_batch_affected_seeds(
+    batch_targets: &[String],
+    target_by_name: &HashMap<&str, &PrecollectedMergeTarget>,
+) -> Vec<String> {
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    for name in batch_targets {
+        let Some(target) = target_by_name.get(name.as_str()) else {
+            continue;
+        };
+        let mut files_with_symbols: BTreeSet<&str> = BTreeSet::new();
+        for sym in target.node_symbols.values() {
+            if !sym.qualified_name.is_empty() {
+                seeds.insert(sym.qualified_name.clone());
+            }
+            if !sym.file_path.is_empty() {
+                files_with_symbols.insert(sym.file_path.as_str());
+            }
+        }
+        for path in target
+            .touched_files
+            .iter()
+            .chain(target.delta.added_files.iter())
+        {
+            if !path.is_empty() && !files_with_symbols.contains(path.as_str()) {
+                seeds.insert(path.clone());
+            }
+        }
+    }
+    seeds.into_iter().collect()
+}
+
+fn populate_batch_affected_tests(
+    engine: &StoreQueryEngine<'_>,
+    precollected: &[PrecollectedMergeTarget],
+    report: &mut MergeQueuePlanReport,
+    deadline: Instant,
+) -> Result<()> {
+    if report.compatible_batches.is_empty() {
+        return Ok(());
+    }
+    if report.truncated || report.status == "degraded" {
+        let reason = report
+            .degraded_reason
+            .clone()
+            .unwrap_or_else(|| "merge-queue plan is degraded or truncated".to_string());
+        for batch in &mut report.compatible_batches {
+            batch.full_suite_required = true;
+            batch.affected_tests_fallback_reason = Some(reason.clone());
+        }
+        return Ok(());
+    }
+
+    let test_symbols = match engine.latest_test_entry_symbols() {
+        Ok(syms) => syms,
+        Err(err) => {
+            if err
+                .downcast_ref::<crate::cancel::QueryCancelled>()
+                .is_some()
+            {
+                return Err(err);
+            }
+            let reason = format!("failed to preload test entry symbols: {err}");
+            for batch in &mut report.compatible_batches {
+                batch.full_suite_required = true;
+                batch.affected_tests_fallback_reason = Some(reason.clone());
+            }
+            return Ok(());
+        }
+    };
+
+    let target_by_name: HashMap<&str, &PrecollectedMergeTarget> = precollected
+        .iter()
+        .map(|t| (t.target.as_str(), t))
+        .collect();
+
+    for batch in &mut report.compatible_batches {
+        engine.cancel().check()?;
+        if Instant::now() >= deadline {
+            batch.full_suite_required = true;
+            batch.affected_tests_fallback_reason = Some(
+                "wall-clock budget expired before affected-test resolution completed".to_string(),
+            );
+            continue;
+        }
+
+        let mut unindexed_manifests: BTreeSet<String> = BTreeSet::new();
+        for name in &batch.targets {
+            if let Some(target) = target_by_name.get(name.as_str()) {
+                for path in target
+                    .touched_files
+                    .iter()
+                    .chain(target.delta.added_files.iter())
+                {
+                    if is_unindexed_build_or_config_file(path) {
+                        unindexed_manifests.insert(path.clone());
+                    }
+                }
+            }
+        }
+        if !unindexed_manifests.is_empty() {
+            let paths: Vec<String> = unindexed_manifests.into_iter().collect();
+            batch.full_suite_required = true;
+            batch.affected_tests_fallback_reason = Some(format!(
+                "batch touches unindexed build or config file(s): {}",
+                paths.join(", ")
+            ));
+            continue;
+        }
+
+        let seeds = collect_batch_affected_seeds(&batch.targets, &target_by_name);
+        if seeds.is_empty() {
+            batch.full_suite_required = true;
+            batch.affected_tests_fallback_reason = Some(
+                "batch has no resolvable code symbols or files for affected-test mapping"
+                    .to_string(),
+            );
+            continue;
+        }
+
+        let mut nearest_by_path: BTreeMap<String, usize> = BTreeMap::new();
+        let mut fallback_reason: Option<String> = None;
+
+        for chunk in seeds.chunks(MAX_NEIGHBOR_TARGETS) {
+            engine.cancel().check()?;
+            if Instant::now() >= deadline {
+                fallback_reason =
+                    Some("wall-clock budget expired during affected-test resolution".to_string());
+                break;
+            }
+            match engine.affected_tests_with_symbols(
+                chunk,
+                AFFECTED_TESTS_TOKEN_BUDGET,
+                AFFECTED_TESTS_MIN_CONFIDENCE,
+                AFFECTED_TESTS_MAX_DEPTH,
+                &test_symbols,
+            ) {
+                Ok(affected) => {
+                    if let ResolutionAvailability::Unavailable { reason } =
+                        &affected.tests.resolution
+                    {
+                        fallback_reason = Some(reason.clone());
+                        break;
+                    }
+                    if affected.tests.truncated {
+                        fallback_reason =
+                            Some("affected-test list truncated by token budget".to_string());
+                        break;
+                    }
+                    if let Some(reason) = &affected.tests.walk_incomplete {
+                        fallback_reason =
+                            Some(format!("affected-test graph walk incomplete: {reason}"));
+                        break;
+                    }
+                    if affected.blast_radius.nodes_omitted > 0
+                        || affected.blast_radius.seeds_omitted > 0
+                    {
+                        fallback_reason = Some(
+                            "affected-test blast-radius walk omitted nodes or seeds".to_string(),
+                        );
+                        break;
+                    }
+                    if !affected.blast_radius.unmatched_targets.is_empty() {
+                        fallback_reason = Some(format!(
+                            "unmatched affected-test seed(s): {}",
+                            affected.blast_radius.unmatched_targets.join(", ")
+                        ));
+                        break;
+                    }
+                    for item in affected.tests.items {
+                        nearest_by_path
+                            .entry(item.path)
+                            .and_modify(|d| *d = (*d).min(item.depth))
+                            .or_insert(item.depth);
+                    }
+                }
+                Err(err) => {
+                    if err
+                        .downcast_ref::<crate::cancel::QueryCancelled>()
+                        .is_some()
+                    {
+                        return Err(err);
+                    }
+                    fallback_reason = Some(format!("affected_tests_with_symbols failed: {err}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(reason) = fallback_reason {
+            batch.affected_tests.clear();
+            batch.full_suite_required = true;
+            batch.affected_tests_fallback_reason = Some(reason);
+        } else {
+            let mut ranked: Vec<(usize, String)> = nearest_by_path
+                .into_iter()
+                .map(|(path, depth)| (depth, path))
+                .collect();
+            ranked.sort();
+            batch.affected_tests = ranked.into_iter().map(|(_, path)| path).collect();
+            batch.full_suite_required = false;
+            batch.affected_tests_fallback_reason = None;
+        }
+    }
+
+    Ok(())
 }
 
 fn detect_1hop_direction(
@@ -1749,6 +2281,7 @@ mod tests {
             delta,
             touched_files,
             blast_radius,
+            blast_radius_nodes: BTreeSet::new(),
             truncated: false,
         }
     }
@@ -3714,6 +4247,324 @@ pub fn handle(v: i32) -> i32 {
                 .any(|e| e.git_merge_tree_conflict),
             "expected the directory-rename conflict: {:?}",
             report.conflict_matrix
+        );
+    }
+
+    #[test]
+    fn six_branch_fixture_isolates_disjoint_subsystem_lanes_and_caps_batch_size() {
+        let csr = build_csr(6, &[]);
+        let targets = vec![
+            make_target("api-1", &[0], &["api/auth.rs"], &[], 1),
+            make_target("api-2", &[1], &["api/orders.rs"], &[], 1),
+            make_target("api-3", &[2], &["api/billing.rs"], &[], 1),
+            make_target("docs-1", &[3], &["docs/intro.rs"], &[], 0),
+            make_target("docs-2", &[4], &["docs/guide.rs"], &[], 0),
+            make_target("web-1", &[5], &["web/app.rs"], &[], 1),
+        ];
+
+        // Subsystem lane mode with max_batch_size = 2:
+        // - 3 disjoint lanes ("api", "docs", "web")
+        // - zero batches exceeding 2 targets
+        // - 0 unrelated subsystem drag-ins (every batch touches exactly 1 scope)
+        let opts = MergeQueuePlanOptions {
+            max_batch_size: Some(2),
+            group_by_subsystem: true,
+            ..Default::default()
+        };
+        let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+        assert_plan_verification(&report, "clean");
+
+        let lane_ids: BTreeSet<&str> = report
+            .compatible_batches
+            .iter()
+            .map(|b| b.lane_id.as_str())
+            .collect();
+        assert_eq!(
+            lane_ids,
+            BTreeSet::from(["api", "docs", "web"]),
+            "expected 3 disjoint subsystem lanes, got {:?}",
+            report.compatible_batches
+        );
+        // api (3 targets, cap 2) -> 2 batches; docs (2 targets, cap 2) -> 1 batch; web (1 target) -> 1 batch.
+        assert_eq!(report.compatible_batches.len(), 4);
+        for batch in &report.compatible_batches {
+            assert!(
+                batch.targets.len() <= 2,
+                "batch {} exceeded max_batch_size=2: {:?}",
+                batch.batch_index,
+                batch.targets
+            );
+            assert_eq!(
+                batch.scopes.len(),
+                1,
+                "batch {} dragged in unrelated subsystems: {:?}",
+                batch.batch_index,
+                batch.scopes
+            );
+            assert!(
+                batch.depends_on_batches.is_empty(),
+                "conflict-free batches should have no prerequisite dependencies: {:?}",
+                batch
+            );
+        }
+
+        // Flat lane mode with max_batch_size = 2 packs all 6 targets into 3 batches of 2.
+        let flat_opts = MergeQueuePlanOptions {
+            max_batch_size: Some(2),
+            group_by_subsystem: false,
+            ..Default::default()
+        };
+        let flat_report = plan_merge_queue_from_targets(&targets, &csr, None, &flat_opts, None);
+        assert_eq!(flat_report.compatible_batches.len(), 3);
+        for batch in &flat_report.compatible_batches {
+            assert_eq!(batch.lane_id, "flat");
+            assert!(batch.targets.len() <= 2);
+        }
+    }
+
+    #[test]
+    fn shared_blast_radius_overlap_merges_subsystems_into_single_lane() {
+        // Node 0 (api/) and node 1 (web/) both reach shared node 2 via CSR edges.
+        let csr = build_csr(4, &[(0, 2), (1, 2)]);
+        let targets = vec![
+            make_target("api-1", &[0], &["api/service.rs"], &[], 2),
+            make_target("web-1", &[1], &["web/client.rs"], &[], 2),
+            make_target("docs-1", &[3], &["docs/readme.rs"], &[], 0),
+        ];
+
+        let opts = MergeQueuePlanOptions {
+            group_by_subsystem: true,
+            ..Default::default()
+        };
+        let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+        assert_plan_verification(&report, "clean");
+
+        let lane_ids: BTreeSet<&str> = report
+            .compatible_batches
+            .iter()
+            .map(|b| b.lane_id.as_str())
+            .collect();
+        assert_eq!(
+            lane_ids,
+            BTreeSet::from(["api+web", "docs"]),
+            "api and web share CSR blast-radius node 2 and must share a lane: {:?}",
+            report.compatible_batches
+        );
+    }
+
+    #[test]
+    fn cross_batch_hard_conflicts_and_prerequisites_record_acyclic_depends_on_batches() {
+        // Node 1 (caller) calls node 2 (callee); hard conflict splits them across batches.
+        // Node 0 is shared by direct_a and direct_b.
+        let csr = build_csr(4, &[(1, 2)]);
+        let targets = vec![
+            make_target("api-caller", &[1], &["api/caller.rs"], &[], 1),
+            make_target("api-callee", &[2], &["api/callee.rs"], &[], 3),
+            make_target("docs-a", &[0], &["docs/a.rs"], &[], 1),
+            make_target("docs-b", &[0], &["docs/b.rs"], &[], 2),
+        ];
+
+        let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
+            group_by_subsystem: true,
+            ..Default::default()
+        };
+        let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+        assert_plan_verification(&report, "conflicts");
+
+        let batch_of = |name: &str| -> usize {
+            report
+                .compatible_batches
+                .iter()
+                .find(|b| b.targets.iter().any(|t| t == name))
+                .map(|b| b.batch_index)
+                .expect("target must be assigned to a batch")
+        };
+
+        let callee_batch = batch_of("api-callee");
+        let caller_batch = batch_of("api-caller");
+        assert!(
+            callee_batch < caller_batch,
+            "callee must land before caller"
+        );
+        assert!(
+            report.compatible_batches[caller_batch]
+                .depends_on_batches
+                .contains(&callee_batch),
+            "caller batch must depend on callee batch: {:?}",
+            report.compatible_batches
+        );
+
+        let docs_a_batch = batch_of("docs-a");
+        let docs_b_batch = batch_of("docs-b");
+        assert_ne!(docs_a_batch, docs_b_batch);
+        let (earlier, later) = if docs_a_batch < docs_b_batch {
+            (docs_a_batch, docs_b_batch)
+        } else {
+            (docs_b_batch, docs_a_batch)
+        };
+        assert!(
+            report.compatible_batches[later]
+                .depends_on_batches
+                .contains(&earlier),
+            "conflicting docs batch must depend on earlier docs batch: {:?}",
+            report.compatible_batches
+        );
+
+        // Verify strict acyclicity: every dependency index is strictly less than batch_index.
+        for batch in &report.compatible_batches {
+            for &dep in &batch.depends_on_batches {
+                assert!(
+                    dep < batch.batch_index,
+                    "batch DAG cycle or self-edge detected: batch {} depends on {}",
+                    batch.batch_index,
+                    dep
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn include_affected_tests_fails_closed_on_build_manifest_and_budget_expiry() {
+        let repo = scratch_path("mq-affected-fail-closed");
+        std::fs::create_dir_all(repo.join("api")).unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("api/handler.rs"),
+            "pub fn handle() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("api/handler_test.rs"),
+            "#[test]\nfn test_handle() { assert_eq!(handle(), 1); }\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) =
+            index_git_tree_at_head(&repo, &["api/handler.rs", "api/handler_test.rs"]);
+
+        // Branch touching Cargo.toml (unindexed build manifest) must fail closed.
+        run_git_ok(&repo, &["checkout", "-b", "br-manifest"]);
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "bump version"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &["br-manifest".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                include_affected_tests: true,
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.compatible_batches.len(), 1);
+        let batch = &report.compatible_batches[0];
+        assert!(
+            batch.full_suite_required,
+            "touching Cargo.toml must fail closed to full_suite_required=true: {batch:?}"
+        );
+        assert!(
+            batch
+                .affected_tests_fallback_reason
+                .as_deref()
+                .is_some_and(|r| !r.is_empty()),
+            "expected non-empty affected_tests_fallback_reason: {batch:?}"
+        );
+    }
+
+    #[test]
+    fn compatible_batch_deserializes_legacy_json_with_clean_defaults() {
+        let legacy = serde_json::json!({
+            "batch_index": 0,
+            "targets": ["br-a", "br-b"],
+            "max_risk_score": 12,
+            "total_risk_score": 20
+        });
+        let batch: CompatibleBatch =
+            serde_json::from_value(legacy).expect("legacy CompatibleBatch JSON must deserialize");
+        assert_eq!(batch.batch_index, 0);
+        assert_eq!(batch.targets, vec!["br-a", "br-b"]);
+        assert_eq!(batch.lane_id, "");
+        assert!(batch.scopes.is_empty());
+        assert!(batch.depends_on_batches.is_empty());
+        assert!(batch.affected_tests.is_empty());
+        assert!(!batch.full_suite_required);
+        assert!(batch.affected_tests_fallback_reason.is_none());
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn populate_batch_affected_tests_fails_closed_when_budget_expired() {
+        let repo = scratch_path("mq-affected-budget-expired");
+        std::fs::create_dir_all(repo.join("api")).unwrap();
+        std::fs::write(
+            repo.join("api/handler.rs"),
+            "pub fn handle() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["api/handler.rs"]);
+
+        run_git_ok(&repo, &["checkout", "-b", "br-api"]);
+        std::fs::write(
+            repo.join("api/handler.rs"),
+            "pub fn handle() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "edit api"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+        let engine = StoreQueryEngine::new(&store);
+        let mut report = plan_merge_queue(
+            &repo,
+            &store,
+            &["br-api".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                include_affected_tests: false,
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let expired_deadline = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        populate_batch_affected_tests(&engine, &[], &mut report, expired_deadline)
+            .expect("populate_batch_affected_tests");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.compatible_batches.len(), 1);
+        let batch = &report.compatible_batches[0];
+        assert!(
+            batch.full_suite_required,
+            "expired wall-clock budget must fail closed: {batch:?}"
+        );
+        assert!(
+            batch
+                .affected_tests_fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("budget")),
+            "expected budget expiry reason, got: {batch:?}"
         );
     }
 }
