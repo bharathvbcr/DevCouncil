@@ -276,7 +276,8 @@ and hosted GitHub App server (`cmd/devcouncil-app`,
 - **Incremental reviews & thread resolution:** `prgateapp` starts a review at the
   head of the last clean, complete review of the same base branch
   (`last_reviewed_sha`), and reviews the full `base..head` after a review with
-  findings, a force-push or an unreachable commit. `prgate` renders GitHub
+  findings, one without a passed isolation probe and two completed reviewers, a
+  force-push or an unreachable commit. `prgate` renders GitHub
   suggestion blocks for single-line patches (`review_render.go`). Addressed
   review threads are resolved via GraphQL `ResolveReviewThread`
   (`github_request.go`), and unmatched threads stay open.

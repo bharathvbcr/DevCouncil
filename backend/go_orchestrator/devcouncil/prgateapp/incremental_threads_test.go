@@ -345,6 +345,7 @@ func TestPostInlineReviewResolvesAddressedThreadsOnIncrementalAndCleanPush(t *te
 
 	// 1. Incremental push with 1 active finding in file01.go and 2 reviewed files:
 	// resolves PRRT_fixed only, keeps PRRT_active, PRRT_human, and all 8 untouched threads open.
+	isolated := dc.ReviewIsolation{Probe: dc.IsolationPassed}
 	incPayload := ReviewCallbackPayload{
 		JobID:              "job-inc-1",
 		InstallationID:     1,
@@ -356,7 +357,7 @@ func TestPostInlineReviewResolvesAddressedThreadsOnIncrementalAndCleanPush(t *te
 		HeadSHA:            headSHA,
 		IncrementalFromSHA: lastSHA,
 		FilesReviewed:      []string{"file01.go", "file02.go"},
-		ReviewRecord:       dc.ReviewRecord{Reviewers: []dc.ReviewerRun{{ID: "r1", Status: dc.ReviewerCompleted}}},
+		ReviewRecord:       dc.ReviewRecord{Isolation: isolated, Reviewers: []dc.ReviewerRun{{ID: "r1", Status: dc.ReviewerCompleted}, {ID: "r2", Status: dc.ReviewerCompleted}}},
 	}
 	placed := []PRReviewComment{{
 		Path: "file01.go", Line: 12, Side: "RIGHT", Severity: "major",
@@ -529,7 +530,8 @@ func TestThreadsStayOpenWhenAFindingCannotBeMatched(t *testing.T) {
 	headSHA := strings.Repeat("b", 40)
 	fp := prgate.FindingFingerprint("file01.go", "bug", "old quote")
 	other := prgate.FindingFingerprint("file02.go", "bug", "other quote")
-	finished := []dc.ReviewerRun{{ID: "r1", Status: dc.ReviewerCompleted}}
+	isolated := dc.ReviewIsolation{Probe: dc.IsolationPassed}
+	finished := []dc.ReviewerRun{{ID: "r1", Status: dc.ReviewerCompleted}, {ID: "r2", Status: dc.ReviewerCompleted}}
 	open := func(location string) []dc.ReviewFinding {
 		return []dc.ReviewFinding{{ID: "f1", Severity: dc.SeverityMajor, Resolution: dc.ResolutionOpen, Summary: "Still bad", Location: location}}
 	}
@@ -539,12 +541,12 @@ func TestThreadsStayOpenWhenAFindingCannotBeMatched(t *testing.T) {
 		whole  bool
 		want   []string
 	}{
-		"clean":                       {dc.ReviewRecord{Reviewers: finished}, "", true, []string{"one", "two"}},
-		"same file, no quote":         {dc.ReviewRecord{Reviewers: finished, Findings: open("file01.go:3")}, "", true, []string{"two"}},
-		"same file, no line":          {dc.ReviewRecord{Reviewers: finished, Findings: open("file01.go")}, "", true, []string{"two"}},
-		"no file":                     {dc.ReviewRecord{Reviewers: finished, Findings: open("")}, "", true, nil},
-		"a reviewer failed":           {dc.ReviewRecord{Reviewers: append(slices.Clone(finished), dc.ReviewerRun{ID: "r2", Status: dc.ReviewerFailed})}, "", false, nil},
-		"the worker reported a fault": {dc.ReviewRecord{Reviewers: finished}, "budget spent", false, nil},
+		"clean":                       {dc.ReviewRecord{Isolation: isolated, Reviewers: finished}, "", true, []string{"one", "two"}},
+		"same file, no quote":         {dc.ReviewRecord{Isolation: isolated, Reviewers: finished, Findings: open("file01.go:3")}, "", true, []string{"two"}},
+		"same file, no line":          {dc.ReviewRecord{Isolation: isolated, Reviewers: finished, Findings: open("file01.go")}, "", true, []string{"two"}},
+		"no file":                     {dc.ReviewRecord{Isolation: isolated, Reviewers: finished, Findings: open("")}, "", true, nil},
+		"a reviewer failed":           {dc.ReviewRecord{Isolation: isolated, Reviewers: append(slices.Clone(finished), dc.ReviewerRun{ID: "r3", Status: dc.ReviewerFailed})}, "", false, nil},
+		"the worker reported a fault": {dc.ReviewRecord{Isolation: isolated, Reviewers: finished}, "budget spent", false, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			gh := &threadCapableMockGitHub{headSHA: headSHA, threads: []prgate.ReviewThread{

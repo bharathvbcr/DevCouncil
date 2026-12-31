@@ -959,6 +959,66 @@ func TestReviewCallbackEnforcesIsolationAndQuorum(t *testing.T) {
 			},
 			forbidSummary: []string{"- **Gate failure:**"},
 		},
+		{
+			name:      "triage_only",
+			isolation: dc.ReviewIsolation{Probe: dc.IsolationPassed, Detail: "isolated"},
+			reviewers: []dc.ReviewerRun{
+				{ID: "triage", Persona: prgate.ManviTriagePersona, Model: "m", Status: dc.ReviewerCompleted},
+			},
+			wantConclusion:  "failure",
+			wantTitleSubs:   []string{"0 of 0 reviewer(s) completed; need at least 2"},
+			wantSummarySubs: []string{"- **Reviewers:** 0 of 0 completed (minimum 2)", "reviewer quorum not met: 0 of 0 completed"},
+		},
+		{
+			name:      "triage_and_one_reviewer",
+			isolation: dc.ReviewIsolation{Probe: dc.IsolationPassed, Detail: "isolated"},
+			reviewers: []dc.ReviewerRun{
+				{ID: "triage", Persona: prgate.ManviTriagePersona, Model: "m", Status: dc.ReviewerCompleted},
+				{ID: "security", Persona: "security", Model: "m", Status: dc.ReviewerCompleted},
+			},
+			wantConclusion:  "failure",
+			wantTitleSubs:   []string{"1 of 1 reviewer(s) completed; need at least 2"},
+			wantSummarySubs: []string{"- **Reviewers:** 1 of 1 completed (minimum 2)", "reviewer quorum not met: 1 of 1 completed"},
+		},
+		{
+			name:      "triage_one_completed_one_failed",
+			isolation: dc.ReviewIsolation{Probe: dc.IsolationPassed, Detail: "isolated"},
+			reviewers: []dc.ReviewerRun{
+				{ID: "triage", Persona: prgate.ManviTriagePersona, Model: "m", Status: dc.ReviewerCompleted},
+				{ID: "security", Persona: "security", Model: "m", Status: dc.ReviewerCompleted},
+				{ID: "correctness", Persona: "correctness", Model: "m", Status: dc.ReviewerFailed},
+			},
+			wantConclusion:  "failure",
+			wantTitleSubs:   []string{"1 of 2 reviewer(s) completed; need at least 2"},
+			wantSummarySubs: []string{"- **Reviewers:** 1 of 2 completed (minimum 2)", "reviewer quorum not met: 1 of 2 completed"},
+		},
+		{
+			name:      "triage_and_two_reviewers",
+			isolation: dc.ReviewIsolation{Probe: dc.IsolationPassed, Detail: "isolated"},
+			reviewers: []dc.ReviewerRun{
+				{ID: "triage", Persona: prgate.ManviTriagePersona, Model: "m", Status: dc.ReviewerCompleted},
+				{ID: "security", Persona: "security", Model: "m", Status: dc.ReviewerCompleted},
+				{ID: "correctness", Persona: "correctness", Model: "m", Status: dc.ReviewerCompleted},
+			},
+			wantConclusion:  "success",
+			wantTitleSubs:   []string{"passed (2 of 2 reviewer(s) completed)"},
+			wantSummarySubs: []string{"- **Reviewers:** 2 of 2 completed (minimum 2)"},
+			forbidSummary:   []string{"**Gate failure:**"},
+		},
+		// Enough completed. That one failed stays visible.
+		{
+			name:      "three_reviewers_one_failed",
+			isolation: dc.ReviewIsolation{Probe: dc.IsolationPassed, Detail: "isolated"},
+			reviewers: []dc.ReviewerRun{
+				{ID: "security", Persona: "security", Model: "m", Status: dc.ReviewerCompleted},
+				{ID: "correctness", Persona: "correctness", Model: "m", Status: dc.ReviewerCompleted},
+				{ID: "tests", Persona: "tests", Model: "m", Status: dc.ReviewerFailed},
+			},
+			wantConclusion:  "success",
+			wantTitleSubs:   []string{"passed (2 of 3 reviewer(s) completed)"},
+			wantSummarySubs: []string{"- **Reviewers:** 2 of 3 completed (minimum 2)"},
+			forbidSummary:   []string{"**Gate failure:**"},
+		},
 	}
 
 	for i, tc := range cases {
