@@ -115,6 +115,7 @@ func (g CommandGate) gitPatternViolation(args []shellWord) (RuleID, string) {
 	unjudged := ask.firstCheckoutWord()
 	if unjudged != "" && !slices.Contains(operands, unjudged) {
 		operands = append(operands, unjudged)
+		ask.eitherWay = unjudged
 	}
 	for _, operand := range operands {
 		named, judged := operand, operand != unjudged
@@ -466,57 +467,73 @@ type gitQuestion struct {
 	sub      string      // the subcommand
 	args     []shellWord // what follows it
 	operands []string    // the paths and patterns nobody has judged yet
-	time     *LineTime
+	// eitherWay is the one of operands that stands where checkout takes a
+	// revision too, or "". Git reads it as the one that is there when it runs, and
+	// an earlier command of the line may have moved the other away.
+	eitherWay string
+	time      *LineTime
 }
 
 // reached asks git which files the command would change and reports the first
 // protected one. An answer that did not come, or was cut short, is a refusal:
 // nobody knows what the command would touch.
+//
+// The line is asked about in each way it can be read, and one that reaches a
+// protected file is enough: files of the revision they are restored from count,
+// and a word that may be a revision or a path is asked about as both.
 func (q gitQuestion) reached() (RuleID, string) {
 	first := q.source()
-	rule, reason, known := q.reachedFrom(first)
+	rule, reason, known := q.reachedIn(first)
 	if rule != "" {
 		return rule, reason
 	}
-	// That is one reading of the line. Git may read another revision in it.
+	if !known || q.eitherWay != "" {
+		paths := q
+		if first != "" && !slices.Contains(q.operands, first) {
+			// No revision, so a path, or an error git reports itself.
+			paths.operands = append(slices.Clone(q.operands), first)
+		}
+		rule, reason, answered := paths.list()
+		if !answered && rule == "" {
+			return paths.unchecked(gitListedNothing)
+		}
+		if rule != "" {
+			return rule, reason
+		}
+	}
+	// That is one reading of the options. Git may read another revision in them.
 	source, explicit := q.revision()
 	if source == "" || source == first && known {
 		return "", ""
 	}
-	base, resolved, answered := q.resolve(source)
-	switch {
-	case !answered:
+	spelled, resolved, answered := q.resolve(source)
+	if !answered {
 		return q.unchecked(gitListedNothing)
-	case resolved:
-		if rule, reason, answered := q.list("--with-tree=" + base); answered || rule != "" {
+	}
+	if resolved && spelled != first {
+		if rule, reason, known := q.reachedIn(spelled); known || rule != "" {
 			return rule, reason
 		}
 	}
 	// Git takes nothing from a revision that is not there. An earlier command of
 	// the line may still make it, and then nobody has seen what is in it.
-	if explicit && source == base {
+	if explicit && !(source == "-" && q.sub == "checkout") {
 		return RuleSecretPath, q.named() + " could not be checked for protected files (git knows no revision `" + clipForReason(source) +
 			"` yet). Run what creates it first, as a command of its own."
 	}
 	return "", ""
 }
 
-// reachedFrom is reached for files taken from source, or from the index when it
-// is "". known is whether git knows source.
-func (q gitQuestion) reachedFrom(source string) (rule RuleID, reason string, known bool) {
-	if source != "" {
-		// Files of the revision they are restored from count too. A word that
-		// is no revision is a path, or an error git reports itself.
-		if rule, reason, answered := q.list("--with-tree=" + source); answered || rule != "" {
-			return rule, reason, answered
-		}
-		q.operands = append(slices.Clone(q.operands), source)
+// reachedIn is reached for files taken from the revision source. known is false
+// when git knows no such revision, or nothing is taken from it.
+func (q gitQuestion) reachedIn(source string) (rule RuleID, reason string, known bool) {
+	if q.eitherWay != "" { // here it is the revision
+		q.operands = slices.DeleteFunc(slices.Clone(q.operands), func(operand string) bool { return operand == q.eitherWay })
 	}
-	rule, reason, answered := q.list()
-	if !answered && rule == "" {
-		rule, reason = q.unchecked(gitListedNothing)
+	if source == "" || len(q.operands) == 0 {
+		return "", "", false
 	}
-	return rule, reason, false
+	return q.list("--with-tree=" + source)
 }
 
 // revision is the one git takes the files from, by its own reading of the
@@ -538,7 +555,7 @@ func (q gitQuestion) revision() (word string, explicit bool) {
 		}
 		word = p.operands[0]
 		explicit = p.operandAt[0] < p.end
-		if !explicit && (p.end >= 0 || word == q.firstCheckoutWord()) {
+		if !explicit && p.end >= 0 {
 			return "", false // it is a path
 		}
 	}
@@ -551,7 +568,9 @@ func (q gitQuestion) revision() (word string, explicit bool) {
 
 // resolve spells source for `git ls-files`, which knows neither the `-` of
 // checkout nor the `A...B` of both commands. Any other word is returned as it is.
-// answered is false when git did not say in time.
+// resolved is false when there is no such commit. answered is false when git did
+// not say in time, or knows the name of a commit it does not have: in a partial
+// clone the command itself would fetch that one.
 func (q gitQuestion) resolve(source string) (revision string, resolved, answered bool) {
 	if source == "-" && q.sub == "checkout" {
 		return "@{-1}", true, true
@@ -583,22 +602,27 @@ func (q gitQuestion) resolve(source string) (revision string, resolved, answered
 	}
 	cmd := gitCommand(ctx, git, askingGitEnv(), "-C", dir, "merge-base", "--all", one, other)
 	cmd.WaitDelay = time.Second
-	bases := &proc.CappedBuffer{Limit: maxWildcardComplaint}
-	cmd.Stdout = bases
+	bases, complaint := &proc.CappedBuffer{Limit: maxWildcardComplaint}, &proc.CappedBuffer{Limit: maxWildcardComplaint}
+	cmd.Stdout, cmd.Stderr = bases, complaint
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	if timedOut || ctx.Err() != nil {
 		return late()
 	}
 	// Git takes files from a merge base only when there is exactly one.
 	base := strings.TrimSpace(bases.String())
-	return base, err == nil && isObjectID(base), true
+	said := complaint.String()
+	answered = err == nil || !strings.Contains(said, "fatal:") || strings.Contains(said, "Not a valid object name")
+	return base, err == nil && isObjectID(base), answered
 }
 
-// askingGitEnv is the environment of a git that is only asked something.
+// askingGitEnv is the environment of a git that is only asked something. Such a
+// git does not fetch what a partial clone lacks: a fetch runs the programs the
+// repository's configuration names, core.sshCommand for one. A git before 2.45
+// may not know GIT_NO_LAZY_FETCH, so no way to fetch is allowed either.
 func askingGitEnv() []string {
 	return append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		return strings.HasPrefix(pair, "GIT_")
-	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none", "LC_ALL=C")
 }
 
 func (q gitQuestion) unchecked(why string) (RuleID, string) {
@@ -627,15 +651,16 @@ func (q gitQuestion) source() string {
 			}
 		}
 	}
-	if hasExpansion(word) || slices.Contains(q.operands, word) {
+	if hasExpansion(word) || word != q.eitherWay && slices.Contains(q.operands, word) {
 		return ""
 	}
 	return word
 }
 
 // list runs `git ls-files` for the operands and stops at the first protected
-// path. answered is false when git refused the question; what ran past the bound
-// is reported as a refusal here, and what took too long is noted in time.
+// path. answered is false when git refused the question; what ran past the bound,
+// and a revision git knows but cannot read, as in a partial clone, is reported as
+// a refusal here, and what took too long is noted in time.
 func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered bool) {
 	// `ls-files` starts a program of the repository's choosing only for the
 	// filesystem monitor. The question is the widest reading of the operands,
@@ -741,6 +766,9 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 		return late()
 	case err != nil && strings.Contains(complaint.String(), "not a git repository"):
 		return "", "", true // the command itself has nothing to act on
+	case err != nil && slices.ContainsFunc(extra, func(arg string) bool { return strings.HasPrefix(arg, "--with-tree=") }) &&
+		!strings.HasSuffix(strings.TrimSpace(complaint.String()), " not found."):
+		return unchecked("git could not read the revision")
 	case err != nil:
 		return "", "", false
 	}

@@ -280,7 +280,7 @@ func TestTheRevisionGitReadsIsTheOneAskedAbout(t *testing.T) {
 	}
 	// A revision that is not there yet: what it will hold is not known.
 	for _, line := range []string{
-		"git restore --source=nosuch -- '*'", "git restore -s nosuch src", "git checkout nosuch -- src",
+		"git restore --source=nosuch -- '*'", "git restore -s nosuch src", "git checkout nosuch -- src", "git checkout nosuch...HEAD -- src", "git restore --source=- src",
 		"git tag t HEAD~1 && git checkout t -- src",
 	} {
 		if d := judgeLine(root, line); d.Rule != RuleSecretPath || !strings.Contains(d.Reason, "git knows no revision") {
@@ -293,7 +293,7 @@ func TestTheRevisionGitReadsIsTheOneAskedAbout(t *testing.T) {
 		"git restore --source=HEAD src", "git restore --sou=clean -- src", "git restore -s HEAD~1 -s HEAD src", "git checkout HEAD -- src", "git checkout clean src",
 		"git checkout HEAD...clean -- src", "git checkout ...clean src", "git restore --source=main... src",
 		"git restore --source=$BASE -- src/", "git checkout $BASE -- src/", "git checkout $BASE...HEAD -- src", `git checkout "$BASE" src`,
-		"git checkout nosuch...HEAD -- src", "git checkout src docs", "git checkout docs src", "git checkout --detach", "git checkout -b new HEAD",
+		"git checkout src docs", "git checkout 'app/[...slug]' src", "git checkout docs/gone.md src", "git checkout docs src", "git checkout --detach", "git checkout -b new HEAD",
 		"git restore --staged --workt -- src/main.go", "git restore --staged --source=nosuch src",
 	} {
 		if d := judgeLine(root, line); d.Severity == Hard {
@@ -305,6 +305,29 @@ func TestTheRevisionGitReadsIsTheOneAskedAbout(t *testing.T) {
 	for _, line := range []string{"git checkout - -- src", "git checkout - src"} {
 		if d := judgeLine(root, line); d.Severity == Hard {
 			t.Errorf("%s, from a branch without a secret: refused by %s: %s", line, d.Rule, d.Reason)
+		}
+	}
+}
+
+// A word that is a folder now is a revision once an earlier command of the line
+// has moved the folder away.
+func TestAWordThatMayBeARevisionIsAskedAboutAsOne(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "docs/.env")
+	patternGit(t, root, "branch", "src")
+	patternGit(t, root, "rm", "-q", "docs/.env")
+	patternGit(t, root, "commit", "-q", "-m", "drop it")
+	for _, line := range []string{
+		"mv src old; git checkout --detach --no-detach src docs", "mv src old; git checkout src docs", "mv src old && git checkout --no-orphan src docs",
+		"git checkout src -- docs", "rm -r src; git checkout -q src docs/", "git checkout --detach --no-detach src docs src",
+	} {
+		if d := judgeLine(root, line); d.Action != Deny || d.Severity != Hard || d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s: %s", line, d.Action, d.Rule, d.Reason)
+		}
+	}
+	for _, line := range []string{"git checkout src", "git checkout src/", "git checkout docs src", "git checkout src/ docs/a.md"} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
 		}
 	}
 }
@@ -372,6 +395,67 @@ func TestAskingGitRunsNoProgramOfTheRepositorys(t *testing.T) {
 	}
 	if _, err := os.Stat(ran); err == nil {
 		t.Fatal("asking git which files a pattern reaches ran the repository's own program")
+	}
+}
+
+// A partial clone fetches what it lacks from where its configuration says, by the
+// program its configuration names. The gate asks without that, and what git then
+// cannot read is refused: the command itself would fetch it.
+func TestAskingGitFetchesNothing(t *testing.T) {
+	t.Parallel()
+	origin := patternRepo(t, "src/.env")
+	patternGit(t, origin, "rm", "-q", "src/.env")
+	patternGit(t, origin, "commit", "-q", "-m", "drop it")
+	patternGit(t, origin, "config", "uploadpack.allowFilter", "true")
+	root := filepath.Join(t.TempDir(), "clone")
+	patternGit(t, origin, "clone", "-q", "--filter=tree:0", "file://"+filepath.ToSlash(origin), root)
+
+	ran := filepath.Join(t.TempDir(), "ran")
+	script := filepath.Join(t.TempDir(), "program.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ran >> '"+ran+"'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range map[string]string{
+		"remote.origin.url": "ssh://nowhere.invalid/x", "core.sshCommand": script, "core.gitProxy": script, "core.askPass": script,
+		"credential.helper": "!" + script, "core.alternateRefsCommand": script, "remote.origin.uploadpack": script,
+		"core.pager": script, "pager.ls-files": script, "pager.merge-base": script, "core.fsmonitor": script, "core.editor": script,
+		"diff.external": script, "diff.x.textconv": script, "diff.x.command": script, "filter.x.clean": script, "filter.x.smudge": script,
+		"filter.x.process": script, "gpg.program": script, "gc.auto": "1", "alias.merge-base": "!" + script, "core.hooksPath": filepath.Dir(script),
+	} {
+		patternGit(t, root, "config", key, value)
+	}
+	writeFiles(t, root, ".git/info/attributes")
+	if err := os.WriteFile(filepath.Join(root, ".git", "info", "attributes"), []byte("* filter=x diff=x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "docs", "a.md"), []byte("changed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(ran)
+	const missing = "0123456789abcdef0123456789abcdef01234567"
+	for line, refused := range map[string]bool{
+		"git checkout " + missing + "...HEAD -- src": true, "git checkout " + missing + "...HEAD src": true, "git restore --sou=" + missing + " src": true,
+		"git restore --source=" + missing + " src": true, "git checkout " + missing + " src": true, "git restore -s HEAD~1 src": true,
+		"git checkout HEAD~1 src": true, "git checkout HEAD~1 -- src": true,
+		"git checkout HEAD -- src": false, "git checkout .": false, "git clean -fdx -- '*'": false, "git checkout HEAD...HEAD -- src": false,
+	} {
+		if d := judgeLine(root, line); (d.Rule == RuleSecretPath) != refused {
+			t.Errorf("%s: got %s %s, want refused=%v: %s", line, d.Action, d.Rule, refused, d.Reason)
+		}
+	}
+	reset := HostPath{Path: "HEAD", request: newHostRequest(root)}
+	gate := FileGate{Root: root, HardRules: true, OrgForbiddenChanges: []string{"secrets/**"}}
+	if d := gate.evaluateHostTree(reset, nil, ""); !d.Blocked() || !strings.Contains(d.Reason, "could not be checked") {
+		t.Errorf("a reset of a file only the repository's filter can compare: %+v", d)
+	}
+	if err := os.Remove(filepath.Join(root, ".git", "info", "attributes")); err != nil {
+		t.Fatal(err)
+	}
+	if d := gate.evaluateHostTree(reset, nil, ""); d.Blocked() {
+		t.Errorf("a reset of a file without a filter: %s", d.Reason)
+	}
+	if out, err := os.ReadFile(ran); err == nil {
+		t.Fatalf("asking git ran a program of the repository's configuration:\n%s", out)
 	}
 }
 
