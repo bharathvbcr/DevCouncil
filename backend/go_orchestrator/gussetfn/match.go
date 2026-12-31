@@ -16,8 +16,8 @@
 // SelfTest, which proves the archive each links still loads, answers and
 // contains a panic.
 //
-// The same archive holds one engine that is not a matcher: the floor verdicts
-// of unattended runs (EvaluateFloor).
+// The same archive holds two engines that are not matchers: the floor verdicts
+// of unattended runs (EvaluateFloor) and the policy gate (CheckPolicyGate).
 package gussetfn
 
 import (

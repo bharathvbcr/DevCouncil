@@ -146,10 +146,10 @@ registration is now refused at open, never left to the wrong decoder:
 `devcouncil_gusset_init` returns how many opcodes failed, and
 `gussetfn.engine` refuses to open a handle on a non-zero count.
 
-## Runs on Gusset: the floor
+## Runs on Gusset: the floor and the policy gate
 
-This is on Gusset for one implementation, not for speed, so the measured bar
-below does not decide it. It answers when a run is already stopped at a
+These two are on Gusset for one implementation, not for speed, so the measured
+bar below does not decide them. They answer when a run is already stopped at a
 gate, where the crossing is not noticeable.
 
 - **The floor** (`rust/gusset-engine/floor-safety`) decides whether an
@@ -160,9 +160,18 @@ gate, where the crossing is not noticeable.
   engine answers `ErrUnsupported`, so a host cannot run the floor without it.
   There is deliberately no Go fallback: a second copy of the word lists is a
   second answer.
+- **The policy gate** (`rust/gusset-engine/policy-gate`) answers on
+  `component_opcode("jarvis.policy_gate")`: a shell deny scan and a split of text
+  into typing chunks. Jarvis has a crate for the same frames
+  (`desktop/crates/jarvis-policy-gate`), but Jarvis depends on this repository, so
+  the umbrella cannot depend on it, and it may not be a second archive (R14).
+  The umbrella therefore has its own implementation, and the frame format is the
+  contract. `gussetfn.CheckPolicyGate` proves that it is registered and answers;
+  nothing in this repository decides with it.
 
-The crate has no dependencies and forbids `unsafe`. The umbrella's opcodes are
-listed once, in `OPCODES`, and a test holds them apart. `testdata/floor-safety-parity.json` is the
+Both crates have no dependencies and forbid `unsafe`. The umbrella's opcodes are
+listed once, in `OPCODES`, and a test holds them apart from each other and from
+`component_opcode("jarvis.safety")`. `testdata/floor-safety-parity.json` is the
 table both this repository and Jarvis test against. The two copies are
 byte-identical; change them together.
 

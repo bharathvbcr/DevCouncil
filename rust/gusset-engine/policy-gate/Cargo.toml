@@ -1,0 +1,19 @@
+[package]
+name = "devcouncil-policy-gate"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100" # the pin in ../../../rust-toolchain.toml
+license = "MIT OR Apache-2.0"
+description = "Shell deny scan and grapheme-safe typing chunks behind the jarvis.policy_gate opcode. No dependencies."
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

@@ -16,8 +16,13 @@ version = "0.1.0"
 dependencies = [
  "dc-glob",
  "devcouncil-floor-safety",
+ "devcouncil-policy-gate",
  "gusset",
 ]
+
+[[package]]
+name = "devcouncil-policy-gate"
+version = "0.1.0"
 
 [[package]]
 name = "gusset"

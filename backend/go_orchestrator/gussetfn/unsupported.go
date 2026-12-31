@@ -47,6 +47,9 @@ func RedactAuthorization(ctx context.Context, headerValue string) (string, error
 // FloorSelfTestPanic reports ErrUnsupported: there is no engine in this build.
 func FloorSelfTestPanic(ctx context.Context) error { return ErrUnsupported }
 
+// CheckPolicyGate reports ErrUnsupported: there is no engine in this build.
+func CheckPolicyGate(ctx context.Context) error { return ErrUnsupported }
+
 // Close has nothing to release in this build.
 func Close() error { return nil }
 

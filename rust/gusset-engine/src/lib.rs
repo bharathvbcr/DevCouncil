@@ -1,5 +1,5 @@
-//! Gusset umbrella for DevCouncil's engines: fnmatch (dc-glob) and the floor
-//! safety verdicts (`floor-safety`).
+//! Gusset umbrella for DevCouncil's engines: fnmatch (dc-glob), the floor
+//! safety verdicts (`floor-safety`) and the policy gate (`policy-gate`).
 //!
 //! cgo links `-lgusset`, so this crate's archive is `libgusset.a` (`[lib] name`,
 //! not the package name). It is the only Rust staticlib a Go binary in this
@@ -94,14 +94,21 @@ pub const OPCODE_FLOOR_REDACT_AUTH: u32 = 6;
 /// `gussetfn.FloorSelfTestPanic`, on a throwaway handle.
 pub const OPCODE_FLOOR_SELF_TEST_PANIC: u32 = 0x7fff_0002;
 
-/// Every opcode [`devcouncil_gusset_init`] registers.
-pub const OPCODES: [u32; 8] = [
+/// Opcode for [`devcouncil_policy_gate::policy_gate_frame`]:
+/// `component_opcode("jarvis.policy_gate")`.
+pub use devcouncil_policy_gate::OPCODE_JARVIS_POLICY_GATE;
+
+/// Every opcode [`devcouncil_gusset_init`] registers. The small numbers and
+/// `0x7fff_xxxx` are this umbrella's; a component elsewhere uses
+/// [`devcouncil_policy_gate::component_opcode`] of its name.
+pub const OPCODES: [u32; 9] = [
     OPCODE_MATCH_ANY,
     OPCODE_PREPARE,
     OPCODE_MATCH_PREPARED,
     OPCODE_FLOOR_EVALUATE,
     OPCODE_FLOOR_VALIDATE_RISK,
     OPCODE_FLOOR_REDACT_AUTH,
+    OPCODE_JARVIS_POLICY_GATE,
     OPCODE_SELF_TEST_PANIC,
     OPCODE_FLOOR_SELF_TEST_PANIC,
 ];
@@ -196,6 +203,14 @@ pub unsafe extern "C" fn devcouncil_gusset_init() -> i32 {
             OPCODE_FLOOR_SELF_TEST_PANIC,
             |_: &JobContext, _: &[u8]| -> Result<Vec<u8>, String> {
                 panic!("devcouncil floor self-test panic");
+            },
+        ),
+        register_engine(
+            OPCODE_JARVIS_POLICY_GATE,
+            |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
+                ctx.check()
+                    .map_err(|reason| format!("cancelled: {:?}", reason))?;
+                devcouncil_policy_gate::policy_gate_frame(input)
             },
         ),
     ];
@@ -826,10 +841,12 @@ mod tests {
         assert!(err.contains("cancelled"), "{err}");
     }
 
-    /// A collision would register one engine under another's number.
+    /// A collision would register one engine under another's number. Jarvis
+    /// registers `jarvis.safety` in the same archive (Jarvis #153).
     #[test]
     fn opcodes_do_not_collide() {
         let mut all = OPCODES.to_vec();
+        all.push(devcouncil_policy_gate::component_opcode("jarvis.safety"));
         all.push(0); // the global handler
         let count = all.len();
         all.sort_unstable();

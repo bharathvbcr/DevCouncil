@@ -21,6 +21,7 @@ func TestFloorWithoutTheEngineFailsClosed(t *testing.T) {
 	for name, err := range map[string]error{
 		"ValidateRiskThreshold": ValidateRiskThreshold(ctx, 0.5),
 		"FloorSelfTestPanic":    FloorSelfTestPanic(ctx),
+		"CheckPolicyGate":       CheckPolicyGate(ctx),
 	} {
 		if !errors.Is(err, ErrUnsupported) {
 			t.Errorf("%s = %v, want ErrUnsupported", name, err)
