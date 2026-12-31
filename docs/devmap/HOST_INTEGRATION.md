@@ -225,6 +225,30 @@ The Antigravity sidecar (`antigravity/sidecars/devmap/sidecar.json`) launches
 `/map_preview.html`. A test pins the manifest's flags and path to the real CLI
 and route.
 
+`devmap integrate antigravity` installs that manifest in two forms:
+
+| File | Written by | Command |
+| --- | --- | --- |
+| `<project>/.agents/sidecars/devmap/sidecar.json` | `--scope project`, `--scope all` | `devmap --root <project> mcp --http 127.0.0.1:9095` |
+| `~/.gemini/antigravity/sidecars/devmap/sidecar.json` | `--scope user`, `--scope all` | `devmap mcp --http 127.0.0.1:9095` |
+
+The project form names its repository by absolute path, so it serves that one
+wherever Antigravity starts it. The user form names none and resolves the
+repository from the directory it is started in.
+
+`--scope user` writes the DevMap entry in `~/.gemini/config/mcp_config.json`, the
+user sidecar, and the DevMap skills under `~/.gemini/antigravity/skills`. With
+`--servers-only` it writes neither the sidecar nor the skills. A sidecar DevMap
+did not generate is left alone and reported; `--force` saves it beside itself and
+replaces it. A skill there that DevMap did not install, that was edited since,
+or that is reached through a symlink is also left alone, with `--force` too: the
+report names it under `kept_foreign` and in a note, `--check` fails, and the
+other skills and the caller's servers are still installed. Move the file or the
+symlink aside to install DevMap's copy. If an apply fails after its first write,
+the error lists the files already written. Sidecars installed before the project
+form named its repository read as out of date under `--check` until `integrate`
+runs again.
+
 ## Content-bearing JSON keys
 
 A host that gates what an agent may read (Manvi's read gate) needs to know which

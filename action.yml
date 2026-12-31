@@ -68,7 +68,7 @@ inputs:
     required: false
     default: "false"
   merge-queue:
-    description: "Run DevMap merge-queue-plan across PR head and sibling refs, incorporating merge-tree conflicts (true|false; opt-in)"
+    description: "Run DevMap merge-queue-plan across PR head and sibling refs against the PR base commit, incorporating merge-tree conflicts (true|false; opt-in)"
     required: false
     default: "false"
   siblings:
@@ -116,7 +116,7 @@ inputs:
     required: false
     default: "15m"
   post-review:
-    description: "Post scrubbed Manvi inline PR review on same-repo PRs in review-mode: manvi-review (forks always skip write API calls)"
+    description: "Post scrubbed Manvi inline PR review on same-repo PRs in review-mode: manvi-review (always as a comment; the commit status carries the verdict; forks always skip write API calls)"
     required: false
     default: "true"
   upload-sarif:
@@ -153,7 +153,7 @@ outputs:
     description: "Path to SARIF 2.1.0 report in RUNNER_TEMP"
     value: ${{ steps.gate.outputs.report_sarif }}
   review-json:
-    description: "Path to bounded Manvi pr-review.json artifact in RUNNER_TEMP (set when review-mode is manvi-review)"
+    description: "Path to bounded Manvi pr-review.json artifact (schema devcouncil.pr_review/v1) in RUNNER_TEMP (set when review-mode is manvi-review)"
     value: ${{ steps.gate.outputs.review_json }}
 
 runs:

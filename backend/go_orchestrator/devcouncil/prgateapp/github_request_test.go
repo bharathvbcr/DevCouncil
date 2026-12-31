@@ -221,3 +221,25 @@ func TestAnnotationsAreSentOnce(t *testing.T) {
 		})
 	}
 }
+
+// The HTTP client is the last step before GitHub, so it never sends a review that
+// approves or blocks, also when nothing wraps it.
+func TestHTTPGitHubClientPostsReviewsAsComment(t *testing.T) {
+	for _, event := range []string{"", "COMMENT", "REQUEST_CHANGES", "APPROVE"} {
+		var got PullRequestReviewRequest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"id":1}`))
+		}))
+		c := &HTTPGitHubClient{APIBase: srv.URL, HTTPClient: srv.Client()}
+		_, err := c.CreatePullRequestReview(t.Context(), "tok", "acme", "widget", 42, PullRequestReviewRequest{
+			CommitID: testHeadSHA, Body: "b", Event: event,
+		})
+		srv.Close()
+		if err != nil || got.Event != "COMMENT" {
+			t.Errorf("event %q: posted %q (%v), want COMMENT", event, got.Event, err)
+		}
+	}
+}

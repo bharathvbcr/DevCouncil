@@ -22,6 +22,9 @@ const (
 	// MetaSchemaVersion is the JSON schema identifier for pr-gate-meta.json.
 	MetaSchemaVersion = "devcouncil.pr_gate_meta/v1"
 
+	// ReviewSchemaVersion is the JSON schema identifier for pr-review.json.
+	ReviewSchemaVersion = "devcouncil.pr_review/v1"
+
 	// Artifact size caps enforced before parsing untrusted/downloaded files.
 	MaxMetaBytes             int64 = 65536
 	MaxReportJSONBytes       int64 = 2097152
@@ -77,25 +80,74 @@ type PostConfig struct {
 	Warn func(msg string)
 }
 
-// ManviReviewArtifact is the bounded subset of `manvi review --json`
-// (`serve.PRReviewResult`) consumed when publishing inline pull request reviews.
+// PRReviewComment is one inline review comment inside a `devcouncil.pr_review/v1`
+// artifact. Manvi's Action emits the core fields (path, line, side, body);
+// DevCouncil's CLI workflow may also include optional finding metadata for
+// rendering, deduplication, and suggestion blocks.
+type PRReviewComment struct {
+	Path           string `json:"path"`
+	Line           int    `json:"line"`
+	Side           string `json:"side,omitempty"`
+	Body           string `json:"body"`
+	Severity       string `json:"severity,omitempty"`
+	Persona        string `json:"persona,omitempty"`
+	Category       string `json:"category,omitempty"`
+	Confidence     string `json:"confidence,omitempty"`
+	Quote          string `json:"quote,omitempty"`
+	SuggestedPatch string `json:"suggested_patch,omitempty"`
+}
+
+// PRReviewArtifact is the canonical `devcouncil.pr_review/v1` pull request
+// review artifact written by both Manvi's Action and DevCouncil's CLI workflow
+// and validated by the post job.
+type PRReviewArtifact struct {
+	Schema   string            `json:"schema"`
+	HeadSHA  string            `json:"head_sha"`
+	Event    string            `json:"event"`
+	Body     string            `json:"body"`
+	Comments []PRReviewComment `json:"comments"`
+
+	// Optional DevCouncil metadata preserved when emitted by the CLI workflow
+	// for incremental thread reconciliation and completeness checks.
+	IncrementalFromSHA string          `json:"incremental_from_sha,omitempty"`
+	FilesReviewed      []string        `json:"files_reviewed,omitempty"`
+	UnanchoredFindings json.RawMessage `json:"unanchored_findings,omitempty"`
+	ReviewRecord       json.RawMessage `json:"review_record,omitempty"`
+	FilesOmitted       json.RawMessage `json:"files_omitted,omitempty"`
+	FilesSkipped       json.RawMessage `json:"files_skipped,omitempty"`
+	FindingsOverCap    json.RawMessage `json:"findings_over_cap,omitempty"`
+	ReviewersAtCap     json.RawMessage `json:"reviewers_at_cap,omitempty"`
+	Degraded           json.RawMessage `json:"degraded,omitempty"`
+}
+
+// MarshalPRReviewArtifact renders a deterministic `devcouncil.pr_review/v1` JSON
+// payload. It adds no indentation and no HTML escapes: both could take a review
+// that Manvi was allowed to send over MaxReviewArtifactBytes.
+func MarshalPRReviewArtifact(art PRReviewArtifact) ([]byte, error) {
+	if art.Schema == "" {
+		art.Schema = ReviewSchemaVersion
+	}
+	if art.Comments == nil {
+		art.Comments = []PRReviewComment{}
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(art); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+// ManviReviewArtifact is the bounded subset of raw `manvi review --json`
+// (`serve.PRReviewResult`) translated into a `devcouncil.pr_review/v1`
+// PRReviewArtifact before writing `pr-review.json`.
 type ManviReviewArtifact struct {
-	ReviewedHeadSHA    string   `json:"reviewed_head_sha,omitempty"`
-	IncrementalFromSHA string   `json:"incremental_from_sha,omitempty"`
-	FilesReviewed      []string `json:"files_reviewed,omitempty"`
-	Summary            string   `json:"summary,omitempty"`
-	Comments           []struct {
-		Path           string `json:"path"`
-		Line           int    `json:"line"`
-		Side           string `json:"side,omitempty"`
-		Severity       string `json:"severity,omitempty"`
-		Persona        string `json:"persona,omitempty"`
-		Category       string `json:"category,omitempty"`
-		Confidence     string `json:"confidence,omitempty"`
-		Quote          string `json:"quote,omitempty"`
-		Body           string `json:"body"`
-		SuggestedPatch string `json:"suggested_patch,omitempty"`
-	} `json:"comments,omitempty"`
+	ReviewedHeadSHA    string            `json:"reviewed_head_sha,omitempty"`
+	IncrementalFromSHA string            `json:"incremental_from_sha,omitempty"`
+	FilesReviewed      []string          `json:"files_reviewed,omitempty"`
+	Summary            string            `json:"summary,omitempty"`
+	Comments           []PRReviewComment `json:"comments,omitempty"`
 
 	// UnanchoredFindings are the IDs of the findings in ReviewRecord that could
 	// not be placed on a changed line and so have no comment. Both are optional
@@ -122,7 +174,7 @@ func leftOut(raw json.RawMessage) bool {
 
 // unplacedFindings returns the open findings that have no comment, worst first.
 // What is missing or has another shape is left out.
-func (art ManviReviewArtifact) unplacedFindings() []dc.ReviewFinding {
+func (art PRReviewArtifact) unplacedFindings() []dc.ReviewFinding {
 	var ids []string
 	var record struct {
 		Findings []dc.ReviewFinding `json:"findings"`
@@ -142,7 +194,7 @@ func (art ManviReviewArtifact) unplacedFindings() []dc.ReviewFinding {
 // open: files or findings were left out, no reviewer ran or one did not finish, or
 // an unanchored finding cannot be read. An artifact with no review record does not
 // show that a reviewer ran.
-func (art ManviReviewArtifact) incomplete() bool {
+func (art PRReviewArtifact) incomplete() bool {
 	var ids []string
 	var record struct {
 		Reviewers []dc.ReviewerRun   `json:"reviewers"`
@@ -200,11 +252,12 @@ func renderManviFinding(f InlineFinding) (string, error) {
 	return RenderInlineFinding(f), nil
 }
 
-// ParseManviReviewArtifact parses a `manvi review --json` artifact and constructs
-// a PullRequestReviewRequest anchored to commitID. The model's text comes back
-// rendered and sanitized. It must still go through ScrubPullRequestReviewRequest
-// before posting. The artifact does not hold the reviewed source, so no
-// suggested patch gets a commit button; see ParseManviReviewArtifactWithSource.
+// ParseManviReviewArtifact parses a `devcouncil.pr_review/v1` review artifact
+// and constructs a PullRequestReviewRequest anchored to commitID. The model's
+// text comes back rendered and sanitized. It must still go through
+// ScrubPullRequestReviewRequest before posting. The artifact does not hold the
+// reviewed source, so no suggested patch gets a commit button; see
+// ParseManviReviewArtifactWithSource.
 func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewRequest, string, error) {
 	req, headSHA, _, err := parseManviReviewArtifactWithScope(raw, commitID, nil)
 	return req, headSHA, err
@@ -218,16 +271,38 @@ func ParseManviReviewArtifactWithSource(raw []byte, commitID string, sourceLine 
 	return req, headSHA, err
 }
 
+var (
+	errInvalidReviewSchema  = errors.New("invalid pr-review.json schema")
+	errInvalidReviewHeadSHA = errors.New("invalid pr-review.json head_sha")
+	errInvalidReviewEvent   = errors.New("invalid pr-review.json event")
+)
+
 func parseManviReviewArtifactWithScope(raw []byte, commitID string, sourceLine func(path string, line int) string) (PullRequestReviewRequest, string, ThreadReconciliationScope, error) {
 	if !isJSONObject(raw) {
 		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, errors.New("malformed pr-review.json")
 	}
-	var art ManviReviewArtifact
+	var art PRReviewArtifact
 	if err := json.Unmarshal(raw, &art); err != nil {
 		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("malformed pr-review.json: %w", err)
 	}
+	if art.Schema != ReviewSchemaVersion {
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("%w: %q", errInvalidReviewSchema, art.Schema)
+	}
+	headSHA := strings.TrimSpace(art.HeadSHA)
+	if !gitrev.IsSHA40(headSHA) {
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("%w: %q", errInvalidReviewHeadSHA, art.HeadSHA)
+	}
+	event := strings.TrimSpace(art.Event)
+	if event == "" {
+		event = "COMMENT"
+	}
+	switch event {
+	case "COMMENT", "REQUEST_CHANGES":
+	default:
+		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("%w: %q", errInvalidReviewEvent, art.Event)
+	}
 	// Rendering sanitizes, so known patterns have to go first.
-	summary, err := UncoverReviewMarkdown(art.Summary, redact.ScrubFallback)
+	summary, err := UncoverReviewMarkdown(art.Body, redact.ScrubFallback)
 	if err != nil {
 		return PullRequestReviewRequest{}, "", ThreadReconciliationScope{}, fmt.Errorf("redact pr-review.json: %w", err)
 	}
@@ -280,10 +355,10 @@ func parseManviReviewArtifactWithScope(raw []byte, commitID string, sourceLine f
 	return PullRequestReviewRequest{
 		CommitID: commitID,
 		Body:     SanitizeReviewMarkdown(summary),
-		Event:    "COMMENT",
+		Event:    event,
 		Comments: comments,
 		Unplaced: unplaced,
-	}, strings.TrimSpace(art.ReviewedHeadSHA), scope, nil
+	}, headSHA, scope, nil
 }
 
 var (
@@ -502,9 +577,18 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		}
 		reviewReq, reviewedHeadSHA, scope, err := parseManviReviewArtifactWithScope(reviewBytes, meta.HeadSHA, nil)
 		if err != nil {
-			return failClosed("devcouncil pr-gate: malformed pr-review.json")
+			switch {
+			case errors.Is(err, errInvalidReviewSchema):
+				return failClosed("devcouncil pr-gate: invalid review schema")
+			case errors.Is(err, errInvalidReviewHeadSHA):
+				return failClosed("devcouncil pr-gate: invalid review head_sha")
+			case errors.Is(err, errInvalidReviewEvent):
+				return failClosed("devcouncil pr-gate: invalid review event")
+			default:
+				return failClosed("devcouncil pr-gate: malformed pr-review.json")
+			}
 		}
-		if reviewedHeadSHA != "" && reviewedHeadSHA != meta.HeadSHA {
+		if reviewedHeadSHA != meta.HeadSHA {
 			return failClosed("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
 		}
 		hasReviewArtifact = true
@@ -521,9 +605,30 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return failClosed("devcouncil pr-gate: unable to inspect review artifact")
 	}
 
+	// Scrub the sticky PR comment markdown and commit status description
+	// fail-closed before any GitHub write API call.
+	scrubbedMD, err := ScrubMarkdown(ctx, mdText, cfg.Scrubber)
+	if err != nil {
+		return failClosed("devcouncil pr-gate: markdown egress scrubbing failed")
+	}
+	scrubbedStatusDesc, err := cfg.Scrubber.Scrub(ctx, rep.StatusDescription)
+	if err != nil {
+		return failClosed("devcouncil pr-gate: commit status egress scrubbing failed")
+	}
+	// GitHubClient redacts what it is given, which would start dcredact again for
+	// the same text. That is skipped only if its scrubber is the one used above, and
+	// its marker the one that ScrubMarkdown has checked line 1 for.
+	upsertComment, createStatus := client.UpsertStickyComment, client.CreateCommitStatus
+	if gh, ok := client.(*GitHubClient); ok && gh.Scrubber == cfg.Scrubber && gh.marker() == StickyMarker {
+		upsertComment = gh.upsertStickyComment
+		createStatus = func(ctx context.Context, owner, repo, sha, state, description string) error {
+			return gh.postCommitStatus(ctx, owner, repo, sha, state, description, "")
+		}
+	}
+
 	// Post or update the bot-authored sticky PR comment (both same-repo and fork PRs)
 	// before posting the commit status so any failure can fail closed.
-	if _, _, err := client.UpsertStickyComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, mdText); err != nil {
+	if _, _, err := upsertComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, scrubbedMD); err != nil {
 		return failClosed("devcouncil pr-gate: upsert sticky comment failed")
 	}
 
@@ -551,7 +656,7 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 
 	// Post commit status on the verified PR head SHA last so branch protection
 	// only sees a success status after all artifacts and reviews publish cleanly.
-	if err := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, rep.StatusDescription); err != nil {
+	if err := createStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, scrubbedStatusDesc); err != nil {
 		return fmt.Errorf("devcouncil pr-gate: post commit status: %w", err)
 	}
 

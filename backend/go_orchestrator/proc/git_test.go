@@ -1,6 +1,7 @@
 package proc
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,6 +149,56 @@ func TestGitCommandNeutralizesRepositoryFilters(t *testing.T) {
 	}
 }
 
+// Any name git takes for a driver is one here: an empty one, and one that is no
+// text in the operator's locale, which the listing used to leave out.
+func TestGitCommandNeutralizesFiltersOfAnyName(t *testing.T) {
+	for _, name := range []string{"", ".", "\xff", "a\xffb", "é"} {
+		root := gitRepo(t)
+		t.Setenv("LC_ALL", "en_US.UTF-8")
+		script, marker := markerFilter(t, "local")
+		config, err := os.OpenFile(filepath.Join(root, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.WriteString("[filter \"" + name + "\"]\n\tclean = " + filepath.ToSlash(script) + "\n")
+		if err := errors.Join(err, config.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".git", "info", "attributes"), []byte("* filter="+name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if diff := diffThroughGitCommand(t, root); !strings.Contains(diff, "+two") {
+			t.Errorf("%q: diff lost the change: %q", name, diff)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Errorf("%q: the repository's filter ran", name)
+		}
+		gitRun(t, root, "diff", "HEAD")
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("%q: git runs no such filter, so this shows nothing: %v", name, err)
+		}
+	}
+}
+
+// A promisor remote is seen whatever its name.
+func TestAPromisorOfAnyNameIsSeen(t *testing.T) {
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	git, err := SearchOutside(t.Context(), "git", os.Getenv("PATH"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", "\xff"} {
+		root := gitRepo(t)
+		config := "[core]\n\trepositoryformatversion = 0\n[remote \"" + name + "\"]\n\tpromisor = true\n"
+		if err := os.WriteFile(filepath.Join(root, ".git", "config"), []byte(config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if read, err := readRepositoryConfig(t.Context(), git, "", root); err != nil || !read.partialClone {
+			t.Errorf("%q: %+v, %v", name, read, err)
+		}
+	}
+}
+
 // The same holds when the definition reaches .git/config through an
 // include of a file the repository tracks.
 func TestGitCommandNeutralizesIncludedRepositoryFilters(t *testing.T) {
@@ -260,6 +311,9 @@ func TestFilterOverridesParsesListings(t *testing.T) {
 		{"a dotted driver name is one name",
 			entry("local", "filter.a.b.clean\n/evil"),
 			[]string{"-c", "filter.a.b.clean=", "-c", "filter.a.b.required=false"}, false},
+		{"an empty driver name is a name",
+			entry("local", "filter..clean\n/evil") + entry("local", "filter.clean\n/none"),
+			[]string{"-c", "filter..clean=", "-c", "filter..required=false"}, false},
 		{"drivers come out sorted",
 			entry("local", "filter.z.clean\n1") + entry("local", "filter.a.clean\n2"),
 			[]string{"-c", "filter.a.clean=", "-c", "filter.a.required=false", "-c", "filter.z.clean=", "-c", "filter.z.required=false"}, false},

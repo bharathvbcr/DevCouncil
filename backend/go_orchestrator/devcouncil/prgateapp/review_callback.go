@@ -235,8 +235,9 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 				number:         payload.PullNumber,
 			}
 			if !reviewIsClean(payload.ReviewRecord) {
-				// A review that starts from here would not see the open findings
-				// and pass, so the next one is a full review.
+				// A review that starts from here would not see the open findings,
+				// or code that no valid review has read, and pass. So the next one
+				// is a full review.
 				s.lastReviewed.forget(key)
 			} else if scopeKnown && reviewIsWhole(payload) && len(payload.FilesReviewed) > 0 && containsAll(payload.FilesReviewed, pending.changedFiles) {
 				// The next review starts from here, so only when nothing was left out.
@@ -266,20 +267,48 @@ func (s *Server) handleReviewCallback(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// reviewIsWhole reports whether every reviewer finished, the worker reported no
-// error and nothing was left out. Otherwise findings may be missing, although the
-// record is signed.
+// reviewQuorum says whether enough independent reviewers took part in a review.
+// The triage step is not one of them.
+type reviewQuorum struct {
+	isolated         bool // the isolation probe passed
+	completed, total int
+}
+
+func quorumOf(rec dc.ReviewRecord) reviewQuorum {
+	q := reviewQuorum{isolated: rec.Isolation.Probe == dc.IsolationPassed}
+	for _, run := range rec.Reviewers {
+		if run.Persona == prgate.ManviTriagePersona {
+			continue
+		}
+		q.total++
+		if run.Status == dc.ReviewerCompleted {
+			q.completed++
+		}
+	}
+	return q
+}
+
+func (q reviewQuorum) enough() bool { return q.completed >= dc.MinIndependentReviewers }
+
+// met reports whether the review counts at all. One that does not may neither
+// pass the check, nor resolve a thread, nor be where the next review starts.
+func (q reviewQuorum) met() bool { return q.isolated && q.enough() }
+
+// reviewIsWhole reports whether the review counts, every reviewer finished, the
+// worker reported no error and nothing was left out. Otherwise findings may be
+// missing, although the record is signed.
 func reviewIsWhole(payload ReviewCallbackPayload) bool {
-	return strings.TrimSpace(payload.Error) == "" && prgate.ReviewersFinished(payload.ReviewRecord.Reviewers) &&
+	return strings.TrimSpace(payload.Error) == "" && quorumOf(payload.ReviewRecord).met() &&
+		prgate.ReviewersFinished(payload.ReviewRecord.Reviewers) &&
 		len(payload.FilesOmitted) == 0 && len(payload.FilesSkipped) == 0 &&
 		payload.FindingsOverCap == 0 && payload.ReviewersAtCap == 0
 }
 
-// reviewIsClean reports whether a review passed with no open blocker or major
-// finding.
+// reviewIsClean reports whether a review counts and passed with no open blocker
+// or major finding.
 func reviewIsClean(rec dc.ReviewRecord) bool {
 	blockers, majors := openBlockersAndMajors(rec)
-	return rec.Verdict == dc.VerdictPassed && blockers == 0 && majors == 0
+	return rec.Verdict == dc.VerdictPassed && blockers == 0 && majors == 0 && quorumOf(rec).met()
 }
 
 func openBlockersAndMajors(rec dc.ReviewRecord) (blockers, majors int) {
@@ -410,27 +439,58 @@ func buildFailedManviReviewCheckRun(clean *reviewCleaner, headSHA, errMsg string
 func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallbackPayload, scope string, placed []PRReviewComment, unplaced int, inline inlineReviewResult, inlined bool) CheckRunRequest {
 	rec := payload.ReviewRecord
 	openBlockers, openMajors := openBlockersAndMajors(rec)
+	quorum := quorumOf(rec)
+	probe := sanitizeCode(string(rec.Isolation.Probe))
+	isolationDetail := clean.line(rec.Isolation.Detail, 240)
 
 	conclusion := "failure"
-	if rec.Verdict == dc.VerdictPassed && openBlockers == 0 && strings.TrimSpace(payload.Error) == "" {
+	if rec.Verdict == dc.VerdictPassed && openBlockers == 0 && strings.TrimSpace(payload.Error) == "" && quorum.met() {
 		conclusion = "success"
 	}
 
 	title := fmt.Sprintf("DevCouncil Manvi Review: %s (%d finding(s))", conclusion, len(rec.Findings))
 	if conclusion == "success" {
-		title = fmt.Sprintf("DevCouncil Manvi Review: passed (%d reviewer(s))", len(rec.Reviewers))
+		title = fmt.Sprintf("DevCouncil Manvi Review: passed (%d of %d reviewer(s) completed)", quorum.completed, quorum.total)
 	} else if openBlockers > 0 {
 		title = fmt.Sprintf("DevCouncil Manvi Review: blocked (%d blocker finding(s))", openBlockers)
+	} else if !quorum.isolated && !quorum.enough() {
+		title = fmt.Sprintf("DevCouncil Manvi Review: failed (isolation %s; %d of %d reviewer(s) completed, need %d)", probe, quorum.completed, quorum.total, dc.MinIndependentReviewers)
+	} else if !quorum.isolated {
+		title = fmt.Sprintf("DevCouncil Manvi Review: failed (isolation probe %s)", probe)
+	} else if !quorum.enough() {
+		title = fmt.Sprintf("DevCouncil Manvi Review: failed (%d of %d reviewer(s) completed; need at least %d)", quorum.completed, quorum.total, dc.MinIndependentReviewers)
 	}
 
 	var b strings.Builder
 	b.WriteString("### DevCouncil Manvi PR Review\n\n")
-	fmt.Fprintf(&b, "- **Verdict:** `%s`\n", sanitizeCode(string(rec.Verdict)))
+	verdictLabel, recommendationLabel, summaryLabel := "Verdict", "Recommendation", "Summary"
+	if !quorum.met() {
+		// The record can say passed all the same. That is not an outcome here.
+		var gateFailures []string
+		if !quorum.isolated {
+			reason := fmt.Sprintf("isolation probe `%s` did not pass", probe)
+			if isolationDetail != "" {
+				reason += " (" + isolationDetail + ")"
+			}
+			gateFailures = append(gateFailures, reason)
+		}
+		if !quorum.enough() {
+			gateFailures = append(gateFailures, fmt.Sprintf("reviewer quorum not met: %d of %d completed (minimum %d independent reviewers required)", quorum.completed, quorum.total, dc.MinIndependentReviewers))
+		}
+		fmt.Fprintf(&b, "- **Gate failure:** this review does not count: %s\n", strings.Join(gateFailures, "; "))
+		verdictLabel, recommendationLabel, summaryLabel = "Reported verdict (does not count)", "Reported recommendation (does not count)", "Reported summary (does not count)"
+	}
+	fmt.Fprintf(&b, "- **%s:** `%s`\n", verdictLabel, sanitizeCode(string(rec.Verdict)))
 	if recStr := sanitizeCode(payload.VerdictRecommendation); recStr != "" {
-		fmt.Fprintf(&b, "- **Recommendation:** `%s`\n", recStr)
+		fmt.Fprintf(&b, "- **%s:** `%s`\n", recommendationLabel, recStr)
 	}
 	b.WriteString(scope)
-	fmt.Fprintf(&b, "- **Reviewers:** %d\n", len(rec.Reviewers))
+	fmt.Fprintf(&b, "- **Reviewers:** %d of %d completed (minimum %d)\n", quorum.completed, quorum.total, dc.MinIndependentReviewers)
+	if isolationDetail != "" {
+		fmt.Fprintf(&b, "- **Isolation:** `%s` (%s)\n", probe, isolationDetail)
+	} else {
+		fmt.Fprintf(&b, "- **Isolation:** `%s`\n", probe)
+	}
 	fmt.Fprintf(&b, "- **Findings:** %d total (%d open blocker, %d open major)\n", len(rec.Findings), openBlockers, openMajors)
 	fmt.Fprintf(&b, "- **Attestation key:** `%s` (verified)\n", sanitizeCode(rec.KeyID))
 	fmt.Fprintf(&b, "- **Redaction:** `%s`\n", sanitizeCode(payload.Redaction))
@@ -469,7 +529,7 @@ func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallb
 	// Last, because an oversized summary loses its end and this part is the only
 	// one the signature does not cover.
 	if summary := clean.markdown(payload.Summary, maxReviewSummaryBytes); summary != "" {
-		b.WriteString("\n#### Summary\n\n")
+		fmt.Fprintf(&b, "\n#### %s\n\n", summaryLabel)
 		b.WriteString(summary)
 		b.WriteString("\n")
 	}

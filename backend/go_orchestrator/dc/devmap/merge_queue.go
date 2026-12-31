@@ -76,8 +76,65 @@ type MergeQueueTargetRisk struct {
 	ConflictDegree int    `json:"conflict_degree"`
 	TouchedSymbols int    `json:"touched_symbols"`
 	HotFileOverlap int    `json:"hot_file_overlap"`
-	BatchIndex     int    `json:"batch_index"`
-	Rank           int    `json:"rank"`
+	// BatchIndex names a batch only when the target is in one: a target left out
+	// of every batch carries len(CompatibleBatches). Exclusion tells them apart.
+	BatchIndex int `json:"batch_index"`
+	Rank       int `json:"rank"`
+	// ConflictsWithBase marks a target that does not merge cleanly into the
+	// base, and BaseConflictPaths the files that stopped it.
+	ConflictsWithBase bool     `json:"conflicts_with_base,omitempty"`
+	BaseConflictPaths []string `json:"base_conflict_paths,omitempty"`
+	// MergeUnverified marks a target whose merge could not be checked.
+	MergeUnverified bool `json:"merge_unverified,omitempty"`
+}
+
+// Exclusion says why the target is in no compatible batch, or is empty when
+// BatchIndex names the batch it is in.
+func (t MergeQueueTargetRisk) Exclusion() string {
+	switch {
+	case t.ConflictsWithBase:
+		return "excluded: conflicts with base"
+	case t.MergeUnverified:
+		return "excluded: merge not verified"
+	default:
+		return ""
+	}
+}
+
+// OnlyOtherBaseConflicts reports whether the plan's conflict verdict rests
+// wholly on targets other than head not merging into the base: no pair of
+// targets conflicts, and head itself merges. That is those targets' problem,
+// not head's. It is false when the plan does not hold head, or gives no base
+// conflict to explain its verdict.
+func (r *MergeQueuePlanReport) OnlyOtherBaseConflicts(head string) bool {
+	if len(r.BaseConflicts) == 0 || len(r.ConflictMatrix) > 0 {
+		return false
+	}
+	for _, c := range r.BaseConflicts {
+		if c.Target == head {
+			return false
+		}
+	}
+	for _, t := range r.Targets {
+		if t.Target == head {
+			return !t.ConflictsWithBase
+		}
+	}
+	return false
+}
+
+// MergeQueueBaseConflict is a target that does not merge cleanly into the base.
+type MergeQueueBaseConflict struct {
+	Target string   `json:"target"`
+	Paths  []string `json:"paths,omitempty"`
+}
+
+// MergeQueueUnverifiedTarget is a target whose merge the planner could not
+// check. The producer's `reason` is git's own text, which can spell a file
+// name, so it is not decoded: the reports built from this type redact paths,
+// not prose.
+type MergeQueueUnverifiedTarget struct {
+	Target string `json:"target"`
 }
 
 // CompatibleBatch groups zero-conflict targets that can land together.
@@ -129,7 +186,11 @@ type MergeQueuePlanReport struct {
 	Targets           []MergeQueueTargetRisk   `json:"targets,omitempty"`
 	RecommendedOrder  []string                 `json:"recommended_order,omitempty"`
 	ConflictMatrix    []MergeQueueConflictEdge `json:"conflict_matrix,omitempty"`
-	CompatibleBatches []CompatibleBatch        `json:"compatible_batches,omitempty"`
+	// BaseConflicts and UnverifiedTargets name the targets that are in no
+	// compatible batch. A plan with an unverified target is never Verified.
+	BaseConflicts     []MergeQueueBaseConflict     `json:"base_conflicts,omitempty"`
+	UnverifiedTargets []MergeQueueUnverifiedTarget `json:"unverified_targets,omitempty"`
+	CompatibleBatches []CompatibleBatch            `json:"compatible_batches,omitempty"`
 }
 
 // DecodeMergeQueuePlan validates and decodes a `devmap merge-queue-plan --json` payload.

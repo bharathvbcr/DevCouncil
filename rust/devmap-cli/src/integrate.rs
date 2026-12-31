@@ -166,8 +166,8 @@ pub struct IntegrateReport {
     /// The caller's servers from `--servers-stdin`, one outcome each.
     pub servers: Vec<McpMergeOutcome>,
     pub notes: Vec<String>,
-    /// Files DevMap left alone because it did not generate them, so its own
-    /// asset is not installed there.
+    /// Files DevMap left alone because it did not generate them, or because
+    /// they were edited since, so its own asset is not installed there.
     pub kept: Vec<PathBuf>,
     /// Under `--check`, whether every asset already matched. The report is
     /// returned either way, so a caller can see *which* file differs.
@@ -194,6 +194,22 @@ impl IntegrateReport {
                 .map(|m| m.path.clone()),
         );
         paths
+    }
+
+    /// `err` with the list of what this apply had already written, if anything.
+    fn stopped_part_way(&self, err: anyhow::Error) -> anyhow::Error {
+        let written = self.written_paths();
+        if written.is_empty() {
+            return err;
+        }
+        err.context(format!(
+            "apply stopped part-way; already written: {}",
+            written
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
     }
 }
 
@@ -270,7 +286,15 @@ pub fn integrate_with_scope(
     retire_duplicates: bool,
 ) -> anyhow::Result<IntegrateReport> {
     if scope == IntegrateScope::User {
-        return integrate_user_scope(host, Some(executable), servers, false, dry_run, check);
+        return integrate_user_scope(
+            host,
+            Some(executable),
+            servers,
+            false,
+            dry_run,
+            check,
+            force,
+        );
     }
     let writes = !dry_run && !check;
     if writes {
@@ -311,21 +335,7 @@ pub fn integrate_with_scope(
         &mut report,
     ) {
         Ok(()) => Ok(report),
-        Err(err) if writes => {
-            let written = report.written_paths();
-            if written.is_empty() {
-                Err(err)
-            } else {
-                Err(err.context(format!(
-                    "apply stopped part-way; already written: {}",
-                    written
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )))
-            }
-        }
+        Err(err) if writes => Err(report.stopped_part_way(err)),
         Err(err) => Err(err),
     }
 }
@@ -364,7 +374,41 @@ pub fn integrate_user_scope(
     servers_only: bool,
     dry_run: bool,
     check: bool,
+    force: bool,
 ) -> anyhow::Result<IntegrateReport> {
+    let writes = !dry_run && !check;
+    if writes {
+        integrate_user_scope(host, executable, servers, servers_only, true, false, force)
+            .context("nothing was written: the plan was refused")?;
+    }
+    let mut report = IntegrateReport::default();
+    match integrate_user_scope_into(
+        host,
+        executable,
+        servers,
+        servers_only,
+        dry_run,
+        check,
+        force,
+        &mut report,
+    ) {
+        Ok(()) => Ok(report),
+        Err(err) if writes => Err(report.stopped_part_way(err)),
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn integrate_user_scope_into(
+    host: Host,
+    executable: Option<&Path>,
+    servers: &[ServerSpec],
+    servers_only: bool,
+    dry_run: bool,
+    check: bool,
+    force: bool,
+    report: &mut IntegrateReport,
+) -> anyhow::Result<()> {
     let home = dirs_home()?;
     let (user_path, user_doc) = host.user_document(&home).ok_or_else(|| {
         anyhow!(
@@ -372,12 +416,8 @@ pub fn integrate_user_scope(
             host.as_str()
         )
     })?;
-    let writes = !dry_run && !check;
-    if writes {
-        integrate_user_scope(host, executable, servers, servers_only, true, false)
-            .context("nothing was written: the plan was refused")?;
-    }
-    let mut report = IntegrateReport::default();
+    let mut plugin_kept = false;
+    let mut skills_check_ok = true;
 
     if !servers_only {
         let exe = executable.ok_or_else(|| {
@@ -409,6 +449,13 @@ pub fn integrate_user_scope(
             dry_run || check,
         )?;
         report.global_mcp.push(outcome);
+
+        if host == Host::Antigravity {
+            let user_assets =
+                sync_antigravity_user_assets(&home, exe, dry_run, check, force, report)?;
+            plugin_kept |= user_assets.kept;
+            skills_check_ok &= user_assets.skills_check_ok;
+        }
     }
 
     for spec in servers {
@@ -417,13 +464,15 @@ pub fn integrate_user_scope(
             .push(register_user_server(host, &home, spec, dry_run || check)?);
     }
 
+    let skills_dirty = !report.skills_differing.is_empty() || !report.skills_duplicate.is_empty();
     let mcp_dirty = report
         .global_mcp
         .iter()
+        .chain(report.hooks.iter())
         .chain(report.servers.iter())
         .any(|m| m.changed || m.needs_attention);
-    report.check_ok = !mcp_dirty;
-    Ok(report)
+    report.check_ok = !(skills_dirty || mcp_dirty || !skills_check_ok || plugin_kept);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -712,6 +761,7 @@ fn integrate_into(
         let project_assets = write_antigravity_sidecar_manifest(
             &project_sidecar,
             executable,
+            Some(&root),
             dry_run || check,
             force,
         )?;
@@ -728,33 +778,10 @@ fn integrate_into(
 
         if scope != IntegrateScope::Project {
             let home = dirs_home()?;
-            let user_sidecar = home
-                .join(".gemini")
-                .join("antigravity")
-                .join("sidecars")
-                .join("devmap")
-                .join("sidecar.json");
-            let user_assets = write_antigravity_sidecar_manifest(
-                &user_sidecar,
-                executable,
-                dry_run || check,
-                force,
-            )?;
-            plugin_kept |= !user_assets.kept.is_empty();
-            report.kept.extend(user_assets.kept.iter().cloned());
-            report.hooks.extend(user_assets.outcomes);
-            for path in &user_assets.kept {
-                report.notes.push(format!(
-                    "antigravity: {} was not generated by DevMap and was left unchanged; \
-                     --force saves it beside itself and replaces it",
-                    path.display()
-                ));
-            }
-
-            let user_skills = sync_antigravity_user_skills(&home, dry_run, check)?;
-            report.skills_written.extend(user_skills.written);
-            report.skills_differing.extend(user_skills.differing);
-            skills_check_ok &= user_skills.check_ok;
+            let user_assets =
+                sync_antigravity_user_assets(&home, executable, dry_run, check, force, report)?;
+            plugin_kept |= user_assets.kept;
+            skills_check_ok &= user_assets.skills_check_ok;
         }
     }
 
@@ -1216,6 +1243,7 @@ fn attach_http_with_stdio_fallback(entry: &mut Value, url: &str) -> anyhow::Resu
     let object = entry
         .as_object_mut()
         .ok_or_else(|| anyhow!("mcp entry is not a JSON object"))?;
+    object.remove("type");
     object.insert("url".into(), json!(url));
     object.insert("transport".into(), json!("http"));
     object.insert("fallback_transport".into(), json!("stdio"));
@@ -3943,8 +3971,13 @@ fn generated_plugin_skill(name: &str, existing: &str) -> bool {
 
 /// Render the Antigravity DevMap sidecar manifest from
 /// `antigravity/sidecars/devmap/sidecar.json` with `command` set to the
-/// validated executable path.
-fn antigravity_sidecar_document(executable: &Path) -> anyhow::Result<Value> {
+/// validated executable path and, when `project_root` is provided, `--root`
+/// prepended to `args` so project sidecars resolve the repository store even
+/// when started outside the repository directory.
+fn antigravity_sidecar_document(
+    executable: &Path,
+    project_root: Option<&Path>,
+) -> anyhow::Result<Value> {
     let mut doc: Value = serde_json::from_str(ANTIGRAVITY_SIDECAR_SPEC)
         .context("parsing embedded antigravity/sidecars/devmap/sidecar.json")?;
     let exe_str = executable.to_str().ok_or_else(|| {
@@ -3957,7 +3990,72 @@ fn antigravity_sidecar_document(executable: &Path) -> anyhow::Result<Value> {
         .as_object_mut()
         .ok_or_else(|| anyhow!("antigravity sidecar spec is not a JSON object"))?;
     object.insert("command".into(), json!(exe_str));
+    if let Some(root) = project_root {
+        let root_str = root
+            .to_str()
+            .ok_or_else(|| anyhow!("project root is not valid UTF-8: {}", root.display()))?;
+        let args = object
+            .get_mut("args")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| anyhow!("antigravity sidecar spec has no args array"))?;
+        args.splice(0..0, [json!("--root"), json!(root_str)]);
+    }
     Ok(doc)
+}
+
+struct AntigravityUserAssetsOutcome {
+    kept: bool,
+    skills_check_ok: bool,
+}
+
+fn sync_antigravity_user_assets(
+    home: &Path,
+    executable: &Path,
+    dry_run: bool,
+    check: bool,
+    force: bool,
+    report: &mut IntegrateReport,
+) -> anyhow::Result<AntigravityUserAssetsOutcome> {
+    let user_sidecar = home
+        .join(".gemini")
+        .join("antigravity")
+        .join("sidecars")
+        .join("devmap")
+        .join("sidecar.json");
+    let user_assets = write_antigravity_sidecar_manifest(
+        &user_sidecar,
+        executable,
+        None,
+        dry_run || check,
+        force,
+    )?;
+    let kept = !user_assets.kept.is_empty();
+    report.kept.extend(user_assets.kept.iter().cloned());
+    report.hooks.extend(user_assets.outcomes);
+    for path in &user_assets.kept {
+        report.notes.push(format!(
+            "antigravity: {} was not generated by DevMap and was left unchanged; \
+             --force saves it beside itself and replaces it",
+            path.display()
+        ));
+    }
+
+    let user_skills = sync_antigravity_user_skills(home, dry_run, check)?;
+    report.skills_written.extend(user_skills.written);
+    report.skills_differing.extend(user_skills.differing);
+    for path in &user_skills.kept {
+        report.notes.push(format!(
+            "antigravity: {} is unmanaged, locally modified or behind a symlink and was left \
+             unchanged, so DevMap's copy of this skill is not installed; move it (or the \
+             symlink) aside to install it",
+            path.display()
+        ));
+    }
+    report.kept.extend(user_skills.kept);
+    Ok(AntigravityUserAssetsOutcome {
+        kept,
+        skills_check_ok: user_skills.check_ok,
+    })
 }
 
 fn generated_antigravity_sidecar(document: &Value) -> bool {
@@ -3974,11 +4072,12 @@ fn generated_antigravity_sidecar(document: &Value) -> bool {
 fn write_antigravity_sidecar_manifest(
     path: &Path,
     executable: &Path,
+    project_root: Option<&Path>,
     read_only: bool,
     force: bool,
 ) -> anyhow::Result<PluginAssets> {
     let mut assets = PluginAssets::default();
-    let doc = antigravity_sidecar_document(executable)?;
+    let doc = antigravity_sidecar_document(executable, project_root)?;
     let pretty = {
         let mut text = serde_json::to_string_pretty(&doc)?;
         text.push('\n');
@@ -4058,7 +4157,8 @@ fn write_antigravity_sidecar_manifest(
     Ok(assets)
 }
 
-/// Sync the 5 embedded DevMap skills into `~/.gemini/antigravity/skills`.
+/// Sync the 5 embedded DevMap skills into `~/.gemini/antigravity/skills`,
+/// leaving an unmanaged or edited one as it is.
 fn sync_antigravity_user_skills(
     home: &Path,
     dry_run: bool,
@@ -4076,6 +4176,7 @@ fn sync_antigravity_user_skills(
                 matched: differing.len(),
                 differing,
                 written: Vec::new(),
+                kept: Vec::new(),
                 receipt: antigravity_dir.join(skills::RECEIPT_REL),
                 notes: Vec::new(),
             });
@@ -4083,7 +4184,7 @@ fn sync_antigravity_user_skills(
         fs::create_dir_all(&antigravity_dir)
             .with_context(|| format!("creating {}", antigravity_dir.display()))?;
     }
-    skills::install_devmap_skills(&antigravity_dir, &["skills"], dry_run, check)
+    skills::install_devmap_skills_keeping_foreign(&antigravity_dir, &["skills"], dry_run, check)
 }
 
 /// True when `document` has the shape [`claude::codex_plugin_manifest`] emits,
@@ -7329,17 +7430,31 @@ command = \"/opt/theirs\"\n";
                 assert_eq!(entry["fallback_transport"], json!("stdio"), "{doc}");
             }
 
-            // Sidecar manifests are installed for port 9095 and /map_preview.html.
-            for sidecar_path in [
-                root.join(".agents")
-                    .join("sidecars")
-                    .join("devmap")
-                    .join("sidecar.json"),
-                home.join(".gemini")
-                    .join("antigravity")
-                    .join("sidecars")
-                    .join("devmap")
-                    .join("sidecar.json"),
+            // Sidecar manifests are installed for port 9095 and /map_preview.html:
+            // project sidecar pins --root, user sidecar stays unpinned.
+            let canonical_root = root.canonicalize().unwrap();
+            for (sidecar_path, expected_args) in [
+                (
+                    root.join(".agents")
+                        .join("sidecars")
+                        .join("devmap")
+                        .join("sidecar.json"),
+                    json!([
+                        "--root",
+                        canonical_root.to_str().unwrap(),
+                        "mcp",
+                        "--http",
+                        "127.0.0.1:9095"
+                    ]),
+                ),
+                (
+                    home.join(".gemini")
+                        .join("antigravity")
+                        .join("sidecars")
+                        .join("devmap")
+                        .join("sidecar.json"),
+                    json!(["mcp", "--http", "127.0.0.1:9095"]),
+                ),
             ] {
                 assert!(
                     sidecar_path.is_file(),
@@ -7347,11 +7462,7 @@ command = \"/opt/theirs\"\n";
                     sidecar_path.display()
                 );
                 let sidecar = read(&sidecar_path);
-                assert_eq!(
-                    sidecar["args"],
-                    json!(["mcp", "--http", "127.0.0.1:9095"]),
-                    "{sidecar}"
-                );
+                assert_eq!(sidecar["args"], expected_args, "{sidecar}");
                 assert_eq!(sidecar["has_web_ui"], json!(true), "{sidecar}");
                 assert_eq!(
                     sidecar["ui_config"]["views"][0]["path"],
@@ -7404,5 +7515,382 @@ command = \"/opt/theirs\"\n";
 
         fs::remove_dir_all(&home).ok();
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn antigravity_project_sidecar_pins_root_and_http_entries_omit_type() {
+        let home = scratch("agy-pin-home");
+        let root = scratch("agy-pin-root");
+        let canonical_root = root.canonicalize().unwrap();
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let map = empty_map();
+
+        with_test_home(&home, || {
+            let report = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::All,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                false,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(report.kept.is_empty(), "{report:?}");
+
+            // Both project and global MCP configs omit "type" while keeping HTTP + stdio fallback.
+            for mcp_path in [
+                root.join(".agents").join("mcp_config.json"),
+                home.join(".gemini").join("config").join("mcp_config.json"),
+            ] {
+                let doc = read(&mcp_path);
+                let entry = &doc["mcpServers"]["devmap"];
+                assert!(
+                    entry.get("type").is_none(),
+                    "HTTP MCP entry must not retain conflicting \"type\": {doc}"
+                );
+                assert_eq!(entry["url"], json!("http://127.0.0.1:9095/mcp"), "{doc}");
+                assert_eq!(entry["transport"], json!("http"), "{doc}");
+                assert_eq!(entry["fallback_transport"], json!("stdio"), "{doc}");
+            }
+
+            // Project sidecar pins --root <abs_root>; user sidecar stays unpinned.
+            let project_sidecar = read(
+                &root
+                    .join(".agents")
+                    .join("sidecars")
+                    .join("devmap")
+                    .join("sidecar.json"),
+            );
+            assert_eq!(
+                project_sidecar["args"],
+                json!([
+                    "--root",
+                    canonical_root.to_str().unwrap(),
+                    "mcp",
+                    "--http",
+                    "127.0.0.1:9095"
+                ]),
+                "{project_sidecar}"
+            );
+
+            let user_sidecar = read(
+                &home
+                    .join(".gemini")
+                    .join("antigravity")
+                    .join("sidecars")
+                    .join("devmap")
+                    .join("sidecar.json"),
+            );
+            assert_eq!(
+                user_sidecar["args"],
+                json!(["mcp", "--http", "127.0.0.1:9095"]),
+                "{user_sidecar}"
+            );
+
+            let check = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::All,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                true,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(
+                check.check_ok,
+                "Antigravity --scope all --check drifted: {check:?}"
+            );
+        });
+
+        fs::remove_dir_all(&home).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn antigravity_user_scope_syncs_sidecar_and_skills_with_check_and_force() {
+        let home = scratch("agy-user-scope-home");
+        let root = scratch("agy-user-scope-root");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let map = empty_map();
+
+        with_test_home(&home, || {
+            let mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
+            let sidecar_path = home
+                .join(".gemini")
+                .join("antigravity")
+                .join("sidecars")
+                .join("devmap")
+                .join("sidecar.json");
+
+            // Dry-run and check before install write nothing and report not clean.
+            let dry = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::User,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                true,
+                false,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(
+                !dry.check_ok,
+                "dry-run before install should not be clean: {dry:?}"
+            );
+            assert!(
+                !mcp_path.exists(),
+                "dry-run must not write global mcp_config.json"
+            );
+            assert!(
+                !sidecar_path.exists(),
+                "dry-run must not write user sidecar.json"
+            );
+            assert!(
+                !home.join(".gemini").join("antigravity").exists(),
+                "dry-run must not create ~/.gemini/antigravity"
+            );
+
+            let pre_check = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::User,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                true,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(
+                !pre_check.check_ok,
+                "check before install should be false: {pre_check:?}"
+            );
+            assert!(!pre_check.skills_differing.is_empty(), "{pre_check:?}");
+            assert!(
+                !sidecar_path.exists(),
+                "check must not write user sidecar.json"
+            );
+
+            // Install in user scope writes global MCP config, unpinned user sidecar, and all 5 skills.
+            let install = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::User,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                false,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(install.kept.is_empty(), "{install:?}");
+            assert!(
+                !install.hooks.is_empty(),
+                "sidecar outcome should be in hooks: {install:?}"
+            );
+            assert_eq!(
+                install.skills_written.len(),
+                crate::claude::PLUGIN_SKILLS.len(),
+                "{install:?}"
+            );
+
+            let doc = read(&mcp_path);
+            let entry = &doc["mcpServers"]["devmap"];
+            assert!(entry.get("type").is_none(), "{doc}");
+            assert_eq!(entry["url"], json!("http://127.0.0.1:9095/mcp"), "{doc}");
+            assert_eq!(entry["transport"], json!("http"), "{doc}");
+            assert_eq!(entry["fallback_transport"], json!("stdio"), "{doc}");
+
+            assert!(sidecar_path.is_file(), "missing user sidecar manifest");
+            let sidecar = read(&sidecar_path);
+            assert_eq!(
+                sidecar["args"],
+                json!(["mcp", "--http", "127.0.0.1:9095"]),
+                "{sidecar}"
+            );
+
+            for (name, _) in crate::claude::PLUGIN_SKILLS {
+                assert!(
+                    home.join(".gemini")
+                        .join("antigravity")
+                        .join("skills")
+                        .join(name)
+                        .join("SKILL.md")
+                        .is_file(),
+                    "missing user skill ~/.gemini/antigravity/skills/{name}/SKILL.md"
+                );
+            }
+
+            // Re-running with --check reports clean.
+            let post_check = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::User,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                true,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(
+                post_check.check_ok,
+                "Antigravity --scope user --check drifted: {post_check:?}"
+            );
+            assert!(post_check.skills_differing.is_empty(), "{post_check:?}");
+
+            // Foreign sidecar is preserved without --force and replaced with backup under --force.
+            let foreign = r#"{"display_name": "Custom Sidecar", "args": ["serve"]}"#;
+            fs::write(&sidecar_path, foreign).unwrap();
+
+            let kept_report = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::User,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                false,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                kept_report.kept,
+                vec![sidecar_path.clone()],
+                "{kept_report:?}"
+            );
+            assert!(
+                !kept_report.check_ok,
+                "kept foreign sidecar must make check_ok false"
+            );
+            assert_eq!(fs::read_to_string(&sidecar_path).unwrap(), foreign);
+
+            let forced = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::User,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                false,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                true,
+                false,
+            )
+            .unwrap();
+            assert!(forced.kept.is_empty(), "{forced:?}");
+            let replaced = read(&sidecar_path);
+            assert_eq!(
+                replaced["args"],
+                json!(["mcp", "--http", "127.0.0.1:9095"]),
+                "{replaced}"
+            );
+            let backup_exists = fs::read_dir(sidecar_path.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("sidecar.json.devcouncil-backup-")
+                });
+            assert!(
+                backup_exists,
+                "expected backup beside replaced foreign sidecar"
+            );
+
+            let final_check = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::User,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                true,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(final_check.check_ok, "{final_check:?}");
+        });
+
+        fs::remove_dir_all(&home).ok();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn antigravity_user_scope_servers_only_skips_user_sidecar_and_skills() {
+        let home = scratch("agy-user-servers-only-home");
+
+        with_test_home(&home, || {
+            let report =
+                integrate_user_scope(Host::Antigravity, None, &[], true, false, false, false)
+                    .unwrap();
+            assert!(report.check_ok, "{report:?}");
+            assert!(report.hooks.is_empty(), "{report:?}");
+            assert!(report.skills_written.is_empty(), "{report:?}");
+            assert!(
+                !home.join(".gemini").join("antigravity").exists(),
+                "servers-only must not create ~/.gemini/antigravity"
+            );
+        });
+
+        fs::remove_dir_all(&home).ok();
     }
 }

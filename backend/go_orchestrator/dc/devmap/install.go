@@ -78,7 +78,8 @@ type IntegrateReport struct {
 	Servers         []Asset  `json:"servers"`
 	Notes           []string `json:"notes"`
 	// KeptForeign names files devmap left alone because it did not generate
-	// them: its own asset is not installed there, whatever Changed says.
+	// them, or because they were edited since: its own asset is not installed
+	// there, whatever Changed says.
 	KeptForeign []string `json:"kept_foreign"`
 	CheckOK     bool     `json:"check_ok"`
 }
