@@ -10633,6 +10633,51 @@ impl<'a> BaseHistory<'a> {
         Ok(&self.renames[merge_base])
     }
 
+    /// Whether the base has the file the target added at `path`, with the same
+    /// content. A file of a worktree has no blob, so it is read.
+    fn holds(
+        &mut self,
+        merge_base: &str,
+        git_dir: &Path,
+        is_worktree: bool,
+        path: &str,
+        added: &ChangedPath,
+    ) -> Result<bool> {
+        let in_base = match self.changes(merge_base)? {
+            Ok(changes) => changes
+                .paths
+                .get(path)
+                .and_then(|change| change.new_blob.clone()),
+            Err(_) => None,
+        };
+        let Some(in_base) = in_base else {
+            return Ok(false);
+        };
+        if let Some(blob) = &added.new_blob {
+            return Ok(*blob == in_base);
+        }
+        if !is_worktree {
+            return Ok(false);
+        }
+        let file = git_dir.join(path);
+        let is_small = fs::symlink_metadata(&file)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= GIT_BOUNDS.stdout_cap as u64);
+        if !is_small {
+            return Ok(false);
+        }
+        let (Ok(here), Ok(there)) = (fs::read(&file), self.ask(&["cat-file", "blob", &in_base]))
+        else {
+            return Ok(false);
+        };
+        // A checkout can write the line ends of its platform.
+        fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+            bytes
+                .split(|&b| b == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        }
+        Ok(lines(&here).eq(lines(&there)))
+    }
+
     /// Where the base has `path` of `merge_base`. The renames, which git finds by
     /// comparing whole files, are asked for only when the base deleted a file
     /// that is source or can have become it.
@@ -10678,20 +10723,29 @@ fn parse_renames(stdout: &[u8]) -> HashMap<String, String> {
     renamed
 }
 
-/// The merge-base lines `target` changed in `rel_path`, or `None` when git did
-/// not say.
+/// The merge-base lines `target` changed in `rel_path`, which it has at
+/// `target_path`, or `None` when git did not say.
 fn old_side_hunks(
     git_dir: &Path,
     is_worktree: bool,
     merge_base: &str,
     target: &str,
     rel_path: &str,
+    target_path: &str,
 ) -> Option<Vec<crate::overlay::OldSideHunk>> {
-    let mut args = vec!["diff", "--unified=0", "--no-color", merge_base];
+    let mut args = vec!["diff", "--unified=0", "--no-color"];
+    if target_path != rel_path {
+        // The two are one file, however little of it is left.
+        args.push("--find-renames=1%");
+    }
+    args.push(merge_base);
     if !is_worktree {
         args.push(target);
     }
     args.extend(["--", rel_path]);
+    if target_path != rel_path {
+        args.push(target_path);
+    }
     let diff = run_git_checked(git_dir, &args).ok()?;
     let text = std::str::from_utf8(&diff).ok()?;
     Some(crate::overlay::parse_old_side_ranges(text))
@@ -10916,18 +10970,56 @@ pub(crate) fn collect_target_dirty_nodes(
             .unwrap_or_default()
     };
 
+    // Where the base moved a file, and the target has it there too, the target's
+    // change is what it edited on top of the move. New path to old.
+    let mut moved_like_base: HashMap<String, String> = HashMap::new();
+    let additions: HashMap<String, ChangedPath> = deltas
+        .iter()
+        .filter(|(_, change)| change.kind == ConflictDeltaKind::Added)
+        .cloned()
+        .collect();
+    if !additions.is_empty() {
+        for (old_path, _) in deltas.iter().filter(|(_, change)| change.removed) {
+            if !symbols_of(old_path).is_empty() {
+                continue;
+            }
+            if let InBase::MovedTo(new_path) = history.locate(&merge_base_sha, old_path)? {
+                if additions.contains_key(&new_path) {
+                    moved_like_base.insert(new_path, old_path.clone());
+                }
+            }
+        }
+    }
+
     for (rel_path, change) in deltas {
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
         cancel.check()?;
-        let kind = change.kind;
+        let mut kind = change.kind;
         if kind == ConflictDeltaKind::Submodule {
             touched_files.insert(rel_path);
             continue;
         }
         if kind == ConflictDeltaKind::Added {
+            if moved_like_base.contains_key(&rel_path) {
+                continue;
+            }
             touched_files.insert(rel_path.clone());
             delta.added_files.insert(rel_path.clone());
+            // The base added this file as well. Unless it is the same one, the
+            // target changes what the base holds there.
+            if history.base != merge_base_sha
+                && !history.holds(&merge_base_sha, git_dir, is_worktree, &rel_path, &change)?
+            {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &symbols_of(&rel_path),
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+            }
             #[cfg(feature = "parse")]
             if let Some(target_source) =
                 read_target_file_text(git_dir, is_worktree, target, &rel_path)
@@ -10937,8 +11029,9 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         }
 
-        // `rel_path` names the file in the merge base and the target,
-        // `graph_path` in the graph.
+        // `rel_path` names the file in the merge base, `target_path` in the
+        // target and `graph_path` in the graph.
+        let mut target_path = rel_path.clone();
         let mut graph_path = rel_path.clone();
         let mut rows = symbols_of(&rel_path);
         let in_base = if rows.is_empty() {
@@ -10951,6 +11044,14 @@ pub(crate) fn collect_target_dirty_nodes(
             InBase::MovedTo(new_path) => {
                 graph_path.clone_from(new_path);
                 rows = symbols_of(&graph_path);
+                if moved_like_base.get(new_path) == Some(&rel_path) {
+                    let moved = &additions[new_path];
+                    if history.holds(&merge_base_sha, git_dir, is_worktree, new_path, moved)? {
+                        continue;
+                    }
+                    target_path.clone_from(new_path);
+                    kind = ConflictDeltaKind::Modified;
+                }
             }
             InBase::Unknown(cause) => {
                 unlocated
@@ -10997,7 +11098,7 @@ pub(crate) fn collect_target_dirty_nodes(
             .and_then(|bytes| String::from_utf8(bytes).ok());
 
         #[cfg(feature = "parse")]
-        let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
+        let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &target_path);
 
         #[cfg(feature = "parse")]
         let parsed_pair: Option<(Extraction, Extraction)> =
@@ -11047,8 +11148,15 @@ pub(crate) fn collect_target_dirty_nodes(
                         &graph_path,
                         base_source_opt.as_deref(),
                         parsed_pair.as_ref(),
-                        old_side_hunks(git_dir, is_worktree, &merge_base_sha, target, &rel_path)
-                            .as_deref(),
+                        old_side_hunks(
+                            git_dir,
+                            is_worktree,
+                            &merge_base_sha,
+                            target,
+                            &rel_path,
+                            &target_path,
+                        )
+                        .as_deref(),
                     );
                     #[cfg(not(feature = "parse"))]
                     let names = BTreeSet::from([graph_path.clone()]);
@@ -11122,8 +11230,14 @@ pub(crate) fn collect_target_dirty_nodes(
         };
 
         cancel.check()?;
-        let Some(hunks) = old_side_hunks(git_dir, is_worktree, &merge_base_sha, target, &rel_path)
-        else {
+        let Some(hunks) = old_side_hunks(
+            git_dir,
+            is_worktree,
+            &merge_base_sha,
+            target,
+            &rel_path,
+            &target_path,
+        ) else {
             insert_file_wide_nodes(
                 lookup,
                 &graph_path,

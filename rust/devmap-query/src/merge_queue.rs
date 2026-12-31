@@ -3887,6 +3887,157 @@ pub fn beta() -> i32 {
         );
     }
 
+    /// Moves app.go to moved.go and gives it `source`.
+    #[cfg(feature = "parse")]
+    fn move_and_write(source: String) -> impl Fn(&Path) {
+        move |repo: &Path| {
+            std::fs::remove_file(repo.join("app.go")).unwrap();
+            std::fs::write(repo.join("moved.go"), &source).unwrap();
+        }
+    }
+
+    /// The base made the same move already: a pull request that repeats it
+    /// changes no function of the file.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_move_the_base_already_holds_conflicts_with_nobody() {
+        let edited = two_functions(1, 6, 7);
+        for (base, repeated) in [
+            (two_functions(1, 6, 1), two_functions(1, 6, 1)),
+            // The move and an edit, both in the base.
+            (edited.clone(), edited),
+        ] {
+            let base = move_and_write(base);
+            let repeat = move_and_write(repeated);
+            for merge_tree in [true, false] {
+                assert_clean(&plan_after_base_moved_on(
+                    "move-in-base-both",
+                    &base,
+                    &repeat,
+                    &repeat,
+                    false,
+                    &[],
+                    merge_tree,
+                ));
+                assert_clean(&plan_after_base_moved_on(
+                    "move-in-base-old-name",
+                    &base,
+                    &repeat,
+                    &write_go("app.go", two_functions(1, 60, 1)),
+                    false,
+                    &[],
+                    merge_tree,
+                ));
+                assert_clean(&plan_after_base_moved_on(
+                    "move-in-base-new-name",
+                    &base,
+                    &repeat,
+                    &write_go("moved.go", two_functions(1, 60, 1)),
+                    true,
+                    &[],
+                    merge_tree,
+                ));
+            }
+        }
+    }
+
+    /// With the move out of the way, what a pull request edits in the moved file
+    /// is compared function by function.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn an_edit_on_top_of_a_move_the_base_holds_is_compared_by_function() {
+        let base = move_app("moved.go");
+        let head = move_and_write(two_functions(10, 6, 1));
+        let alpha = [("moved.go".to_string(), "alpha".to_string())];
+        for (sibling, sibling_is_current, same) in [
+            (
+                &write_go("app.go", two_functions(1, 60, 1)) as Change<'_>,
+                false,
+                true,
+            ),
+            (&move_and_write(two_functions(1, 60, 1)), false, true),
+            (&write_go("moved.go", two_functions(1, 60, 1)), true, true),
+            (&write_go("app.go", two_functions(1, 6, 5)), false, false),
+            (&move_and_write(two_functions(1, 6, 5)), false, false),
+            (&write_go("moved.go", two_functions(1, 6, 5)), true, false),
+        ] {
+            for merge_tree in [true, false] {
+                let report = plan_after_base_moved_on(
+                    "edit-on-move",
+                    &base,
+                    &head,
+                    sibling,
+                    sibling_is_current,
+                    &[],
+                    merge_tree,
+                );
+                if same {
+                    assert_eq!(shared_symbols(&report), alpha);
+                } else {
+                    assert_clean(&report);
+                }
+            }
+        }
+    }
+
+    /// The sibling adds a file of its own at the path the base moved app.go to.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_file_added_where_the_base_moved_one_conflicts_with_an_edit_of_it() {
+        let report = plan_after_base_moved_on(
+            "added-at-moved-path",
+            &move_app("moved.go"),
+            &move_and_write(two_functions(10, 6, 1)),
+            &write_go("moved.go", two_functions(1, 60, 1)),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+    }
+
+    /// A worktree has the move in its files only, untracked under the new name.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn an_uncommitted_move_the_base_holds_is_no_change_and_an_edit_of_it_is() {
+        for (first, expected) in [(1, "clean"), (10, "conflicts")] {
+            let repo = scratch_path("worktree-move");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::write(repo.join("app.go"), two_functions(1, 6, 1)).unwrap();
+            run_git_ok(&repo, &["init", "-b", "main"]);
+            std::fs::write(repo.join(".git/info/exclude"), ".devmap/\nlane/\n").unwrap();
+            run_git_ok(&repo, &["add", "-A"]);
+            run_git_ok(&repo, &["commit", "-m", "fork point"]);
+            let lane = repo.join("lane");
+            run_git_ok(
+                &repo,
+                &["worktree", "add", "-b", "lane", lane.to_str().unwrap()],
+            );
+            move_and_write(two_functions(first, 6, 1))(&lane);
+            run_git_ok(&repo, &["checkout", "-b", "sibling"]);
+            std::fs::write(repo.join("app.go"), two_functions(1, 60, 1)).unwrap();
+            run_git_ok(&repo, &["commit", "-am", "sibling"]);
+            run_git_ok(&repo, &["checkout", "main"]);
+            run_git_ok(&repo, &["mv", "app.go", "moved.go"]);
+            run_git_ok(&repo, &["commit", "-m", "move"]);
+            let (db_path, base_sha) = index_git_tree_at_head(&repo, &["moved.go"]);
+            let report = plan_merge_queue(
+                &repo,
+                &Store::open(&db_path).expect("open store"),
+                &[lane.to_str().unwrap().to_string(), "sibling".to_string()],
+                &MergeQueuePlanOptions {
+                    base_ref: Some(base_sha),
+                    ..Default::default()
+                },
+            )
+            .expect("plan_merge_queue");
+            let _ = std::fs::remove_dir_all(&repo);
+            assert_eq!(report.status, expected, "report={report:?}");
+            assert!(report.verified, "report={report:?}");
+        }
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {
