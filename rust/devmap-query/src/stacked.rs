@@ -10112,38 +10112,54 @@ enum ConflictDeltaKind {
     Added,
     Modified,
     Deleted,
+    /// A submodule points at another commit, or is gone. It holds no source,
+    /// whatever its name.
+    Submodule,
 }
 
-fn parse_nul_name_status(stdout: &[u8]) -> Vec<(String, ConflictDeltaKind)> {
+/// One path of a `git diff --raw`, and the blob it has on the new side. A
+/// changed file of a worktree has none yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangedPath {
+    kind: ConflictDeltaKind,
+    new_blob: Option<String>,
+}
+
+/// The arguments [`parse_raw_diff`] reads the answer of. A rename is listed as a
+/// deletion and an addition.
+const RAW_DIFF: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--raw",
+    "--no-renames",
+    "--no-abbrev",
+    "-z",
+];
+
+/// Parses `:<old mode> <new mode> <old blob> <new blob> <status>\0<path>\0`.
+fn parse_raw_diff(stdout: &[u8]) -> Vec<(String, ChangedPath)> {
+    const SUBMODULE: &str = "160000";
     let mut out = Vec::new();
-    let mut iter = stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
-    while let Some(status_raw) = iter.next() {
-        let Ok(status) = std::str::from_utf8(status_raw) else {
+    let mut fields = stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let (Some(entry), Some(path)) = (fields.next(), fields.next()) {
+        let (Ok(entry), Ok(path)) = (std::str::from_utf8(entry), std::str::from_utf8(path)) else {
             continue;
         };
-        let code = status.as_bytes().first().copied().unwrap_or(b'M');
-        if code == b'R' || code == b'C' {
-            let Some(old_raw) = iter.next() else { break };
-            let Some(new_raw) = iter.next() else { break };
-            if code == b'R' {
-                if let Ok(old_path) = std::str::from_utf8(old_raw) {
-                    out.push((old_path.to_string(), ConflictDeltaKind::Deleted));
-                }
-            }
-            if let Ok(new_path) = std::str::from_utf8(new_raw) {
-                out.push((new_path.to_string(), ConflictDeltaKind::Added));
-            }
-        } else {
-            let Some(path_raw) = iter.next() else { break };
-            if let Ok(path) = std::str::from_utf8(path_raw) {
-                let kind = match code {
-                    b'A' => ConflictDeltaKind::Added,
-                    b'D' => ConflictDeltaKind::Deleted,
-                    _ => ConflictDeltaKind::Modified,
-                };
-                out.push((path.to_string(), kind));
-            }
-        }
+        let columns: Vec<&str> = entry.trim_start_matches(':').split(' ').collect();
+        let &[old_mode, new_mode, _, new_blob, status] = columns.as_slice() else {
+            continue;
+        };
+        let kind = match (old_mode == SUBMODULE, new_mode == SUBMODULE, status) {
+            (_, _, "A") | (true, false, "T") => ConflictDeltaKind::Added,
+            (false, _, "D") | (false, true, _) => ConflictDeltaKind::Deleted,
+            (true, _, _) => ConflictDeltaKind::Submodule,
+            _ => ConflictDeltaKind::Modified,
+        };
+        let new_blob = new_blob
+            .bytes()
+            .any(|digit| digit != b'0')
+            .then(|| new_blob.to_string());
+        out.push((path.to_string(), ChangedPath { kind, new_blob }));
     }
     out
 }
@@ -10606,34 +10622,31 @@ pub(crate) fn collect_target_dirty_nodes(
         (Some(resolved_sha), mb)
     };
 
-    let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
+    let mut delta_map: HashMap<String, ChangedPath> = HashMap::new();
     cancel.check()?;
     if is_worktree {
-        let diff_out = run_git_checked(
-            git_dir,
-            &["diff", "--name-status", "-z", &merge_base_sha, "--"],
-        )?;
-        for (p, k) in parse_nul_name_status(&diff_out) {
-            delta_map.insert(p, k);
-        }
+        let diff_out = run_git_checked(git_dir, &[RAW_DIFF, &[&merge_base_sha, "--"]].concat())?;
+        delta_map.extend(parse_raw_diff(&diff_out));
         if let Ok(untracked) = run_git_checked(
             git_dir,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         ) {
             for raw in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
                 if let Ok(p) = std::str::from_utf8(raw) {
-                    delta_map.insert(p.to_string(), ConflictDeltaKind::Added);
+                    let added = ChangedPath {
+                        kind: ConflictDeltaKind::Added,
+                        new_blob: None,
+                    };
+                    delta_map.insert(p.to_string(), added);
                 }
             }
         }
     } else {
         let diff_out = run_git_checked(
             repo_root,
-            &["diff", "--name-status", "-z", &merge_base_sha, target, "--"],
+            &[RAW_DIFF, &[&merge_base_sha, target, "--"]].concat(),
         )?;
-        for (p, k) in parse_nul_name_status(&diff_out) {
-            delta_map.insert(p, k);
-        }
+        delta_map.extend(parse_raw_diff(&diff_out));
     }
 
     delta_map.retain(|path, _| {
@@ -10644,7 +10657,7 @@ pub(crate) fn collect_target_dirty_nodes(
             && !path.starts_with(".gitpulse/")
     });
 
-    let mut deltas: Vec<(String, ConflictDeltaKind)> = delta_map.into_iter().collect();
+    let mut deltas: Vec<(String, ChangedPath)> = delta_map.into_iter().collect();
     deltas.sort_by(|a, b| a.0.cmp(&b.0));
     let truncated = deltas.len() > MAX_CONFLICT_DELTA_FILES;
     if truncated {
@@ -10668,10 +10681,15 @@ pub(crate) fn collect_target_dirty_nodes(
             .unwrap_or_default()
     };
 
-    for (rel_path, kind) in deltas {
+    for (rel_path, change) in deltas {
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
         cancel.check()?;
+        let kind = change.kind;
+        if kind == ConflictDeltaKind::Submodule {
+            touched_files.insert(rel_path);
+            continue;
+        }
         if kind == ConflictDeltaKind::Added {
             touched_files.insert(rel_path.clone());
             delta.added_files.insert(rel_path.clone());

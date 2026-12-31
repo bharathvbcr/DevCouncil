@@ -3699,6 +3699,80 @@ pub fn beta() -> i32 {
         ));
     }
 
+    /// Points the submodule `path` at `commit`. The empty directory is a
+    /// submodule nobody checked out.
+    #[cfg(feature = "parse")]
+    fn submodule_at(path: &'static str, commit: char) -> impl Fn(&Path) {
+        move |repo: &Path| {
+            std::fs::create_dir_all(repo.join(path)).unwrap();
+            let entry = format!("160000,{},{path}", String::from(commit).repeat(40));
+            run_git_ok(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        }
+    }
+
+    /// A submodule holds no symbols, so a name that ends like source makes it no
+    /// file the index missed.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_submodule_named_like_source_is_no_source() {
+        let nothing = |_: &Path| {};
+        let remove = |repo: &Path| {
+            run_git_ok(repo, &["rm", "-q", "--cached", "three.js"]);
+            std::fs::remove_dir_all(repo.join("three.js")).unwrap();
+        };
+        for change in [&submodule_at("three.js", 'b') as Change<'_>, &remove] {
+            for merge_tree in [true, false] {
+                assert_clean(&plan_from_fork_point(
+                    "submodule",
+                    &submodule_at("three.js", 'a'),
+                    &nothing,
+                    change,
+                    &write_go("app.go", two_functions(1, 60, 1)),
+                    false,
+                    &[],
+                    merge_tree,
+                ));
+            }
+        }
+
+        // Two pull requests that point it at different commits do conflict, and
+        // git merge-tree says so.
+        let both = plan_from_fork_point(
+            "submodule-both",
+            &submodule_at("three.js", 'a'),
+            &nothing,
+            &submodule_at("three.js", 'b'),
+            &submodule_at("three.js", 'c'),
+            false,
+            &[],
+            true,
+        );
+        assert_eq!(both.status, "conflicts", "report={both:?}");
+        assert!(both.verified, "report={both:?}");
+        assert_eq!(both.conflict_matrix[0].relation, "git_merge_tree");
+    }
+
+    /// A source file that becomes a submodule is deleted as source.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_source_file_replaced_by_a_submodule_still_conflicts_with_an_edit_of_it() {
+        let replace = |repo: &Path| {
+            std::fs::remove_file(repo.join("app.go")).unwrap();
+            submodule_at("app.go", 'a')(repo);
+        };
+        let report = plan_after_base_moved_on(
+            "source-to-submodule",
+            &|_: &Path| {},
+            &replace,
+            &write_go("app.go", two_functions(1, 60, 1)),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {
