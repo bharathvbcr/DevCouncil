@@ -68,7 +68,7 @@ inputs:
     required: false
     default: "false"
   merge-queue:
-    description: "Run DevMap merge-queue-plan across PR head and sibling refs, incorporating merge-tree conflicts (true|false; opt-in)"
+    description: "Run DevMap merge-queue-plan across PR head and sibling refs against the PR base commit, incorporating merge-tree conflicts (true|false; opt-in)"
     required: false
     default: "false"
   siblings:

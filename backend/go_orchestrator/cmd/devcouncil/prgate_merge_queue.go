@@ -72,7 +72,6 @@ func attachStandaloneSiblingChecks(
 	ctx context.Context,
 	opts prGateEvalOptions,
 	git *proc.GitSession,
-	mergeBaseSHA string,
 	headSHA string,
 	in *prgate.EvalInput,
 ) *prgate.NoticeItem {
@@ -98,8 +97,10 @@ func attachStandaloneSiblingChecks(
 		} else {
 			mqCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 			defer cancel()
+			// Plan against the base commit, not the merge base: head always
+			// merges cleanly into its own ancestor.
 			in.MergeQueuePlan, in.MergeQueueLabels, planErr = runStandaloneMergeQueuePlan(
-				mqCtx, opts.Root, git, devmapBin, mergeBaseSHA, headSHA, planned, plannedConflicts, opts.Timeout)
+				mqCtx, opts.Root, git, devmapBin, opts.BaseSHA, headSHA, planned, plannedConflicts, opts.Timeout)
 		}
 	}
 	if unplanned := unresolved + len(resolved) - len(planned); unplanned > 0 {
