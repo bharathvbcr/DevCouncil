@@ -146,6 +146,26 @@ registration is now refused at open, never left to the wrong decoder:
 `devcouncil_gusset_init` returns how many opcodes failed, and
 `gussetfn.engine` refuses to open a handle on a non-zero count.
 
+## Runs on Gusset: the floor
+
+This is on Gusset for one implementation, not for speed, so the measured bar
+below does not decide it. It answers when a run is already stopped at a
+gate, where the crossing is not noticeable.
+
+- **The floor** (`rust/gusset-engine/floor-safety`) decides whether an
+  unattended run may take a UI action without a person. Send, delete, purchase,
+  payment and credential actions never may. `gussetfn.EvaluateFloor`,
+  `ValidateRiskThreshold` and `RedactAuthorization` call it on opcodes 4, 5 and
+  6. Every failure is an error with a `confirm` verdict, and a build without the
+  engine answers `ErrUnsupported`, so a host cannot run the floor without it.
+  There is deliberately no Go fallback: a second copy of the word lists is a
+  second answer.
+
+The crate has no dependencies and forbids `unsafe`. The umbrella's opcodes are
+listed once, in `OPCODES`, and a test holds them apart. `testdata/floor-safety-parity.json` is the
+table both this repository and Jarvis test against. The two copies are
+byte-identical; change them together.
+
 ## Stays a process: `dcverify`
 
 Considered and rejected.

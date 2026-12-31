@@ -15,6 +15,9 @@
 // The gusset-check commands of devcouncil, manvi, jarvis and GitPulse run
 // SelfTest, which proves the archive each links still loads, answers and
 // contains a panic.
+//
+// The same archive holds one engine that is not a matcher: the floor verdicts
+// of unattended runs (EvaluateFloor).
 package gussetfn
 
 import (
@@ -515,7 +518,7 @@ func SelfTest(ctx context.Context) error {
 	if err := Check(ctx); err != nil {
 		return err
 	}
-	if err := checkPanicFirewall(ctx); err != nil {
+	if err := checkPanicFirewall(ctx, opcodeSelfTestPanic); err != nil {
 		return err
 	}
 	got, err := Match(ctx, "*.py", "src/foo.py")
@@ -525,16 +528,17 @@ func SelfTest(ctx context.Context) error {
 	return nil
 }
 
-// checkPanicFirewall panics inside the umbrella on a handle of its own and
-// requires the panic to come back as ErrPanic, the handle to refuse the next
-// call as ErrPoisoned, and the process to still be here. The diagnostic
+// checkPanicFirewall panics inside the umbrella, through one of its self-test
+// opcodes, on a handle of its own and requires the panic to come back as
+// ErrPanic, the handle to refuse the next call as ErrPoisoned, and the process
+// to still be here. The diagnostic
 // engine proves this for Gusset; this proves it for the archive this binary
 // actually links, built with this crate's panic strategy.
-func checkPanicFirewall(ctx context.Context) error {
+func checkPanicFirewall(ctx context.Context, opcode uint32) error {
 	if _, err := engine(); err != nil { // registers the umbrella's engines
 		return err
 	}
-	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithOpcode(opcodeSelfTestPanic))
+	h, err := gusset.Open(gusset.WithPoolSize(1), gusset.WithOpcode(opcode))
 	if err != nil {
 		return fmt.Errorf("self-test handle: %w", err)
 	}

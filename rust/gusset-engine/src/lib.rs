@@ -1,4 +1,5 @@
-//! Gusset umbrella for the DevCouncil fnmatch engine.
+//! Gusset umbrella for DevCouncil's engines: fnmatch (dc-glob) and the floor
+//! safety verdicts (`floor-safety`).
 //!
 //! cgo links `-lgusset`, so this crate's archive is `libgusset.a` (`[lib] name`,
 //! not the package name). It is the only Rust staticlib a Go binary in this
@@ -76,7 +77,37 @@ pub const REGISTRY_FULL: u32 = u32::MAX;
 /// reach the shared handle. `Check` never sends it.
 pub const OPCODE_SELF_TEST_PANIC: u32 = 0x7fff_0001;
 
-/// Registers the dc-glob engine on Gusset's global handler and its opcodes.
+/// Opcode for the verdict on one pending action of an unattended run
+/// ([`devcouncil_floor_safety::evaluate_frame`]).
+pub const OPCODE_FLOOR_EVALUATE: u32 = 4;
+
+/// Opcode that accepts a risk threshold in `[0, 1]`
+/// ([`devcouncil_floor_safety::validate_risk_frame`]).
+pub const OPCODE_FLOOR_VALIDATE_RISK: u32 = 5;
+
+/// Opcode that redacts an `Authorization` value
+/// ([`devcouncil_floor_safety::redact_auth_frame`]).
+pub const OPCODE_FLOOR_REDACT_AUTH: u32 = 6;
+
+/// [`OPCODE_SELF_TEST_PANIC`] for the floor: a host that relies on the floor
+/// proves that a panic there comes back as ErrPanic. Sent only by
+/// `gussetfn.FloorSelfTestPanic`, on a throwaway handle.
+pub const OPCODE_FLOOR_SELF_TEST_PANIC: u32 = 0x7fff_0002;
+
+/// Every opcode [`devcouncil_gusset_init`] registers.
+pub const OPCODES: [u32; 8] = [
+    OPCODE_MATCH_ANY,
+    OPCODE_PREPARE,
+    OPCODE_MATCH_PREPARED,
+    OPCODE_FLOOR_EVALUATE,
+    OPCODE_FLOOR_VALIDATE_RISK,
+    OPCODE_FLOOR_REDACT_AUTH,
+    OPCODE_SELF_TEST_PANIC,
+    OPCODE_FLOOR_SELF_TEST_PANIC,
+];
+
+/// Registers the dc-glob engine on Gusset's global handler, and every engine's
+/// opcodes ([`OPCODES`]).
 ///
 /// Call once, before the first submission. Registration is not a Gusset export;
 /// the umbrella owns it. The diagnostic engine stays unreachable: this handler
@@ -134,6 +165,37 @@ pub unsafe extern "C" fn devcouncil_gusset_init() -> i32 {
             OPCODE_SELF_TEST_PANIC,
             |_: &JobContext, _: &[u8]| -> Result<Vec<u8>, String> {
                 panic!("devcouncil gusset self-test panic");
+            },
+        ),
+        register_engine(
+            OPCODE_FLOOR_EVALUATE,
+            |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
+                devcouncil_floor_safety::evaluate_frame(input, || {
+                    ctx.check()
+                        .map_err(|reason| format!("cancelled: {:?}", reason))
+                })
+            },
+        ),
+        register_engine(
+            OPCODE_FLOOR_VALIDATE_RISK,
+            |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
+                ctx.check()
+                    .map_err(|reason| format!("cancelled: {:?}", reason))?;
+                devcouncil_floor_safety::validate_risk_frame(input)
+            },
+        ),
+        register_engine(
+            OPCODE_FLOOR_REDACT_AUTH,
+            |ctx: &JobContext, input: &[u8]| -> Result<Vec<u8>, String> {
+                ctx.check()
+                    .map_err(|reason| format!("cancelled: {:?}", reason))?;
+                devcouncil_floor_safety::redact_auth_frame(input)
+            },
+        ),
+        register_engine(
+            OPCODE_FLOOR_SELF_TEST_PANIC,
+            |_: &JobContext, _: &[u8]| -> Result<Vec<u8>, String> {
+                panic!("devcouncil floor self-test panic");
             },
         ),
     ];
@@ -764,14 +826,25 @@ mod tests {
         assert!(err.contains("cancelled"), "{err}");
     }
 
+    /// A collision would register one engine under another's number.
+    #[test]
+    fn opcodes_do_not_collide() {
+        let mut all = OPCODES.to_vec();
+        all.push(0); // the global handler
+        let count = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), count);
+    }
+
     /// Init reports every opcode it could not register. A second init finds
-    /// all four already registered, which gusset refuses rather than replace.
+    /// all of them already registered, which gusset refuses rather than replace.
     #[test]
     fn init_counts_the_opcodes_that_failed_to_register() {
         // SAFETY: test process; nothing else submits work through gusset here.
         let first = unsafe { devcouncil_gusset_init() };
         let second = unsafe { devcouncil_gusset_init() };
         assert_eq!(first, 0);
-        assert_eq!(second, 4);
+        assert_eq!(second, OPCODES.len() as i32);
     }
 }
