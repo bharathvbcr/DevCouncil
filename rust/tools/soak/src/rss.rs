@@ -179,13 +179,25 @@ pub fn measure_bounded(
     measure_in(&BUILDS, flag, log, program, args, limit)
 }
 
+/// Run `wait` on a thread of its own and send what it returned with the instant
+/// it did.
+///
+/// The exit is timed where it happens: that thread blocks in `wait`, while the
+/// caller only enforces the deadline. A poll loop would round every reading up
+/// by up to its interval, against a 120 ms p95 target.
+fn stamp_return<T: Send + 'static>(
+    wait: impl FnOnce() -> T + Send + 'static,
+) -> (std::thread::JoinHandle<()>, mpsc::Receiver<(T, Instant)>) {
+    let (done, returned) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let value = wait();
+        let _ = done.send((value, Instant::now()));
+    });
+    (waiter, returned)
+}
+
 /// [`measure_bounded`] against an explicit [`Builds`] registry, so a test can
 /// interrupt its own builds without interrupting the test process's.
-///
-/// The exit is timed where it happens: a thread blocks in `wait()` and stamps
-/// the instant it returns, while this thread only enforces the deadline. A
-/// poll loop would round every reading up by up to its interval, against a
-/// 120 ms p95 target.
 pub fn measure_in(
     builds: &Builds,
     flag: &str,
@@ -207,11 +219,7 @@ pub fn measure_in(
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = builds.spawn(&mut command)?;
     let leader = child.id();
-    let (done, exited) = mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        let status = child.wait();
-        let _ = done.send((status, Instant::now()));
-    });
+    let (waiter, exited) = stamp_return(move || child.wait());
     let outcome = match exited.recv_timeout(limit.saturating_sub(started.elapsed())) {
         Ok(outcome) => Ok(outcome),
         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -277,54 +285,43 @@ mod tests {
         assert_eq!(parse_peak("  x  maximum resident set size\n"), None);
     }
 
-    /// A 20 ms poll adds up to 20 ms to a reading, against a 120 ms p95 target.
-    /// What it adds depends on where in the interval the command ends, so the
-    /// commands here end 5 ms apart across one interval: a poll adds at least
-    /// 0 + 5 + 10 + 15 ms over the four, whatever the machine. Each is compared
-    /// with the same command timed by a plain blocking wait, because starting a
-    /// process alone can take over 15 ms on a loaded CI machine. The two take
-    /// turns and their medians are compared, so that load falls on both alike.
-    /// The fastest run of each says less: a poll that happens to be in step
-    /// with one run of many adds nothing to it.
-    #[cfg(unix)]
+    /// A 20 ms poll adds up to 20 ms to a reading, against a 120 ms p95 target:
+    /// 10 ms at the median of waits that end at every point of its interval.
+    /// Each wait here returns the instant it ended, so what is judged is the
+    /// stamp alone. Comparing the wall times of two processes judged the
+    /// machine: on a busy macOS runner they differed by 25 ms with no poll.
     #[test]
-    fn wall_time_is_not_rounded_up_to_the_poll_interval() {
-        let flag = time_flag().expect("/usr/bin/time with -l or -v is required by the soak");
-        let log = std::env::temp_dir().join(format!("soak-rss-wall-{}.log", std::process::id()));
-        let sleep = Path::new("/bin/sleep");
-        let median = |mut runs: Vec<Duration>| {
-            runs.sort_unstable();
-            runs[runs.len() / 2].as_secs_f64() * 1000.0
-        };
-        let added: Vec<f64> = ["0.005", "0.010", "0.015", "0.020"]
-            .iter()
-            .map(|seconds| {
-                let mut measured = Vec::new();
-                let mut plain = Vec::new();
-                for _ in 0..25 {
-                    let run = measure_timed(flag, &log, sleep, &[seconds]).expect("measured");
-                    measured.push(run.wall);
-                    let started = Instant::now();
-                    let status = Command::new(TIME)
-                        .arg(flag)
-                        .arg(sleep)
-                        .arg(seconds)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(File::create(&log).expect("log"))
-                        .status()
-                        .expect("ran");
-                    plain.push(started.elapsed());
-                    assert!(status.success());
-                }
-                median(measured) - median(plain)
+    fn a_return_is_stamped_when_it_happens_and_not_at_the_next_poll() {
+        let mut late: Vec<Duration> = (0..40u64)
+            .map(|step| {
+                let (waiter, returned) = stamp_return(move || {
+                    std::thread::sleep(Duration::from_micros(500 * step));
+                    Instant::now()
+                });
+                let (ended, stamped) = returned.recv().expect("stamped");
+                waiter.join().expect("join");
+                stamped.saturating_duration_since(ended)
             })
             .collect();
-        let total: f64 = added.iter().sum();
+        late.sort_unstable();
+        let median = late[late.len() / 2];
         assert!(
-            total < 20.0,
-            "measuring added {total:.1} ms over four commands: {added:.1?}"
+            median < Duration::from_millis(3),
+            "the median stamp came {median:?} late: {late:?}"
         );
+    }
+
+    /// The wall time covers the whole command and nothing after the call.
+    #[cfg(unix)]
+    #[test]
+    fn wall_time_covers_the_command_and_ends_with_the_call() {
+        let flag = time_flag().expect("/usr/bin/time with -l or -v is required by the soak");
+        let log = std::env::temp_dir().join(format!("soak-rss-wall-{}.log", std::process::id()));
+        let started = Instant::now();
+        let run = measure_timed(flag, &log, Path::new("/bin/sleep"), &["0.1"]).expect("measured");
+        let whole = started.elapsed();
+        assert!(run.wall >= Duration::from_millis(100), "{:?}", run.wall);
+        assert!(run.wall <= whole, "{:?} of {whole:?}", run.wall);
         let _ = std::fs::remove_file(&log);
     }
 
