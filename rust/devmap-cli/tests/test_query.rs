@@ -944,6 +944,7 @@ fn savings_counts_files_it_could_not_read_rather_than_calling_them_empty() {
                 verify_every_row: false,
                 precomputed_intel: None,
                 delta_state: None,
+                staged_summary: None,
             },
         )
         .unwrap();
@@ -1003,6 +1004,7 @@ fn savings_reports_the_query_side_without_assuming_a_saving() {
                 verify_every_row: false,
                 precomputed_intel: None,
                 delta_state: None,
+                staged_summary: None,
             },
         )
         .unwrap();

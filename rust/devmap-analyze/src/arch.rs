@@ -945,6 +945,244 @@ pub fn analyze_architecture_with_context(
     )
 }
 
+/// Totals-only architectural summary for `build_history` persistence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArchTotals {
+    pub subsystem_cycles_total: usize,
+    pub boundary_violations_total: usize,
+    pub cross_subsystem_edges_total: usize,
+}
+
+/// Fast totals-only equivalent of [`analyze_architecture_with_context`] for
+/// callers (such as `build_history`) that only need aggregate counts.
+///
+/// Produces identical `(subsystem_cycles_total, boundary_violations_total,
+/// cross_subsystem_edges_total)` while avoiding per-edge `String` allocations,
+/// `SubsystemCycle` materialization, and `BoundaryViolation` sorting.
+pub fn architecture_totals_with_context(
+    edges: &[ResolvedEdge],
+    config: Option<&BoundaryConfig>,
+    min_confidence: f32,
+    context: &ArchContext,
+) -> ArchTotals {
+    architecture_totals_with_context_iter(
+        edges
+            .iter()
+            .map(devmap_resolve::interned::EdgeRef::from_resolved),
+        config,
+        min_confidence,
+        context,
+    )
+}
+
+/// [`ResolutionView`]-generic variant of [`architecture_totals_with_context`].
+pub fn architecture_totals_with_context_view<R: devmap_resolve::interned::ResolutionView>(
+    resolution: &R,
+    config: Option<&BoundaryConfig>,
+    min_confidence: f32,
+    context: &ArchContext,
+) -> ArchTotals {
+    architecture_totals_with_context_iter(resolution.edges_iter(), config, min_confidence, context)
+}
+
+fn architecture_totals_with_context_iter<'a, I>(
+    edges: I,
+    config: Option<&BoundaryConfig>,
+    min_confidence: f32,
+    context: &ArchContext,
+) -> ArchTotals
+where
+    I: IntoIterator<Item = devmap_resolve::interned::EdgeRef<'a>>,
+{
+    use std::collections::{HashMap, HashSet};
+
+    let floor_millis = confidence_millis(min_confidence);
+    let normalized_roots = context.normalized_package_roots();
+    let has_explicit_rules = config.is_some_and(|cfg| !cfg.rules.is_empty());
+    let default_checks_enabled = if has_explicit_rules {
+        false
+    } else {
+        config
+            .and_then(|cfg| cfg.defaults.default_layer_checks)
+            .unwrap_or(context.default_layer_checks)
+    };
+
+    let mut sub_index_of: HashMap<String, u32> = HashMap::new();
+    let mut sub_names: Vec<String> = Vec::new();
+    let mut source_sub_cache: HashMap<&'a str, Option<u32>> = HashMap::new();
+    let mut target_sub_cache: HashMap<&'a str, Option<u32>> = HashMap::new();
+    // Cached resolved layer for default layer-direction checks: `(sub_idx, file_path) -> (is_deeper, is_entry, rank)`.
+    let mut layer_cache: HashMap<(u32, &'a str), (bool, bool, i32)> = HashMap::new();
+    // Cached explicit rule violation check: `(src_sub_idx, tgt_sub_idx, EdgeKind) -> is_violation`.
+    let mut rule_cache: HashMap<(u32, u32, EdgeKind), bool> = HashMap::new();
+
+    let mut seen_edges: HashSet<(&'a str, &'a str, &'a str, &'a str, &'static str, i64)> =
+        HashSet::new();
+    let mut pairs: HashSet<(u32, u32)> = HashSet::new();
+    let mut cross_subsystem_edges_total = 0usize;
+    let mut boundary_violations_total = 0usize;
+
+    fn intern_sub(
+        sub_index_of: &mut HashMap<String, u32>,
+        sub_names: &mut Vec<String>,
+        name: String,
+    ) -> u32 {
+        if let Some(&idx) = sub_index_of.get(&name) {
+            idx
+        } else {
+            let next = sub_names.len() as u32;
+            sub_names.push(name.clone());
+            sub_index_of.insert(name, next);
+            next
+        }
+    }
+
+    for edge in edges {
+        if !is_architectural_edge_kind(edge.edge_kind) {
+            continue;
+        }
+        let conf_millis = confidence_millis(edge.confidence.0);
+        if conf_millis < floor_millis {
+            continue;
+        }
+        let source_file = edge.source_file;
+        let target_file = edge.target_file;
+
+        let s_idx = match source_sub_cache.get(source_file) {
+            Some(cached) => *cached,
+            None => {
+                let resolved = if is_excluded_cycle_path(source_file) {
+                    None
+                } else {
+                    let sub = resolve_subsystem_with_context(
+                        source_file,
+                        config,
+                        context,
+                        &normalized_roots,
+                    );
+                    Some(intern_sub(&mut sub_index_of, &mut sub_names, sub))
+                };
+                source_sub_cache.insert(source_file, resolved);
+                resolved
+            }
+        };
+        let Some(s_idx) = s_idx else {
+            continue;
+        };
+
+        let t_idx = match target_sub_cache.get(target_file) {
+            Some(cached) => *cached,
+            None => {
+                let excluded = if let Some(go_dir) = normalize_go_package_target(target_file) {
+                    dc_glob::is_test_path(&format!("{go_dir}/pkg.go"))
+                } else {
+                    is_excluded_cycle_path(target_file)
+                };
+                let resolved = if excluded {
+                    None
+                } else {
+                    let sub = resolve_subsystem_with_context(
+                        target_file,
+                        config,
+                        context,
+                        &normalized_roots,
+                    );
+                    Some(intern_sub(&mut sub_index_of, &mut sub_names, sub))
+                };
+                target_sub_cache.insert(target_file, resolved);
+                resolved
+            }
+        };
+        let Some(t_idx) = t_idx else {
+            continue;
+        };
+
+        if s_idx == t_idx {
+            continue;
+        }
+
+        let kind_label = edge_kind_label(edge.edge_kind);
+        if !seen_edges.insert((
+            source_file,
+            target_file,
+            edge.source_symbol,
+            edge.target_symbol,
+            kind_label,
+            conf_millis,
+        )) {
+            continue;
+        }
+
+        cross_subsystem_edges_total += 1;
+        pairs.insert((s_idx, t_idx));
+
+        if has_explicit_rules {
+            if let Some(cfg) = config {
+                let violated = *rule_cache
+                    .entry((s_idx, t_idx, edge.edge_kind))
+                    .or_insert_with(|| {
+                        cfg.check_rule_violation(
+                            &sub_names[s_idx as usize],
+                            &sub_names[t_idx as usize],
+                            edge.edge_kind,
+                        )
+                        .is_some()
+                    });
+                if violated {
+                    boundary_violations_total += 1;
+                }
+            }
+        } else if default_checks_enabled {
+            let resolve_layer_flags = |sub_idx: u32,
+                                       file_path: &'a str,
+                                       cache: &mut HashMap<(u32, &'a str), (bool, bool, i32)>|
+             -> (bool, bool, i32) {
+                *cache.entry((sub_idx, file_path)).or_insert_with(|| {
+                    let sub_name = sub_names[sub_idx as usize].as_str();
+                    let layer = if context.granularity == SubsystemGranularity::Layer {
+                        sub_name
+                    } else {
+                        resolve_layer_for_subsystem(sub_name, Some(file_path), context)
+                    };
+                    if matches!(layer, "tests" | "other") {
+                        (false, false, 0)
+                    } else {
+                        (
+                            is_deeper_layer(layer),
+                            is_entry_layer(layer),
+                            context.rank_of(layer),
+                        )
+                    }
+                })
+            };
+            let (src_deeper, _, src_rank) =
+                resolve_layer_flags(s_idx, source_file, &mut layer_cache);
+            if src_deeper {
+                let (_, tgt_entry, tgt_rank) =
+                    resolve_layer_flags(t_idx, target_file, &mut layer_cache);
+                if tgt_entry && src_rank > tgt_rank {
+                    boundary_violations_total += 1;
+                }
+            }
+        }
+    }
+
+    let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); sub_names.len()];
+    for (s, t) in pairs {
+        adjacency[s as usize].push(t);
+    }
+    let subsystem_cycles_total = strongly_connected_components(&adjacency)
+        .into_iter()
+        .filter(|component| component.len() >= 2)
+        .count();
+
+    ArchTotals {
+        subsystem_cycles_total,
+        boundary_violations_total,
+        cross_subsystem_edges_total,
+    }
+}
+
 /// [`ResolutionView`]-generic variant of [`analyze_architecture_with_context`].
 pub fn analyze_architecture_with_context_view<R: devmap_resolve::interned::ResolutionView>(
     resolution: &R,
@@ -1741,5 +1979,71 @@ action = "deny"
             capped.boundary_violations_total,
             uncapped.boundary_violations_total
         );
+    }
+
+    #[test]
+    fn architecture_totals_matches_full_analysis_across_modes() {
+        let cfg = BoundaryConfig::from_toml(
+            r#"
+[defaults]
+min_confidence = 0.9
+
+[[rules]]
+from = "src/a"
+to = "src/b"
+action = "deny"
+"#,
+        )
+        .unwrap();
+
+        let edges = vec![
+            // Duplicate edge to exercise deduplication
+            edge("src/a/x.rs", "src/b/y.rs", EdgeKind::Calls, 1.0),
+            edge("src/a/x.rs", "src/b/y.rs", EdgeKind::Calls, 1.0),
+            edge("src/b/y.rs", "src/a/x.rs", EdgeKind::Calls, 1.0),
+            // Deeper layer (data) -> entry layer (ui)
+            edge("src/data/repo.rs", "src/ui/view.rs", EdgeKind::Calls, 1.0),
+            edge("src/ui/view.rs", "src/data/repo.rs", EdgeKind::Imports, 1.0),
+            // Below confidence threshold
+            edge("src/data/repo.rs", "src/cli/main.rs", EdgeKind::Calls, 0.2),
+            // Test file excluded
+            edge(
+                "src/data/repo_test.rs",
+                "src/ui/view.rs",
+                EdgeKind::Calls,
+                1.0,
+            ),
+        ];
+
+        for granularity in [
+            SubsystemGranularity::Directory,
+            SubsystemGranularity::Package,
+            SubsystemGranularity::Layer,
+        ] {
+            let ctx = ArchContext {
+                granularity,
+                package_roots: vec!["src/data".to_string(), "src/ui".to_string()],
+                subsystem_layers: BTreeMap::from([
+                    ("src/data".to_string(), "data".to_string()),
+                    ("src/ui".to_string(), "ui".to_string()),
+                ]),
+                layer_ranks: BTreeMap::from([("ui".to_string(), 0), ("data".to_string(), 3)]),
+                default_layer_checks: true,
+            };
+            for active_cfg in [None, Some(&cfg)] {
+                let full =
+                    analyze_architecture_with_context(&edges, active_cfg, 0.9, usize::MAX, &ctx);
+                let fast = architecture_totals_with_context(&edges, active_cfg, 0.9, &ctx);
+                assert_eq!(fast.subsystem_cycles_total, full.subsystem_cycles_total);
+                assert_eq!(
+                    fast.boundary_violations_total,
+                    full.boundary_violations_total
+                );
+                assert_eq!(
+                    fast.cross_subsystem_edges_total,
+                    full.cross_subsystem_edges_total
+                );
+            }
+        }
     }
 }

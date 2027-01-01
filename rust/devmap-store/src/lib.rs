@@ -69,14 +69,15 @@ pub use db::{
     MissingDeclaredIndexes, MultiFileSymbolsPage, NoRoomForUpgrade, PageSizeConversion,
     PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
     PersistFastPathStats, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
-    SearchNarrowing, SearchPage, SharedGenerationCaches, SourceTreeDelta, Store,
-    StoreHealthSummary, StoreStatus, StoredCallEdgeIds, StoredEdge, StoredFile, StoredGraphNode,
-    StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan, StoredSnapshotFile,
-    StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition, StreamedDeltaFileState,
-    SymbolEdgeSide, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema,
-    VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult, WriteBreakdown,
-    WriterLock, WriterLockHeld, WriterLockWait, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD,
-    MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
+    SearchNarrowing, SearchPage, SharedGenerationCaches, SourceTreeDelta, StagedSummaryMetadata,
+    Store, StoreHealthSummary, StoreStatus, StoredCallEdgeIds, StoredEdge, StoredFile,
+    StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
+    StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
+    StreamedDeltaFileState, SymbolEdgeSide, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName,
+    UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
+    WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait,
+    DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
+    RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, interruption, QueryReadCounts};

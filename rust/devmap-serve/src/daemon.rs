@@ -3018,6 +3018,7 @@ impl Daemon {
                 // anyway, off the empty affected set above.
                 verify_every_row: false,
                 delta_state: None,
+                staged_summary: None,
             },
             &head_sha,
             excluded_by_policy.as_deref(),
@@ -3563,6 +3564,7 @@ impl Daemon {
                 precomputed_intel: Some(precomputed_intel.clone()),
                 verify_every_row: false,
                 delta_state: None,
+                staged_summary: None,
             },
             &head_sha,
             Some(&excluded_by_policy),

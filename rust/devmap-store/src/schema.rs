@@ -2583,6 +2583,38 @@ CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
  WHERE valid_to IS NULL AND resolution IS NULL;
 "#;
 
+/// Secondary indexes on `edge_facts`, recreated in one sorted pass after
+/// bulk-inserting into an empty table during a cold write (mirroring
+/// [`V47_LEDGER_INDEXES`]).
+pub const V47_EDGE_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_edge_rows_source ON edge_facts(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_target ON edge_facts(target_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_facts_source_symbol ON edge_facts(source_id, valid_to);
+CREATE INDEX IF NOT EXISTS idx_edge_facts_target_symbol ON edge_facts(target_id, valid_to);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_closed
+    ON edge_facts(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
+    ON edge_facts(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NOT NULL
+   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+       WHEN 'SameFile' THEN 1000
+       WHEN 'SamePackage' THEN 1000
+       WHEN 'ImportScoped' THEN 1000
+       WHEN 'ReceiverType' THEN 1000
+       WHEN 'LanguageServer' THEN 900
+       WHEN 'UniqueGlobal' THEN 900
+       WHEN 'AmbiguousGlobal' THEN 200
+       WHEN 'LanguageServerDispatch' THEN 200
+       WHEN 'Dispatch' THEN 400
+       WHEN 'Unresolved' THEN 200
+       WHEN 'Structural' THEN 1000
+       ELSE -1 END;
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
+    ON edge_facts(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NULL;
+"#;
+
 /// The version check behind every query's freshness note reads three short
 /// columns per file. In the table each sits on a page with that file's
 /// document; here they are together.

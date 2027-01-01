@@ -1115,6 +1115,7 @@ fn test_incremental_store() -> anyhow::Result<()> {
         verify_every_row: false,
         precomputed_intel: None,
         delta_state: None,
+        staged_summary: None,
     };
 
     let gen2 = store.save_generation_with_opts(&exts2, &resolution2, &analysis2, opts)?;

@@ -214,11 +214,22 @@ impl TextIds {
     /// One sort of the finished rows replaces a random b-tree insert for each.
     /// A write that fails before this rolls the drop back with everything else.
     #[cfg(feature = "parse")]
-    pub(super) fn finish(self, tx: &Connection) -> Result<bool> {
-        if self.bulk {
+    pub(super) fn finish(mut self, tx: &Connection) -> Result<bool> {
+        self.finish_indexes(tx)
+    }
+
+    /// Build the indexes a first load dropped while keeping the in-memory id
+    /// map alive for later writers in the same transaction (such as
+    /// `god_node_reports`).
+    #[cfg(feature = "parse")]
+    pub(super) fn finish_indexes(&mut self, tx: &Connection) -> Result<bool> {
+        let was_bulk = self.bulk;
+        if was_bulk {
             tx.execute_batch(self.dictionary.create_indexes)?;
+            self.bulk = false;
         }
-        Ok(self.bulk)
+        self.may_drop_indexes = false;
+        Ok(was_bulk)
     }
 
     /// Forget what was read, after texts were deleted behind this map.
@@ -486,7 +497,10 @@ impl LedgerTexts {
 pub(super) fn intern_ledger_texts(
     tx: &Connection,
     symbols: &mut TextIds,
+    path_ids: &HashMap<String, u32>,
+    path_ids_complete: bool,
     texts: &[&str],
+    path_sql_queries: &mut u64,
 ) -> Result<Vec<i64>> {
     debug_assert!(texts.windows(2).all(|pair| pair[0] < pair[1]));
     let mut pool = LedgerTexts::open(tx)?;
@@ -494,15 +508,37 @@ pub(super) fn intern_ledger_texts(
         tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM ledger_texts)", [], |row| {
             row.get(0)
         })?;
-    let mut path_id = tx.prepare("SELECT id FROM paths WHERE path = ?1")?;
+    let mut path_id_stmt: Option<rusqlite::Statement<'_>> = None;
+    let mut fallback_path_cache: HashMap<&str, Option<i64>> = HashMap::new();
     let mut splits: Vec<Option<(SplitReason<'_>, i64)>> = Vec::with_capacity(texts.len());
     for text in texts {
         // A reason about a path the store does not intern stays literal.
         splits.push(match split_reason(text) {
-            Some(split) => path_id
-                .query_row(params![split.path], |row| row.get::<_, i64>(0))
-                .optional()?
-                .map(|file| (split, file)),
+            Some(split) => {
+                let resolved = if let Some(&id) = path_ids.get(split.path) {
+                    Some(i64::from(id))
+                } else if path_ids_complete {
+                    None
+                } else if let Some(&cached) = fallback_path_cache.get(split.path) {
+                    cached
+                } else {
+                    let stmt = match path_id_stmt.as_mut() {
+                        Some(stmt) => stmt,
+                        None => {
+                            path_id_stmt =
+                                Some(tx.prepare("SELECT id FROM paths WHERE path = ?1")?);
+                            path_id_stmt.as_mut().expect("prepared path lookup")
+                        }
+                    };
+                    *path_sql_queries += 1;
+                    let found = stmt
+                        .query_row(params![split.path], |row| row.get::<_, i64>(0))
+                        .optional()?;
+                    fallback_path_cache.insert(split.path, found);
+                    found
+                };
+                resolved.map(|file| (split, file))
+            }
             None => None,
         });
     }

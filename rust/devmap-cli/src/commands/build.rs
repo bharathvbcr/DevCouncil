@@ -2511,7 +2511,20 @@ fn run_build(
         precomputed_intel: None,
         verify_every_row: *verify_rows,
         delta_state: if can_save_delta { delta_persist } else { None },
+        staged_summary: if staging_db.is_some() && *full {
+            Some(devmap_store::StagedSummaryMetadata::from_extractions(
+                &extractions,
+            ))
+        } else {
+            None
+        },
     };
+    if staging_db.is_some() && *full {
+        // Summary metadata and architecture are already derived; release
+        // Stage 1/3 liveness projections before Stage 4 persistence.
+        extractions.clear();
+        extractions.shrink_to_fit();
+    }
     let head_sha =
         current_git_head(path).unwrap_or_else(|_| devmap_store::UNAVAILABLE_HEAD.to_string());
     progress.stage(
