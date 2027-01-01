@@ -1801,6 +1801,160 @@ print(json.dumps({"callers": {"cols": ["name"], "groups": [{"qn_prefix": "proj.l
         lsp_line = next(line for line in ra.render_report(summary).splitlines() if line.startswith("| LSP"))
         self.assertIn("0.0%", lsp_line)
 
+    def test_codeql_blast_uses_3hop_impact_across_all_8_corpus_languages_and_fails_closed(self) -> None:
+        import tempfile
+
+        corpus = json.loads((Path(__file__).resolve().parent / "corpus.json").read_text())
+        expected_codeql_lang = {
+            "rust": "rust",
+            "go": "go",
+            "typescript": "javascript-typescript",
+            "python": "python",
+            "swift": "swift",
+            "kotlin": "java-kotlin",
+            "c": "cpp",
+            "java": "java-kotlin",
+        }
+        expected_family = {
+            "rust": "rust",
+            "go": "go",
+            "typescript": "javascript",
+            "python": "python",
+            "swift": "swift",
+            "kotlin": "java-kotlin",
+            "c": "cpp",
+            "java": "java-kotlin",
+        }
+        cql = ra.PEER_ADAPTER_REGISTRY["github-codeql"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            fake_codeql = root / "fake-codeql"
+            fake_codeql.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['query', 'run']:\n"
+                "    ql = pathlib.Path(args[-1])\n"
+                "    assert ql.name == 'impact.ql' and ql.is_file(), args\n"
+                "    out_arg = [a for a in args if a.startswith('--output=')][0]\n"
+                "    pathlib.Path(out_arg.split('=', 1)[1]).write_text(ql.parent.name)\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['bqrs', 'decode']:\n"
+                "    # Synthetic 4-hop chain (target <- hop1 <- hop2 <- hop3 <- hop4) with cycle (hop1 <-> hop2).\n"
+                "    # impact.ql computes callsWithin3(caller, target) -> (caller_file, caller, target, target_file).\n"
+                "    tuples = [\n"
+                "        ['hop1.src', 'hop1', 'target', 'def.src'],\n"
+                "        ['hop2.src', 'hop2', 'target', 'def.src'],\n"
+                "        ['hop3.src', 'hop3', 'target', 'def.src'],\n"
+                "        ['hop1.src', 'hop1', 'hop2', 'hop2.src'],\n"
+                "        ['hop2.src', 'hop2', 'hop1', 'hop1.src'],\n"
+                "        ['hop4.src', 'hop4', 'hop1', 'hop1.src'],\n"
+                "        ['other_caller.src', 'other_c', 'target', 'other_def.src'],\n"
+                "    ]\n"
+                "    print(json.dumps({'#select': {'tuples': tuples}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+            fake_codeql.chmod(0o755)
+
+            for repo in corpus["repositories"]:
+                lang = repo["language"]
+                st = root / f"st-{lang}"
+                st.mkdir()
+                build_cmd = cql.build_cmd(fake_codeql, wt, st, repo["name"], language=lang)
+                self.assertIn(f"--language={expected_codeql_lang[lang]}", build_cmd, lang)
+                res = ra.run_peer_blast_adapter(
+                    cql, fake_codeql, wt, st, repo["name"], "target", "def.src", language=lang
+                )
+                self.assertTrue(res["ok"], (lang, res))
+                self.assertEqual(res["files"], ["hop1.src", "hop2.src", "hop3.src"], lang)
+                self.assertEqual((st / "codeql-bqrs" / "impact.bqrs").read_text(), expected_family[lang])
+
+            # Unknown language must fail closed instead of silently falling back to python.
+            with self.assertRaises(ValueError):
+                ra.run_peer_blast_adapter(
+                    cql, fake_codeql, wt, root / "st-unknown", "p", "target", "def.src", language="brainfuck"
+                )
+
+    def test_serena_blast_runs_bounded_3hop_bfs_with_session_reuse_and_cycle_termination(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            spawn_log = root / "spawns.log"
+            call_log = root / "calls.jsonl"
+            fake_serena = root / "fake-serena"
+            fake_serena.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                f"spawn_log = pathlib.Path({str(spawn_log)!r})\n"
+                f"call_log = pathlib.Path({str(call_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == 'start-mcp-server':\n"
+                "    with spawn_log.open('a') as f:\n"
+                "        f.write('spawn\\n')\n"
+                "    graph = {\n"
+                "        ('Svc/target', 'lib.py'): {'hop1.py': {'Function': [{'name_path': 'hop1'}]}},\n"
+                "        ('hop1', 'hop1.py'): {'hop2.py': {'Method': [{'name_path': 'C/hop2'}]}, 'lib.py': {'Function': [{'name_path': 'Svc/target'}]}},\n"
+                "        ('C/hop2', 'hop2.py'): {'hop3.py': {'Function': [{'name_path': 'hop3'}]}, 'hop1.py': {'Function': [{'name_path': 'hop1'}]}},\n"
+                "        ('hop3', 'hop3.py'): {'hop4.py': {'Function': [{'name_path': 'hop4'}]}},\n"
+                "    }\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req: continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list': res = {'tools': [{'name': 'find_symbol'}, {'name': 'find_referencing_symbols'}]}\n"
+                "        elif m == 'tools/call':\n"
+                "            name = req['params']['name']\n"
+                "            targs = req['params']['arguments']\n"
+                "            with call_log.open('a') as f:\n"
+                "                f.write(json.dumps({'tool': name, 'args': targs}) + '\\n')\n"
+                "            if name == 'find_symbol':\n"
+                "                res = {'structuredContent': {'result': json.dumps([\n"
+                "                    {'name_path': 'Other/target', 'relative_path': 'other.py', 'kind': 'Method'},\n"
+                "                    {'name_path': 'Svc/target', 'relative_path': 'lib.py', 'kind': 'Method'},\n"
+                "                ])}}\n"
+                "            elif name == 'find_referencing_symbols':\n"
+                "                key = (targs.get('name_path'), targs.get('relative_path'))\n"
+                "                res = {'structuredContent': {'result': json.dumps(graph.get(key, {}))}}\n"
+                "            else:\n"
+                "                res = {}\n"
+                "        else: res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+            fake_serena.chmod(0o755)
+            ser = ra.PEER_ADAPTER_REGISTRY["serena"]
+            st_ser = root / "st-ser"
+            st_ser.mkdir()
+            res = ra.run_peer_blast_adapter(
+                ser, fake_serena, wt, st_ser, "p", "target", "lib.py", language="python"
+            )
+            self.assertTrue(res["ok"], res)
+            # 1-hop, 2-hop, 3-hop included; 4-hop and def_file excluded.
+            self.assertEqual(res["files"], ["hop1.py", "hop2.py", "hop3.py"])
+            # Single persistent MCP server session reused for the entire case.
+            self.assertEqual(len(spawn_log.read_text().splitlines()), 1)
+            calls = [json.loads(line) for line in call_log.read_text().splitlines()]
+            self.assertEqual(calls[0]["tool"], "find_symbol")
+            ref_calls = [c["args"] for c in calls if c["tool"] == "find_referencing_symbols"]
+            # Disambiguated root (Svc/target, lib.py), then hop1, then C/hop2; hop3 is NOT queried (would be hop 4).
+            self.assertEqual(
+                ref_calls,
+                [
+                    {"name_path": "Svc/target", "relative_path": "lib.py"},
+                    {"name_path": "hop1", "relative_path": "hop1.py"},
+                    {"name_path": "C/hop2", "relative_path": "hop2.py"},
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
