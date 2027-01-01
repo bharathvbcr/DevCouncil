@@ -890,3 +890,91 @@ corpus (`promotion_readiness_gate_tracks_all_call_capable_languages`).
 ## Swift member properties: build cost
 
 Making Swift member properties symbols (ft-6a46dddd) is measured with `devmap build`, release, interleaved base/head x5, min of 5 instructions retired, against 9030d08c. The Swift fixture costs +2.0%; 2000 types sharing `id`/`name` costs 1.26x (no worse than unique names, 1.28x); one type with 30,000 properties costs 1.63x instructions and 395 MB against 189 MB max RSS. The last was accepted because the ratio measures symbols the base never created: it stored 4 symbols for that file, and persisting 30,000 of them is about 30% of the head profile and grows linearly. The store-insert cost is the follow-up, ft-f6abefd9. The quadratic paths the shape exposed (the per-symbol export scan and the same-name lexical scan) are fixed.
+
+## C labels (`rust/tools/clabel`)
+
+**C labels** come from `rust/tools/clabel` (workspace member `devmap-clabel`,
+`publish = false`, `dist = false`). It reads `compile_commands.json` when
+present (or `-compile-commands <path>`) and falls back to discovering header
+directories under `-root` (passed via `-idirafter` so stub/freestanding headers
+never shadow system headers). For each `.c` translation unit DevMap indexes, it
+invokes `clang -Xclang -ast-dump=json -fsyntax-only -Wno-everything` offline,
+resolves direct calls (`CallExpr`) and function-pointer value references
+(`DeclRefExpr` to a `FunctionDecl`) to same-TU `static` definitions or unique
+in-repo external-linkage definitions, names every position with DevMap's own
+extractor through `rustlabel::namer::Namer`, and writes the C half of the
+labels file.
+
+```text
+cargo run --release -p devmap-clabel --manifest-path rust/Cargo.toml -- \
+  -root <checkout> [-compile-commands <compile_commands.json>] [-I <dir>...] \
+  [-dead <dead.json>] \
+  -o <checkout>/.devmap-accuracy/labels.json \
+  -report <checkout>/.devmap-accuracy/clabel-report.json \
+  -trace <checkout>/.devmap-accuracy/clabel-trace.txt
+```
+
+`c.labels.json` beside this README is its output on the C fixture (with the
+fixture's `dead.tsv` merged via `-dead`). `the_c_oracle_labels_name_the_fixture_build_and_score_it`
+in `real_corpus_accuracy.rs` scores DevMap against it in CI. Exit codes match
+`rustlabel` and `tslabel`: 0 complete, 1 could not label, 2 usage, 3 partial
+run (`-deadline-secs` or `-max-sites`). Any site whose target cannot be named
+or has an ambiguous external definition is recorded as `unknown` and uncovers
+its caller so DevMap's edges from that caller are left unjudged.
+
+## Java labels (`rust/tools/javalabel`)
+
+**Java labels** come from `rust/tools/javalabel` (workspace member
+`devmap-javalabel`, `publish = false`, `dist = false`). It compiles and runs a
+self-contained JDK `jdk.compiler` (`JavacTask` + `Trees` + `SourcePositions`)
+shim (`shim/JavaLabelShim.java`, zero external JARs, `-proc:none`, offline,
+read-only on the checkout) over every `.java` file DevMap indexes. It resolves
+method invocations, constructor calls (accepting both `Class.Class` and `Class`,
+matching `tslabel`), and method references (`::`), collects in-repo overriding
+implementations (`Elements.overrides`) into `impls` / `truth`, names every
+position through `rustlabel::namer::Namer`, and writes the Java half of the
+labels file.
+
+```text
+cargo run --release -p devmap-javalabel --manifest-path rust/Cargo.toml -- \
+  -root <checkout> [-classpath <cp>] [-dead <dead.json>] \
+  -o <checkout>/.devmap-accuracy/labels.json \
+  -report <checkout>/.devmap-accuracy/javalabel-report.json \
+  -trace <checkout>/.devmap-accuracy/javalabel-trace.txt
+```
+
+`java.labels.json` beside this README is its output on the Java fixture.
+`the_java_oracle_labels_name_the_fixture_build_and_score_it` in
+`real_corpus_accuracy.rs` scores DevMap against it in CI.
+
+## Public companion corpora and re-measuring private corpora
+
+Alongside the pinned public C (`lz4`, `dbf3c319`) and Java (`gson`, `e44a74aa`)
+corpora, `corpora.json` pins three public open-source companion corpora so
+contributors without access to the private repositories can reproducibly
+measure Python, Swift, and Kotlin after resolver changes:
+
+* `click` (`https://github.com/pallets/click`, `fb0a8e1a`, Python)
+* `swift-argument-parser` (`https://github.com/apple/swift-argument-parser`, `56a2bc5f`, Swift)
+* `kotlinx-datetime` (`https://github.com/Kotlin/kotlinx-datetime`, `6cffd79d`, Kotlin)
+
+The existing private pins (`Lappi-decision`, `DevType`, `ChronosFlow`) remain
+in `corpora.json` untouched. To re-measure those private corpora on a
+maintainer machine and move their October 2026 rows into `record.superseded`
+via an additive run:
+
+```text
+DEVMAP_CORPUS_LAPPI_DECISION=~/src/Lappi-decision \
+DEVMAP_CORPUS_DEVTYPE=~/src/DevType \
+DEVMAP_CORPUS_CHRONOSFLOW=~/src/ChronosFlow \
+  cargo test --release --manifest-path rust/Cargo.toml \
+  -p devmap-analyze --test real_corpus_accuracy \
+  score_the_pinned_corpora_and_write_the_record -- --ignored --nocapture
+```
+
+Each checkout must be clean and at its pinned commit in `corpora.json`, with
+its labels at `<checkout>/.devmap-accuracy/labels.json` (or pointed to via
+`DEVMAP_CORPUS_<NAME>_LABELS`). The runner writes the additive `measurements`
+and `corpora` rows, moves the replaced October 2026 rows to `record.superseded`,
+and refreshes `record.open_gates` automatically.
+

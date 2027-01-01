@@ -1,0 +1,116 @@
+{
+  "recall": [
+    {
+      "language": "c",
+      "construct": "direct",
+      "caller": "src/main.c::main",
+      "name": "run_service",
+      "truth": "src/main.c::run_service",
+      "site": "src/main.c:193-207"
+    },
+    {
+      "language": "c",
+      "construct": "direct",
+      "caller": "src/main.c::run_service",
+      "name": "math_add",
+      "truth": "src/math_util.c::math_add",
+      "site": "src/main.c:114-131"
+    },
+    {
+      "language": "c",
+      "construct": "direct",
+      "caller": "src/main.c::run_service",
+      "name": "store_fetch",
+      "truth": "src/store.c::store_fetch",
+      "site": "src/main.c:144-160"
+    },
+    {
+      "language": "c",
+      "construct": "direct",
+      "caller": "src/math_util.c::math_add",
+      "name": "math_scale",
+      "truth": "src/math_util.c::math_scale",
+      "site": "src/math_util.c:173-190"
+    },
+    {
+      "language": "c",
+      "construct": "direct",
+      "caller": "src/store.c::store_fetch",
+      "name": "normalize_id",
+      "truth": "src/store.c::normalize_id",
+      "site": "src/store.c:175-191"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "c",
+      "covered_callers": [
+        "include/math_util.h",
+        "include/store.h",
+        "src/main.c",
+        "src/main.c::main",
+        "src/main.c::run_service",
+        "src/math_util.c",
+        "src/math_util.c::math_add",
+        "src/math_util.c::math_scale",
+        "src/math_util.c::unused_c_helper",
+        "src/other.c",
+        "src/other.c::decoy_fetch",
+        "src/store.c",
+        "src/store.c::dead_store_reset",
+        "src/store.c::normalize_id",
+        "src/store.c::store_fetch"
+      ],
+      "uses": [
+        {
+          "caller": "src/main.c::main",
+          "callee": "src/main.c::run_service",
+          "impls": []
+        },
+        {
+          "caller": "src/main.c::run_service",
+          "callee": "src/math_util.c::math_add",
+          "impls": []
+        },
+        {
+          "caller": "src/main.c::run_service",
+          "callee": "src/store.c::store_fetch",
+          "impls": []
+        },
+        {
+          "caller": "src/math_util.c::math_add",
+          "callee": "src/math_util.c::math_scale",
+          "impls": []
+        },
+        {
+          "caller": "src/store.c::store_fetch",
+          "callee": "src/store.c::normalize_id",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "c",
+      "id": "src/math_util.c::unused_c_helper",
+      "truly_dead": true,
+      "category": "rg_declaration_only",
+      "symbol_hash": "h:d51e21c6fc0b"
+    },
+    {
+      "language": "c",
+      "id": "src/store.c::dead_store_reset",
+      "truly_dead": true,
+      "category": "rg_declaration_only",
+      "symbol_hash": "h:5ffb6c8b2335"
+    },
+    {
+      "language": "c",
+      "id": "src/other.c::decoy_fetch",
+      "truly_dead": true,
+      "category": "rg_declaration_only",
+      "symbol_hash": "h:a6a62bff01ba"
+    }
+  ]
+}

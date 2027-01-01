@@ -3491,6 +3491,164 @@ fn the_ts_oracle_labels_name_the_fixture_build_and_score_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn the_c_oracle_labels_name_the_fixture_build_and_score_it() {
+    let (dir, _) = fixture_checkout("c", "clabel");
+    let built = common::build(&dir);
+    let path = accuracy_root().join("c.labels.json");
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let labels = parse_labels(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+
+    let known: BTreeSet<&str> = built
+        .extractions
+        .iter()
+        .flat_map(|x| {
+            std::iter::once(x.file_path.as_str())
+                .chain(x.symbols.iter().map(|s| s.qualified_name.as_str()))
+        })
+        .collect();
+    let mut unknown: BTreeSet<&str> = BTreeSet::new();
+    for l in &labels.recall {
+        assert_eq!(l.language, "c", "{l:?}");
+        unknown.extend(
+            std::iter::once(l.caller.as_str())
+                .chain(l.truth.split('|'))
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    for o in &labels.oracle {
+        assert_eq!(o.language, "c");
+        unknown.extend(
+            o.covered_callers
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !known.contains(id)),
+        );
+        unknown.extend(
+            o.uses
+                .iter()
+                .map(|(_, callee)| callee.as_str())
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    assert!(
+        unknown.is_empty(),
+        "the C oracle names ids the build does not have, so its id scheme and DevMap's disagree: {unknown:#?}"
+    );
+
+    let scored = score_labels("Fixture", &built, &labels, &["c".to_string()]).unwrap();
+    let c = &scored["c"];
+    let (wrong, missed) = wrong_and_missed(&built, &labels, "c");
+    assert!(
+        c["confident_edge_precision"]["total"].as_u64().unwrap() >= 5,
+        "{c}"
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(
+        c["confident_edge_precision"]["correct"], c["confident_edge_precision"]["total"],
+        "{c}"
+    );
+    assert!(c["recall"]["total"].as_u64().unwrap() >= 5, "{c}");
+    assert!(missed.is_empty(), "{missed:#?}");
+    assert_eq!(c["honest_miss"]["absent"].as_u64().unwrap(), 0, "{c}");
+    assert_eq!(
+        c["dead_unmeasured"]["unlabelled"].as_u64().unwrap(),
+        0,
+        "{c}"
+    );
+    assert_eq!(
+        c["dead_fp_by_tier"]["0.9"]["false_positive"]
+            .as_u64()
+            .unwrap(),
+        0,
+        "{c}"
+    );
+    assert!(
+        c["dead_fp_by_tier"]["0.9"]["rows"].as_u64().unwrap() >= 3,
+        "{c}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_java_oracle_labels_name_the_fixture_build_and_score_it() {
+    let (dir, _) = fixture_checkout("java", "javalabel");
+    let built = common::build(&dir);
+    let path = accuracy_root().join("java.labels.json");
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let labels = parse_labels(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+
+    let known: BTreeSet<&str> = built
+        .extractions
+        .iter()
+        .flat_map(|x| {
+            std::iter::once(x.file_path.as_str())
+                .chain(x.symbols.iter().map(|s| s.qualified_name.as_str()))
+        })
+        .collect();
+    let mut unknown: BTreeSet<&str> = BTreeSet::new();
+    for l in &labels.recall {
+        assert_eq!(l.language, "java", "{l:?}");
+        unknown.extend(
+            std::iter::once(l.caller.as_str())
+                .chain(l.truth.split('|'))
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    for o in &labels.oracle {
+        assert_eq!(o.language, "java");
+        unknown.extend(
+            o.covered_callers
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !known.contains(id)),
+        );
+        unknown.extend(
+            o.uses
+                .iter()
+                .map(|(_, callee)| callee.as_str())
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    assert!(
+        unknown.is_empty(),
+        "the Java oracle names ids the build does not have, so its id scheme and DevMap's disagree: {unknown:#?}"
+    );
+
+    let scored = score_labels("Fixture", &built, &labels, &["java".to_string()]).unwrap();
+    let java = &scored["java"];
+    let (wrong, missed) = wrong_and_missed(&built, &labels, "java");
+    assert!(
+        java["confident_edge_precision"]["total"].as_u64().unwrap() >= 5,
+        "{java}"
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(
+        java["confident_edge_precision"]["correct"], java["confident_edge_precision"]["total"],
+        "{java}"
+    );
+    assert!(java["recall"]["total"].as_u64().unwrap() >= 5, "{java}");
+    assert!(missed.is_empty(), "{missed:#?}");
+    assert_eq!(java["honest_miss"]["absent"].as_u64().unwrap(), 0, "{java}");
+    assert_eq!(
+        java["dead_unmeasured"]["unlabelled"].as_u64().unwrap(),
+        0,
+        "{java}"
+    );
+    assert_eq!(
+        java["dead_fp_by_tier"]["0.9"]["false_positive"]
+            .as_u64()
+            .unwrap(),
+        0,
+        "{java}"
+    );
+    assert!(
+        java["dead_fp_by_tier"]["0.9"]["rows"].as_u64().unwrap() >= 2,
+        "{java}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An oracle judges every confident Calls/References edge from a caller it
 /// read, right when it bound the same pair and wrong when it did not; an edge
 /// from a caller it did not read is not judged at all.

@@ -1,0 +1,33 @@
+[package]
+name = "devmap-clabel"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+description = "Dev-only Clang AST oracle: writes the C half of a DevMap accuracy labels file"
+publish = false
+autotests = false
+
+[lib]
+name = "clabel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "clabel"
+path = "src/main.rs"
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+[dependencies]
+devmap-extract = { path = "../../devmap-extract" }
+devmap-rustlabel = { path = "../rustlabel" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.dist]
+dist = false
