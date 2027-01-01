@@ -368,8 +368,8 @@ fn relate(
         .collect();
     let mut calls: Vec<BTreeSet<String>> = vec![BTreeSet::new(); units.len()];
     let mut called_by: Vec<BTreeSet<String>> = vec![BTreeSet::new(); units.len()];
-    for id in 0..edges.len() as u32 {
-        cancel.check_every(id as usize)?;
+    for (checked, id) in edges.edge_ids().enumerate() {
+        cancel.check_every(checked)?;
         if edges.kind(id) != EdgeKind::Calls || !edges.admits(id, min_confidence) {
             continue;
         }

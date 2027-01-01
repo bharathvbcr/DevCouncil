@@ -583,7 +583,7 @@ pub fn export_graphml_from_store<W: std::io::Write>(
             &'static str,
             &'static str,
         )> = Vec::with_capacity(edge_index.len());
-        for eid in 0..edge_index.len() as u32 {
+        for eid in edge_index.edge_ids() {
             let res = edge_index.resolution(eid);
             edge_keys.push((
                 edge_index.source_symbol(eid),

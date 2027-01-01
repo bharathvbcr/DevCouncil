@@ -289,8 +289,8 @@ pub fn build_repo_map(
     }
     let mut outbound: Vec<Vec<usize>> = vec![Vec::new(); candidates.len()];
     if let Some(edge_index) = edges {
-        for id in 0..edge_index.len() as u32 {
-            cancel.check_every(id as usize)?;
+        for (checked, id) in edge_index.edge_ids().enumerate() {
+            cancel.check_every(checked)?;
             if !is_ranking_edge_kind(edge_index.kind(id)) || !edge_index.admits(id, min_confidence)
             {
                 continue;

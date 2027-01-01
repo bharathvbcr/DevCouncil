@@ -555,7 +555,7 @@ pub fn suggest_symbols_from_edges(
         }
 
         symbol_files.clear();
-        for &id in index.from_source_symbol(symbol) {
+        for &id in index.from_source_symbol(symbol).iter() {
             let file = index.source_file(id);
             if !symbol_files.insert(file) {
                 continue;
@@ -570,7 +570,7 @@ pub fn suggest_symbols_from_edges(
                 top_k.insert(total_score, format_node_id(file, symbol));
             }
         }
-        for &id in index.into_target_symbol(symbol) {
+        for &id in index.into_target_symbol(symbol).iter() {
             let file = index.target_file(id);
             if !symbol_files.insert(file) {
                 continue;
@@ -615,7 +615,7 @@ pub fn suggest_symbols_from_edges(
                         continue;
                     }
                     seen_syms.clear();
-                    for &id in ids {
+                    for &id in ids.iter() {
                         step += 1;
                         cancel.check_every(step)?;
 

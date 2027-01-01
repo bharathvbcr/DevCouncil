@@ -191,8 +191,8 @@ pub(crate) fn arch_check_report_on_view(
 
     let mut current_edges = Vec::new();
     if let Some((_, index)) = view.generation_edges_with_id(cancel)? {
-        for id in 0..index.len() as u32 {
-            cancel.check_every(id as usize + 1)?;
+        for (checked, id) in index.edge_ids().enumerate() {
+            cancel.check_every(checked + 1)?;
             if !index.admits(id, min_confidence) {
                 continue;
             }

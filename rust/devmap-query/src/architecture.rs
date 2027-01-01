@@ -345,7 +345,7 @@ pub fn merge_architecture_with_resolved_edges(
 
     let structure = merge_architecture_structure(base, overrides);
     let mut edge_acc: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
-    for id in 0..resolved_edges.len() as u32 {
+    for id in resolved_edges.edge_ids() {
         let src_file = resolved_edges.source_file(id);
         let dst_file = resolved_edges.target_file(id);
         let Some(src_sub) = structure
