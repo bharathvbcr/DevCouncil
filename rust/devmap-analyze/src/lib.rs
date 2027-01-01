@@ -55,7 +55,8 @@ pub use dead_clusters::{
     DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
 };
 pub use graph_intel::{
-    compute_precomputed_intel, compute_precomputed_intel_view, god_node_path_and_name, graph_intel,
+    compute_precomputed_intel, compute_precomputed_intel_serial, compute_precomputed_intel_view,
+    compute_precomputed_intel_view_serial, god_node_path_and_name, graph_intel,
     graph_intel_with_options, graph_intel_with_sizes, score_hotspots_from_coupling, FileChurn,
     FileCouplingRecord, GodNode, GraphIntel, GraphIntelCaps, Hotspot, ImportCycle,
     PrecomputedGraphIntel, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,

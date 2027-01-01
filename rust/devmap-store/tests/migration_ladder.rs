@@ -204,6 +204,9 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // `Store::migrate_to_v50`: `ledger_texts` rebuilt with `INTEGER PRIMARY KEY`
+        // plus explicit deferrable unique index `idx_ledger_texts_key`.
+        50 => v45_shape::REDUCE_V50_TO_V49,
         // `Store::migrate_to_v49`: `payload_nodes.is_test_scoped`, and god-node lists
         // shared with their symbol IDs interned.
         49 => v45_shape::REDUCE_V49_TO_V48,
@@ -437,6 +440,9 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         other => panic!("no reduction defined for schema version {other}"),
     };
     if !sql.is_empty() {
+        if from_version == 50 {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        }
         conn.execute_batch(sql)
             .unwrap_or_else(|error| panic!("reducing a v{from_version} store failed: {error}"));
     }

@@ -214,11 +214,13 @@ impl TextIds {
     /// One sort of the finished rows replaces a random b-tree insert for each.
     /// A write that fails before this rolls the drop back with everything else.
     #[cfg(feature = "parse")]
-    pub(super) fn finish(self, tx: &Connection) -> Result<bool> {
+    pub(super) fn finish(&mut self, tx: &Connection) -> Result<bool> {
+        let was_bulk = self.bulk;
         if self.bulk {
             tx.execute_batch(self.dictionary.create_indexes)?;
+            self.bulk = false;
         }
-        Ok(self.bulk)
+        Ok(was_bulk)
     }
 
     /// Forget what was read, after texts were deleted behind this map.
@@ -477,6 +479,18 @@ impl LedgerTexts {
     }
 }
 
+/// Diagnostic counters returned by [`intern_ledger_texts`].
+#[cfg(feature = "parse")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct InternLedgerStats {
+    /// Fallback SQL lookups against `paths` for split reason paths not present
+    /// in the caller's in-memory `path_ids` cache.
+    pub path_sql_lookups: usize,
+    /// `idx_ledger_texts_key` was dropped before inserting into an empty
+    /// `ledger_texts` table and rebuilt once afterward.
+    pub key_index_deferred: bool,
+}
+
 /// Resolve each ledger text to its `ledger_texts` id, inserting the missing
 /// ones.
 ///
@@ -486,68 +500,100 @@ impl LedgerTexts {
 pub(super) fn intern_ledger_texts(
     tx: &Connection,
     symbols: &mut TextIds,
+    path_ids: &std::collections::HashMap<String, u32>,
     texts: &[&str],
-) -> Result<Vec<i64>> {
+) -> Result<(Vec<i64>, InternLedgerStats)> {
     debug_assert!(texts.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut stats = InternLedgerStats::default();
     let mut pool = LedgerTexts::open(tx)?;
     let pool_empty: bool =
         tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM ledger_texts)", [], |row| {
             row.get(0)
         })?;
-    let mut path_id = tx.prepare("SELECT id FROM paths WHERE path = ?1")?;
+    // When the caller's `path_ids` cache already holds every row in `paths`
+    // (always true on cold builds), a miss in `path_ids` is guaranteed to be
+    // absent from `paths` too — zero SQL lookups required.
+    let total_paths: i64 = tx.query_row("SELECT COUNT(*) FROM paths", [], |row| row.get(0))?;
+    let all_paths_cached = usize::try_from(total_paths).ok() == Some(path_ids.len());
+    let mut path_stmt: Option<rusqlite::Statement<'_>> = None;
     let mut splits: Vec<Option<(SplitReason<'_>, i64)>> = Vec::with_capacity(texts.len());
     for text in texts {
         // A reason about a path the store does not intern stays literal.
         splits.push(match split_reason(text) {
-            Some(split) => path_id
-                .query_row(params![split.path], |row| row.get::<_, i64>(0))
-                .optional()?
-                .map(|file| (split, file)),
+            Some(split) => {
+                if let Some(&id) = path_ids.get(split.path) {
+                    Some((split, i64::from(id)))
+                } else if all_paths_cached {
+                    None
+                } else {
+                    stats.path_sql_lookups += 1;
+                    let stmt = match path_stmt.as_mut() {
+                        Some(stmt) => stmt,
+                        None => {
+                            path_stmt.insert(tx.prepare("SELECT id FROM paths WHERE path = ?1")?)
+                        }
+                    };
+                    stmt.query_row(params![split.path], |row| row.get::<_, i64>(0))
+                        .optional()?
+                        .map(|file| (split, file))
+                }
+            }
             None => None,
         });
     }
+    drop(path_stmt);
     symbols.intern_all(tx, splits.iter().flatten().map(|(split, _)| split.symbol))?;
-    let insert = BoundStmt::prepare(
-        tx,
-        "INSERT INTO ledger_texts (shape_id, symbol_id, file_id) VALUES (?1, ?2, ?3)",
-    )?;
+    let defer_key_index = pool_empty && !texts.is_empty();
+    if defer_key_index {
+        tx.execute_batch("DROP INDEX IF EXISTS idx_ledger_texts_key;")?;
+        stats.key_index_deferred = true;
+    }
     let mut ids = Vec::with_capacity(texts.len());
-    for (text, split) in texts.iter().zip(&splits) {
-        let mut key = None;
-        if let Some((split, file)) = split {
-            let shape = pool.shape(tx, [split.head, split.mid, split.tail])?;
-            key = Some((symbols.id(split.symbol)?, *file, shape));
-        }
-        let mut id = None;
-        if !pool_empty {
-            if let Some((symbol, file, shape)) = key {
-                id = LedgerTexts::stored(tx, symbol, file, shape)?;
+    {
+        let insert = BoundStmt::prepare(
+            tx,
+            "INSERT INTO ledger_texts (shape_id, symbol_id, file_id) VALUES (?1, ?2, ?3)",
+        )?;
+        for (text, split) in texts.iter().zip(&splits) {
+            let mut key = None;
+            if let Some((split, file)) = split {
+                let shape = pool.shape(tx, [split.head, split.mid, split.tail])?;
+                key = Some((symbols.id(split.symbol)?, *file, shape));
             }
-            // Also the literal spelling: a text first met before its path was
-            // interned must keep its one id.
-            if id.is_none() {
-                if let Some(shape) = pool.shapes.get(&[(*text).into(), "".into(), "".into()]) {
-                    id = LedgerTexts::stored(tx, 0, 0, *shape)?;
+            let mut id = None;
+            if !pool_empty {
+                if let Some((symbol, file, shape)) = key {
+                    id = LedgerTexts::stored(tx, symbol, file, shape)?;
+                }
+                // Also the literal spelling: a text first met before its path was
+                // interned must keep its one id.
+                if id.is_none() {
+                    if let Some(shape) = pool.shapes.get(&[(*text).into(), "".into(), "".into()]) {
+                        id = LedgerTexts::stored(tx, 0, 0, *shape)?;
+                    }
                 }
             }
+            let id = match id {
+                Some(id) => id,
+                None => {
+                    let (symbol, file, shape) = match key {
+                        Some(key) => key,
+                        None => (0, 0, pool.shape(tx, [text, "", ""])?),
+                    };
+                    insert.bind_i64(1, shape)?;
+                    insert.bind_i64(2, symbol)?;
+                    insert.bind_i64(3, file)?;
+                    insert.step_done()?;
+                    insert.last_insert_rowid()
+                }
+            };
+            ids.push(id);
         }
-        let id = match id {
-            Some(id) => id,
-            None => {
-                let (symbol, file, shape) = match key {
-                    Some(key) => key,
-                    None => (0, 0, pool.shape(tx, [text, "", ""])?),
-                };
-                insert.bind_i64(1, shape)?;
-                insert.bind_i64(2, symbol)?;
-                insert.bind_i64(3, file)?;
-                insert.step_done()?;
-                insert.last_insert_rowid()
-            }
-        };
-        ids.push(id);
     }
-    Ok(ids)
+    if defer_key_index {
+        tx.execute_batch(crate::schema::V50_LEDGER_TEXTS_INDEX)?;
+    }
+    Ok((ids, stats))
 }
 
 /// Copy the v45 ledger into the v47 tables, keeping every row and text id.

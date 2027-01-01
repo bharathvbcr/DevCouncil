@@ -2481,6 +2481,160 @@ fn run_build(
         },
         streamed_unresolved,
     };
+    let repo_root = path
+        .canonicalize()
+        .ok()
+        .map(|root| root.to_string_lossy().into_owned());
+    let is_cold_or_full_write = !scoped_resolution_slice
+        && (*full || store.latest_generation_id().ok().flatten().is_none());
+    let (precomputed_intel, precomputed_arch_history, staged_summaries) = if is_cold_or_full_write {
+        let deleted_set: std::collections::HashSet<&str> =
+            explicit_deleted.iter().map(String::as_str).collect();
+        let known_files_set: std::collections::BTreeSet<&str> = extractions
+            .iter()
+            .filter(|ext| !deleted_set.contains(ext.file_path.as_str()))
+            .map(|ext| ext.file_path.as_str())
+            .collect();
+        let symbol_sizes = {
+            let mut records = Vec::new();
+            for ext in &extractions {
+                if deleted_set.contains(ext.file_path.as_str()) {
+                    continue;
+                }
+                for symbol in &ext.symbols {
+                    if symbol.kind == devmap_extract::model::SymbolKind::File {
+                        continue;
+                    }
+                    records.push(devmap_analyze::SymbolSizeRecord {
+                        file_path: ext.file_path.clone(),
+                        symbol_name: symbol.name.clone(),
+                        qualified_name: symbol.qualified_name.clone(),
+                        kind: symbol.kind,
+                        span_start: symbol.span.start_byte,
+                        span_end: symbol.span.end_byte,
+                        is_exported: symbol.is_exported,
+                        body_nodes: symbol.body_signature.map(|sig| sig.nodes),
+                        is_test_scoped: symbol.is_test_scoped,
+                    });
+                }
+            }
+            records
+        };
+        let staged_summaries = if staging_db.is_some() {
+            let mut live_files = Vec::with_capacity(known_files_set.len());
+            let mut live_symbol_names = std::collections::BTreeSet::new();
+            let mut parse_failed = 0i64;
+            for ext in &extractions {
+                if deleted_set.contains(ext.file_path.as_str()) {
+                    continue;
+                }
+                if ext.is_parse_failure() {
+                    parse_failed += 1;
+                }
+                let display_language = if ext.language == "c" {
+                    devmap_extract::model::code_language_of(&ext.language, &ext.engine).to_string()
+                } else {
+                    ext.language.clone()
+                };
+                live_files.push(devmap_store::summary_snapshot::SummaryFileInput {
+                    path: ext.file_path.clone(),
+                    language: ext.language.clone(),
+                    display_language,
+                    is_clean: matches!(
+                        ext.parse_outcome,
+                        devmap_extract::model::ParseOutcome::Clean
+                    ),
+                    is_call_blind: devmap_extract::model::is_call_blind(
+                        &ext.language,
+                        &ext.engine,
+                        &ext.parse_outcome,
+                    ),
+                });
+                for sym in &ext.symbols {
+                    live_symbol_names.insert(sym.name.clone());
+                }
+            }
+            Some(devmap_store::StagedBuildSummaries {
+                live_files,
+                live_symbol_names,
+                parse_failed,
+            })
+        } else {
+            None
+        };
+        let boundary_cfg = repo_root
+            .as_deref()
+            .map(|root| std::path::Path::new(root).join(".devcouncil/boundaries.toml"))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| devmap_analyze::BoundaryConfig::from_toml(&text).ok());
+        let arch_min_conf = boundary_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.defaults.min_confidence)
+            .unwrap_or(devmap_analyze::DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
+        let package_roots: Vec<String> = package_manifests
+            .non_root_packages()
+            .into_iter()
+            .map(|pkg| pkg.root_dir.clone())
+            .filter(|dir| !dir.is_empty() && dir != ".")
+            .collect();
+        let layer_ranks: std::collections::BTreeMap<String, i32> = architecture
+            .layers
+            .iter()
+            .map(|l| (l.layer_name.clone(), l.rank))
+            .collect();
+        let subsystem_layers: std::collections::BTreeMap<String, String> = architecture
+            .subsystems
+            .iter()
+            .map(|s| (s.subsystem_id.clone(), s.layer_name.clone()))
+            .collect();
+        let arch_ctx = devmap_analyze::ArchContext {
+            granularity: boundary_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.defaults.granularity)
+                .unwrap_or_default(),
+            package_roots,
+            subsystem_layers,
+            layer_ranks,
+            default_layer_checks: boundary_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.defaults.default_layer_checks)
+                .unwrap_or(true),
+        };
+        // Precompute graph intel and architecture history counts on Rayon
+        // *before* acquiring the SQLite connection mutex (upholding write.rs's
+        // no-work-stealing-under-mutex invariant).
+        let (intel, arch_history) = progress.timed("analyze:intel", || {
+            let (intel, arch_summary) = rayon::join(
+                || {
+                    devmap_analyze::compute_precomputed_intel_view(
+                        &resolution,
+                        &known_files_set,
+                        &symbol_sizes,
+                    )
+                },
+                || {
+                    devmap_analyze::analyze_architecture_with_context_view(
+                        &resolution,
+                        boundary_cfg.as_ref(),
+                        arch_min_conf,
+                        0,
+                        &arch_ctx,
+                    )
+                },
+            );
+            Ok::<_, !>((
+                intel,
+                (
+                    arch_summary.subsystem_cycles_total as i64,
+                    arch_summary.boundary_violations_total as i64,
+                    arch_summary.cross_subsystem_edges_total as i64,
+                ),
+            ))
+        })?;
+        (Some(intel), Some(arch_history), staged_summaries)
+    } else {
+        (None, None, None)
+    };
     let opts = GenerationWriteOpts {
         affected_paths: if *full {
             // `--full` overrides both: an empty list is the
@@ -2498,19 +2652,18 @@ fn run_build(
         deleted_paths: explicit_deleted,
         // Canonical, so a query process resolves node paths against a
         // real absolute root rather than whatever `.` meant at build time.
-        repo_root: path
-            .canonicalize()
-            .ok()
-            .map(|root| root.to_string_lossy().into_owned()),
+        repo_root,
         build_started: Some(build_started),
         discovery_refusals: Some(discovery_inventory.refusals),
         over_limit: Some(discovery_inventory.over_limit),
         unindexed_manifests: Some(discovery_inventory.unindexed_manifests),
         package_manifests: Some(package_manifests),
         architecture: Some(architecture),
-        precomputed_intel: None,
+        precomputed_intel,
         verify_every_row: *verify_rows,
         delta_state: if can_save_delta { delta_persist } else { None },
+        staged_summaries,
+        precomputed_arch_history,
     };
     let head_sha =
         current_git_head(path).unwrap_or_else(|_| devmap_store::UNAVAILABLE_HEAD.to_string());

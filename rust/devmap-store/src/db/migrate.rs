@@ -20,11 +20,12 @@ use crate::schema::{
     MIGRATION_V48_TO_V49, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
     MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
     MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, SKIPPED_SCHEMA_VERSIONS,
-    V47_EDGE_BACKFILL, V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES, V47_LEDGER_SWAP,
-    V47_LEDGER_TABLES, V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL, V47_PAYLOAD_SWAP,
-    V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS, V48_DEAD_BACKFILL,
-    V48_DEAD_SWAP, V48_TABLES, V49_GOD_NODES_BACKFILL, V49_GOD_NODES_INDEXES, V49_GOD_NODES_SWAP,
-    V49_TABLES, VALIDITY_RANGE_TABLES,
+    V47_EDGE_BACKFILL, V47_EDGE_INDEXES, V47_EDGE_SWAP, V47_EDGE_TABLES, V47_LEDGER_INDEXES,
+    V47_LEDGER_SWAP, V47_LEDGER_TABLES, V47_LITERAL_INDEXES, V47_PAYLOAD_BACKFILL,
+    V47_PAYLOAD_SWAP, V47_PAYLOAD_TABLES, V47_PAYLOAD_VERSION_INDEX, V47_SYMBOL_TEXTS,
+    V48_DEAD_BACKFILL, V48_DEAD_SWAP, V48_TABLES, V49_GOD_NODES_BACKFILL, V49_GOD_NODES_INDEXES,
+    V49_GOD_NODES_SWAP, V49_TABLES, V50_LEDGER_TEXTS_INDEX, V50_LEDGER_TEXTS_REBUILD,
+    VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -675,6 +676,7 @@ impl Store {
             conn.execute_batch(V47_EDGE_BACKFILL)?;
             refuse_lost_rows(&[("edge_rows", "edge_facts")])?;
             conn.execute_batch(V47_EDGE_SWAP)?;
+            conn.execute_batch(V47_EDGE_INDEXES)?;
         }
         // Every pair it held is in `delta_file_state.deps_blob` too.
         conn.execute_batch("DROP TABLE IF EXISTS delta_bucket_deps;")?;
@@ -784,6 +786,60 @@ impl Store {
             eprintln!("devmap-store: {unread}");
         }
         Self::share_god_nodes(conn)
+    }
+
+    /// The v50 rung: replace `ledger_texts`'s `AUTOINCREMENT` primary key and
+    /// inline `UNIQUE` autoindex with `INTEGER PRIMARY KEY` plus the named
+    /// deferrable unique index `idx_ledger_texts_key`
+    /// ([`V50_LEDGER_TEXTS_REBUILD`], [`V50_LEDGER_TEXTS_INDEX`]).
+    ///
+    /// Idempotent and ID-preserving: every existing `ledger_texts.id` is
+    /// copied verbatim so `ledger_rows.reason_id` and
+    /// `ledger_rows.classification_id` remain valid.
+    fn migrate_to_v50(conn: &Connection) -> Result<()> {
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ledger_texts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let needs_rebuild = ddl.as_deref().is_some_and(|sql| {
+            let upper = sql.to_ascii_uppercase();
+            upper.contains("AUTOINCREMENT") || upper.contains("UNIQUE")
+        });
+        if needs_rebuild {
+            let fingerprint = || -> Result<(i64, i64, i64)> {
+                conn.query_row(
+                    "SELECT COUNT(*), COALESCE(MIN(id), 0), COALESCE(MAX(id), 0)
+                       FROM ledger_texts",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            };
+            let before = fingerprint()?;
+            conn.execute_batch(V50_LEDGER_TEXTS_REBUILD)?;
+            let after = fingerprint()?;
+            if before != after {
+                return Err(refusal(format!(
+                    "rebuilding `ledger_texts` for schema 50 changed its rows or ids: \
+                     {before:?} before, {after:?} after; the store has been left unmigrated"
+                )));
+            }
+            let fk_violation: Option<String> = conn
+                .query_row(
+                    "SELECT \"table\" FROM pragma_foreign_key_check('ledger_rows') LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(table) = fk_violation {
+                return Err(refusal(format!(
+                    "rebuilding `ledger_texts` for schema 50 left a foreign-key violation in `{table}`"
+                )));
+            }
+        }
+        conn.execute_batch(V50_LEDGER_TEXTS_INDEX)
     }
 
     /// Set `payload_nodes.is_test_scoped` from every stored extraction, one at
@@ -1513,11 +1569,22 @@ impl Store {
     ) -> Result<()> {
         let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let upgrades = version != 0 && version != CURRENT_SCHEMA_VERSION;
+        // Table-rebuilding rungs (such as v50's `ledger_texts` rebuild, which
+        // is referenced by `ledger_rows`) require `PRAGMA foreign_keys = OFF`
+        // outside the transaction. Restore it unconditionally on every exit.
+        let prev_fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        let toggled_fk = version != CURRENT_SCHEMA_VERSION && prev_fk != 0;
+        if toggled_fk {
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+        }
         let migrated = (|| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             Self::migrate_locked(&tx, store, tolerate_full_text_damage)?;
             tx.commit()
         })();
+        if toggled_fk {
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+        }
         if !upgrades {
             return migrated;
         }
@@ -1684,6 +1751,7 @@ impl Store {
             Self::migrate_to_v47(tx)?;
             Self::migrate_to_v48(tx)?;
             Self::migrate_to_v49(tx)?;
+            Self::migrate_to_v50(tx)?;
             // v28 drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -2207,6 +2275,11 @@ impl Store {
             Self::migrate_to_v49(conn)?;
             conn.execute("PRAGMA user_version = 49", [])?;
             version = 49;
+        }
+        if version == 49 {
+            Self::migrate_to_v50(conn)?;
+            conn.execute("PRAGMA user_version = 50", [])?;
+            version = 50;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
