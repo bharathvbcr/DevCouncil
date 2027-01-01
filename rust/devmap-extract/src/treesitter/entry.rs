@@ -914,6 +914,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     return_type: None,
                     php_namespace: None,
                     is_test_scoped: false,
+                    is_declaration: false,
                 });
 
                 // File-level wiring first, so a file-scoped exemption always
@@ -1727,6 +1728,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 // indexed so literal attribution sees final symbol IDs.
                 if is_c_family_grammar(effective_lang) {
                     dedup_c_family_typedef_twins(&mut extraction, source);
+                    dedup_c_family_prototype_twins(&mut extraction);
                     settle_c_family_type_collisions(&mut extraction, source);
                 }
                 // After every symbol, call, and local exists, and before

@@ -3418,5 +3418,167 @@ mod tests {
             drop(store);
             let _ = remove_readonly_tree(&root);
         }
+
+        #[test]
+        fn blast_on_c_header_prototype_edit_reaches_implementations_and_callers() {
+            let root = temp_dir("c-header-proto-blast");
+            fs::create_dir_all(root.join("lib")).unwrap();
+            fs::create_dir_all(root.join("tests/unit")).unwrap();
+            fs::create_dir_all(root.join("include")).unwrap();
+            fs::create_dir_all(root.join("src")).unwrap();
+
+            let header_v1 = "\
+/* Public frame API */
+size_t
+LZ4F_encodeError(int code);
+";
+            let header_v2 = "\
+/* Public frame API */
+size_t
+LZ4F_encodeError(unsigned int code);
+";
+            let impl_c = "\
+#include \"lz4frame.h\"
+size_t LZ4F_encodeError(unsigned int code) { return (size_t)code; }
+";
+            let test_c = "\
+#include \"../../lib/lz4frame.h\"
+int test_encode(void) { return (int)LZ4F_encodeError(5); }
+";
+            let platform_h_v1 = "int platform_init(int flags);\n";
+            let platform_h_v2 = "int platform_init(unsigned flags);\n";
+            let win32_c = "\
+#include \"../include/platform.h\"
+int platform_init(unsigned flags) { return (int)flags + 1; }
+int win32_boot(void) { return platform_init(1); }
+";
+            let posix_c = "\
+#include \"../include/platform.h\"
+int platform_init(unsigned flags) { return (int)flags + 2; }
+int posix_boot(void) { return platform_init(2); }
+";
+            let app_c = "\
+#include \"../include/platform.h\"
+int app_start(void) { return platform_init(0); }
+";
+
+            fs::write(root.join("lib/lz4frame.h"), header_v1).unwrap();
+            fs::write(root.join("lib/lz4frame.c"), impl_c).unwrap();
+            fs::write(root.join("tests/unit/unittest_lz4frame.c"), test_c).unwrap();
+            fs::write(root.join("include/platform.h"), platform_h_v1).unwrap();
+            fs::write(root.join("src/win32.c"), win32_c).unwrap();
+            fs::write(root.join("src/posix.c"), posix_c).unwrap();
+            fs::write(root.join("src/app.c"), app_c).unwrap();
+
+            git(&root, &["init", "-b", "main"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "initial"]);
+            let c1 = git(&root, &["rev-parse", "HEAD"]);
+
+            // Commit 2: edit only the header prototype in `lib/lz4frame.h`.
+            fs::write(root.join("lib/lz4frame.h"), header_v2).unwrap();
+            git(&root, &["add", "lib/lz4frame.h"]);
+            git(&root, &["commit", "-m", "edit lz4frame.h prototype"]);
+            let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+            // Commit 3: edit only the multi-platform header prototype in `include/platform.h`.
+            fs::write(root.join("include/platform.h"), platform_h_v2).unwrap();
+            git(&root, &["add", "include/platform.h"]);
+            git(&root, &["commit", "-m", "edit platform.h prototype"]);
+            let c3 = git(&root, &["rev-parse", "HEAD"]);
+
+            let extractions = vec![
+                devmap_extract::extract_file("lib/lz4frame.h", header_v2),
+                devmap_extract::extract_file("lib/lz4frame.c", impl_c),
+                devmap_extract::extract_file("tests/unit/unittest_lz4frame.c", test_c),
+                devmap_extract::extract_file("include/platform.h", platform_h_v2),
+                devmap_extract::extract_file("src/win32.c", win32_c),
+                devmap_extract::extract_file("src/posix.c", posix_c),
+                devmap_extract::extract_file("src/app.c", app_c),
+            ];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&extractions);
+            let resolution = resolver.resolve_all(&extractions).unwrap();
+            let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+            let db_path = root.join(".devmap").join("store.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let canon = root.canonicalize().unwrap();
+            store.bind_repo_root(&canon).unwrap();
+            store
+                .save_generation_with_metadata(
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    &c3,
+                )
+                .unwrap();
+
+            let graph = StoreGraph::new(&store, &root).unwrap();
+
+            // 1. Single-implementation header edit (`lib/lz4frame.h`):
+            //    non-zero seeds, no ChangeUnattributed, reaches `.c` def and caller.
+            let report_lz4 = dc_regress::blast(&root, &graph, &c1, &c2, 3);
+            assert!(
+                report_lz4
+                    .seeds
+                    .iter()
+                    .any(|s| s.qualified_name == "lib/lz4frame.h::LZ4F_encodeError"),
+                "header edit must seed lib/lz4frame.h::LZ4F_encodeError: {report_lz4:#?}"
+            );
+            assert!(
+                !report_lz4
+                    .unavailable
+                    .iter()
+                    .any(|u| matches!(u, dc_regress::Unavailable::ChangeUnattributed { .. })),
+                "header prototype edit must not report ChangeUnattributed: {report_lz4:#?}"
+            );
+            assert!(
+                report_lz4
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "lib/lz4frame.c::LZ4F_encodeError")
+                    && report_lz4
+                        .impacted
+                        .iter()
+                        .any(|s| s.qualified_name == "tests/unit/unittest_lz4frame.c::test_encode"),
+                "header edit must traverse Defines edge to .c definition and its callers: {:#?}",
+                report_lz4.impacted
+            );
+
+            // 2. Multi-platform header edit (`include/platform.h`):
+            //    reaches BOTH win32.c and posix.c definitions AND their callers.
+            let report_plat = dc_regress::blast(&root, &graph, &c2, &c3, 3);
+            assert!(
+                report_plat
+                    .seeds
+                    .iter()
+                    .any(|s| s.qualified_name == "include/platform.h::platform_init"),
+                "multi-platform header edit must seed include/platform.h::platform_init: {report_plat:#?}"
+            );
+            let reached: std::collections::BTreeSet<&str> = report_plat
+                .impacted
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect();
+            for expected in [
+                "src/win32.c::platform_init",
+                "src/posix.c::platform_init",
+                "src/win32.c::win32_boot",
+                "src/posix.c::posix_boot",
+                "src/app.c::app_start",
+            ] {
+                assert!(
+                    reached.contains(expected),
+                    "multi-platform header blast must reach {expected}; got {reached:?}"
+                );
+            }
+
+            drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
     }
 }

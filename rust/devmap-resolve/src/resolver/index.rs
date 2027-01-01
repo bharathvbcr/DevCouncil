@@ -94,6 +94,8 @@ impl Resolver {
         self.ruby_mixin_includers.clear();
         self.import_bindings.clear();
         self.cstyle_included_files.clear();
+        self.cstyle_header_decls.clear();
+        self.cstyle_header_decls_by_name.clear();
         self.value_imports.clear();
         self.module_value_types.clear();
         self.module_value_members.clear();
@@ -848,6 +850,24 @@ impl Resolver {
             .unwrap_or_default();
         let value_names = Self::js_value_names(ext);
         for sym in &ext.symbols {
+            if sym.is_declaration {
+                if family == LangFamily::CStyle && sym.kind == SymbolKind::Function {
+                    let canonical = devmap_extract::model::cfg_canonical(
+                        sym.qualified_name.as_str(),
+                        &file_names,
+                    );
+                    self.cstyle_header_decls
+                        .entry(ext.file_path.clone())
+                        .or_default()
+                        .entry(sym.name.clone())
+                        .or_insert_with(|| canonical.to_string());
+                    self.cstyle_header_decls_by_name
+                        .entry(sym.name.clone())
+                        .or_default()
+                        .insert((ext.file_path.clone(), canonical.to_string()));
+                }
+                continue;
+            }
             let name_id = self.interner.intern_str(&sym.name);
             let qname_id = self.interner.intern_str(&sym.qualified_name);
             if family == LangFamily::Rust {

@@ -636,22 +636,67 @@ fn runtime_entry_points_are_annotated() {
     );
 }
 
-/// A prototype declares; it does not define.
-///
-/// Emitting a symbol for both a header prototype and its definition would put
-/// two nodes carrying one name into the graph, and an ambiguous resolution
-/// downgrades every call to that name to the speculative tier.
+/// A C-family header prototype is emitted as a first-class declaration symbol
+/// (`is_declaration = true`) carrying the full declaration span, while forward
+/// declarations in `.c` implementation files, function-pointer variables,
+/// struct fields, parameters, and typedefs are not emitted as prototypes.
 #[test]
 fn a_prototype_does_not_become_a_second_symbol() {
-    let header = extract_file("api.h", "int publicApi(int);\nstruct Api { int x; };\n");
+    let header_src = "\
+int publicApi(int x);
+struct Api { int (*cb)(int); int x; };
+typedef int (*fn_t)(int);
+extern int (*global_fp)(int);
+static inline int inlineHelper(int a);
+static inline int inlineHelper(int a) { return a + 1; }
+";
+    let header = extract_file("api.h", header_src);
+    let public_api = header
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "api.h::publicApi")
+        .expect("header prototype must be emitted as a symbol");
+    assert!(
+        public_api.is_declaration,
+        "header prototype must be flagged is_declaration=true"
+    );
+    assert_eq!(public_api.kind, SymbolKind::Function);
+    assert_eq!(
+        &header_src[public_api.span.start_byte..public_api.span.end_byte],
+        "int publicApi(int x);",
+        "single-declarator header prototype span must cover the full declaration"
+    );
+
+    let api_struct = header
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "api.h::Api")
+        .expect("a type definition in a header is still a symbol");
+    assert!(!api_struct.is_declaration);
+
     let names = symbol_names(&header);
     assert!(
-        !names.contains(&"api.h::publicApi"),
-        "a prototype is a declaration, not a definition: {names:?}"
+        !names.contains(&"api.h::cb") && !names.contains(&"api.h::global_fp"),
+        "function-pointer fields and variables must not be emitted as prototypes: {names:?}"
     );
+    let inline_helpers: Vec<_> = header
+        .symbols
+        .iter()
+        .filter(|s| s.qualified_name == "api.h::inlineHelper")
+        .collect();
+    assert_eq!(
+        inline_helpers.len(),
+        1,
+        "same-file prototype + definition must deduplicate to the definition: {inline_helpers:?}"
+    );
+    assert!(!inline_helpers[0].is_declaration);
+
+    // A forward prototype in a `.c` implementation file must NOT be emitted.
+    let impl_file = extract_file("impl.c", "int forwardOnly(int x);\n");
+    let impl_names = symbol_names(&impl_file);
     assert!(
-        names.contains(&"api.h::Api"),
-        "a type definition in a header is still a symbol: {names:?}"
+        !impl_names.contains(&"impl.c::forwardOnly"),
+        "a prototype in a .c file must not be emitted: {impl_names:?}"
     );
 }
 

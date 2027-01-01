@@ -411,7 +411,7 @@ pub(super) fn charged_error_bytes(outcome: &ParseOutcome) -> usize {
 /// definition in a `.c`/`.cpp`/`.m` is an implementation detail unless a header
 /// publishes it. This is the only structural evidence of visibility the family
 /// has, and `c_family_is_exported` is its only consumer.
-pub(super) fn is_c_header_path(path: &str) -> bool {
+pub(crate) fn is_c_header_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     C_HEADER_EXTENSIONS
         .iter()
@@ -1375,20 +1375,31 @@ pub(crate) fn c_family_declaration(
             }
             crate::langdecl::Declaration::new(SymbolKind::Function, None, name)
         }
-        // A prototype declares; it does not define. Emitting it alongside the
-        // definition would put two nodes carrying one name into the graph, and
-        // an ambiguous resolution downgrades every call to that name to the
-        // speculative tier — which `analyze_liveness` reports as
-        // `only_ambiguous_callers` rather than as a resolved call. The header
-        // stays the visibility evidence (`c_family_is_exported`) without
-        // becoming a second symbol.
-        //
-        // This is also what the code already did, by accident:
-        // `generic_declaration_name` looks one level too deep for a declarator
-        // that is a bare identifier and returned `None` for every prototype.
-        // Making it explicit keeps the new identity rule from silently
-        // reversing it.
-        "function_declarator" => None,
+        // A C/C++ header function prototype (`int foo(int);`,
+        // `LZ4FLIB_API size_t LZ4F_compressFrame(...);`). Emitted with
+        // `is_declaration = true` in C-family headers so header edits carry
+        // normal symbol spans and `devmap-resolve` can link them to `.c`
+        // definitions via `EdgeKind::Defines` and resolve `#include`-scoped
+        // bare calls without creating competing definitions or dead-code noise.
+        "function_declarator" => {
+            c_prototype_declaration_statement(node)?;
+            let name_node = c_declarator_name_node(node)?;
+            let lexical_ns = c_enclosing_namespace(node, source);
+            let (namespace, owner, name) = if name_node.kind() == "qualified_identifier" {
+                let (mut scopes, name) = split_qualified_identifier_parts(name_node, source);
+                let owner = scopes.pop();
+                let qual_ns = (!scopes.is_empty()).then(|| scopes.join("."));
+                (join_dotted(lexical_ns, qual_ns), owner, name)
+            } else {
+                (
+                    lexical_ns,
+                    c_enclosing_type(node, source),
+                    get_node_text(name_node, source),
+                )
+            };
+            crate::langdecl::Declaration::new(SymbolKind::Function, owner, name)
+                .map(|decl| decl.with_namespace(namespace).with_is_declaration(true))
+        }
         // `typedef ... Alias;` in C / C++ / Objective-C. Multi-declarator
         // typedefs (`typedef int A, *B;`) emit their first name here and any
         // additional declarators through `c_family_extra_declarations`.
@@ -1501,6 +1512,78 @@ pub(super) fn collect_c_tu_private_statics(
         push_children_reversed(node, &mut cursor, &mut stack);
     }
     found
+}
+
+/// If `node` is a C/C++ `function_declarator` representing a function
+/// prototype (not a `function_definition`, function-pointer variable/field/
+/// parameter, or `typedef`), return its enclosing `declaration` node.
+pub(super) fn c_prototype_declaration_statement(node: Node) -> Option<Node> {
+    if node.kind() != "function_declarator" || !c_declarator_declares_parameters(node) {
+        return None;
+    }
+    let inner = node.child_by_field_name("declarator")?;
+    if !matches!(
+        inner.kind(),
+        "identifier" | "qualified_identifier" | "field_identifier"
+    ) {
+        // Allow parenthesized identifier (`int (foo)(int);`), but reject
+        // function-pointer declarators (`int (*fp)(int);`).
+        let mut cur = inner;
+        let mut unwrapped_ident = false;
+        for _ in 0..8 {
+            match cur.kind() {
+                "identifier" | "qualified_identifier" | "field_identifier" => {
+                    unwrapped_ident = true;
+                    break;
+                }
+                "parenthesized_declarator" => {
+                    let Some(child) = cur.named_child(0) else {
+                        break;
+                    };
+                    cur = child;
+                }
+                _ => break,
+            }
+        }
+        if !unwrapped_ident {
+            return None;
+        }
+    }
+    let mut current = node;
+    for _ in 0..16 {
+        let parent = bounded_parent(current)?;
+        match parent.kind() {
+            "declaration" => return Some(parent),
+            "pointer_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator"
+            | "function_declarator" => {
+                current = parent;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Drop header prototype symbols (`is_declaration == true`) when the same file
+/// already defines a non-declaration symbol with the exact same
+/// `qualified_name` (e.g. a forward declaration followed by a `static inline`
+/// definition in the same header).
+pub(super) fn dedup_c_family_prototype_twins(extraction: &mut Extraction) {
+    let defined_ids: HashSet<String> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| !sym.is_declaration && sym.kind != SymbolKind::File)
+        .map(|sym| sym.qualified_name.clone())
+        .collect();
+    if defined_ids.is_empty() {
+        return;
+    }
+    extraction
+        .symbols
+        .retain(|sym| !(sym.is_declaration && defined_ids.contains(&sym.qualified_name)));
 }
 
 /// Deduplicate same-file C-family type symbols sharing an exact `qualified_name`

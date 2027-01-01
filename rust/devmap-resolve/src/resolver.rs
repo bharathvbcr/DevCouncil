@@ -842,6 +842,16 @@ pub struct Resolver {
     /// `import_bindings`, so `type_method_target` checks this set to
     /// corroborate `Type::static_method()` calls.
     cstyle_included_files: TrackedMap<String, BTreeSet<String>>,
+    /// C-family header file -> `{ bare_name -> canonical prototype qualified_name }`
+    /// for `ExtractedSymbol::is_declaration` function prototypes. Kept outside
+    /// `symbol_index` so prototypes never compete with definitions in global
+    /// bare-name lookup, while `#include`-scoped resolution and `Defines` edges
+    /// traverse them explicitly.
+    cstyle_header_decls: TrackedMap<String, BTreeMap<String, String>>,
+    /// C-family prototype bare name -> set of `(header_file, canonical prototype qualified_name)`
+    /// for linking `.c` definitions when `#include` resolution did not resolve an
+    /// indirect/macro include path and the header declaration is unique.
+    cstyle_header_decls_by_name: TrackedMap<String, BTreeSet<(String, String)>>,
     /// `(importing file, local name)` → the `(file, name)` that **declares** the
     /// value a named import binds, for the subset of `import_bindings` that
     /// name a declared value rather than a module.
@@ -1482,6 +1492,8 @@ impl Resolver {
             ruby_mixin_includers: TrackedMap::new(TableId::RubyMixinIncluders),
             import_bindings: TrackedMap::new(TableId::ImportBindings),
             cstyle_included_files: TrackedMap::new(TableId::CstyleIncludedFiles),
+            cstyle_header_decls: TrackedMap::new(TableId::CstyleHeaderDecls),
+            cstyle_header_decls_by_name: TrackedMap::new(TableId::CstyleHeaderDeclsByName),
             value_imports: TrackedMap::new(TableId::ValueImports),
             module_value_types: TrackedMap::new(TableId::ModuleValueTypes),
             inert_values: TrackedSet::new(TableId::InertValues),
@@ -1681,6 +1693,9 @@ impl Resolver {
         self.import_bindings
             .write_interned_fingerprints(&self.interner, &mut out);
         self.cstyle_included_files.write_fingerprints(&mut out);
+        self.cstyle_header_decls.write_fingerprints(&mut out);
+        self.cstyle_header_decls_by_name
+            .write_fingerprints(&mut out);
         self.value_imports.write_fingerprints(&mut out);
         self.module_value_types.write_fingerprints(&mut out);
         self.inert_values.write_fingerprints(&mut out);

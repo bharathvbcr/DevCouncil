@@ -44,6 +44,7 @@ fn make_symbol(name: &str, qualified_name: &str, kind: SymbolKind) -> ExtractedS
         return_type: None,
         php_namespace: None,
         is_test_scoped: false,
+        is_declaration: false,
     }
 }
 

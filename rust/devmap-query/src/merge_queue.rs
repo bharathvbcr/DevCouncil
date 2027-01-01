@@ -5059,7 +5059,7 @@ pub fn beta() -> i32 {
         for (path, text) in files {
             // The index of these tests holds only Go. A change of a symbol that is not
             // in it is open anyway, so a file that has symbols is added.
-            let is_edited = !matches!(path, "run.R" | "mod.c" | "w.cpp" | "n.ipynb");
+            let is_edited = !matches!(path, "x.h" | "run.R" | "mod.c" | "w.cpp" | "n.ipynb");
             let twin = format!("twin_{path}");
             let mut theirs = text.replace('1', "3");
             for (name, other) in [("size", "count"), ("start", "stop"), ("Widget", "Gadget")] {

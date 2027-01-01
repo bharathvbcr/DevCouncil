@@ -1355,7 +1355,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// or axios has itself are none, the fields under the `data` of axios are, and a
 /// call with type arguments or with its URL on the next line is found. An earlier
 /// payload has the old keys, by which breaking-check blocks a correct client.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "161";
+/// 162 emits C-family header `function_declarator` prototypes as first-class
+/// `ExtractedSymbol` entries with `is_declaration: true` so header edits carry
+/// normal symbol spans and `devmap-resolve` can link prototypes to `.c`
+/// definitions via `EdgeKind::Defines` and resolve `#include`-scoped calls.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "162";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

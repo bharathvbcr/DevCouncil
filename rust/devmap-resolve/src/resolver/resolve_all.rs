@@ -336,7 +336,13 @@ use devmap_extract::par_try_map_largest_first;
 /// or poisoned type is read by its file, scope and name instead of by one string
 /// joined from them, so the dependency buckets recorded for those tables name
 /// something else.
-pub const RESOLUTION_REUSE_EPOCH: &str = "53";
+/// 54: C-family header function prototypes (`ExtractedSymbol::is_declaration`)
+/// are linked from non-static `.c`/impl definitions via `EdgeKind::Defines`
+/// and bare C-family function calls resolve via transitive
+/// `cstyle_included_files` (`Resolution::ImportScoped`) to the linked
+/// definition (or header prototype when external / multi-implementation), so
+/// stored C-family edges and unresolved rows are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "54";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2008,6 +2014,64 @@ impl Resolver {
                         Arc::new(Resolution::SameFile {
                             target_symbol: sym.qualified_name.clone(),
                             target_file: ext.file_path.clone(),
+                        }),
+                        None,
+                    ));
+                }
+            }
+        }
+
+        let cstyle_included_headers: Vec<String> = if family == LangFamily::CStyle {
+            self.cstyle_transitive_included_files(&ext.file_path)
+        } else {
+            Vec::new()
+        };
+
+        // Link non-static C-family function definitions to their matching
+        // header prototype declarations (`def --Defines--> proto`) so header
+        // edits traverse cleanly to every implementing translation unit and
+        // its callers. File-local `static` definitions (`unexported_symbols`)
+        // remain isolated and are never linked to header prototypes.
+        if family == LangFamily::CStyle && !cpp_using::is_cpp_header_file(&ext.file_path) {
+            let file_names: BTreeSet<&str> = ext
+                .symbols
+                .iter()
+                .map(|s| s.qualified_name.as_str())
+                .collect();
+            for sym in &ext.symbols {
+                if sym.kind != SymbolKind::Function || sym.is_declaration {
+                    continue;
+                }
+                let canonical =
+                    devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names);
+                if self.unexported_symbols_contains(&ext.file_path, canonical) {
+                    continue;
+                }
+                let mut matched_protos: BTreeSet<(String, String)> = BTreeSet::new();
+                for header in &cstyle_included_headers {
+                    if let Some(decls) = self.cstyle_header_decls.get(header) {
+                        if let Some(proto_qname) = decls.get(&sym.name) {
+                            matched_protos.insert((header.clone(), proto_qname.clone()));
+                        }
+                    }
+                }
+                if matched_protos.is_empty() {
+                    if let Some(all_protos) = self.cstyle_header_decls_by_name.get(&sym.name) {
+                        if all_protos.len() == 1 {
+                            matched_protos.extend(all_protos.iter().cloned());
+                        }
+                    }
+                }
+                for (header_file, proto_qname) in matched_protos {
+                    edges.push(ResolvedEdge::resolved(
+                        ext.file_path.clone(),
+                        header_file.clone(),
+                        sym.qualified_name.clone(),
+                        proto_qname.clone(),
+                        EdgeKind::Defines,
+                        Arc::new(Resolution::Structural {
+                            target_symbol: proto_qname,
+                            target_file: header_file,
                         }),
                         None,
                     ));
@@ -4456,6 +4520,19 @@ impl Resolver {
             if java_bare {
                 resolution = Some(Arc::new(self.java_bare_call_resolution(ext, call)));
             }
+            // C-family `#include`-scoped bare call resolution: check
+            // transitively included headers (`cstyle_included_files`) for
+            // header prototypes (`cstyle_header_decls`) or header-defined
+            // callables (`static inline` / function-like macros) and emit
+            // `Resolution::ImportScoped` before falling back to `UniqueGlobal`.
+            if resolution.is_none() && family == LangFamily::CStyle && call.receiver_expr.is_none()
+            {
+                if let Some(found) =
+                    self.resolve_cstyle_include_scoped_call(ext, call, &cstyle_included_headers)
+                {
+                    resolution = Some(Arc::new(found));
+                }
+            }
             if resolution.is_none()
                 && (call.receiver_expr.is_none() || folded_key.is_some())
                 && (sql_schema_call
@@ -5625,6 +5702,144 @@ pub fn sort_unresolved(unresolved: &mut [UnresolvedReference]) {
 /// Stably sorts a single file's unresolved references into canonical emission order.
 pub fn sort_file_unresolved(unresolved: &mut [UnresolvedReference]) {
     unresolved.sort_by(unresolved_order);
+}
+
+impl Resolver {
+    /// Transitively included files reachable from `file_path` via
+    /// `cstyle_included_files` (cycle-safe, bounded BFS).
+    ///
+    /// Reading `self.cstyle_included_files.get` at every hop automatically
+    /// records incremental dependency buckets for every transitively included
+    /// header.
+    pub(super) fn cstyle_transitive_included_files(&self, file_path: &str) -> Vec<String> {
+        const MAX_TRANSITIVE_HEADERS: usize = 512;
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        if let Some(direct) = self.cstyle_included_files.get(file_path) {
+            for target in direct {
+                if target != file_path && visited.insert(target.clone()) {
+                    queue.push_back(target.clone());
+                }
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            order.push(curr.clone());
+            if order.len() >= MAX_TRANSITIVE_HEADERS {
+                break;
+            }
+            if let Some(next_set) = self.cstyle_included_files.get(&curr) {
+                for next in next_set {
+                    if next != file_path && visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Resolve a bare C-family call through transitively `#include`d header
+    /// prototype declarations (`is_declaration: true`), returning
+    /// `Resolution::ImportScoped` to:
+    ///
+    /// 1. The unique non-static top-level implementation-file definition linked
+    ///    to an included header prototype; or
+    /// 2. The unique included header prototype itself when the definition is
+    ///    external (0 in-repo definitions) or multi-implementation (>1 in-repo
+    ///    definitions).
+    ///
+    /// Inline header definitions (without a prototype in `cstyle_header_decls`)
+    /// are intentionally left to the normal global/ADL rungs so existing C++
+    /// ADL and inline header routing stay untouched.
+    pub(super) fn resolve_cstyle_include_scoped_call(
+        &self,
+        ext: &Extraction,
+        call: &devmap_extract::model::ExtractedCall,
+        included_headers: &[String],
+    ) -> Option<Resolution> {
+        let self_is_header = cpp_using::is_cpp_header_file(&ext.file_path);
+        if included_headers.is_empty() && !self_is_header {
+            return None;
+        }
+
+        // 1. Header prototype declaration in a transitively included header
+        //    (or in `ext.file_path` itself when `ext` is a header).
+        let mut matched_protos: Vec<(String, String)> = Vec::new();
+        let mut seen_protos: BTreeSet<(String, String)> = BTreeSet::new();
+        let candidate_headers = self_is_header
+            .then_some(ext.file_path.as_str())
+            .into_iter()
+            .chain(included_headers.iter().map(String::as_str));
+        for header in candidate_headers {
+            if let Some(decls) = self.cstyle_header_decls.get(header) {
+                if let Some(proto_qname) = decls.get(&call.callee_name) {
+                    let pair = (header.to_string(), proto_qname.clone());
+                    if seen_protos.insert(pair.clone()) {
+                        matched_protos.push(pair);
+                    }
+                }
+            }
+        }
+        if matched_protos.is_empty() {
+            return None;
+        }
+
+        // 2. Find matching non-static top-level `.c`/impl `Function` definitions
+        //    in the corpus.
+        let mut impl_defs: BTreeSet<(String, String)> = BTreeSet::new();
+        if let Some(hits) = self.symbol_index_get(&call.callee_name) {
+            for &(pid, kind, candidate_family, sym_id) in hits {
+                if candidate_family != LangFamily::CStyle || kind != SymbolKind::Function {
+                    continue;
+                }
+                let path = self.resolve_path(pid);
+                if cpp_using::is_cpp_header_file(path) {
+                    continue;
+                }
+                let identity = self.resolve_str(sym_id);
+                if identity
+                    .split_once("::")
+                    .is_some_and(|(_, local)| local.contains('.'))
+                {
+                    continue;
+                }
+                if self.candidate_is_visible_from(
+                    LangFamily::CStyle,
+                    &ext.file_path,
+                    path,
+                    identity,
+                ) {
+                    impl_defs.insert((path.to_string(), identity.to_string()));
+                }
+            }
+        }
+
+        if impl_defs.len() == 1 {
+            let (def_file, def_symbol) = impl_defs.into_iter().next()?;
+            let imported_from = matched_protos[0].0.clone();
+            return Some(Resolution::ImportScoped {
+                target_symbol: def_symbol,
+                target_file: def_file,
+                imported_from,
+            });
+        }
+
+        // External definition (0 in-repo defs) or multi-platform implementation
+        // (>1 in-repo defs): bind deterministically to the unique included
+        // header prototype so callers resolve via `ImportScoped` without
+        // triggering `AmbiguousGlobal`.
+        if matched_protos.len() == 1 {
+            let (header_file, proto_qname) = matched_protos.into_iter().next()?;
+            return Some(Resolution::ImportScoped {
+                target_symbol: proto_qname,
+                target_file: header_file.clone(),
+                imported_from: header_file,
+            });
+        }
+
+        None
+    }
 }
 
 /// The emission order of `resolve_pass`'s edges (R4).

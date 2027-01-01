@@ -445,6 +445,8 @@ pub(super) enum TableId {
     StructuralAliasesByName = 158,
     TsExportGraph = 159,
     RustItemMacroNames = 160,
+    CstyleHeaderDecls = 161,
+    CstyleHeaderDeclsByName = 162,
 }
 
 /// A key that hashes as the text it spells, so one name is in one bucket in

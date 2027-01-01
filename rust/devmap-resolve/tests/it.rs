@@ -50,6 +50,8 @@ mod attack_kotlin_recall;
 #[cfg(feature = "parse")]
 mod audit_regressions;
 #[cfg(feature = "parse")]
+mod c_header_prototypes;
+#[cfg(feature = "parse")]
 mod c_static_visibility;
 #[cfg(feature = "parse")]
 mod calls_target_callables_only;
