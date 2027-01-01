@@ -336,7 +336,13 @@ use devmap_extract::par_try_map_largest_first;
 /// or poisoned type is read by its file, scope and name instead of by one string
 /// joined from them, so the dependency buckets recorded for those tables name
 /// something else.
-pub const RESOLUTION_REUSE_EPOCH: &str = "53";
+/// 54 resolves Go keyed struct literal field keys (`Command{run: ...}`,
+/// `pkg.Command{run: ...}`, and implicit nested slice/map element literals)
+/// against struct `SymbolKind::Field` nodes (and embedded struct fields),
+/// classifying external struct literals as `External` and function-local
+/// struct literals as `LocalBinding`. Stored Go reference edges and unresolved
+/// rows from earlier epochs are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "54";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

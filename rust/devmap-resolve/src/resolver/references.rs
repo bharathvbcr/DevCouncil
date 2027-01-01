@@ -41,7 +41,16 @@ impl Resolver {
         // here and suppress bare-name fallbacks.
         if family == LangFamily::Go && reference.kind == ReferenceKind::Name {
             if let Some(index) = go_index {
-                match self.go_member_reference(ext, index, reference) {
+                let verdict = match self.go_member_reference(ext, index, reference) {
+                    GoMemberRef::Pass
+                        if reference.access_mode
+                            == Some(devmap_extract::model::AccessMode::Write) =>
+                    {
+                        self.go_struct_literal_field_reference(ext, index, reference, receiver)
+                    }
+                    decided => decided,
+                };
+                match verdict {
                     GoMemberRef::Field {
                         file,
                         symbol,
@@ -69,6 +78,13 @@ impl Resolver {
                             "the receiver's type is declared in {module}, outside the index"
                         );
                         *go_unresolved = Some((UnresolvedClass::External { module }, reason));
+                        return None;
+                    }
+                    GoMemberRef::LocalType { receiver_type } => {
+                        let reason = format!(
+                            "the receiver {receiver_type:?} is a function-local type whose fields are not indexed"
+                        );
+                        *go_unresolved = Some((UnresolvedClass::LocalBinding, reason));
                         return None;
                     }
                     GoMemberRef::Absent { receiver_type } => {
@@ -441,6 +457,102 @@ impl Resolver {
                             receiver_type,
                         },
                     );
+                }
+            }
+        }
+
+        // Go keyed struct literal fallback when `GoModel` passed (e.g.
+        // truncated facts, dot-importers, or extractions without `GoFacts`):
+        // resolve a same-package or imported struct type name (`Command` or
+        // `pkg.Command`) strictly against `type_fields` and `inherited_field`,
+        // never against methods or package-level functions.
+        if family == LangFamily::Go
+            && reference.kind == ReferenceKind::Name
+            && reference.access_mode == Some(devmap_extract::model::AccessMode::Write)
+            && binding.is_none()
+        {
+            let go_prod_blocks_test = |target_file: &str| {
+                !ext.file_path.ends_with("_test.go") && target_file.ends_with("_test.go")
+            };
+            let site = Site::of(reference.span.start_byte);
+            let pkg_and_type: Option<(Option<&str>, &str)> =
+                if let Some((qualifier, type_name)) = receiver.split_once('.') {
+                    if qualifier.is_empty()
+                        || type_name.is_empty()
+                        || type_name.contains('.')
+                        || ext
+                            .local_binding_at(reference.span.start_byte, qualifier)
+                            .is_some()
+                    {
+                        None
+                    } else {
+                        self.import_binding_for_site(
+                            family,
+                            &ext.file_path,
+                            reference.enclosing_symbol.as_deref(),
+                            qualifier,
+                            site,
+                        )
+                        .map(|(module_file, _)| (Some(module_file), type_name))
+                    }
+                } else if Self::is_plain_ident(receiver)
+                    && ext
+                        .local_binding_at(reference.span.start_byte, receiver)
+                        .is_none()
+                    && self
+                        .import_binding_for_site(
+                            family,
+                            &ext.file_path,
+                            reference.enclosing_symbol.as_deref(),
+                            receiver,
+                            site,
+                        )
+                        .is_none()
+                {
+                    Some((None, receiver))
+                } else {
+                    None
+                };
+            if let Some((imported_file, type_name)) = pkg_and_type {
+                fn pkg_dir(path: &str) -> &str {
+                    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+                }
+                let target_dir = pkg_dir(imported_file.unwrap_or(&ext.file_path));
+                if let Some(hits) = self.type_fields_get(family, type_name, name) {
+                    let matching: Vec<(&str, &str)> = hits
+                        .iter()
+                        .map(|&(f, s)| (self.resolve_path(f), self.resolve_str(s)))
+                        .filter(|(f, _)| pkg_dir(f) == target_dir && !go_prod_blocks_test(f))
+                        .collect();
+                    if let [(target_file, target_symbol)] = matching.as_slice() {
+                        return self.reference_edge(
+                            ext,
+                            target_file,
+                            target_symbol,
+                            reference,
+                            Resolution::ReceiverType {
+                                target_symbol: self.qualified_for(target_file, target_symbol),
+                                target_file: (*target_file).to_string(),
+                                receiver_type: type_name.to_string(),
+                            },
+                        );
+                    }
+                } else if let Some((target_file, target_symbol, receiver_type)) =
+                    self.inherited_field(family, type_name, name)
+                {
+                    if !go_prod_blocks_test(&target_file) {
+                        return self.reference_edge(
+                            ext,
+                            &target_file,
+                            &target_symbol,
+                            reference,
+                            Resolution::ReceiverType {
+                                target_symbol: self.qualified_for(&target_file, &target_symbol),
+                                target_file: target_file.clone(),
+                                receiver_type,
+                            },
+                        );
+                    }
                 }
             }
         }

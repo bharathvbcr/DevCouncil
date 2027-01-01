@@ -483,3 +483,124 @@ fn a_map_literal_key_still_names_what_it_mentions() {
         "a call in map-key position is still a call: {out:?}"
     );
 }
+
+#[test]
+fn go_struct_literal_field_keys_mark_fields_live_without_sparing_namesake_function() {
+    let out = reports(&[
+        (
+            "cmd/mapcli/kinds.go",
+            concat!(
+                "package mapcli\n",
+                "type command struct {\n",
+                "\trun   func(args []string)\n",
+                "\tlabel string\n",
+                "\tcount int\n",
+                "\twidth int\n",
+                "}\n",
+                "func run(args []string) {}\n",
+            ),
+        ),
+        (
+            "cmd/mapcli/build.go",
+            concat!(
+                "package mapcli\n",
+                "func Build(width int) ([]*command, map[string]command) {\n",
+                "\tdirect := &command{run: nil, width: width}\n",
+                "\tslice := []*command{direct, {label: \"nested\"}}\n",
+                "\tm := map[string]command{\"a\": {count: 1}}\n",
+                "\treturn slice, m\n",
+                "}\n",
+            ),
+        ),
+    ]);
+    for field in [
+        "command.run",
+        "command.label",
+        "command.count",
+        "command.width",
+    ] {
+        assert!(
+            report_for(&out, field).is_none(),
+            "struct field `{field}` populated via keyed struct literal must be live: {out:?}"
+        );
+    }
+    let fn_report = report_for(&out, "run")
+        .unwrap_or_else(|| panic!("namesake package `func run` must stay dead: {out:?}"));
+    assert!(
+        !fn_report.is_exempt && fn_report.confidence > 0.5,
+        "namesake package `func run` must remain confidently dead: {fn_report:?}"
+    );
+}
+
+#[test]
+fn external_and_local_go_struct_literals_do_not_produce_unresolved_defects() {
+    let extractions = vec![extract_file(
+        "cmd/mapcli/ext.go",
+        concat!(
+            "package mapcli\n",
+            "import \"net/http\"\n",
+            "func Use() (*http.Request, any) {\n",
+            "\ttype localKey struct {\n",
+            "\t\tlength int\n",
+            "\t}\n",
+            "\treq := &http.Request{Method: \"GET\"}\n",
+            "\tk := localKey{length: 42}\n",
+            "\treturn req, k\n",
+            "}\n",
+        ),
+    )];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+
+    let method_row = resolution
+        .unresolved
+        .iter()
+        .find(|row| row.callee_name == "Method")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected External unresolved row for http.Request.Method: {:?}",
+                resolution.unresolved
+            )
+        });
+    assert!(
+        matches!(method_row.class, UnresolvedClass::External { .. }),
+        "external struct literal field must classify as External, not Unresolved: {method_row:?}"
+    );
+
+    let local_row = resolution
+        .unresolved
+        .iter()
+        .find(|row| row.callee_name == "length")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected LocalBinding unresolved row for function-local struct field: {:?}",
+                resolution.unresolved
+            )
+        });
+    assert!(
+        matches!(local_row.class, UnresolvedClass::LocalBinding),
+        "function-local struct literal field must classify as LocalBinding, not Unresolved: {local_row:?}"
+    );
+}
+
+#[test]
+fn anonymous_go_struct_literal_field_key_does_not_spare_namesake_function() {
+    let out = reports(&[(
+        "cmd/mapcli/anon.go",
+        concat!(
+            "package mapcli\n",
+            "func run() {}\n",
+            "func Use() any {\n",
+            "\treturn struct{ run func() }{run: nil}\n",
+            "}\n",
+        ),
+    )]);
+    let fn_report = report_for(&out, "run").unwrap_or_else(|| {
+        panic!("namesake `func run` must stay dead for anonymous struct literal: {out:?}")
+    });
+    assert!(
+        !fn_report.is_exempt && fn_report.confidence > 0.5,
+        "anonymous struct literal key must not bind to package `func run`: {fn_report:?}"
+    );
+}

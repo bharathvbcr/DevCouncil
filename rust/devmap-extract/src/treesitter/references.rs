@@ -270,16 +270,37 @@ fn maybe_push_name_reference_inner(
             return;
         }
     }
+    // A Go struct literal's key names a field of that struct, not a local or
+    // package-level symbol. Handled before `name_is_shadowed_by_local` because
+    // `Command{run: run}` writes a field key whose spelling matches a local
+    // parameter or variable; the key is still a write to `Command.run`.
+    // Anonymous struct literals have no named type and are dropped so bare
+    // keys never bind to package-level functions.
+    if ref_kind == ReferenceKind::Name && lang == "go" && receiver_expr.is_none() {
+        match go_struct_literal_field_key(node, source) {
+            GoCompositeKey::Named(struct_type) => {
+                references.push(ExtractedReference {
+                    name,
+                    kind: ref_kind,
+                    span: node_span(node),
+                    enclosing_symbol: enclosing_emitted_symbol_for(
+                        node,
+                        source,
+                        lang,
+                        file_symbol_name,
+                    ),
+                    assigned_to: None,
+                    receiver_expr: Some(struct_type),
+                    access_mode: Some(AccessMode::Write),
+                });
+                return;
+            }
+            GoCompositeKey::Anonymous => return,
+            GoCompositeKey::NotField => {}
+        }
+    }
     if ref_kind == ReferenceKind::Name
         && name_is_shadowed_by_local(node, source, &name, receiver_expr.as_deref())
-    {
-        return;
-    }
-    // A Go struct literal's key names a field of that struct, not a symbol.
-    // Gated here beside the other "this spelling is not a reference" rules
-    // rather than in the resolver: the resolver sees a bare identifier with no
-    // receiver and has nothing left to distinguish it with.
-    if ref_kind == ReferenceKind::Name && lang == "go" && go_struct_literal_field_key(node, source)
     {
         return;
     }
