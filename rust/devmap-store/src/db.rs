@@ -2367,7 +2367,7 @@ pub struct StoredSymbolDefinition {
     pub is_exported: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredEdge {
     pub source_file: String,
     pub target_file: String,

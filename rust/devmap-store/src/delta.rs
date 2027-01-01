@@ -95,6 +95,24 @@ CREATE TABLE IF NOT EXISTS delta_scoped_attribution_buckets (
 
 CREATE INDEX IF NOT EXISTS idx_delta_scoped_buckets_lookup
     ON delta_scoped_attribution_buckets(scope_kind, scope_id, callee_name);
+
+CREATE TABLE IF NOT EXISTS delta_resolved_edge_cache (
+    base_generation_id  INTEGER NOT NULL,
+    delta_fingerprint   TEXT NOT NULL,
+    affected_files_json TEXT NOT NULL,
+    edges_json          TEXT NOT NULL,
+    PRIMARY KEY (base_generation_id, delta_fingerprint)
+);
+"#;
+
+const DELTA_RESOLVED_EDGE_CACHE_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS delta_resolved_edge_cache (
+    base_generation_id  INTEGER NOT NULL,
+    delta_fingerprint   TEXT NOT NULL,
+    affected_files_json TEXT NOT NULL,
+    edges_json          TEXT NOT NULL,
+    PRIMARY KEY (base_generation_id, delta_fingerprint)
+);
 "#;
 
 const DELTA_ATTRIBUTION_DDL: &str = r#"
@@ -207,6 +225,14 @@ pub struct DeltaScopedAttributionBucketRecord {
     pub callee_name: String,
     pub sites: Vec<crate::scoped_attribution::ScopedAttributionSite>,
     pub overflow_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeltaResolvedEdgeCache {
+    pub base_generation_id: u32,
+    pub delta_fingerprint: String,
+    pub affected_files: Vec<String>,
+    pub edges: Vec<crate::StoredEdge>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -623,10 +649,33 @@ impl DeltaStore {
         if ops.is_empty() {
             return Ok(());
         }
-        tag_damage(&self.path, self.apply_batch_untagged(ops))
+        tag_damage(&self.path, self.apply_batch_untagged(ops, None, true))
     }
 
-    fn apply_batch_untagged(&self, ops: &[DeltaBatchOp]) -> Result<()> {
+    /// Apply a batch of upserts, tombstones, and removals AND atomically update
+    /// (or clear) `delta_resolved_edge_cache` in a single SQLite `IMMEDIATE`
+    /// write transaction.
+    pub fn apply_batch_with_resolved_edge_cache(
+        &self,
+        ops: &[DeltaBatchOp],
+        resolved_cache: Option<&DeltaResolvedEdgeCache>,
+        clear_cache: bool,
+    ) -> Result<()> {
+        if ops.is_empty() && resolved_cache.is_none() && !clear_cache {
+            return Ok(());
+        }
+        tag_damage(
+            &self.path,
+            self.apply_batch_untagged(ops, resolved_cache, clear_cache),
+        )
+    }
+
+    fn apply_batch_untagged(
+        &self,
+        ops: &[DeltaBatchOp],
+        resolved_cache: Option<&DeltaResolvedEdgeCache>,
+        clear_cache: bool,
+    ) -> Result<()> {
         enum PreparedOp<'a> {
             Upsert {
                 rel_path: &'a str,
@@ -694,6 +743,18 @@ impl DeltaStore {
                 }
             }
         }
+
+        let prepared_cache = match resolved_cache {
+            Some(cache) => Some((
+                cache.base_generation_id,
+                cache.delta_fingerprint.as_str(),
+                serde_json::to_string(&cache.affected_files)
+                    .context("serialize delta_resolved_edge_cache affected_files")?,
+                serde_json::to_string(&cache.edges)
+                    .context("serialize delta_resolved_edge_cache edges")?,
+            )),
+            None => None,
+        };
 
         let mut conn = self
             .conn
@@ -793,6 +854,18 @@ impl DeltaStore {
                     devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
                 ],
             )?;
+        }
+        if let Some((base_gen, fingerprint, affected_json, edges_json)) = prepared_cache {
+            tx.execute_batch(DELTA_RESOLVED_EDGE_CACHE_DDL)?;
+            tx.execute("DELETE FROM delta_resolved_edge_cache", [])?;
+            tx.execute(
+                "INSERT INTO delta_resolved_edge_cache
+                    (base_generation_id, delta_fingerprint, affected_files_json, edges_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![i64::from(base_gen), fingerprint, affected_json, edges_json],
+            )?;
+        } else if clear_cache {
+            clear_resolved_edge_cache_if_present(&tx)?;
         }
         tx.commit()?;
         self.write_tx_count.fetch_add(1, Ordering::Relaxed);
@@ -940,6 +1013,7 @@ impl DeltaStore {
                 devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
             ],
         )?;
+        clear_resolved_edge_cache_if_present(&tx)?;
         tx.commit()?;
         self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -977,6 +1051,7 @@ impl DeltaStore {
              VALUES (?1, ?2, 1, NULL, ?3)",
             params![rel_path, tombstone_marker, updated_at_ms as i64],
         )?;
+        clear_resolved_edge_cache_if_present(&tx)?;
         tx.commit()?;
         self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -987,11 +1062,14 @@ impl DeltaStore {
     }
 
     fn remove_clean_file_untagged(&self, rel_path: &str) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
-        conn.execute("DELETE FROM delta_files WHERE path = ?1", params![rel_path])?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM delta_files WHERE path = ?1", params![rel_path])?;
+        clear_resolved_edge_cache_if_present(&tx)?;
+        tx.commit()?;
         self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1313,6 +1391,126 @@ impl DeltaStore {
         }
         Ok(out)
     }
+
+    /// Load a persisted pre-resolved delta edge cache entry matching
+    /// `(base_generation_id, delta_fingerprint)`.
+    ///
+    /// Strictly read-only and backward-compatible with older `delta.sqlite`
+    /// files that predate `delta_resolved_edge_cache` (returns `Ok(None)` when
+    /// the table does not exist).
+    pub fn load_resolved_edge_cache(
+        &self,
+        base_generation_id: u32,
+        delta_fingerprint: &str,
+    ) -> Result<Option<DeltaResolvedEdgeCache>> {
+        tag_damage(
+            &self.path,
+            self.load_resolved_edge_cache_untagged(base_generation_id, delta_fingerprint),
+        )
+    }
+
+    fn load_resolved_edge_cache_untagged(
+        &self,
+        base_generation_id: u32,
+        delta_fingerprint: &str,
+    ) -> Result<Option<DeltaResolvedEdgeCache>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let has_table: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_resolved_edge_cache'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_table == 0 {
+            return Ok(None);
+        }
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT affected_files_json, edges_json
+                   FROM delta_resolved_edge_cache
+                  WHERE base_generation_id = ?1 AND delta_fingerprint = ?2",
+                params![i64::from(base_generation_id), delta_fingerprint],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((affected_json, edges_json)) = row else {
+            return Ok(None);
+        };
+        let affected_files: Vec<String> = serde_json::from_str(&affected_json)
+            .context("corrupt delta_resolved_edge_cache affected_files_json")?;
+        let edges: Vec<crate::StoredEdge> = serde_json::from_str(&edges_json)
+            .context("corrupt delta_resolved_edge_cache edges_json")?;
+        Ok(Some(DeltaResolvedEdgeCache {
+            base_generation_id,
+            delta_fingerprint: delta_fingerprint.to_string(),
+            affected_files,
+            edges,
+        }))
+    }
+
+    /// Persist a pre-resolved delta edge cache entry, replacing any prior entry.
+    pub fn save_resolved_edge_cache(&self, cache: &DeltaResolvedEdgeCache) -> Result<()> {
+        tag_damage(&self.path, self.save_resolved_edge_cache_untagged(cache))
+    }
+
+    fn save_resolved_edge_cache_untagged(&self, cache: &DeltaResolvedEdgeCache) -> Result<()> {
+        let affected_json = serde_json::to_string(&cache.affected_files)
+            .context("serialize delta_resolved_edge_cache affected_files")?;
+        let edges_json = serde_json::to_string(&cache.edges)
+            .context("serialize delta_resolved_edge_cache edges")?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(DELTA_RESOLVED_EDGE_CACHE_DDL)?;
+        tx.execute("DELETE FROM delta_resolved_edge_cache", [])?;
+        tx.execute(
+            "INSERT INTO delta_resolved_edge_cache
+                (base_generation_id, delta_fingerprint, affected_files_json, edges_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                i64::from(cache.base_generation_id),
+                cache.delta_fingerprint,
+                affected_json,
+                edges_json
+            ],
+        )?;
+        tx.commit()?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Clear any persisted resolved delta edge cache rows (if the table exists).
+    pub fn clear_resolved_edge_cache(&self) -> Result<()> {
+        tag_damage(&self.path, self.clear_resolved_edge_cache_untagged())
+    }
+
+    fn clear_resolved_edge_cache_untagged(&self) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        clear_resolved_edge_cache_if_present(&tx)?;
+        tx.commit()?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn clear_resolved_edge_cache_if_present(conn: &Connection) -> Result<()> {
+    let has_table: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_resolved_edge_cache'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_table > 0 {
+        conn.execute("DELETE FROM delta_resolved_edge_cache", [])?;
+    }
+    Ok(())
 }
 
 /// Record one live file's subsystem row and the subsystem edges its imports
@@ -2164,5 +2362,161 @@ mod tests {
             .latest_qualified_names_for_paths(&[])
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn resolved_edge_cache_roundtrip_keying_and_invalidation() {
+        let dir = temp_dir("resolved-edge-cache-rt");
+        let path = dir.join("delta.sqlite");
+        let writer = DeltaStore::open(&path).unwrap();
+
+        let edge = crate::StoredEdge {
+            source_file: "src/dirty.rs".into(),
+            target_file: "src/base.rs".into(),
+            source_symbol: "src/dirty.rs::caller".into(),
+            target_symbol: "src/base.rs::callee".into(),
+            edge_kind: "calls".into(),
+            confidence: 0.9,
+            resolution: Some("UniqueGlobal".into()),
+        };
+        let cache = DeltaResolvedEdgeCache {
+            base_generation_id: 7,
+            delta_fingerprint: "fp-abc".into(),
+            affected_files: vec!["src/affected.rs".into()],
+            edges: vec![edge.clone()],
+        };
+        writer.save_resolved_edge_cache(&cache).unwrap();
+
+        // Exact key hits.
+        let loaded = writer
+            .load_resolved_edge_cache(7, "fp-abc")
+            .unwrap()
+            .expect("cache row should hit");
+        assert_eq!(loaded.base_generation_id, 7);
+        assert_eq!(loaded.delta_fingerprint, "fp-abc");
+        assert_eq!(loaded.affected_files, vec!["src/affected.rs"]);
+        assert_eq!(loaded.edges.len(), 1);
+        assert_eq!(loaded.edges[0].source_symbol, edge.source_symbol);
+        assert_eq!(loaded.edges[0].target_symbol, edge.target_symbol);
+
+        // Mismatched generation or fingerprint misses cleanly.
+        assert!(writer
+            .load_resolved_edge_cache(8, "fp-abc")
+            .unwrap()
+            .is_none());
+        assert!(writer
+            .load_resolved_edge_cache(7, "fp-other")
+            .unwrap()
+            .is_none());
+
+        // Read-only reader sees the persisted cache without writing.
+        let ro = DeltaStore::open_read_only(&path).unwrap().unwrap();
+        let ro_loaded = ro
+            .load_resolved_edge_cache(7, "fp-abc")
+            .unwrap()
+            .expect("read-only reader should hit persisted cache");
+        assert_eq!(ro_loaded.edges.len(), 1);
+
+        // Mutation invalidates the cache.
+        writer
+            .tombstone_file("src/gone.rs", "CAS_TOMBSTONE", 1)
+            .unwrap();
+        assert!(writer
+            .load_resolved_edge_cache(7, "fp-abc")
+            .unwrap()
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn apply_batch_with_resolved_edge_cache_commits_atomically_in_one_tx() {
+        let dir = temp_dir("resolved-edge-cache-batch");
+        let path = dir.join("delta.sqlite");
+        let writer = DeltaStore::open(&path).unwrap();
+
+        let tx_before = writer.write_tx_count();
+        let cache = DeltaResolvedEdgeCache {
+            base_generation_id: 3,
+            delta_fingerprint: "fp-batch".into(),
+            affected_files: vec!["src/imp.rs".into()],
+            edges: vec![crate::StoredEdge {
+                source_file: "src/a.rs".into(),
+                target_file: "src/b.rs".into(),
+                source_symbol: "src/a.rs::f".into(),
+                target_symbol: "src/b.rs::g".into(),
+                edge_kind: "calls".into(),
+                confidence: 0.9,
+                resolution: Some("UniqueGlobal".into()),
+            }],
+        };
+        writer
+            .apply_batch_with_resolved_edge_cache(
+                &[DeltaBatchOp::Tombstone {
+                    rel_path: "src/deleted.rs".into(),
+                    tombstone_marker: "CAS_TOMBSTONE".into(),
+                    updated_at_ms: 100,
+                }],
+                Some(&cache),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            writer.write_tx_count(),
+            tx_before + 1,
+            "apply_batch_with_resolved_edge_cache must commit in one SQLite transaction"
+        );
+        let loaded = writer
+            .load_resolved_edge_cache(3, "fp-batch")
+            .unwrap()
+            .expect("cache row should be committed atomically");
+        assert_eq!(loaded.edges.len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_three_table_delta_read_only_loads_no_resolved_edge_cache() {
+        let dir = temp_dir("resolved-edge-cache-legacy-3table");
+        let path = dir.join("delta.sqlite");
+        // Create a legacy 3-table delta.sqlite without delta_resolved_edge_cache or delta_meta.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE delta_files (
+                    rel_path TEXT PRIMARY KEY,
+                    content_hash TEXT NOT NULL,
+                    is_deleted INTEGER NOT NULL DEFAULT 0,
+                    extraction_json TEXT,
+                    modified_unix_secs INTEGER NOT NULL
+                );
+                CREATE TABLE delta_symbols (
+                    rel_path TEXT NOT NULL,
+                    qualified_name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    start_line INTEGER NOT NULL,
+                    end_line INTEGER NOT NULL,
+                    signature TEXT,
+                    PRIMARY KEY (rel_path, qualified_name)
+                );
+                CREATE TABLE delta_edges (
+                    source_file TEXT NOT NULL,
+                    source_symbol TEXT NOT NULL,
+                    target_symbol TEXT NOT NULL,
+                    edge_kind TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    PRIMARY KEY (source_file, source_symbol, target_symbol, edge_kind)
+                );",
+            )
+            .unwrap();
+        }
+        let ro = DeltaStore::open_read_only(&path)
+            .unwrap()
+            .expect("legacy 3-table delta.sqlite must open read-only");
+        assert!(
+            ro.load_resolved_edge_cache(1, "any-fp").unwrap().is_none(),
+            "missing delta_resolved_edge_cache table must return Ok(None) without mutating"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

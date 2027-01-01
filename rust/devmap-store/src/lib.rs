@@ -42,8 +42,9 @@ pub use architecture::{
 };
 pub use delta::{
     DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,
-    DeltaFileRecord, DeltaFileSubsystemRecord, DeltaScopedAttributionBucketRecord, DeltaSnapshot,
-    DeltaStore, DeltaSubsystemEdgeRecord, DeltaSymbolRecord, DEFAULT_READ_WAIT,
+    DeltaFileRecord, DeltaFileSubsystemRecord, DeltaResolvedEdgeCache,
+    DeltaScopedAttributionBucketRecord, DeltaSnapshot, DeltaStore, DeltaSubsystemEdgeRecord,
+    DeltaSymbolRecord, DEFAULT_READ_WAIT,
 };
 
 pub use coverage::{
