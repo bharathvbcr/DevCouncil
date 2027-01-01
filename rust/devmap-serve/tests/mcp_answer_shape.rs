@@ -358,6 +358,127 @@ async fn an_edge_answer_costs_no_more_than_the_budget_asked_for() {
         .await;
     let callers = &neighbors["neighbors"][0]["callers"];
     assert_eq!(len(&callers["items"]), 1, "{callers}");
+    assert_eq!(callers["truncated"], json!(true), "{callers}");
+    assert_eq!(neighbors["truncated"], json!(true), "{neighbors}");
+}
+
+#[tokio::test]
+async fn neighbors_compact_shaping_sets_root_truncated_when_callers_dropped() {
+    let fixture = fixture("neighbors-root-truncated", false);
+    // 80 callers * 25 tokens/edge == 2000 tokens, so the engine returns all 80
+    // with truncated=false; compact byte shaping then drops rows to fit 8000 bytes.
+    let neighbors = fixture
+        .answer(
+            "devmap_neighbors",
+            json!({"targets": ["core.py::hub"], "depth": 1, "budget": 2000}),
+        )
+        .await;
+    let callers = &neighbors["neighbors"][0]["callers"];
+    assert_eq!(callers["truncated"], json!(true), "{callers}");
+    assert!(
+        callers["hidden"].as_u64().unwrap_or(0) > 0,
+        "expected compact shaping to drop callers: {callers}"
+    );
+    assert_eq!(
+        neighbors["truncated"],
+        json!(true),
+        "root truncated must reflect compact edge trimming: {neighbors}"
+    );
+}
+
+#[tokio::test]
+async fn explore_compact_shaping_sets_root_truncated_when_callers_dropped() {
+    // Build a small repository where all inner engine sections of devmap_explore
+    // fit their token budgets (so the engine sets truncated=false), but long
+    // target paths push the serialized JSON over budget * 4 bytes so fit_edges
+    // trims callers on the compact MCP path.
+    let long_symbol = format!("target_hub_entry_{}", "segment_".repeat(70));
+    let mut sources: Vec<(String, String)> = vec![(
+        "target_hub.py".into(),
+        format!("def {long_symbol}(x):\n    return x + 1\n"),
+    )];
+    let caller_count = 15usize;
+    for i in 0..caller_count {
+        sources.push((
+            format!("caller_{i:02}.py"),
+            format!(
+                "from target_hub import {long_symbol}\n\n\ndef invoke_{i:02}(x):\n    return {long_symbol}(x)\n"
+            ),
+        ));
+    }
+
+    let extractions: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| devmap_extract::extract_file(path, text))
+        .collect();
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().expect("in-memory store");
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            devmap_store::GenerationWriteOpts::default(),
+        )
+        .expect("generation");
+    let store = Arc::new(store);
+
+    let full_slot = Arc::new(
+        StoreSlot::ready("explore-root-truncated-full", Arc::clone(&store))
+            .with_tool_set(ToolSet::All)
+            .with_full_answers(true),
+    );
+    let compact_slot = Arc::new(
+        StoreSlot::ready("explore-root-truncated-compact", store).with_tool_set(ToolSet::All),
+    );
+
+    let args = json!({"query": "target_hub_entry", "depth": 1, "budget": 3000});
+    let frame = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "devmap_explore", "arguments": args}
+    })
+    .to_string();
+
+    // First verify the unshaped engine response has truncated=false everywhere.
+    let full_reply = handle_line(&full_slot, &frame).await.expect("full reply");
+    let full_answer = &full_reply["result"]["structuredContent"];
+    assert_eq!(full_answer["truncated"], json!(false), "{full_answer}");
+    assert_eq!(
+        full_answer["definitions"]["items"][0]["callers"]["truncated"],
+        json!(false),
+        "{full_answer}"
+    );
+    assert_eq!(
+        len(&full_answer["definitions"]["items"][0]["callers"]["items"]),
+        caller_count,
+        "{full_answer}"
+    );
+
+    // On the compact MCP path, fit_edges must trim callers and propagate root truncated=true.
+    let compact_reply = handle_line(&compact_slot, &frame)
+        .await
+        .expect("compact reply");
+    let compact_result = &compact_reply["result"];
+    assert_ne!(compact_result["isError"], json!(true), "{compact_reply}");
+    let explore = &compact_result["structuredContent"];
+    assert_eq!(
+        structured_content_violation("devmap_explore", explore),
+        None
+    );
+    let callers = &explore["definitions"]["items"][0]["callers"];
+    assert_eq!(callers["truncated"], json!(true), "{callers}");
+    assert!(
+        callers["hidden"].as_u64().unwrap_or(0) > 0,
+        "expected compact shaping to drop callers: {callers}"
+    );
+    assert_eq!(
+        explore["truncated"],
+        json!(true),
+        "root truncated must reflect compact edge trimming: {explore}"
+    );
 }
 
 #[tokio::test]
