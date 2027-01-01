@@ -3290,7 +3290,10 @@ pub(crate) fn dispatch_with_stacked(
             summary,
             no_freshness_walk,
         } => {
-            let status = if no_freshness_walk {
+            // For a stacked worktree, skip walking the donor base checkout's
+            // tree; worktree freshness is evaluated below via the shared
+            // `devmap_query::stacked::evaluate_stacked_status` helper.
+            let status = if no_freshness_walk || stacked.is_some() {
                 store.status_without_freshness_walk("daemon")?
             } else {
                 store.status("daemon")?
@@ -3420,6 +3423,17 @@ pub(crate) fn dispatch_with_stacked(
             }
             if let (Some(obj), Some(path)) = (payload.as_object_mut(), store.path()) {
                 obj.insert("db_path".into(), json!(path.to_string_lossy()));
+            }
+            if let (Some(obj), Some(stacked_store)) = (payload.as_object_mut(), stacked) {
+                let eval = devmap_query::stacked::evaluate_stacked_status(
+                    stacked_store,
+                    no_freshness_walk,
+                );
+                eval.apply_to_status_object(
+                    obj,
+                    stacked_store.worktree_root(),
+                    unapplied.is_empty(),
+                )?;
             }
             Ok(payload)
         }

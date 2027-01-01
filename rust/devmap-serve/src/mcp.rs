@@ -6671,10 +6671,10 @@ fn lane_answer(
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
-    let st = stacked.status()?;
     let is_status = matches!(request.command, IpcCommand::Status { .. });
     // The engine merges the delta itself (`keyword_page` for search, the merged
-    // edge index for every traversal), so no answer is patched afterwards.
+    // edge index for every traversal), and `IpcCommand::Status` evaluates
+    // stacked freshness and index health directly via `devmap_query::stacked`.
     let mut value = dispatch_with_stacked(
         stacked.base_store(),
         Some(stacked),
@@ -6683,20 +6683,6 @@ fn lane_answer(
         unapplied,
     )?;
     if is_status {
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert("stacked".into(), serde_json::to_value(&st)?);
-            let delta_pending = st.dirty_files.saturating_add(st.tombstoned_files);
-            if delta_pending > 0 {
-                let base_pending = obj
-                    .get("pending_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                obj.insert(
-                    "pending_count".into(),
-                    json!(base_pending.saturating_add(delta_pending as u64)),
-                );
-            }
-        }
         return Ok(value);
     }
 
@@ -7024,10 +7010,14 @@ fn status_payload_index_health(
         .is_some()
         || object.get("query_ready").and_then(Value::as_bool) == Some(false)
     {
-        return (
-            devmap_store::IndexState::Degraded,
-            Some(devmap_store::RecoveryAction::for_repo_root(root)),
-        );
+        let only_unreadable = object.get("query_ready").and_then(Value::as_bool) != Some(false)
+            && object
+                .get("degraded_reason")
+                .and_then(Value::as_str)
+                .is_some_and(devmap_analyze::liveness::is_only_unreadable_corpus);
+        let recovery =
+            (!only_unreadable).then(|| devmap_store::RecoveryAction::for_repo_root(root));
+        return (devmap_store::IndexState::Degraded, recovery);
     }
     if object.get("is_fresh").and_then(Value::as_bool) == Some(false)
         || object
@@ -7060,17 +7050,56 @@ fn synthesize_index_health(
         return;
     };
     if name == "devmap_status" {
-        if object.get("index_state").and_then(Value::as_str).is_some() {
-            return;
+        fn merge_status(
+            best: &mut (devmap_store::IndexState, Option<Value>),
+            candidate_state: devmap_store::IndexState,
+            candidate_recovery: Option<Value>,
+        ) {
+            let best_rank = devmap_query::contract::index_state_rank(best.0);
+            let cand_rank = devmap_query::contract::index_state_rank(candidate_state);
+            if cand_rank > best_rank {
+                best.0 = candidate_state;
+                best.1 = if candidate_state.is_ready() {
+                    None
+                } else {
+                    candidate_recovery.or_else(|| best.1.take())
+                };
+            } else if cand_rank == best_rank && !best.0.is_ready() && best.1.is_none() {
+                best.1 = candidate_recovery;
+            }
         }
-        let (state, recovery) = status_payload_index_health(object, &attribution.root);
-        let recovery_value = recovery.and_then(|rec| serde_json::to_value(rec).ok());
+
+        let mut best: (devmap_store::IndexState, Option<Value>) =
+            (devmap_store::IndexState::Ready, None);
+        if let Some(raw) = object.get("index_state").and_then(Value::as_str) {
+            if let Some(state) = devmap_query::contract::parse_index_state(raw) {
+                let recovery = object
+                    .get("recovery_action")
+                    .filter(|v| v.is_object())
+                    .cloned();
+                merge_status(&mut best, state, recovery);
+            }
+        }
+        let (payload_state, payload_recovery) =
+            status_payload_index_health(object, &attribution.root);
+        let payload_recovery_val = payload_recovery.and_then(|rec| serde_json::to_value(rec).ok());
+        merge_status(&mut best, payload_state, payload_recovery_val);
+        if let Some(store_verdict) = store_health {
+            let store_recovery_val = store_verdict
+                .recovery_action
+                .and_then(|rec| serde_json::to_value(rec).ok());
+            merge_status(&mut best, store_verdict.index_state, store_recovery_val);
+        }
         if let Some(object) = value.as_object_mut() {
-            object.insert("index_state".into(), json!(state.as_str()));
-            if !state.is_ready() {
-                if let Some(rec) = recovery_value {
-                    object.entry("recovery_action".to_string()).or_insert(rec);
+            object.insert("index_state".into(), json!(best.0.as_str()));
+            if !best.0.is_ready() {
+                if let Some(rec) = best.1 {
+                    object.insert("recovery_action".into(), rec);
+                } else {
+                    object.remove("recovery_action");
                 }
+            } else {
+                object.remove("recovery_action");
             }
         }
         return;
@@ -13617,6 +13646,66 @@ fn describe(cmd: &str) -> (&'static str, Value) {
             legacy_err.message.contains("clone_kind"),
             "legacy kind error must direct caller to clone_kind: {}",
             legacy_err.message
+        );
+    }
+
+    #[test]
+    fn synthesize_index_health_downgrades_stale_devmap_status_even_when_ready_is_set() {
+        let attr = crate::repo_scope::RepositoryRef {
+            root: std::path::PathBuf::from("/tmp/example-repo"),
+            store: Some(std::path::PathBuf::from(
+                "/tmp/example-repo/.devmap/devmap.sqlite",
+            )),
+            resolved_from: "test",
+        };
+        let mut stale_payload = json!({
+            "index_state": "ready",
+            "generation_id": 1,
+            "is_fresh": false,
+            "query_ready": true,
+            "schema_outdated": false,
+            "degraded_reason": null,
+            "source_freshness": {
+                "fresh": false,
+                "generation_id": 1,
+                "reason": "1 unsynced edited file(s) in stacked worktree (lib.rs)",
+                "verified_age_ms": 0
+            }
+        });
+        super::synthesize_index_health("devmap_status", &mut stale_payload, &attr, None);
+        assert_eq!(
+            stale_payload["index_state"],
+            json!("stale"),
+            "synthesize_index_health must downgrade stale devmap_status even when index_state was initially ready: {stale_payload}"
+        );
+        assert!(
+            stale_payload["recovery_action"].is_object(),
+            "downgraded stale devmap_status must attach recovery_action: {stale_payload}"
+        );
+
+        let mut degraded_payload = json!({
+            "index_state": "ready",
+            "generation_id": 1,
+            "is_fresh": false,
+            "query_ready": true,
+            "schema_outdated": false,
+            "degraded_reason": "cannot verify stacked worktree freshness: git failed",
+            "source_freshness": {
+                "fresh": null,
+                "generation_id": 1,
+                "reason": "cannot verify stacked worktree freshness: git failed",
+                "verified_age_ms": null
+            }
+        });
+        super::synthesize_index_health("devmap_status", &mut degraded_payload, &attr, None);
+        assert_eq!(
+            degraded_payload["index_state"],
+            json!("degraded"),
+            "synthesize_index_health must downgrade degraded devmap_status even when index_state was initially ready: {degraded_payload}"
+        );
+        assert!(
+            degraded_payload["recovery_action"].is_object(),
+            "downgraded degraded devmap_status must attach recovery_action: {degraded_payload}"
         );
     }
 }

@@ -115,13 +115,14 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 Ok(Some(stacked)) => {
                     let st = stacked.status()?;
                     let base_path = std::path::PathBuf::from(&st.base_dir).join("base.sqlite");
+                    // Skip walking the donor checkout; worktree freshness is
+                    // evaluated by `evaluate_stacked_status` below.
                     let mut payload = store_status_fields_with_options(
                         stacked.base_store(),
                         &base_path,
                         *summary,
-                        no_freshness_walk,
+                        true,
                     )?;
-                    payload.insert("stacked".into(), serde_json::to_value(&st)?);
                     payload.insert("schema_outdated".into(), serde_json::json!(false));
                     payload.insert(
                         "schema_version".into(),
@@ -133,6 +134,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     );
                     payload.insert("capabilities".into(), kernel_capabilities());
                     attach_rebuild_fields(&mut payload, false);
+                    let eval =
+                        devmap_query::stacked::evaluate_stacked_status(&stacked, no_freshness_walk);
+                    eval.apply_to_status_object(&mut payload, stacked.worktree_root(), true)?;
                     payload.extend(host_contract_fields(
                         Some(devmap_store::CURRENT_SCHEMA_VERSION),
                         payload
@@ -527,7 +531,7 @@ fn with_status_index_health(payload: &serde_json::Value) -> serde_json::Value {
         let degraded_reason = obj
             .get("degraded_reason")
             .and_then(serde_json::Value::as_str);
-        let (index_state, recovery_action) = devmap_query::contract::status_index_health(
+        let (derived_state, derived_recovery) = devmap_query::contract::status_index_health(
             has_store,
             schema_outdated,
             generation_id,
@@ -537,13 +541,43 @@ fn with_status_index_health(payload: &serde_json::Value) -> serde_json::Value {
             degraded_reason,
             None,
         );
+        let derived_recovery_val =
+            derived_recovery.and_then(|action| serde_json::to_value(action).ok());
+        let existing_state = obj
+            .get("index_state")
+            .and_then(serde_json::Value::as_str)
+            .and_then(devmap_query::contract::parse_index_state);
+        let existing_recovery = obj
+            .get("recovery_action")
+            .filter(|v| v.is_object())
+            .cloned();
+        let (final_state, final_recovery) = match existing_state {
+            Some(prev_state) => {
+                let prev_rank = devmap_query::contract::index_state_rank(prev_state);
+                let derived_rank = devmap_query::contract::index_state_rank(derived_state);
+                if derived_rank > prev_rank {
+                    (derived_state, derived_recovery_val.or(existing_recovery))
+                } else if derived_rank == prev_rank {
+                    if prev_state.is_ready() {
+                        (devmap_store::IndexState::Ready, None)
+                    } else {
+                        (prev_state, existing_recovery.or(derived_recovery_val))
+                    }
+                } else {
+                    (prev_state, existing_recovery.or(derived_recovery_val))
+                }
+            }
+            None => (derived_state, derived_recovery_val),
+        };
         obj.insert(
             "index_state".into(),
-            serde_json::to_value(index_state).unwrap_or_else(|_| serde_json::json!("degraded")),
+            serde_json::to_value(final_state).unwrap_or_else(|_| serde_json::json!("degraded")),
         );
-        if let Some(action) = recovery_action {
-            if let Ok(val) = serde_json::to_value(action) {
+        if !final_state.is_ready() {
+            if let Some(val) = final_recovery {
                 obj.insert("recovery_action".into(), val);
+            } else {
+                obj.remove("recovery_action");
             }
         } else {
             obj.remove("recovery_action");

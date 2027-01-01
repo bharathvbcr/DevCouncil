@@ -241,6 +241,10 @@ pub use scope::{
     missing_kind_message, NameQueryFilter, ResolvedScope, ScopeReport, SymbolScope,
     MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES, MAX_SCOPE_PATHS,
 };
+pub use stacked::{
+    evaluate_stacked_status, evaluate_stacked_status_within, StackedStatusEvaluation,
+    STACKED_STATUS_FRESHNESS_DEADLINE,
+};
 
 /// Human-readable JSON type label (`"null"`, `"boolean"`, `"number"`, `"string"`,
 /// `"array"`, `"object"`) for diagnostic messages.
