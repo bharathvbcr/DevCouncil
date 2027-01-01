@@ -10612,6 +10612,11 @@ struct Renames {
 /// complete.
 const TARGET_RENAME_LIMIT: usize = 1_000;
 
+/// Single-flight per-key cache slot for [`BaseHistory`]: two concurrent workers
+/// requesting the same `merge_base` (or `(merge_base, path)`) serialize only on
+/// that key while independent keys run in parallel.
+type SingleFlightMap<K, V> = std::sync::Mutex<HashMap<K, Arc<std::sync::Mutex<Option<Arc<V>>>>>>;
+
 /// What the base did since the targets left it, asked of git once for each merge
 /// base. An answer git failed to give is kept as well, so the targets that share
 /// it do not each wait for it again.
@@ -10622,10 +10627,10 @@ pub(crate) struct BaseHistory<'a> {
     deadline: Option<std::time::Instant>,
     cancel: &'a crate::cancel::Cancel,
     policy: devmap_extract::languages::PathPolicy,
-    changes: HashMap<String, std::result::Result<BaseChanges, String>>,
-    renames: HashMap<String, std::result::Result<Renames, String>>,
+    changes: SingleFlightMap<String, std::result::Result<BaseChanges, String>>,
+    renames: SingleFlightMap<String, std::result::Result<Renames, String>>,
     /// What a file of a merge base declares, by both.
-    names_at_fork: HashMap<(String, String), Arc<HashSet<String>>>,
+    names_at_fork: SingleFlightMap<(String, String), HashSet<String>>,
 }
 
 impl<'a> BaseHistory<'a> {
@@ -10643,10 +10648,22 @@ impl<'a> BaseHistory<'a> {
             deadline,
             cancel,
             policy: devmap_extract::languages::PathPolicy::from_env(),
-            changes: HashMap::new(),
-            renames: HashMap::new(),
-            names_at_fork: HashMap::new(),
+            changes: std::sync::Mutex::new(HashMap::new()),
+            renames: std::sync::Mutex::new(HashMap::new()),
+            names_at_fork: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn slot_for<K: Eq + std::hash::Hash, V>(
+        map: &SingleFlightMap<K, V>,
+        key: K,
+    ) -> Arc<std::sync::Mutex<Option<Arc<V>>>> {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(std::sync::Mutex::new(None))),
+        )
     }
 
     fn is_out_of_time(&self) -> bool {
@@ -10655,33 +10672,37 @@ impl<'a> BaseHistory<'a> {
     }
 
     /// The names `path` declares at `merge_base`, read once for all targets.
-    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> &Arc<HashSet<String>> {
+    fn names_at_fork(&self, merge_base: &str, path: &str) -> Arc<HashSet<String>> {
         let key = (merge_base.to_string(), path.to_string());
-        if !self.names_at_fork.contains_key(&key) {
-            #[cfg(feature = "parse")]
-            let names = {
-                let file = read_target_file(self.repo_root, false, merge_base, path);
-                let mut names = HashSet::new();
-                if let TargetFile::Text(text) = &file {
-                    let leaf = |name: &str| crate::overlay::symbol_leaf_name(name).to_string();
-                    let parsed = devmap_extract::extract_file(path, text);
-                    names.extend(declared_names(text, &parsed).keys().map(|name| leaf(name)));
-                    if unread_cause(path, false, &file, Some(&parsed)).is_some() {
-                        let more = devmap_extract::fallback::scan_declarations(path, text);
-                        // Many files share the package they belong to.
-                        let own = |symbol: &&devmap_extract::model::ExtractedSymbol| {
-                            symbol.kind != SymbolKind::Module
-                        };
-                        names.extend(more.symbols.iter().filter(own).map(|s| leaf(&s.name)));
-                    }
-                }
-                names
-            };
-            #[cfg(not(feature = "parse"))]
-            let names = HashSet::new();
-            self.names_at_fork.insert(key.clone(), Arc::new(names));
+        let slot = Self::slot_for(&self.names_at_fork, key);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Arc::clone(cached);
         }
-        &self.names_at_fork[&key]
+        #[cfg(feature = "parse")]
+        let names = {
+            let file = read_target_file(self.repo_root, false, merge_base, path);
+            let mut names = HashSet::new();
+            if let TargetFile::Text(text) = &file {
+                let leaf = |name: &str| crate::overlay::symbol_leaf_name(name).to_string();
+                let parsed = devmap_extract::extract_file(path, text);
+                names.extend(declared_names(text, &parsed).keys().map(|name| leaf(name)));
+                if unread_cause(path, false, &file, Some(&parsed)).is_some() {
+                    let more = devmap_extract::fallback::scan_declarations(path, text);
+                    // Many files share the package they belong to.
+                    let own = |symbol: &&devmap_extract::model::ExtractedSymbol| {
+                        symbol.kind != SymbolKind::Module
+                    };
+                    names.extend(more.symbols.iter().filter(own).map(|s| leaf(&s.name)));
+                }
+            }
+            names
+        };
+        #[cfg(not(feature = "parse"))]
+        let names = HashSet::new();
+        let arc = Arc::new(names);
+        *guard = Some(Arc::clone(&arc));
+        arc
     }
 
     fn is_source(&self, path: &str) -> bool {
@@ -10720,30 +10741,34 @@ impl<'a> BaseHistory<'a> {
         Ok(out.stdout)
     }
 
-    fn changes(&mut self, merge_base: &str) -> Result<&std::result::Result<BaseChanges, String>> {
-        if !self.changes.contains_key(merge_base) {
-            let answer = self
-                .ask(&[RAW_DIFF, &[merge_base, self.base, "--"]].concat())
-                .map(|out| {
-                    let paths: HashMap<String, ChangedPath> =
-                        parse_raw_diff(&out).into_iter().collect();
-                    let mut added_blobs: HashMap<String, bool> = HashMap::new();
-                    for (path, change) in &paths {
-                        if let (None, Some(blob)) = (&change.old_blob, &change.new_blob) {
-                            *added_blobs.entry(blob.clone()).or_default() |= self.is_source(path);
-                        }
-                    }
-                    BaseChanges {
-                        deletions: paths.values().filter(|c| c.removed).count(),
-                        additions: paths.values().filter(|c| c.old_blob.is_none()).count(),
-                        added_blobs,
-                        paths,
-                    }
-                });
-            self.cancel.check()?;
-            self.changes.insert(merge_base.to_string(), answer);
+    fn changes(&self, merge_base: &str) -> Result<Arc<std::result::Result<BaseChanges, String>>> {
+        let slot = Self::slot_for(&self.changes, merge_base.to_string());
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Arc::clone(cached));
         }
-        Ok(&self.changes[merge_base])
+        let answer = self
+            .ask(&[RAW_DIFF, &[merge_base, self.base, "--"]].concat())
+            .map(|out| {
+                let paths: HashMap<String, ChangedPath> =
+                    parse_raw_diff(&out).into_iter().collect();
+                let mut added_blobs: HashMap<String, bool> = HashMap::new();
+                for (path, change) in &paths {
+                    if let (None, Some(blob)) = (&change.old_blob, &change.new_blob) {
+                        *added_blobs.entry(blob.clone()).or_default() |= self.is_source(path);
+                    }
+                }
+                BaseChanges {
+                    deletions: paths.values().filter(|c| c.removed).count(),
+                    additions: paths.values().filter(|c| c.old_blob.is_none()).count(),
+                    added_blobs,
+                    paths,
+                }
+            });
+        self.cancel.check()?;
+        let arc = Arc::new(answer);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// The renames from one commit to another that deleted and added this many
@@ -10778,25 +10803,29 @@ impl<'a> BaseHistory<'a> {
         })
     }
 
-    fn renames(&mut self, merge_base: &str) -> Result<&std::result::Result<Renames, String>> {
-        if !self.renames.contains_key(merge_base) {
-            let counts = match self.changes(merge_base)? {
-                Ok(changes) => Ok((changes.deletions, changes.additions)),
-                Err(cause) => Err(cause.clone()),
-            };
-            let answer = counts.and_then(|counts| {
-                self.renames_between(merge_base, self.base, RENAME_LIMIT, counts)
-            });
-            self.cancel.check()?;
-            self.renames.insert(merge_base.to_string(), answer);
+    fn renames(&self, merge_base: &str) -> Result<Arc<std::result::Result<Renames, String>>> {
+        let slot = Self::slot_for(&self.renames, merge_base.to_string());
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Arc::clone(cached));
         }
-        Ok(&self.renames[merge_base])
+        let changes_arc = self.changes(merge_base)?;
+        let counts = match changes_arc.as_ref() {
+            Ok(changes) => Ok((changes.deletions, changes.additions)),
+            Err(cause) => Err(cause.clone()),
+        };
+        let answer = counts
+            .and_then(|counts| self.renames_between(merge_base, self.base, RENAME_LIMIT, counts));
+        self.cancel.check()?;
+        let arc = Arc::new(answer);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// The files `target` moved to a path of its own, or why that is not known.
     /// Without an added file that the base does not hold there is none.
     fn moved_by_target(
-        &mut self,
+        &self,
         merge_base: &str,
         git_dir: &Path,
         target: Option<&str>,
@@ -10833,14 +10862,15 @@ impl<'a> BaseHistory<'a> {
     /// Whether the base has the file the target added at `path`, with the same
     /// content. A file of a worktree has no blob, so it is read.
     fn holds(
-        &mut self,
+        &self,
         merge_base: &str,
         git_dir: &Path,
         is_worktree: bool,
         path: &str,
         added: &ChangedPath,
     ) -> Result<bool> {
-        let in_base = match self.changes(merge_base)? {
+        let changes_arc = self.changes(merge_base)?;
+        let in_base = match changes_arc.as_ref() {
             Ok(changes) => changes
                 .paths
                 .get(path)
@@ -10877,7 +10907,7 @@ impl<'a> BaseHistory<'a> {
 
     /// Whether the base changed `path` to what the target changed it to.
     fn ends_alike(
-        &mut self,
+        &self,
         merge_base: &str,
         git_dir: &Path,
         is_worktree: bool,
@@ -10887,7 +10917,8 @@ impl<'a> BaseHistory<'a> {
         if self.base == merge_base {
             return Ok(false);
         }
-        let in_base = match self.changes(merge_base)? {
+        let changes_arc = self.changes(merge_base)?;
+        let in_base = match changes_arc.as_ref() {
             Ok(changes) => changes.paths.get(path).map(ChangedPath::end),
             Err(_) => None,
         };
@@ -10902,12 +10933,13 @@ impl<'a> BaseHistory<'a> {
     /// Where the base has `path` of `merge_base`. The renames, which git finds by
     /// comparing whole files, are asked for only when the base deleted a file
     /// that is source or can have become it.
-    fn locate(&mut self, merge_base: &str, path: &str) -> Result<InBase> {
+    fn locate(&self, merge_base: &str, path: &str) -> Result<InBase> {
         if self.base == merge_base {
             return Ok(InBase::SamePath);
         }
         let is_source = self.is_source(path);
-        match self.changes(merge_base)? {
+        let changes_arc = self.changes(merge_base)?;
+        match changes_arc.as_ref() {
             Err(cause) => return Ok(InBase::Unknown(cause.clone())),
             Ok(changes) => match changes.paths.get(path) {
                 Some(change) if change.removed => {
@@ -10918,7 +10950,8 @@ impl<'a> BaseHistory<'a> {
                 _ => return Ok(InBase::SamePath),
             },
         }
-        Ok(match self.renames(merge_base)? {
+        let renames_arc = self.renames(merge_base)?;
+        Ok(match renames_arc.as_ref() {
             Err(cause) => InBase::Unknown(cause.clone()),
             Ok(renames) => match renames.moved.get(path) {
                 Some(new_path) => InBase::MovedTo(new_path.clone()),
@@ -10961,6 +10994,280 @@ fn checked_out_submodule(worktree: &Path, merge_base: &str, path: &str) -> Optio
         .lines()
         .find_map(|line| line.strip_prefix("+Subproject commit "))?;
     is_commit_sha(commit).then(|| commit.to_string())
+}
+
+/// Batch-reads git blob objects via a single `git cat-file --batch` invocation.
+///
+/// Returns a map from OID to `Some(bytes)` (blob content) or `None` (missing,
+/// non-blob, or larger than `GIT_BOUNDS.stdout_cap`). If `stdout` was truncated
+/// mid-stream, OIDs after the truncation point are omitted so callers fall back
+/// to per-file `git show`.
+fn batch_read_git_blobs(
+    git_dir: &Path,
+    oids: &[&str],
+    deadline: Option<std::time::Instant>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<HashMap<String, Option<Vec<u8>>>> {
+    use devmap_extract::subprocess::{git, run_bounded_with_stdin_until, Bounds};
+    let mut unique: Vec<&str> = Vec::with_capacity(oids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(oids.len());
+    for &oid in oids {
+        if !oid.is_empty() && !oid.contains(['\n', '\r']) && seen.insert(oid) {
+            unique.push(oid);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    cancel.check()?;
+    let remaining = match deadline {
+        Some(dl) => dl
+            .saturating_duration_since(std::time::Instant::now())
+            .min(GIT_BOUNDS.deadline),
+        None => GIT_BOUNDS.deadline,
+    };
+    if remaining.is_zero() {
+        return Ok(HashMap::new());
+    }
+    let mut stdin_buf = String::with_capacity(unique.len() * 42);
+    for oid in &unique {
+        stdin_buf.push_str(oid);
+        stdin_buf.push('\n');
+    }
+    let Ok(mut cmd) = git(git_dir, ["cat-file", "--batch"]) else {
+        return Ok(HashMap::new());
+    };
+    let bounds = Bounds {
+        deadline: remaining,
+        ..GIT_BOUNDS
+    };
+    let captured =
+        match run_bounded_with_stdin_until(&mut cmd, stdin_buf.as_bytes(), bounds, || {
+            cancel.is_cancelled()
+        }) {
+            Ok(out) => out,
+            Err(devmap_extract::subprocess::Failure::Cancelled { .. }) => {
+                cancel.check()?;
+                return Ok(HashMap::new());
+            }
+            Err(_) => return Ok(HashMap::new()),
+        };
+    if !captured.status.success() {
+        return Ok(HashMap::new());
+    }
+    Ok(parse_cat_file_batch_output(&captured.stdout))
+}
+
+fn parse_cat_file_batch_output(stdout: &[u8]) -> HashMap<String, Option<Vec<u8>>> {
+    let mut out = HashMap::new();
+    let mut pos = 0usize;
+    while pos < stdout.len() {
+        let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header_bytes = &stdout[pos..pos + nl_rel];
+        pos += nl_rel + 1;
+        let Ok(header) = std::str::from_utf8(header_bytes) else {
+            break;
+        };
+        let mut parts = header.split_ascii_whitespace();
+        let Some(oid) = parts.next() else {
+            break;
+        };
+        let Some(second) = parts.next() else {
+            break;
+        };
+        if second == "missing" || second == "ambiguous" {
+            out.insert(oid.to_string(), None);
+            continue;
+        }
+        let Some(size_str) = parts.next() else {
+            break;
+        };
+        let Ok(size) = size_str.parse::<usize>() else {
+            break;
+        };
+        if size > GIT_BOUNDS.stdout_cap {
+            out.insert(oid.to_string(), None);
+            match pos.checked_add(size).and_then(|end| end.checked_add(1)) {
+                Some(next) if next <= stdout.len() => {
+                    pos = next;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        let Some(end) = pos.checked_add(size) else {
+            break;
+        };
+        let Some(next) = end.checked_add(1) else {
+            break;
+        };
+        if next > stdout.len() {
+            break;
+        }
+        if second == "blob" {
+            out.insert(oid.to_string(), Some(stdout[pos..end].to_vec()));
+        } else {
+            out.insert(oid.to_string(), None);
+        }
+        pos = next;
+    }
+    out
+}
+
+#[cfg(feature = "parse")]
+fn target_file_from_bytes(bytes: Option<&[u8]>) -> TargetFile {
+    #[cfg(test)]
+    TARGET_READS.with(|reads| reads.set(reads.get() + 1));
+    let Some(bytes) = bytes else {
+        return TargetFile::Unreadable;
+    };
+    if bytes.contains(&0) {
+        return TargetFile::Unreadable;
+    }
+    String::from_utf8(bytes.to_vec()).map_or(TargetFile::Unreadable, TargetFile::Text)
+}
+
+/// Runs a single per-target `git diff --unified=0 --no-color` (chunked by path
+/// count) and parses old-side hunk headers per file path.
+///
+/// Paths that git C-quotes or whose section contains non-UTF-8 bytes are left
+/// out of the returned map so the caller falls back to per-file `old_side_hunks`.
+fn batch_old_side_hunks(
+    git_dir: &Path,
+    is_worktree: bool,
+    merge_base: &str,
+    target: &str,
+    paths: &[&str],
+    deadline: Option<std::time::Instant>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<Option<HashMap<String, Vec<crate::overlay::OldSideHunk>>>> {
+    use devmap_extract::subprocess::{git, run_bounded_with_stdin_until, Bounds};
+    const DIFF_PATH_CHUNK: usize = 200;
+    if paths.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    let mut combined: HashMap<String, Vec<crate::overlay::OldSideHunk>> =
+        HashMap::with_capacity(paths.len());
+    for chunk in paths.chunks(DIFF_PATH_CHUNK) {
+        cancel.check()?;
+        let remaining = match deadline {
+            Some(dl) => dl
+                .saturating_duration_since(std::time::Instant::now())
+                .min(GIT_BOUNDS.deadline),
+            None => GIT_BOUNDS.deadline,
+        };
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let mut args: Vec<&str> = Vec::with_capacity(16 + chunk.len());
+        args.extend_from_slice(&[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "--no-renames",
+            "--unified=0",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            merge_base,
+        ]);
+        if !is_worktree {
+            args.push(target);
+        }
+        args.push("--");
+        args.extend_from_slice(chunk);
+
+        let Ok(mut cmd) = git(git_dir, args.iter().copied()) else {
+            return Ok(None);
+        };
+        let bounds = Bounds {
+            deadline: remaining,
+            ..GIT_BOUNDS
+        };
+        let captured =
+            match run_bounded_with_stdin_until(&mut cmd, &[], bounds, || cancel.is_cancelled()) {
+                Ok(out) => out,
+                Err(devmap_extract::subprocess::Failure::Cancelled { .. }) => {
+                    cancel.check()?;
+                    return Ok(None);
+                }
+                Err(_) => return Ok(None),
+            };
+        if !captured.status.success() || captured.stdout_truncated {
+            return Ok(None);
+        }
+        parse_multi_file_old_side_ranges(&captured.stdout, &mut combined);
+    }
+    Ok(Some(combined))
+}
+
+fn parse_same_path_diff_git_header(rest: &str) -> Option<&str> {
+    if rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() < 5 || bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mid = bytes.len() / 2;
+    if bytes[mid] != b' ' {
+        return None;
+    }
+    let a_part = rest.get(..mid)?.strip_prefix("a/")?;
+    let b_part = rest.get(mid + 1..)?.strip_prefix("b/")?;
+    (a_part == b_part).then_some(a_part)
+}
+
+fn parse_multi_file_old_side_ranges(
+    stdout: &[u8],
+    out: &mut HashMap<String, Vec<crate::overlay::OldSideHunk>>,
+) {
+    let mut current_path: Option<String> = None;
+    let mut current_invalid_utf8 = false;
+    for raw_line in stdout.split(|&b| b == b'\n') {
+        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line_bytes.starts_with(b"diff --git ") {
+            if current_invalid_utf8 {
+                if let Some(ref prev) = current_path {
+                    out.remove(prev);
+                }
+            }
+            current_invalid_utf8 = false;
+            current_path = std::str::from_utf8(&line_bytes[b"diff --git ".len()..])
+                .ok()
+                .and_then(parse_same_path_diff_git_header)
+                .map(str::to_owned);
+            if let Some(ref path) = current_path {
+                out.entry(path.clone()).or_default();
+            }
+            continue;
+        }
+        if current_path.is_none() || current_invalid_utf8 {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            current_invalid_utf8 = true;
+            continue;
+        };
+        if line.starts_with("@@") {
+            if let Some(ref path) = current_path {
+                let mut hunks = crate::overlay::parse_old_side_ranges(line);
+                if let Some(entry) = out.get_mut(path) {
+                    entry.append(&mut hunks);
+                }
+            }
+        }
+    }
+    if current_invalid_utf8 {
+        if let Some(ref prev) = current_path {
+            out.remove(prev);
+        }
+    }
 }
 
 /// The merge-base lines `target` changed in `rel_path`, which it has at
@@ -11343,7 +11650,7 @@ pub(crate) fn collect_target_dirty_nodes(
     store: &Store,
     lookup: &crate::overlay::CsrDigestLookup,
     target: &str,
-    history: &mut BaseHistory<'_>,
+    history: &BaseHistory<'_>,
 ) -> Result<TargetDirtyCollection> {
     let (repo_root, base_ref, cancel) = (history.repo_root, history.base, history.cancel);
     let target_path = Path::new(target);
@@ -11530,7 +11837,66 @@ pub(crate) fn collect_target_dirty_nodes(
     let deletions = held_deltas.len() + deltas.iter().filter(|(_, change)| change.removed).count();
     let mut moved_by_target = None;
 
-    for (rel_path, mut change) in deltas.into_iter().chain(held_deltas) {
+    // Pre-fetch all needed base and (non-worktree) target blobs in a single
+    // `git cat-file --batch` invocation, and pre-fetch unified=0 diff hunks
+    // in a single per-target `git diff` invocation.
+    let ordered_deltas: Vec<(String, ChangedPath)> =
+        deltas.into_iter().chain(held_deltas).collect();
+    let batched_blobs: HashMap<String, Option<Vec<u8>>> = {
+        let mut oids: Vec<&str> = Vec::with_capacity(ordered_deltas.len() * 2);
+        for (_, change) in &ordered_deltas {
+            if change.is_submodule || change.was_submodule {
+                continue;
+            }
+            if change.kind != ConflictDeltaKind::Added {
+                if let Some(old_oid) = change.old_blob.as_deref() {
+                    oids.push(old_oid);
+                }
+            }
+            #[cfg(feature = "parse")]
+            if !is_worktree && !change.removed {
+                if let Some(new_oid) = change.new_blob.as_deref() {
+                    oids.push(new_oid);
+                }
+            }
+        }
+        batch_read_git_blobs(git_dir, &oids, history.deadline, cancel)?
+    };
+    let batched_hunks: Option<HashMap<String, Vec<crate::overlay::OldSideHunk>>> = {
+        let diff_paths: Vec<&str> = ordered_deltas
+            .iter()
+            .filter(|(_, change)| {
+                if change.kind == ConflictDeltaKind::Added
+                    || change.is_submodule
+                    || change.was_submodule
+                {
+                    return false;
+                }
+                // Skip files whose pre-fetched base blob is binary/non-UTF-8
+                // so `--text` does not inflate the batched diff output.
+                if let Some(old_oid) = change.old_blob.as_deref() {
+                    if let Some(Some(bytes)) = batched_blobs.get(old_oid) {
+                        if bytes.contains(&0) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .map(|(path, _)| path.as_str())
+            .collect();
+        batch_old_side_hunks(
+            git_dir,
+            is_worktree,
+            &merge_base_sha,
+            target,
+            &diff_paths,
+            history.deadline,
+            cancel,
+        )?
+    };
+
+    for (rel_path, mut change) in ordered_deltas {
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
         cancel.check()?;
@@ -11582,7 +11948,18 @@ pub(crate) fn collect_target_dirty_nodes(
             delta.path_ends.insert(rel_path.clone(), path_end);
             #[cfg(feature = "parse")]
             {
-                let file = read_target_file(git_dir, is_worktree, target, &rel_path);
+                let file = if !is_worktree {
+                    match change
+                        .new_blob
+                        .as_deref()
+                        .and_then(|oid| batched_blobs.get(oid))
+                    {
+                        Some(entry) => target_file_from_bytes(entry.as_deref()),
+                        None => read_target_file(git_dir, is_worktree, target, &rel_path),
+                    }
+                } else {
+                    read_target_file(git_dir, is_worktree, target, &rel_path)
+                };
                 let parsed = match &file {
                     TargetFile::Text(text) => {
                         Some(extract_target_delta_for_added(&rel_path, text, &mut delta))
@@ -11641,7 +12018,7 @@ pub(crate) fn collect_target_dirty_nodes(
             let mut is_kept = Ok(false);
             if new_names.has_own_file {
                 let at_fork = history.names_at_fork(&merge_base_sha, &rel_path);
-                is_kept = Ok(new_names.keep_one_of(&rel_path, at_fork));
+                is_kept = Ok(new_names.keep_one_of(&rel_path, &at_fork));
             }
             if is_kept == Ok(false) && in_base == InBase::Deleted {
                 let moved = match &moved_by_target {
@@ -11697,11 +12074,21 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         }
 
-        let spec = format!("{merge_base_sha}:{rel_path}");
-        let base_blob = run_git_checked(git_dir, &["show", &spec]).ok();
+        let base_blob = match change
+            .old_blob
+            .as_deref()
+            .and_then(|oid| batched_blobs.get(oid))
+        {
+            Some(entry) => entry.clone(),
+            None => {
+                let spec = format!("{merge_base_sha}:{rel_path}");
+                run_git_checked(git_dir, &["show", &spec]).ok()
+            }
+        };
         let base_identity = base_blob
             .as_deref()
             .map(devmap_extract::source_identity_bytes);
+        let base_is_indexed_content = rows.first().map(|row| row.content_hash) == base_identity;
         let base_is_binary = base_blob.as_deref().is_some_and(|bytes| bytes.contains(&0));
         let is_utf_16 = base_blob
             .as_deref()
@@ -11711,7 +12098,21 @@ pub(crate) fn collect_target_dirty_nodes(
             .and_then(|bytes| String::from_utf8(bytes).ok());
 
         #[cfg(feature = "parse")]
-        let target_file = read_target_file(git_dir, is_worktree, target, &target_path);
+        let target_file = if !is_worktree {
+            let target_oid = if target_path == rel_path {
+                change.new_blob.as_deref()
+            } else {
+                additions
+                    .get(&target_path)
+                    .and_then(|moved| moved.new_blob.as_deref())
+            };
+            match target_oid.and_then(|oid| batched_blobs.get(oid)) {
+                Some(entry) => target_file_from_bytes(entry.as_deref()),
+                None => read_target_file(git_dir, is_worktree, target, &target_path),
+            }
+        } else {
+            read_target_file(git_dir, is_worktree, target, &target_path)
+        };
         #[cfg(feature = "parse")]
         let target_source_opt = match &target_file {
             TargetFile::Text(text) => Some(text.as_str()),
@@ -11724,7 +12125,32 @@ pub(crate) fn collect_target_dirty_nodes(
         let parsed_pair: Option<(Extraction, Extraction)> =
             match (base_source_opt.as_deref(), target_source_opt) {
                 (Some(base_source), Some(target_source)) => {
-                    let base_ext = devmap_extract::extract_file(&graph_path, base_source);
+                    let cached_base = if base_is_indexed_content {
+                        base_identity.and_then(|content_hash| {
+                            let language =
+                                devmap_extract::languages::detect_language(Path::new(&graph_path));
+                            let key = devmap_extract::cache::CacheKey::for_content_hash(
+                                language,
+                                content_hash,
+                            );
+                            store
+                                .try_get_cached_extraction_for_path(&graph_path, &key)
+                                .ok()
+                                .flatten()
+                                .filter(|ext| ext.file_path == graph_path)
+                                .map(|mut ext| {
+                                    devmap_extract::restamp_declaration_hashes(
+                                        base_source,
+                                        &mut ext,
+                                    );
+                                    ext
+                                })
+                        })
+                    } else {
+                        None
+                    };
+                    let base_ext = cached_base
+                        .unwrap_or_else(|| devmap_extract::extract_file(&graph_path, base_source));
                     let target_ext = devmap_extract::extract_file(&graph_path, target_source);
                     extract_target_delta_from_extractions(
                         &graph_path,
@@ -11830,19 +12256,39 @@ pub(crate) fn collect_target_dirty_nodes(
                         _ => parsed_pair,
                     };
                     #[cfg(feature = "parse")]
-                    let names = changed_symbols_by_text(
-                        &named_in,
-                        base_source_opt.as_deref(),
-                        parsed_pair.as_ref(),
-                        old_side_hunks(
+                    let hunks_owned: Option<Vec<crate::overlay::OldSideHunk>>;
+                    #[cfg(feature = "parse")]
+                    let hunks_slice = if target_path == rel_path {
+                        if let Some(hunks) = batched_hunks.as_ref().and_then(|m| m.get(&rel_path)) {
+                            Some(hunks.as_slice())
+                        } else {
+                            hunks_owned = old_side_hunks(
+                                git_dir,
+                                is_worktree,
+                                &merge_base_sha,
+                                target,
+                                &rel_path,
+                                &target_path,
+                            );
+                            hunks_owned.as_deref()
+                        }
+                    } else {
+                        hunks_owned = old_side_hunks(
                             git_dir,
                             is_worktree,
                             &merge_base_sha,
                             target,
                             &rel_path,
                             &target_path,
-                        )
-                        .as_deref(),
+                        );
+                        hunks_owned.as_deref()
+                    };
+                    #[cfg(feature = "parse")]
+                    let names = changed_symbols_by_text(
+                        &named_in,
+                        base_source_opt.as_deref(),
+                        parsed_pair.as_ref(),
+                        hunks_slice,
                     );
                     #[cfg(not(feature = "parse"))]
                     let names = BTreeSet::from([named_in.clone()]);
@@ -11875,7 +12321,6 @@ pub(crate) fn collect_target_dirty_nodes(
         // stored spans name the wrong lines. The merge-base text's own
         // extraction places the symbols there; without one, the file is
         // marked whole.
-        let base_is_indexed_content = rows.first().map(|row| row.content_hash) == base_identity;
         #[cfg(feature = "parse")]
         let respanned = if base_is_indexed_content {
             None
@@ -11917,14 +12362,33 @@ pub(crate) fn collect_target_dirty_nodes(
         };
 
         cancel.check()?;
-        let Some(hunks) = old_side_hunks(
-            git_dir,
-            is_worktree,
-            &merge_base_sha,
-            target,
-            &rel_path,
-            &target_path,
-        ) else {
+        let hunks_owned: Option<Vec<crate::overlay::OldSideHunk>>;
+        let hunks_opt = if target_path == rel_path {
+            if let Some(hunks) = batched_hunks.as_ref().and_then(|m| m.get(&rel_path)) {
+                Some(hunks.as_slice())
+            } else {
+                hunks_owned = old_side_hunks(
+                    git_dir,
+                    is_worktree,
+                    &merge_base_sha,
+                    target,
+                    &rel_path,
+                    &target_path,
+                );
+                hunks_owned.as_deref()
+            }
+        } else {
+            hunks_owned = old_side_hunks(
+                git_dir,
+                is_worktree,
+                &merge_base_sha,
+                target,
+                &rel_path,
+                &target_path,
+            );
+            hunks_owned.as_deref()
+        };
+        let Some(hunks) = hunks_opt else {
             insert_file_wide_nodes(
                 lookup,
                 &graph_path,
@@ -11948,7 +12412,7 @@ pub(crate) fn collect_target_dirty_nodes(
             let on_unplaced = crate::overlay::resolve_hunk_touched_symbols_detailed(
                 base_source,
                 &on_base.unplaced,
-                &hunks,
+                hunks,
             );
             if !on_unplaced.matched.is_empty() {
                 insert_file_wide_nodes(
@@ -11964,7 +12428,7 @@ pub(crate) fn collect_target_dirty_nodes(
         }
 
         let hunk_res =
-            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, span_rows, &hunks);
+            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, span_rows, hunks);
         if hunk_res.has_unparsed {
             insert_file_wide_nodes(
                 lookup,
@@ -12304,9 +12768,9 @@ fn query_semantic_conflicts_with_git_program(
     }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let mut history = BaseHistory::new(base_history_git, repo_root, &base_sha, None, cancel);
-    let col_a = collect_target_dirty_nodes(store, &lookup, target_a, &mut history)?;
-    let col_b = collect_target_dirty_nodes(store, &lookup, target_b, &mut history)?;
+    let history = BaseHistory::new(base_history_git, repo_root, &base_sha, None, cancel);
+    let col_a = collect_target_dirty_nodes(store, &lookup, target_a, &history)?;
+    let col_b = collect_target_dirty_nodes(store, &lookup, target_b, &history)?;
     let unread = [
         unread_next_to_a_repeat(&col_a.delta, &col_b.delta),
         unread_next_to_a_repeat(&col_b.delta, &col_a.delta),
@@ -12378,8 +12842,8 @@ pub(crate) mod tests {
         cancel: &crate::cancel::Cancel,
     ) -> Result<TargetDirtyCollection> {
         let git = std::ffi::OsStr::new("git");
-        let mut history = BaseHistory::new(git, repo_root, base_ref, None, cancel);
-        super::collect_target_dirty_nodes(store, lookup, target, &mut history)
+        let history = BaseHistory::new(git, repo_root, base_ref, None, cancel);
+        super::collect_target_dirty_nodes(store, lookup, target, &history)
     }
 
     /// `with_fake_git` replaces `PATH` for the whole process, so every test that
@@ -24543,7 +25007,13 @@ pub fn beta(y: i32) -> i32 {
                 .is_some(),
             "expected QueryCancelled, got: {err:#}"
         );
-        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 7);
+        let got = checks.load(std::sync::atomic::Ordering::SeqCst);
+        // With 2 targets collected in parallel, the peer worker in flight can observe
+        // cancellation on its next check after check #7 trips, so at most 7 + 1 checks run.
+        assert!(
+            (7..=8).contains(&got),
+            "parallel merge_queue_plan workers must stop immediately on cancel; expected 7..=8 checks, got {got}"
+        );
 
         let _ = remove_readonly_tree(&root);
     }
@@ -24889,7 +25359,7 @@ pub fn alpha() -> i32 {
         let cancel = crate::cancel::Cancel::new();
         let locate = |complete: bool, path: &str| {
             let git = std::ffi::OsStr::new("git");
-            let mut history = BaseHistory::new(git, Path::new("."), "base", None, &cancel);
+            let history = BaseHistory::new(git, Path::new("."), "base", None, &cancel);
             let deleted = |blob: &str| ChangedPath {
                 kind: ConflictDeltaKind::Deleted,
                 was_submodule: false,
@@ -24899,9 +25369,9 @@ pub fn alpha() -> i32 {
                 old_blob: Some(blob.to_string()),
                 new_blob: None,
             };
-            history.changes.insert(
+            history.changes.lock().unwrap().insert(
                 "fork".to_string(),
-                Ok(BaseChanges {
+                Arc::new(std::sync::Mutex::new(Some(Arc::new(Ok(BaseChanges {
                     paths: HashMap::from([
                         ("moved.rs".to_string(), deleted("1")),
                         ("other.rs".to_string(), deleted("2")),
@@ -24910,14 +25380,14 @@ pub fn alpha() -> i32 {
                     deletions: 3,
                     additions: 1,
                     added_blobs: HashMap::from([("3".to_string(), false)]),
-                }),
+                }))))),
             );
-            history.renames.insert(
+            history.renames.lock().unwrap().insert(
                 "fork".to_string(),
-                Ok(Renames {
+                Arc::new(std::sync::Mutex::new(Some(Arc::new(Ok(Renames {
                     moved: HashMap::from([("moved.rs".to_string(), "new.rs".to_string())]),
                     complete,
-                }),
+                }))))),
             );
             history.locate("fork", path).unwrap()
         };
@@ -24995,21 +25465,21 @@ pub fn alpha() -> i32 {
         let git = std::ffi::OsStr::new("git");
         let base = git_head_sha(&anchor).unwrap();
 
-        let mut history = BaseHistory::new(git, &anchor, &base, None, &cancel);
+        let history = BaseHistory::new(git, &anchor, &base, None, &cancel);
         TARGET_READS.with(std::cell::Cell::take);
-        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut history).unwrap();
+        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &history).unwrap();
         assert!(!col.truncated);
         // The 20 files, and the two deleted ones as they were.
         assert!(TARGET_READS.with(std::cell::Cell::take) <= 22);
         // The next target asks for the deleted ones no more.
-        super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut history).unwrap();
+        super::collect_target_dirty_nodes(&store, &lookup, "lane", &history).unwrap();
         assert!(TARGET_READS.with(std::cell::Cell::take) <= 20);
 
         let mut late = BaseHistory::new(git, &anchor, &base, None, &cancel);
         let merge_base = col.merge_base_sha;
         assert!(late.locate(&merge_base, "gone-a.rs").unwrap() == InBase::Deleted);
         late.deadline = Some(std::time::Instant::now());
-        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut late).unwrap();
+        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &late).unwrap();
         assert!(
             col.truncated,
             "what was not looked at is not reported as checked"
@@ -25140,8 +25610,8 @@ pub fn alpha() -> i32 {
             let script = root.join(format!("git-{target}"));
             fs::write(&script, format!("#!/bin/sh\n{body}\nexec git \"$@\"\n")).unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-            let mut history = BaseHistory::new(script.as_os_str(), &anchor, &base, None, &cancel);
-            super::collect_target_dirty_nodes(&store, &lookup, target, &mut history).unwrap()
+            let history = BaseHistory::new(script.as_os_str(), &anchor, &base, None, &cancel);
+            super::collect_target_dirty_nodes(&store, &lookup, target, &history).unwrap()
         };
 
         let anchor_path = anchor.display();
