@@ -588,6 +588,72 @@ fn affected_tests_accepts_batched_targets_over_neighbor_cap() {
     assert_eq!(depths.len(), 3, "unexpected tests: {depths:?}");
 }
 
+/// 512 targets are answered in one call and 513 are refused. Files of ten called
+/// functions each start the walk from 5,120 symbols, over the 5,000 it may
+/// visit, and the answer says how many it left out.
+#[test]
+fn a_full_affected_batch_is_answered_and_reports_the_seeds_it_dropped() {
+    let call = |source_file: &str, source: &str, target_file: &str, target: &str| {
+        devmap_resolve::model::ResolvedEdge {
+            source_file: source_file.to_string(),
+            source_symbol: format!("{source_file}::{source}"),
+            target_file: target_file.to_string(),
+            target_symbol: format!("{target_file}::{target}"),
+            edge_kind: devmap_extract::model::EdgeKind::Calls,
+            confidence: devmap_extract::model::Confidence(1.0),
+            evidence: None,
+            access_mode: None,
+            resolution: None,
+            details: None,
+        }
+    };
+    let targets: Vec<String> = (0..513).map(|i| format!("src/m{i:03}.py")).collect();
+    let edges = targets
+        .iter()
+        .flat_map(|file| {
+            (0..10).map(move |f| call("tests/test_all.py", "test_all", file, &format!("f{f}")))
+        })
+        .collect();
+    let resolution = devmap_resolve::ResolutionResult {
+        edges,
+        receiver_types: Default::default(),
+        reexport_chains: Default::default(),
+        unresolved: Vec::new(),
+    };
+    let analysis = devmap_analyze::analyze(&[], &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store.save_generation(&[], &resolution, &analysis).unwrap();
+    let engine = StoreQueryEngine::new(&store);
+
+    let report = engine
+        .affected_tests(&targets[..512], 8_000, 0.0, 1)
+        .expect("512 targets are one batch");
+    assert_eq!(report.targets.len(), 512);
+    assert!(report.blast_radius.unmatched_targets.is_empty());
+    assert_eq!(report.blast_radius.seeds_total, 5_000);
+    for (part, honesty) in [
+        ("tests", &report.tests.honesty),
+        ("layers", &report.blast_radius.layers.honesty),
+    ] {
+        assert!(
+            honesty
+                .caveats
+                .iter()
+                .any(|caveat| caveat.message().contains("120 start nodes dropped")),
+            "{part} must say which seeds the walk left out: {honesty:?}"
+        );
+    }
+
+    let refused = engine
+        .affected_tests(&targets, 8_000, 0.0, 1)
+        .expect_err("513 targets are refused")
+        .to_string();
+    assert!(
+        refused.contains("at most 512 targets, got 513"),
+        "{refused}"
+    );
+}
+
 /// Directory and filename shapes that are tests, and near-misses that are not.
 ///
 /// Python asked `"/test" in "/" + path`, which counted `src/testing_utils.py`,
