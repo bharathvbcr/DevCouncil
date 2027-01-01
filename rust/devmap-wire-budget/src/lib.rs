@@ -887,6 +887,9 @@ fn set_truncated(root: &mut Map<String, Value>) {
     if root.get("truncated").is_none_or(Value::is_boolean) {
         root.insert("truncated".into(), json!(true));
     }
+    if root.get("complete").is_some_and(Value::is_boolean) {
+        root.insert("complete".into(), json!(false));
+    }
 }
 
 #[cfg(test)]
@@ -942,6 +945,19 @@ mod tests {
         narrowing_params: &["--filter", "--max-json-bytes"],
         note: None,
     };
+
+    #[test]
+    fn trimming_flips_existing_complete_flag_to_false() {
+        let payload = json!({
+            "change": "cmd/manvi/refresh.go:307",
+            "impacted": rows(20, 200),
+            "complete": true,
+        });
+        let trimmed = fit_json(Some(&BLAST_SPEC), payload, 1200).expect("must fit");
+        assert_eq!(trimmed["truncated"], json!(true));
+        assert_eq!(trimmed["complete"], json!(false));
+        assert!(trimmed[TRUNCATION_KEY].is_object());
+    }
 
     #[test]
     fn shown_plus_hidden_equals_total_after_trimming() {
