@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
@@ -38,13 +39,23 @@ type OwnReviewThreadManager interface {
 	ResolveReviewThread(ctx context.Context, token, threadID string) error
 }
 
+// PullRequestFileReader is an optional GitHubClient capability: reading a
+// bounded file blob at a specific commit SHA from the repository contents API.
+type PullRequestFileReader interface {
+	ReadPullRequestFile(ctx context.Context, token, owner, repo, ref, path string) ([]byte, error)
+}
+
+const maxHeadSourceFileBytes = 2 << 20
+
 var (
 	_ PullRequestHeadReader  = (*HTTPGitHubClient)(nil)
 	_ OwnReviewCommentLister = (*HTTPGitHubClient)(nil)
 	_ OwnReviewThreadManager = (*HTTPGitHubClient)(nil)
+	_ PullRequestFileReader  = (*HTTPGitHubClient)(nil)
 	_ PullRequestHeadReader  = (*ScrubbingGitHubClient)(nil)
 	_ OwnReviewCommentLister = (*ScrubbingGitHubClient)(nil)
 	_ OwnReviewThreadManager = (*ScrubbingGitHubClient)(nil)
+	_ PullRequestFileReader  = (*ScrubbingGitHubClient)(nil)
 )
 
 // githubRequest is one call to the GitHub API.
@@ -59,6 +70,11 @@ type githubRequest struct {
 	repeatable bool
 	// once turns retries off.
 	once bool
+	// accept overrides the default GitHub JSON Accept header when non-empty.
+	accept string
+	// maxBytes bounds a successful response body when positive; responses larger
+	// than maxBytes fail closed.
+	maxBytes int64
 }
 
 // send makes the call under the retry rules shared with prgate.GitHubClient and
@@ -79,7 +95,11 @@ func (c *HTTPGitHubClient) send(ctx context.Context, r githubRequest) ([]byte, e
 			return nil, nil, 0, err
 		}
 		req.Header.Set("Authorization", "Bearer "+r.token)
-		req.Header.Set("Accept", "application/vnd.github+json")
+		accept := r.accept
+		if accept == "" {
+			accept = "application/vnd.github+json"
+		}
+		req.Header.Set("Accept", accept)
 		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 		req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
 		if payload != nil {
@@ -90,7 +110,11 @@ func (c *HTTPGitHubClient) send(ctx context.Context, r githubRequest) ([]byte, e
 			return nil, nil, 0, prgate.TransportError(fmt.Errorf("github %s: %w", r.op, err))
 		}
 		defer resp.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxGitHubListResponseBytes))
+		limit := int64(MaxGitHubListResponseBytes)
+		if r.maxBytes > 0 {
+			limit = r.maxBytes + 1
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		if err != nil {
 			return nil, resp.Header, resp.StatusCode, prgate.TransportError(fmt.Errorf("read github %s response: %w", r.op, err))
 		}
@@ -101,6 +125,9 @@ func (c *HTTPGitHubClient) send(ctx context.Context, r githubRequest) ([]byte, e
 	}
 	if status < 200 || status >= 300 {
 		return nil, prgate.NewGitHubAPIError(r.op, status, raw, r.token)
+	}
+	if r.maxBytes > 0 && int64(len(raw)) > r.maxBytes {
+		return nil, fmt.Errorf("github %s: response exceeded %d bytes", r.op, r.maxBytes)
 	}
 	return raw, nil
 }
@@ -123,6 +150,37 @@ func (c *HTTPGitHubClient) PullRequestHeadSHA(ctx context.Context, token, owner,
 		return "", errors.New("github pull request has no head commit")
 	}
 	return pr.HeadSHA, nil
+}
+
+// ReadPullRequestFile fetches a bounded raw file blob at commit ref via
+// GitHub's repository contents API.
+func (c *HTTPGitHubClient) ReadPullRequestFile(ctx context.Context, token, owner, repo, ref, path string) ([]byte, error) {
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if !gitrev.IsSHA40(ref) {
+		return nil, fmt.Errorf("invalid commit ref: %q", ref)
+	}
+	if err := gitrev.CheckRepoPath(path); err != nil {
+		return nil, fmt.Errorf("invalid file path: %w", err)
+	}
+	segments := strings.Split(path, "/")
+	for i, seg := range segments {
+		segments[i] = url.PathEscape(seg)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), strings.Join(segments, "/"), url.QueryEscape(ref))
+	return c.send(ctx, githubRequest{
+		op:         "GET contents",
+		method:     http.MethodGet,
+		endpoint:   endpoint,
+		token:      token,
+		repeatable: true,
+		accept:     "application/vnd.github.raw+json",
+		maxBytes:   maxHeadSourceFileBytes,
+	})
 }
 
 // ListOwnReviewComments lists the inline comments this App's bot user posted.
@@ -376,4 +434,15 @@ func (c *ScrubbingGitHubClient) ResolveReviewThread(ctx context.Context, token, 
 		}
 	}
 	return errGitHubCapabilityUnsupported
+}
+
+// ReadPullRequestFile delegates to Inner if it can read file blobs at a commit.
+// It reads only, so there is nothing to scrub.
+func (c *ScrubbingGitHubClient) ReadPullRequestFile(ctx context.Context, token, owner, repo, ref, path string) ([]byte, error) {
+	if c != nil {
+		if inner, ok := c.Inner.(PullRequestFileReader); ok {
+			return inner.ReadPullRequestFile(ctx, token, owner, repo, ref, path)
+		}
+	}
+	return nil, errGitHubCapabilityUnsupported
 }

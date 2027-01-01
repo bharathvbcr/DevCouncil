@@ -97,6 +97,13 @@ func isHiddenRune(r rune) bool {
 		unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
+// CleanSuggestedPatch returns the patch as it can be shown, or "" and why it
+// was dropped. A patch is never changed to make it safe, because then it is no
+// longer the code that was suggested.
+func CleanSuggestedPatch(raw string, scrub func(string) (string, error)) (patch, dropped string, err error) {
+	return cleanSuggestedPatch(raw, scrub)
+}
+
 // cleanSuggestedPatch returns the patch as it can be shown, or "" and why it was
 // dropped. A patch is never changed to make it safe, because then it is no longer
 // the code that was suggested.

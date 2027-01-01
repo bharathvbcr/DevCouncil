@@ -362,3 +362,32 @@ func TestNewReviewRecordSignAndValidateInvariants(t *testing.T) {
 		}
 	})
 }
+
+func TestFindingSuggestedPatchDecodesAndValidates(t *testing.T) {
+	m := validReviewRecord()
+	f := m["findings"].([]any)[0].(map[string]any)
+	f["suggested_patch"] = "\treturn retry(ctx, 3)\n"
+	rec, err := DecodeReviewRecord(encode(t, m))
+	if err != nil {
+		t.Fatalf("DecodeReviewRecord with suggested_patch: %v", err)
+	}
+	if rec.Findings[0].SuggestedPatch != "\treturn retry(ctx, 3)\n" {
+		t.Fatalf("SuggestedPatch = %q, want %q", rec.Findings[0].SuggestedPatch, "\treturn retry(ctx, 3)\n")
+	}
+
+	t.Run("oversized suggested_patch is rejected", func(t *testing.T) {
+		m := validReviewRecord()
+		m["findings"].([]any)[0].(map[string]any)["suggested_patch"] = strings.Repeat("x", maxReviewText+1)
+		if _, err := DecodeReviewRecord(encode(t, m)); err == nil || !strings.Contains(err.Error(), "suggested_patch") || !strings.Contains(err.Error(), "over 4096") {
+			t.Fatalf("err = %v, want suggested_patch over 4096", err)
+		}
+	})
+
+	t.Run("control character in suggested_patch is rejected", func(t *testing.T) {
+		m := validReviewRecord()
+		m["findings"].([]any)[0].(map[string]any)["suggested_patch"] = "return 1\x00"
+		if _, err := DecodeReviewRecord(encode(t, m)); err == nil || !strings.Contains(err.Error(), "suggested_patch") || !strings.Contains(err.Error(), "control character") {
+			t.Fatalf("err = %v, want suggested_patch control character", err)
+		}
+	})
+}

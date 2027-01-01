@@ -112,15 +112,16 @@ const (
 
 // ReviewFinding is one issue a reviewer raised, after deduplication.
 type ReviewFinding struct {
-	ID         string            `json:"id"`
-	Severity   FindingSeverity   `json:"severity"`
-	Summary    string            `json:"summary"`
-	Location   string            `json:"location,omitempty"`
-	Quote      string            `json:"quote,omitempty"`
-	Persona    string            `json:"persona,omitempty"`
-	Category   string            `json:"category,omitempty"`
-	Confidence string            `json:"confidence,omitempty"`
-	Resolution FindingResolution `json:"resolution"`
+	ID             string            `json:"id"`
+	Severity       FindingSeverity   `json:"severity"`
+	Summary        string            `json:"summary"`
+	Location       string            `json:"location,omitempty"`
+	Quote          string            `json:"quote,omitempty"`
+	Persona        string            `json:"persona,omitempty"`
+	Category       string            `json:"category,omitempty"`
+	Confidence     string            `json:"confidence,omitempty"`
+	SuggestedPatch string            `json:"suggested_patch,omitempty"`
+	Resolution     FindingResolution `json:"resolution"`
 	// Note is required when Resolution is contested: a finding set aside
 	// without a reason is one nobody can check the setting aside of.
 	Note string `json:"note,omitempty"`
@@ -343,13 +344,14 @@ func (r ReviewRecord) Validate() error {
 			}
 		}
 		for name, text := range map[string]string{
-			"summary":    f.Summary,
-			"location":   f.Location,
-			"quote":      f.Quote,
-			"persona":    f.Persona,
-			"category":   f.Category,
-			"confidence": f.Confidence,
-			"note":       f.Note,
+			"summary":         f.Summary,
+			"location":        f.Location,
+			"quote":           f.Quote,
+			"persona":         f.Persona,
+			"category":        f.Category,
+			"confidence":      f.Confidence,
+			"suggested_patch": f.SuggestedPatch,
+			"note":            f.Note,
 		} {
 			if err := checkReviewText(fmt.Sprintf("findings[%d].%s", i, name), text); err != nil {
 				return err
