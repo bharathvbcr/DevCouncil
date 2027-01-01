@@ -381,6 +381,13 @@ fn keep_rows(value: &mut Value, pointer: &str, keep: usize) {
             json!(spent.div_ceil(BYTES_PER_TOKEN as usize)),
         );
     }
+    if dropped > 0 {
+        if let Some(root) = value.as_object_mut() {
+            if root.get("truncated").is_some_and(Value::is_boolean) {
+                root.insert("truncated".into(), json!(true));
+            }
+        }
+    }
 }
 
 /// Give each caller row the line its symbol starts on: `source_line` on an edge
@@ -509,4 +516,91 @@ fn cap_ranked_files(value: &mut Value) {
     let total = ranked.len();
     ranked.truncate(RANKED_FILE_ROWS);
     pack.insert("ranked_files_total".into(), json!(total));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_edge(i: usize) -> Value {
+        json!({
+            "source_file": format!("caller_{i}.py"),
+            "source_symbol": format!("caller_{i}.py::fn_{i}"),
+            "target_file": "core.py",
+            "target_symbol": "core.py::hub",
+            "edge_kind": "Calls",
+            "confidence": 1.0,
+        })
+    }
+
+    #[test]
+    fn keep_rows_propagates_truncated_to_root_when_nested_rows_dropped() {
+        let mut value = json!({
+            "truncated": false,
+            "neighbors": [{
+                "callers": {
+                    "items": [sample_edge(0), sample_edge(1), sample_edge(2)],
+                    "shown": 3,
+                    "hidden": 0,
+                    "total": 3,
+                    "truncated": false,
+                    "tokens_used": 75,
+                }
+            }]
+        });
+
+        keep_rows(&mut value, "/neighbors/0/callers/items", 1);
+
+        let callers = &value["neighbors"][0]["callers"];
+        assert_eq!(callers["items"].as_array().unwrap().len(), 1);
+        assert_eq!(callers["shown"], json!(1));
+        assert_eq!(callers["hidden"], json!(2));
+        assert_eq!(callers["truncated"], json!(true));
+        assert_eq!(value["truncated"], json!(true));
+    }
+
+    #[test]
+    fn keep_rows_leaves_root_truncated_unchanged_when_nothing_dropped() {
+        for initial in [false, true] {
+            let mut value = json!({
+                "truncated": initial,
+                "neighbors": [{
+                    "callers": {
+                        "items": [sample_edge(0), sample_edge(1)],
+                        "shown": 2,
+                        "hidden": 0,
+                        "total": 2,
+                        "truncated": false,
+                        "tokens_used": 50,
+                    }
+                }]
+            });
+
+            keep_rows(&mut value, "/neighbors/0/callers/items", 5);
+
+            assert_eq!(value["neighbors"][0]["callers"]["truncated"], json!(false));
+            assert_eq!(value["truncated"], json!(initial));
+        }
+    }
+
+    #[test]
+    fn keep_rows_does_not_add_root_truncated_when_absent() {
+        let mut value = json!({
+            "neighbors": [{
+                "callers": {
+                    "items": [sample_edge(0), sample_edge(1)],
+                    "shown": 2,
+                    "hidden": 0,
+                    "total": 2,
+                    "truncated": false,
+                    "tokens_used": 50,
+                }
+            }]
+        });
+
+        keep_rows(&mut value, "/neighbors/0/callers/items", 1);
+
+        assert_eq!(value["neighbors"][0]["callers"]["truncated"], json!(true));
+        assert!(value.get("truncated").is_none());
+    }
 }
