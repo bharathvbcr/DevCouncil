@@ -1819,7 +1819,7 @@
               "maxLength": 4096,
               "type": "string"
             },
-            "maxItems": 16,
+            "maxItems": 512,
             "minItems": 1,
             "type": "array"
           }
