@@ -980,7 +980,10 @@ impl Resolver {
         if family == LangFamily::Rust {
             let value = self
                 .rust_eval_expr_raw_type(file, scope, &root.name, binding, 0)
-                .or_else(|| self.receiver_type_for(file, scope, &root.name, binding));
+                .or_else(|| self.receiver_type_for(file, scope, &root.name, binding))
+                .map(|raw| {
+                    self.rust_enrich_bare_container_binding(file, scope, &root.name, binding, raw)
+                });
             if let Some(value) = value {
                 // A function's return type is written where the function is.
                 let declared_in = (root.called == Some(true) && binding.is_none())
@@ -1095,15 +1098,15 @@ impl Resolver {
     fn rust_field_reading(&self, value: &HopValue, field: &str) -> Option<HopValue> {
         let owner = Self::admissible_nominal_type_for(Some(LangFamily::Rust), &value.raw)?;
         let raw = self.rust_field_raw_type_through(&value.file, &owner, field)?;
-        if raw != "Option" {
+        if !matches!(raw.as_str(), "Option" | "Mutex" | "RwLock") {
             return Some(value.with(raw));
         }
-        // What the `Option` holds is filed under a slot of its own.
+        // What the container holds is filed under a slot of its own.
         let (_, slot) = RUST_CONTAINER_SLOTS
             .iter()
             .find(|(container, _)| *container == raw)?;
         let held = self.rust_field_raw_type_through(&value.file, &owner, &format!("{field}{slot}"));
-        Some(value.with(held.map_or(raw, |held| format!("Option<{held}>"))))
+        Some(value.with(held.map_or(raw.clone(), |held| format!("{raw}<{held}>"))))
     }
 
     /// Whether several types share the name of `type_path` and every one's
@@ -1131,11 +1134,26 @@ impl Resolver {
         seen: bool,
     ) -> Option<HopValue> {
         if let Some(held) = rustsig::peel_result_or_option(&value.raw) {
-            if RUST_UNWRAPPING_METHODS.contains(&member) {
-                return Some(value.with(held));
+            let outer = rustsig::outer_type_name(&value.raw).unwrap_or("");
+            if !self.rust_prelude_type_is_shadowed(outer) {
+                if RUST_UNWRAPPING_METHODS.contains(&member) {
+                    return Some(value.with(held));
+                }
+                if RUST_WRAPPER_KEEPING_METHODS.contains(&member) {
+                    return Some(value.with(format!("Option<{held}>")));
+                }
             }
-            if RUST_WRAPPER_KEEPING_METHODS.contains(&member) {
-                return Some(value.with(format!("Option<{held}>")));
+        }
+        let lock_outer = match member {
+            "lock" => Some("Mutex"),
+            "read" | "write" => Some("RwLock"),
+            _ => None,
+        };
+        if let Some(outer) = lock_outer {
+            if !self.rust_prelude_type_is_shadowed(outer) {
+                if let Some(held) = rustsig::peel_lock_container(&value.raw, outer) {
+                    return Some(value.with(format!("Result<{held}>")));
+                }
             }
         }
         if let Some(base) = Self::rust_nominal_type_path(&value.raw)

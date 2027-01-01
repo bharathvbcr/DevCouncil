@@ -16,9 +16,17 @@ pub struct Decoy;\nimpl Decoy {\n    pub fn hit(&self) {}\n    pub fn clone(&sel
 const HOLDER: &str = "\
 use std::cell::RefCell;\nuse std::collections::{BTreeMap, HashMap};\nuse std::sync::{Arc, Mutex, RwLock};\nuse crate::types::Store;\n\
 pub struct Holder {\n    pub store: Mutex<Store>,\n    pub shared: Arc<RwLock<Store>>,\n    pub cell: RefCell<Store>,\n    pub opt: Option<Box<Store>>,\n    pub arcs: Option<Arc<Store>>,\n    pub items: Vec<Store>,\n    pub map: HashMap<String, Store>,\n    pub tree: BTreeMap<u32, Arc<Store>>,\n    pub foreign: Mutex<other::Store>,\n    pub open: Option<Store>,\n    pub last: Option<Store>,\n}\n\
-impl Holder {\n    pub fn open(&self) -> Result<u8, u8> { Ok(1) }\n}\n\
-pub struct Pair(pub Mutex<Store>, pub u8);\n\
-pub struct Generic<Store> {\n    pub inner: Mutex<Store>,\n}\n";
+impl Holder {
+    pub fn open(&self) -> Result<u8, u8> { Ok(1) }
+    pub fn pool(&self) -> &Mutex<Store> { &self.store }
+    pub fn shared_lock(&self) -> &Arc<RwLock<Store>> { &self.shared }
+    pub fn foreign_pool(&self) -> &Mutex<other::Store> { &self.foreign }
+}
+pub struct Pair(pub Mutex<Store>, pub u8);
+pub struct Generic<Store> {
+    pub inner: Mutex<Store>,
+}
+";
 
 fn resolve(files: &[(&str, &str)]) -> ResolutionResult {
     let extractions: Vec<Extraction> = files
@@ -321,14 +329,15 @@ fn a_binder_that_shadows_a_container_parameter_is_typed_by_itself() {
             "{signature} | {body}"
         );
     }
-    // Two written types for one name make the function's fact about it
-    // ambiguous, so a use of the parameter itself abstains.
+    // After the inner block ends, `o` refers to the outer parameter `&InStore`
+    // again; the chain walker resolves it via its site-local binding without
+    // leaking the inner block's `&InDecoy` (which is tested on line 276).
     assert_eq!(
         calls(
             "o: &InStore, k: &InDecoy",
             "{ let o: &InDecoy = k; } o.inner.lock().unwrap().hit();",
         ),
-        Vec::<String>::new()
+        ["Store.hit"]
     );
     // What the nearer binder states is what is read.
     for (signature, body) in [
@@ -400,4 +409,57 @@ fn a_range_handed_to_get_reads_no_element() {
         binds_nothing("&mut self", body);
     }
     binds("&self", "self.items.get(1).unwrap().hit();");
+}
+
+#[test]
+fn method_returned_locks_and_unwrap_or_else_poison_recovery_resolve() {
+    for body in [
+        "self.store.lock().unwrap_or_else(|e| e.into_inner()).hit();",
+        "self.shared.read().unwrap_or_else(|e| e.into_inner()).hit();",
+        "self.shared.write().unwrap_or_else(|e| e.into_inner()).hit();",
+        "let g = self.store.lock().unwrap_or_else(|e| e.into_inner()); g.hit();",
+        "self.pool().lock().unwrap().hit();",
+        "self.pool().lock().expect(\"poisoned\").hit();",
+        "self.pool().lock().unwrap_or_else(|e| e.into_inner()).hit();",
+        "self.shared_lock().read().unwrap().hit();",
+        "self.shared_lock().write().unwrap_or_else(|e| e.into_inner()).hit();",
+    ] {
+        binds("&self", body);
+    }
+    binds(
+        "&self, m: &Mutex<Store>",
+        "m.lock().unwrap_or_else(|e| e.into_inner()).hit();",
+    );
+    binds(
+        "&self, m: &Mutex<Store>",
+        "let g = m.lock().unwrap_or_else(|e| e.into_inner()); g.hit();",
+    );
+    // Negative guardrails: un-unwrapped lock, wrong lock method, or foreign inner type.
+    for body in [
+        "self.pool().lock().hit();",
+        "self.pool().read().unwrap().hit();",
+        "self.shared_lock().lock().unwrap().hit();",
+        "self.foreign_pool().lock().unwrap().hit();",
+        "self.foreign_pool().lock().unwrap_or_else(|e| e.into_inner()).hit();",
+    ] {
+        binds_nothing("&self", body);
+    }
+}
+
+#[test]
+fn local_expect_unwrap_and_unwrap_or_else_rebinding_preserves_inner_type() {
+    for body in [
+        "let o = o.expect(\"present\"); o.hit();",
+        "let o = o.unwrap(); o.hit();",
+        "let o = o.unwrap_or_else(|| Store); o.hit();",
+    ] {
+        binds("&self, o: Option<Store>", body);
+    }
+    for body in [
+        "let r = r.expect(\"ok\"); r.hit();",
+        "let r = r.unwrap(); r.hit();",
+        "let r = r.unwrap_or_else(|_| Store); r.hit();",
+    ] {
+        binds("&self, r: Result<Store, u8>", body);
+    }
 }

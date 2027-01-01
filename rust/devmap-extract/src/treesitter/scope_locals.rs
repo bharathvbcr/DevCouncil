@@ -907,9 +907,11 @@ pub(super) fn collect_site_bindings<'tree>(
                 }),
         )
         .map(|(span, name, is_name)| (span, name, is_name, false))
-        // The root of a Rust chain that reads a value out of a container
-        // (`o.inner.lock().unwrap().put()`), where a shadowing binder makes it
-        // another value than the parameter of its name.
+        // The root of a Rust dotted receiver chain (`o.inner.lock().unwrap().put()`,
+        // `progress.display.diagnostic()`), where a shadowing binder (such as
+        // `let progress = progress.expect(..)`) makes the root another value
+        // than the parameter of its name. Unshadowed parameter roots short-circuit
+        // at `binder_shadows_param` below.
         .chain(
             calls
                 .iter()
@@ -924,9 +926,7 @@ pub(super) fn collect_site_bindings<'tree>(
                 .filter_map(|(span, receiver)| {
                     let receiver = receiver?;
                     let root = dotted_root(receiver).filter(|root| *root != "self")?;
-                    crate::model::rust_container_accesses(receiver)
-                        .any(|(container, ..)| container != root)
-                        .then_some((span, root, false, true))
+                    Some((span, root, false, true))
                 }),
         );
     for (span, name, is_name_reference, rust_chain_root) in inputs {

@@ -837,6 +837,8 @@ fn type_of_local<'tree>(
             if unwrapped {
                 lock_guard_target(binders, inner, scope, hops)
                     .or_else(|| weak_upgrade_target(binders, inner, scope, hops))
+                    .or_else(|| unwrapped_local(binders, inner, Unwrapper::Some, scope, hops))
+                    .or_else(|| unwrapped_local(binders, inner, Unwrapper::Ok, scope, hops))
             } else {
                 None
             }
@@ -1060,8 +1062,8 @@ fn pattern_identifiers(pattern: Node, source: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// The expression under `?`, `.unwrap()` or `.expect(..)`, and whether one of
-/// them was there.
+/// The expression under `?`, `.unwrap()`, `.expect(..)`, or `.unwrap_or_else(..)`,
+/// and whether one of them was there.
 fn strip_unwrap<'tree>(value: Node<'tree>, source: &str) -> (Node<'tree>, bool) {
     if value.kind() == "try_expression" {
         if let Some(inner) = value.named_child(0) {
@@ -1070,7 +1072,9 @@ fn strip_unwrap<'tree>(value: Node<'tree>, source: &str) -> (Node<'tree>, bool) 
     }
     if let Some((receiver, method, args)) = method_call(value, source) {
         let arity = args.named_child_count();
-        if (method == "unwrap" && arity == 0) || (method == "expect" && arity == 1) {
+        if (method == "unwrap" && arity == 0)
+            || (matches!(method.as_str(), "expect" | "unwrap_or_else") && arity == 1)
+        {
             return (receiver, true);
         }
     }

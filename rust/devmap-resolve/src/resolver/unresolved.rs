@@ -395,7 +395,7 @@ impl Resolver {
     /// and idiomatic `type Result<T> = std::result::Result<T, E>` aliases
     /// (`SymbolKind::Interface` with no declared `Result` methods) to remain
     /// stdlib prelude types/traits.
-    fn rust_prelude_type_is_shadowed(&self, name: &str) -> bool {
+    pub(super) fn rust_prelude_type_is_shadowed(&self, name: &str) -> bool {
         let Some(hits) = self.symbol_index_get(name) else {
             return false;
         };
