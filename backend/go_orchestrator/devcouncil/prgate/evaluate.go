@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -1074,11 +1075,57 @@ func redactBlast(q BlastQualification) BlastQualification {
 	return q
 }
 
-var pathInText = lazyRegexp("[^\\s,;'\"`]+")
+// nameInText finds the names in a message: a quoted text, or a run of characters
+// that end no unquoted path.
+var nameInText = lazyRegexp(`"(?:[^"\\]|\\.)*"|'[^']*'|` + "`[^`]*`" + `|[^\s,;'"` + "`" + `]+`)
 
-// redactPathsInText withholds the secret-spelled paths a message names.
+// redactPathsInText withholds the secret-spelled paths a message names. The
+// planner writes each path as a JSON string, so one that holds spaces, commas,
+// semicolons or quotes is judged, and withheld, as a whole. An older planner and
+// git's own messages can name a path without quotes: nothing says where that
+// ends, so the text up to the next separator is withheld with it.
 func redactPathsInText(text string) string {
-	return pathInText().ReplaceAllStringFunc(text, redactSecretPath)
+	var b strings.Builder
+	for text != "" {
+		at := nameInText().FindStringIndex(text)
+		if at == nil {
+			break
+		}
+		name := text[at[0]:at[1]]
+		b.WriteString(text[:at[0]])
+		text = text[at[1]:]
+		if quote := name[:1]; len(name) > 1 && strings.Contains("\"'`", quote) {
+			path := name[1 : len(name)-1]
+			spelled := path
+			if s, err := strconv.Unquote(name); err == nil && quote == `"` {
+				spelled = s
+			}
+			if spelled != "" && policy.SecretPathSpelling(spelled) {
+				path = policy.WithheldSecretPath
+			} else {
+				// An apostrophe can pair with a later one, around a path.
+				path = redactPathsInText(path)
+			}
+			b.WriteString(quote + path + quote)
+			continue
+		}
+		path := strings.TrimRight(name, ":")
+		if path == "" || !policy.SecretPathSpelling(path) {
+			b.WriteString(name)
+			continue
+		}
+		b.WriteString(policy.WithheldSecretPath)
+		if path != name {
+			b.WriteString(name[len(path):])
+			continue
+		}
+		if end := strings.IndexAny(text, ",;:'\"`\r\n"); end >= 0 {
+			text = text[end:]
+		} else {
+			text = ""
+		}
+	}
+	return b.String() + text
 }
 
 // RedactMergeQueuePlan is redactMergeTree for the merge-queue plan, whose

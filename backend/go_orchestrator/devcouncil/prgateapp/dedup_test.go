@@ -270,3 +270,26 @@ func TestHasBlockingCollisionAndCheckRunSucceedOnCleanVerifiedMergeQueuePlan(t *
 		t.Fatalf("expected Check Run title to surface clean merge-queue rank/batch metadata, got %q", cr.Output.Title)
 	}
 }
+
+// A path that holds the characters which separate the paths of a message is
+// withheld as a whole in the title and in the summary.
+func TestCheckRunWithholdsAWholeSecretPath(t *testing.T) {
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
+	defer srv.Shutdown(context.Background())
+	cr := srv.buildDedupCheckRun(context.Background(), testHeadSHA, DedupReport{
+		BaseRef: "main", BaseSHA: testBaseSHA, HeadSHA: testHeadSHA, InspectedSiblings: 1, FetchedSiblings: 1,
+		MergeQueuePlan: &devmap.MergeQueuePlanReport{
+			Status:         "degraded",
+			DegradedReason: `in "secrets/acme, prod; \"eu\" key.go"`,
+		},
+	})
+	out := cr.Output.Title + cr.Output.Summary
+	if !strings.Contains(cr.Output.Title, "secret_path") {
+		t.Errorf("the title does not say that a path was withheld: %q", cr.Output.Title)
+	}
+	for _, part := range []string{"acme", "prod", "key.go"} {
+		if strings.Contains(out, part) {
+			t.Errorf("the check names %q of a secret path: %q\n%s", part, cr.Output.Title, cr.Output.Summary)
+		}
+	}
+}

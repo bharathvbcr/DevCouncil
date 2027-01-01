@@ -10385,9 +10385,15 @@ pub(crate) struct TargetDirtyCollection {
 /// Up to this many files are named in one message.
 const MAX_FILES_NAMED: usize = 5;
 
+/// Names files in a message. Each is a JSON string, so that a reader of the text
+/// can tell where a path ends whatever it holds: the pull request gate withholds
+/// the paths of secrets there.
 pub(crate) fn name_some_files<'a>(files: impl ExactSizeIterator<Item = &'a String>) -> String {
     let more = files.len().saturating_sub(MAX_FILES_NAMED);
-    let named: Vec<&str> = files.take(MAX_FILES_NAMED).map(String::as_str).collect();
+    let named: Vec<String> = files
+        .take(MAX_FILES_NAMED)
+        .map(|path| serde_json::Value::from(path.as_str()).to_string())
+        .collect();
     match more {
         0 => named.join(", "),
         more => format!("{} and {more} more", named.join(", ")),
@@ -24232,6 +24238,29 @@ pub fn alpha() -> i32 {
         }
         assert_eq!(locate(true, "other.rs"), InBase::Deleted);
         assert!(matches!(locate(false, "other.rs"), InBase::Unknown(_)));
+    }
+
+    #[test]
+    fn files_are_named_so_that_a_reader_can_split_them_again() {
+        let files: Vec<String> = [
+            "src/a.rs",
+            "secrets/acme prod.go",
+            "x, y; z.go",
+            "say \"hi\".go",
+            "back\\slash.go",
+            "sixth.go",
+        ]
+        .map(String::from)
+        .to_vec();
+        let named = name_some_files(files.iter());
+        assert_eq!(
+            named,
+            r#""src/a.rs", "secrets/acme prod.go", "x, y; z.go", "say \"hi\".go", "back\\slash.go" and 1 more"#
+        );
+        let read: Vec<String> =
+            serde_json::from_str(&format!("[{}]", named.strip_suffix(" and 1 more").unwrap()))
+                .unwrap();
+        assert_eq!(read, files[..5]);
     }
 
     /// Both lanes branched from a commit older than the indexed one, and the

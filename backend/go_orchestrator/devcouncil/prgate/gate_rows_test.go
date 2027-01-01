@@ -213,3 +213,56 @@ func TestMergeResultsWithholdSecretPathsAndNameSiblings(t *testing.T) {
 		t.Errorf("a ref that is no ref token must not render:\n%s", md)
 	}
 }
+
+// secretPathsToSplit are credential paths with the characters that separate the
+// paths of a message.
+var secretPathsToSplit = []string{
+	"secrets/acme prod.go",
+	"secrets/acme, prod.go",
+	"secrets/acme; prod.go",
+	`secrets/acme "prod" key.go`,
+	"secrets/acme's prod.go",
+	"secrets/acme`prod`.go",
+	`secrets/acme\prod key.go`,
+	"our deploy, prod.pem",
+}
+
+// The planner writes a path as a JSON string where it names one in a text.
+func TestMergeQueuePlanWithholdsAWholeSecretPath(t *testing.T) {
+	for _, secret := range secretPathsToSplit {
+		quoted, err := json.Marshal(secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := "'feature-x': 2 changed symbol(s) are not in the index of the base commit, in \"a b.go\", " + string(quoted) + ", \"c.go\"; 'y': z"
+		in := &devmap.MergeQueuePlanReport{DegradedReason: text, DiagnosticNote: text}
+		out := RedactMergeQueuePlan(in)
+		want := "'feature-x': 2 changed symbol(s) are not in the index of the base commit, in \"a b.go\", \"" + policy.WithheldSecretPath + "\", \"c.go\"; 'y': z"
+		if out.DegradedReason != want || out.DiagnosticNote != want {
+			t.Errorf("%s:\n got %s\n and %s\nwant %s", secret, out.DegradedReason, out.DiagnosticNote, want)
+		}
+		if in.DegradedReason != text {
+			t.Error("the caller's plan was changed")
+		}
+	}
+}
+
+// Text the planner did not write, such as git's, names a path in any form.
+func TestSecretPathsInFreeTextLeaveNoPart(t *testing.T) {
+	for text, want := range map[string]string{
+		"in secrets/acme prod.go":                          "in secret_path",
+		"in secrets/acme prod.go, c.go":                    "in secret_path, c.go",
+		"in deploy/.env.production, c.go":                  "in secret_path, c.go",
+		"error: secrets/acme prod.go: denied":              "error: secret_path: denied",
+		"error: deploy/.env: denied":                       "error: secret_path: denied",
+		"pathspec 'secrets/acme prod.go' did not match":    "pathspec 'secret_path' did not match",
+		`the worktree's file "secrets/a b.go" isn't there`: `the worktree's file "secret_path" isn't there`,
+		"git exceeded 10s and was killed":                  "git exceeded 10s and was killed",
+		`"" '' "src/env file.go", "docs/secrets of it.md"`: `"" '' "src/env file.go", "docs/secrets of it.md"`,
+		"": "",
+	} {
+		if got := redactPathsInText(text); got != want {
+			t.Errorf("redactPathsInText(%q) = %q, want %q", text, got, want)
+		}
+	}
+}
