@@ -10969,6 +10969,7 @@ fn declared_names(path: &str, text: &str) -> HashMap<String, usize> {
 }
 
 /// The files a target wrote, to tell whether it kept what it deleted.
+#[cfg_attr(not(feature = "parse"), allow(dead_code))]
 struct WrittenFiles<'a> {
     git_dir: &'a Path,
     is_worktree: bool,
