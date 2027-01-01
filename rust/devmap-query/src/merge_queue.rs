@@ -5412,104 +5412,115 @@ pub fn beta() -> i32 {
                     ("s.c", b"int gamma(void)\n{\n\treturn 1;\n}\n"),
                     true,
                 );
-                assert_eq!(report.status, "clean", "{what} {head}: {report:?}");
-                assert!(report.verified, "{what} {head}: {report:?}");
+                // What is not parsed and says that it is source can declare any name.
+                let is_clean = head == "impl.inc";
+                assert_eq!(report.verified, is_clean, "{what} {head}: {report:?}");
+                assert_eq!(
+                    report.status == "clean",
+                    is_clean,
+                    "{what} {head}: {report:?}"
+                );
             }
         }
     }
 
-    /// Macros leave most C and C++ parsed in part. What such a file only mentions is no
-    /// declaration of it, and what it can declare leaves the target unverified.
+    /// Two targets that each repeat a change of the base, and then add `head` and
+    /// `sibling`.
+    #[cfg(feature = "parse")]
+    fn plan_next_to_a_repeat(head: (&str, &[u8]), sibling: (&str, &[u8])) -> MergeQueuePlanReport {
+        let write = |repo: &Path, path: &str, bytes: &[u8]| {
+            std::fs::write(repo.join("LICENSE"), "free\n").unwrap();
+            std::fs::write(repo.join(path), bytes).unwrap();
+        };
+        plan_from_fork_point(
+            "next-to-a-repeat",
+            &|_: &Path| {},
+            &|repo: &Path| write(repo, "LICENSE", b"free\n"),
+            &|repo: &Path| write(repo, head.0, head.1),
+            &|repo: &Path| write(repo, sibling.0, sibling.1),
+            false,
+            &[],
+            true,
+        )
+    }
+
+    /// Macros leave most C and C++ parsed in part. A comment in such a file is no
+    /// declaration, and every other word leaves the target unverified.
     #[cfg(feature = "parse")]
     #[test]
-    fn a_name_that_c_source_only_mentions_keeps_the_target_verified() {
-        let plan = |head: &str, text: &str, sibling: &str| {
-            let write = |repo: &Path, path: &str, text: &str| {
-                std::fs::write(repo.join("LICENSE"), "free\n").unwrap();
-                std::fs::write(repo.join(path), text).unwrap();
-            };
-            plan_from_fork_point(
-                "c-mentions",
-                &|_: &Path| {},
-                &|repo: &Path| write(repo, "LICENSE", "free\n"),
-                &|repo: &Path| write(repo, head, text),
-                &|repo: &Path| write(repo, "b.cpp", sibling),
+    fn a_name_in_a_comment_of_c_source_keeps_the_target_verified() {
+        let start = "static int __init start(void)\n{\n\treturn 1;\n}\n";
+        let sibling = "int render(int a)\n{\n\treturn a;\n}\nclass Pane {\npublic:\n  int size() { return 2; }\n};\nnamespace lib {\nint area(int a) { return a; }\n}\nstruct V {};\nint operator^(V a, V b) { return 1; }\n";
+        for (path, text, is_clean) in [
+            ("a.c", format!("{start}// see render\n"), true),
+            ("a.h", format!("/* render\n * size */\n{start}"), true),
+            ("a.cpp", format!("{start}const char *s = \"//\"; DEF(beta)\n"), true),
+            ("a.cpp", format!("{start}const char *s = \"//\"; DEF(render)\n"), false),
+            ("a.c", format!("{start}DEFINE(render)\n"), false),
+            ("a.cpp", format!("{start}DEFINE_FOR(V, operator^)\n"), false),
+            ("a.c", "typedef int (WINAPI *render)(int a, int b);\n".to_string(), false),
+            ("a.c", format!("#define OPS(X) X(render) X(beta)\nOPS(DEF)\n{start}"), false),
+            // A macro opens the namespace, or ends the value before the function.
+            (
+                "a.cpp",
+                "LIB_BEGIN\nint API_EXPORT area(int a) { return a; }\nLIB_END\n".to_string(),
                 false,
-                &[],
-                true,
-            )
-        };
-        let sibling = "int render(int a)\n{\n\treturn a;\n}\nclass Pane {\npublic:\n  int size() { return 2; }\n};\nnamespace lib {\nint area(int a) { return a; }\ninline namespace v1 {\nint volume(int a) { return a; }\n}\n}\nint W::width(int a) { return a; }\nstruct V {};\nint operator^(V a, V b) { return 1; }\n";
-        for (path, text, unverified) in [
-            (
-                "a.h",
-                "__BEGIN_DECLS\nextern int start(int render) __THROW __nonnull((1));\n__END_DECLS\n",
-                0,
             ),
             (
                 "a.c",
-                "static int __init start(void)\n{\n\treturn render(1);\n}\nmodule_init(start);\n",
-                0,
+                "ASN1_SEQUENCE(SIG) = {\n\tASN1_SIMPLE(SIG, a, B)\n} ASN1_SEQUENCE_END(SIG)\n\nIMPLEMENT(SIG)\n\nint render(int a)\n{\n\treturn a + 1;\n}\n".to_string(),
+                false,
             ),
             (
                 "a.cpp",
-                "class API_EXPORT W : public Q {\n  Q_OBJECT\npublic:\n  // see render\n  int f() { return 1; }\n};\n",
-                0,
-            ),
-            (
-                "a.c",
-                "static int __init start(void)\n{\n\treturn 1;\n}\nDEFINE(render)\n",
-                1,
-            ),
-            (
-                "a.cpp",
-                "class API_EXPORT render : public Q {\n  Q_OBJECT\npublic:\n  int f() { return 1; }\n};\n",
-                1,
-            ),
-            // A member of another class, and of the same one.
-            (
-                "a.cpp",
-                "class API_EXPORT W : public Q {\n  Q_OBJECT\npublic:\n  int size() { return 1; }\n};\n",
-                0,
-            ),
-            (
-                "a.cpp",
-                "class API_EXPORT Pane : public Q {\n  Q_OBJECT\npublic:\n  int size() { return 1; }\n};\n",
-                1,
-            ),
-            // An operator has no word of its own.
-            (
-                "a.cpp",
-"static int __init start(void)\n{\n\treturn 1;\n}\nDEFINE_FOR(V, operator^)\n",
-                1,
-            ),
-            // A macro hides the name of the namespace, the type of the name or the name.
-            (
-                "a.cpp",
-                "LIB_BEGIN_NAMESPACE\nint API_EXPORT area(int a) { return a; }\nLIB_END_NAMESPACE\n",
-                1,
-            ),
-            (
-                "a.cpp",
-                "LIB_BEGIN_NAMESPACE\nint API_EXPORT volume(int a) { return a; }\nLIB_END_NAMESPACE\n",
-                1,
-            ),
-            ("a.c", "typedef int (WINAPI *render)(int a, int b);\n", 1),
-            (
-                "a.c",
-                "#define OPS(X) X(render) X(beta)\nOPS(DEF)\nstatic int __init s(void)\n{\n\treturn 1;\n}\n",
-                1,
-            ),
-            (
-                "a.cpp",
-                "class API_EXPORT W : public MIXIN(W) {\n  Q_OBJECT\npublic:\n  int width(int a) { return a; }\n};\n",
-                1,
+                "class API_EXPORT W : public Q {\n  Q_OBJECT\npublic:\n  int size() { return 1; }\n};\n".to_string(),
+                false,
             ),
         ] {
-            let report = plan(path, text, sibling);
-            let found = report.unverified_targets.len();
-            assert_eq!(found, unverified, "{text}: {report:?}");
-            assert_eq!(report.status == "clean", unverified == 0, "{text}: {report:?}");
+            let report = plan_next_to_a_repeat((path, text.as_bytes()), ("b.cpp", sibling.as_bytes()));
+            assert_eq!(report.status == "clean", is_clean, "{text}: {report:?}");
+            assert_eq!(report.unverified_targets.is_empty(), is_clean, "{text}: {report:?}");
+        }
+    }
+
+    /// Neither of two source files in another encoding is parsed, so a function that is
+    /// new in both is in what neither target is known to declare.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_new_function_in_two_foreign_texts_is_not_lost() {
+        let c = |n: u8| format!("int alpha(int a)\n{{\n\treturn a + {n};\n}}\n");
+        let py = |n: u8| format!("def alpha():\n    return {n}\n");
+        let latin_1 =
+            |text: &str, comment: &str| [text.as_bytes(), comment.as_bytes(), b" \xe9\n"].concat();
+        let huge = |text: &str| format!("{text}{}", "/* filler */\n".repeat(700_000)).into_bytes();
+        for (what, head, new, sibling, other) in [
+            (
+                "latin-1",
+                "n.c",
+                latin_1(&c(1), "//"),
+                "s.c",
+                latin_1(&c(2), "//"),
+            ),
+            (
+                "python",
+                "n.py",
+                latin_1(&py(1), "#"),
+                "s.py",
+                latin_1(&py(2), "#"),
+            ),
+            ("utf-16", "n.c", utf_16(&c(1)), "s.c", utf_16(&c(2))),
+            ("mixed", "n.c", utf_16(&c(1)), "s.c", latin_1(&c(2), "//")),
+            ("huge", "n.c", huge(&c(1)), "s.c", huge(&c(2))),
+            (
+                "hidden by a macro",
+                "n.c",
+                latin_1(&c(1), "//"),
+                "s.c",
+                b"DEFINE(alpha)\n{\n\treturn 1;\n}\n".to_vec(),
+            ),
+        ] {
+            let report = plan_next_to_a_repeat((head, &new), (sibling, &other));
+            assert_ne!(report.status, "clean", "{what}: {report:?}");
         }
     }
 

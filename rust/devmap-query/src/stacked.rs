@@ -11270,16 +11270,17 @@ const MAX_WORDS_SEARCHED: usize = 1 << 20;
 /// name it declares.
 #[cfg(feature = "parse")]
 fn for_each_word_of(path: &str, file: &TargetFile, text: &str, mut found: impl FnMut(&str)) {
-    let language = devmap_extract::languages::detect_language(Path::new(path));
-    // In some encodings the second byte of a character is a backslash or a brace.
-    if matches!(language, "c" | "cpp") && !file.is_lossy() {
-        // Macros leave most of these parsed in part, so what they only mention must
-        // not count.
-        crate::c_names::for_each_declarable(text, found);
-    } else {
+    let mut add_words = |text: &str| {
         text.split(|c| !crate::overlay::is_word_char(c))
             .filter(|word| !word.is_empty())
             .for_each(&mut found);
+    };
+    let language = devmap_extract::languages::detect_language(Path::new(path));
+    // In some encodings the second byte of a character is a backslash.
+    if matches!(language, "c" | "cpp") && !file.is_lossy() {
+        crate::c_comments::for_each_part(text, add_words);
+    } else {
+        add_words(text);
     }
 }
 
@@ -11406,7 +11407,10 @@ impl NewNames {
         use crate::overlay::{hash_of, name_parts};
         let known = self.unread.values().filter_map(|file| file.words.as_ref());
         let room = MAX_WORDS_SEARCHED.saturating_sub(known.map(HashSet::len).sum());
-        let words = file.text().filter(|_| !is_link).and_then(|text| {
+        // A source file that was not parsed can declare a new name that the other
+        // target has in such a file as well, where neither would say so.
+        let is_searched = !is_link && (!is_code(path) || matches!(file, TargetFile::Text(_)));
+        let words = file.text().filter(|_| is_searched).and_then(|text| {
             let mut words = HashSet::new();
             let mut is_all = true;
             let mut add = |part: &str| {
@@ -11451,18 +11455,6 @@ impl NewNames {
     }
 }
 
-/// The class that a C or C++ symbol of this qualified name is in, when `declared`
-/// holds it as well. A text that declares the symbol names the class. That is not so
-/// for a namespace, which a macro can open: `QT_BEGIN_NAMESPACE`.
-fn c_class_of<'a>(name: &'a str, declared: &BTreeSet<String>) -> Option<&'a str> {
-    let (containers, _) = name.rsplit_once(['.', ':'])?;
-    let containers = containers.trim_end_matches(':');
-    declared
-        .contains(containers)
-        .then(|| crate::overlay::symbol_leaf_name(containers))
-        .filter(|class| !class.is_empty() && class.chars().all(crate::overlay::is_word_char))
-}
-
 /// What two targets leave open that share a path, where `ours` only repeats the
 /// base or `theirs` does: a name of that file, or a new one of `theirs`, can be in
 /// a file of `ours` that was not parsed in full. A new name that the parser misses
@@ -11480,30 +11472,18 @@ pub(crate) fn unread_next_to_a_repeat(
         let names = [&ours.names_of_gone, &theirs.names_of_gone].map(|names| names.get(*path));
         names.into_iter().flatten().flat_map(|names| names.iter())
     });
-    let gone: HashSet<&str> = gone.map(String::as_str).collect();
-    let new: Vec<(&str, Option<&str>)> = theirs
-        .newly_declared
-        .iter()
-        .map(|name| {
-            let leaf = crate::overlay::symbol_leaf_name(name);
-            (leaf, c_class_of(name, &theirs.newly_declared))
-        })
+    let new = theirs.newly_declared.iter();
+    let names: HashSet<&str> = gone
+        .map(String::as_str)
+        .chain(new.map(|name| crate::overlay::symbol_leaf_name(name)))
+        .filter(|name| !name.is_empty())
         .collect();
-    let may_declare = |path: &str, file: &UnreadFile| {
-        let holds = |name: &str| !name.is_empty() && file.may_declare(name);
-        let language = devmap_extract::languages::detect_language(Path::new(path));
-        let is_c = matches!(language, "c" | "cpp");
-        file.words.is_none()
-            || gone.iter().copied().any(holds)
-            || new.iter().any(|&(name, class)| {
-                // A member of one class is no member of another.
-                holds(name) && (!is_c || class.is_none_or(holds))
-            })
-    };
+    let may_declare =
+        |file: &UnreadFile| file.words.is_none() || names.iter().any(|name| file.may_declare(name));
     let found: BTreeMap<&String, &UnreadFile> = ours
         .unread_files
         .iter()
-        .filter(|(path, file)| may_declare(path, file))
+        .filter(|(_, file)| may_declare(file))
         .collect();
     let cause = &found.values().next()?.cause;
     Some(Unlocated {
