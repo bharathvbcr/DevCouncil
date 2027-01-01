@@ -5318,6 +5318,82 @@ pub fn beta() -> i32 {
                 assert_ne!(report.status, "clean", "{what}: {report:?}");
             }
         }
+        // The same name in two encodings, one without a mark of its own, and a file that
+        // the encoding of is not known.
+        let name = |n: u8| format!("int gr\u{f6}\u{df}e(int a)\n{{\n\treturn a + {n};\n}}\n");
+        let as_latin_1 = |text: &str| text.chars().map(|c| c as u8).collect::<Vec<u8>>();
+        let unmarked = |text: &str| utf_16(text)[2..].to_vec();
+        let big_end = |text: &str| {
+            let units = utf_16(text);
+            units
+                .chunks(2)
+                .flat_map(|unit| [unit[1], unit[0]])
+                .collect::<Vec<u8>>()
+        };
+        let utf_32 = |text: &str| {
+            let text = std::iter::once('\u{feff}').chain(text.chars());
+            text.flat_map(|c| (c as u32).to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        for (what, old, head, new, other) in [
+            (
+                "latin-1 to utf-8",
+                as_latin_1(&name(1)),
+                "x.inc",
+                plain(&name(2)),
+                plain(&name(3)),
+            ),
+            (
+                "latin-1 twice",
+                as_latin_1(&name(1)),
+                "x.inc",
+                as_latin_1(&name(2)),
+                plain(&name(3)),
+            ),
+            (
+                "unmarked",
+                plain(&c(1)),
+                "x.inc",
+                unmarked(&kept),
+                plain(&twin),
+            ),
+            (
+                "old unmarked",
+                unmarked(&c(1)),
+                "x.inc",
+                plain(&kept),
+                plain(&twin),
+            ),
+            (
+                "other end",
+                plain(&c(1)),
+                "x.inc",
+                big_end(&kept),
+                plain(&twin),
+            ),
+            (
+                "other end, unmarked",
+                plain(&c(1)),
+                "x.inc",
+                big_end(&kept)[2..].to_vec(),
+                plain(&twin),
+            ),
+            ("utf-32", plain(&c(1)), "n.c", utf_32(&kept), plain(&twin)),
+        ] {
+            let report =
+                plan_next_to_a_deletion(("old.c", &old), &[], (head, &new), ("s.c", &other), true);
+            assert_ne!(report.status, "clean", "{what}: {report:?}");
+        }
+        // A deleted file too large to parse says nothing about prose that only shares a
+        // word with the other target.
+        let report = plan_next_to_a_deletion(
+            ("old.c", &huge(&c(1))),
+            &[],
+            ("notes.md", b"Run gamma to get a result.\n"),
+            ("s.c", b"int gamma(void)\n{\n\treturn 1;\n}\n"),
+            true,
+        );
+        assert_eq!(report.status, "clean", "{report:?}");
         // None of these declares or holds a name of the deleted file.
         for (what, new) in [
             ("latin-1", latin_1("int beta;\n")),
@@ -5363,7 +5439,7 @@ pub fn beta() -> i32 {
                 true,
             )
         };
-        let sibling = "int render(int a)\n{\n\treturn a;\n}\nclass Pane {\npublic:\n  int size() { return 2; }\n};\n";
+        let sibling = "int render(int a)\n{\n\treturn a;\n}\nclass Pane {\npublic:\n  int size() { return 2; }\n};\nnamespace lib {\nint area(int a) { return a; }\ninline namespace v1 {\nint volume(int a) { return a; }\n}\n}\nint W::width(int a) { return a; }\nstruct V {};\nint operator^(V a, V b) { return 1; }\n";
         for (path, text, unverified) in [
             (
                 "a.h",
@@ -5399,6 +5475,34 @@ pub fn beta() -> i32 {
             (
                 "a.cpp",
                 "class API_EXPORT Pane : public Q {\n  Q_OBJECT\npublic:\n  int size() { return 1; }\n};\n",
+                1,
+            ),
+            // An operator has no word of its own.
+            (
+                "a.cpp",
+"static int __init start(void)\n{\n\treturn 1;\n}\nDEFINE_FOR(V, operator^)\n",
+                1,
+            ),
+            // A macro hides the name of the namespace, the type of the name or the name.
+            (
+                "a.cpp",
+                "LIB_BEGIN_NAMESPACE\nint API_EXPORT area(int a) { return a; }\nLIB_END_NAMESPACE\n",
+                1,
+            ),
+            (
+                "a.cpp",
+                "LIB_BEGIN_NAMESPACE\nint API_EXPORT volume(int a) { return a; }\nLIB_END_NAMESPACE\n",
+                1,
+            ),
+            ("a.c", "typedef int (WINAPI *render)(int a, int b);\n", 1),
+            (
+                "a.c",
+                "#define OPS(X) X(render) X(beta)\nOPS(DEF)\nstatic int __init s(void)\n{\n\treturn 1;\n}\n",
+                1,
+            ),
+            (
+                "a.cpp",
+                "class API_EXPORT W : public MIXIN(W) {\n  Q_OBJECT\npublic:\n  int width(int a) { return a; }\n};\n",
                 1,
             ),
         ] {
