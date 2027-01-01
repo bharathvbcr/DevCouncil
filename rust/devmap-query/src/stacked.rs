@@ -10195,6 +10195,12 @@ fn parse_raw_diff(stdout: &[u8]) -> Vec<(String, ChangedPath)> {
     out
 }
 
+#[cfg(all(test, feature = "parse"))]
+thread_local! {
+    /// How many files [`read_target_file_text`] was asked for.
+    static TARGET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "parse")]
 fn read_target_file_text(
     git_dir: &Path,
@@ -10202,6 +10208,8 @@ fn read_target_file_text(
     target: &str,
     rel_path: &str,
 ) -> Option<String> {
+    #[cfg(test)]
+    TARGET_READS.with(|reads| reads.set(reads.get() + 1));
     let bytes = if is_worktree {
         let full_path = git_dir.join(rel_path);
         let meta = fs::symlink_metadata(&full_path).ok()?;
@@ -10232,7 +10240,7 @@ fn extract_target_delta_for_added(
     rel_path: &str,
     target_source: &str,
     delta: &mut crate::overlay::TargetConflictDelta,
-) {
+) -> Extraction {
     let extraction = devmap_extract::extract_file(rel_path, target_source);
     for sym in &extraction.symbols {
         if sym.kind == devmap_extract::model::SymbolKind::File {
@@ -10263,6 +10271,7 @@ fn extract_target_delta_for_added(
                 });
         }
     }
+    extraction
 }
 
 #[cfg(feature = "parse")]
@@ -10547,6 +10556,9 @@ pub(crate) struct BaseHistory<'a> {
     policy: devmap_extract::languages::PathPolicy,
     changes: HashMap<String, std::result::Result<BaseChanges, String>>,
     renames: HashMap<String, std::result::Result<Renames, String>>,
+    /// The last part of the names a file of a merge base declares, by both.
+    /// `None` for source that could not be read.
+    names_at_fork: HashMap<(String, String), Option<HashSet<String>>>,
 }
 
 impl<'a> BaseHistory<'a> {
@@ -10566,7 +10578,38 @@ impl<'a> BaseHistory<'a> {
             policy: devmap_extract::languages::PathPolicy::from_env(),
             changes: HashMap::new(),
             renames: HashMap::new(),
+            names_at_fork: HashMap::new(),
         }
+    }
+
+    fn is_out_of_time(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+
+    /// The names `path` declares at `merge_base`, read once for all targets.
+    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> Option<&HashSet<String>> {
+        let key = (merge_base.to_string(), path.to_string());
+        if !self.names_at_fork.contains_key(&key) {
+            #[cfg(feature = "parse")]
+            let names = match read_target_file_text(self.repo_root, false, merge_base, path) {
+                Some(text) => {
+                    let parsed = devmap_extract::extract_file(path, &text);
+                    Some(
+                        declared_names(&text, &parsed)
+                            .keys()
+                            .map(|name| crate::overlay::symbol_leaf_name(name).to_string())
+                            .collect(),
+                    )
+                }
+                None if self.is_source(path) => None,
+                None => Some(HashSet::new()),
+            };
+            #[cfg(not(feature = "parse"))]
+            let names = None;
+            self.names_at_fork.insert(key.clone(), names);
+        }
+        self.names_at_fork[&key].as_ref()
     }
 
     fn is_source(&self, path: &str) -> bool {
@@ -10946,121 +10989,129 @@ fn changed_symbols_by_text(
     .collect()
 }
 
-/// How often a text declares each name. The names of the package and of imports
-/// are no declarations.
+/// How often a text declares each name. Its imports are no declarations, nor is
+/// the package it says it belongs to: many files share one.
 #[cfg(feature = "parse")]
-fn declared_names(path: &str, text: &str) -> HashMap<String, usize> {
+fn declared_names(text: &str, extraction: &Extraction) -> HashMap<String, usize> {
+    let is_typescript = matches!(
+        extraction.language.as_str(),
+        "typescript" | "tsx" | "javascript" | "jsx"
+    );
+    let file = format!("{}::", extraction.file_path);
     let mut names = HashMap::new();
-    for symbol in devmap_extract::extract_file(path, text).symbols {
-        if matches!(
-            symbol.kind,
-            SymbolKind::File | SymbolKind::Module | SymbolKind::Dependency
-        ) {
-            continue;
-        }
-        let name = if symbol.qualified_name.is_empty() {
-            symbol.name
-        } else {
-            symbol.qualified_name
+    for symbol in &extraction.symbols {
+        let is_declared = match symbol.kind {
+            SymbolKind::File | SymbolKind::Dependency => false,
+            SymbolKind::Module if !is_typescript => !text
+                .get(symbol.span.start_byte..symbol.span.end_byte)
+                .and_then(|declaration| declaration.split_whitespace().next())
+                .is_some_and(|word| matches!(word, "namespace" | "package")),
+            _ => true,
         };
-        *names.entry(name).or_default() += 1;
+        if is_declared {
+            let name = if symbol.qualified_name.is_empty() {
+                &symbol.name
+            } else {
+                &symbol.qualified_name
+            };
+            let name = name.strip_prefix(&file).unwrap_or(name);
+            *names.entry(name.to_string()).or_default() += 1;
+        }
     }
     names
 }
 
-/// The files a target wrote, to tell whether it kept what it deleted.
-#[cfg_attr(not(feature = "parse"), allow(dead_code))]
-struct WrittenFiles<'a> {
-    git_dir: &'a Path,
-    is_worktree: bool,
-    merge_base: &'a str,
-    target: &'a str,
-    /// Every changed path that is still a file.
-    files: Vec<(String, ChangedPath)>,
-    /// By the extension of a deleted file, the names these files declare that
-    /// they did not before. `None` when one could not be read.
-    #[cfg(feature = "parse")]
-    new_names: HashMap<String, Option<HashSet<String>>>,
+fn extension_of(path: &str) -> &str {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.rsplit_once('.').map_or("", |(_, extension)| extension)
 }
 
-impl WrittenFiles<'_> {
-    /// Whether a name that `deleted` declared turns up in a file the target wrote
-    /// and the base does not hold. Also when that cannot be told.
+/// What a target wrote next to a deletion or a move that the base holds as well:
+/// the names its files declare that they did not before. It is filled from the
+/// texts the collection reads and parses anyway.
+#[derive(Default)]
+#[cfg_attr(not(feature = "parse"), allow(dead_code))]
+struct NewNames {
+    /// Whether the target wrote a file the base does not hold.
+    has_own_file: bool,
+    /// One of these files could not be read.
+    is_partial: bool,
+    /// The last part of every name the deleted files declared, by their extension.
+    deleted: HashMap<String, HashSet<String>>,
+    declared: BTreeSet<String>,
+    /// What files of another kind declare when they are read as a deleted one, by
+    /// that extension: source can be kept under a name that says something else.
+    read_as: HashMap<String, HashSet<String>>,
+}
+
+impl NewNames {
     #[cfg(feature = "parse")]
-    fn keep_a_name_of(&mut self, deleted: &str, history: &mut BaseHistory<'_>) -> Result<bool> {
-        let extension = deleted.rsplit_once('.').map_or("", |(_, end)| end);
-        if !self.new_names.contains_key(extension) {
-            let names = self.names_for(extension, history)?;
-            self.new_names.insert(extension.to_string(), names);
+    fn add(&mut self, path: &str, before: Option<(&str, &Extraction)>, now: (&str, &Extraction)) {
+        fn new_in(
+            before: Option<(&str, &Extraction)>,
+            now: (&str, &Extraction),
+        ) -> impl Iterator<Item = String> {
+            let before =
+                before.map_or_else(HashMap::new, |(text, parsed)| declared_names(text, parsed));
+            declared_names(now.0, now.1)
+                .into_iter()
+                .filter(move |(name, count)| *count > before.get(name).copied().unwrap_or(0))
+                .map(|(name, _)| name)
         }
-        let Some(new_names) = &self.new_names[extension] else {
-            return Ok(true);
-        };
-        if new_names.is_empty() {
-            return Ok(false);
+        self.declared.extend(new_in(before, now));
+        if self.deleted.is_empty() {
+            return;
         }
-        let Some(text) = read_target_file_text(history.repo_root, false, self.merge_base, deleted)
-        else {
-            return Ok(history.is_source(deleted));
+        let words: HashSet<&str> = now
+            .0
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .collect();
+        for (extension, deleted) in &self.deleted {
+            let holds_one = extension_of(path) != extension
+                && deleted.iter().any(|name| {
+                    let is_word = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                    match is_word {
+                        true => words.contains(name.as_str()),
+                        false => now.0.contains(name.as_str()),
+                    }
+                });
+            if !holds_one {
+                continue;
+            }
+            let as_deleted = format!("{path}.{extension}");
+            let before =
+                before.map(|(text, _)| (text, devmap_extract::extract_file(&as_deleted, text)));
+            let parsed = devmap_extract::extract_file(&as_deleted, now.0);
+            let names = new_in(
+                before.as_ref().map(|(text, parsed)| (*text, parsed)),
+                (now.0, &parsed),
+            );
+            self.read_as
+                .entry(extension.clone())
+                .or_default()
+                .extend(names.map(|name| crate::overlay::symbol_leaf_name(&name).to_string()));
+        }
+    }
+
+    /// Whether the target kept a name that `deleted` declared, in a file of its
+    /// own. Also when that cannot be told.
+    #[cfg(feature = "parse")]
+    fn keep_one_of(&self, deleted: &str, names: Option<&HashSet<String>>) -> bool {
+        let Some(names) = names else {
+            return true;
         };
-        Ok(declared_names(deleted, &text)
-            .keys()
-            .any(|name| new_names.contains(crate::overlay::symbol_leaf_name(name))))
+        let read_as = self.read_as.get(extension_of(deleted));
+        self.is_partial
+            || self
+                .declared
+                .iter()
+                .any(|name| names.contains(crate::overlay::symbol_leaf_name(name)))
+            || read_as.is_some_and(|read_as| !read_as.is_disjoint(names))
     }
 
     #[cfg(not(feature = "parse"))]
-    fn keep_a_name_of(&mut self, _deleted: &str, _history: &mut BaseHistory<'_>) -> Result<bool> {
-        Ok(!self.files.is_empty())
-    }
-
-    #[cfg(feature = "parse")]
-    fn names_for(
-        &self,
-        extension: &str,
-        history: &mut BaseHistory<'_>,
-    ) -> Result<Option<HashSet<String>>> {
-        let mut names = HashSet::new();
-        for (path, change) in &self.files {
-            history.cancel.check()?;
-            if history.holds(
-                self.merge_base,
-                self.git_dir,
-                self.is_worktree,
-                path,
-                change,
-            )? {
-                continue;
-            }
-            let Some(now) =
-                read_target_file_text(self.git_dir, self.is_worktree, self.target, path)
-            else {
-                if history.is_source(path) {
-                    return Ok(None);
-                }
-                continue;
-            };
-            let before = match &change.old_blob {
-                Some(_) if !change.was_submodule => {
-                    read_target_file_text(history.repo_root, false, self.merge_base, path)
-                        .unwrap_or_default()
-                }
-                _ => String::new(),
-            };
-            // A file can keep source under a name that says it is something else.
-            let as_deleted = format!("{path}.{extension}");
-            for read_as in [path, &as_deleted] {
-                let before = declared_names(read_as, &before);
-                for (name, count) in declared_names(read_as, &now) {
-                    if count > before.get(&name).copied().unwrap_or(0) {
-                        names.insert(crate::overlay::symbol_leaf_name(&name).to_string());
-                    }
-                }
-                if path.ends_with(&format!(".{extension}")) {
-                    break;
-                }
-            }
-        }
-        Ok(Some(names))
+    fn keep_one_of(&self, _deleted: &str, _names: Option<&HashSet<String>>) -> bool {
+        true
     }
 }
 
@@ -11202,7 +11253,7 @@ pub(crate) fn collect_target_dirty_nodes(
 
     let mut deltas: Vec<(String, ChangedPath)> = delta_map.into_iter().collect();
     deltas.sort_by(|a, b| a.0.cmp(&b.0));
-    let truncated = deltas.len() > MAX_CONFLICT_DELTA_FILES;
+    let mut truncated = deltas.len() > MAX_CONFLICT_DELTA_FILES;
     if truncated {
         deltas.truncate(MAX_CONFLICT_DELTA_FILES);
     }
@@ -11227,41 +11278,77 @@ pub(crate) fn collect_target_dirty_nodes(
     // Where the base moved a file, and the target has it there too, the target's
     // change is what it edited on top of the move. New path to old.
     let mut moved_like_base: HashMap<String, String> = HashMap::new();
+    // The files the target deletes, moves or adds as the base does, and the
+    // deletions and moves among them that are nothing else.
+    let mut repeated: BTreeSet<String> = BTreeSet::new();
+    let mut held: HashSet<String> = HashSet::new();
     let additions: HashMap<String, ChangedPath> = deltas
         .iter()
         .filter(|(_, change)| change.kind == ConflictDeltaKind::Added)
         .cloned()
         .collect();
-    if !additions.is_empty() {
-        for (old_path, _) in deltas.iter().filter(|(_, change)| change.removed) {
-            if !symbols_of(old_path).is_empty() {
-                continue;
+    for (old_path, _) in deltas.iter().filter(|(_, change)| change.removed) {
+        if history.base == merge_base_sha || !symbols_of(old_path).is_empty() {
+            continue;
+        }
+        match history.locate(&merge_base_sha, old_path)? {
+            InBase::Deleted => {
+                held.insert(old_path.clone());
             }
-            if let InBase::MovedTo(new_path) = history.locate(&merge_base_sha, old_path)? {
-                if additions.contains_key(&new_path) {
-                    moved_like_base.insert(new_path, old_path.clone());
+            InBase::MovedTo(new_path) => {
+                let Some(moved) = additions.get(&new_path) else {
+                    continue;
+                };
+                if history.holds(&merge_base_sha, git_dir, is_worktree, &new_path, moved)? {
+                    held.insert(old_path.clone());
                 }
+                repeated.insert(new_path.clone());
+                moved_like_base.insert(new_path, old_path.clone());
+            }
+            InBase::SamePath | InBase::Unknown(_) => continue,
+        }
+        repeated.insert(old_path.clone());
+    }
+
+    // Whether such a deletion is all there is depends on the files the target
+    // wrote, so it is judged after them.
+    let mut new_names = NewNames::default();
+    if !held.is_empty() {
+        for (path, change) in &deltas {
+            if !change.removed
+                && !change.is_submodule
+                && !history.holds(&merge_base_sha, git_dir, is_worktree, path, change)?
+            {
+                new_names.has_own_file = true;
+                break;
             }
         }
     }
+    if new_names.has_own_file {
+        for path in &held {
+            cancel.check()?;
+            if history.is_out_of_time() {
+                truncated = true;
+                break;
+            }
+            if let Some(names) = history.names_at_fork(&merge_base_sha, path) {
+                new_names
+                    .deleted
+                    .entry(extension_of(path).to_string())
+                    .or_default()
+                    .extend(names.iter().cloned());
+            }
+        }
+    }
+    let changed_paths = deltas.iter().map(|(path, _)| path.clone()).collect();
+    let (held_deltas, deltas): (Vec<_>, Vec<_>) = deltas
+        .into_iter()
+        .partition(|(path, _)| held.contains(path));
 
-    let deletions = deltas.iter().filter(|(_, change)| change.removed).count();
+    let deletions = held_deltas.len() + deltas.iter().filter(|(_, change)| change.removed).count();
     let mut moved_by_target: Option<Option<HashMap<String, String>>> = None;
-    let mut written = WrittenFiles {
-        git_dir,
-        is_worktree,
-        merge_base: &merge_base_sha,
-        target,
-        files: deltas
-            .iter()
-            .filter(|(_, change)| !change.removed && !change.is_submodule)
-            .cloned()
-            .collect(),
-        #[cfg(feature = "parse")]
-        new_names: HashMap::new(),
-    };
 
-    for (rel_path, mut change) in deltas {
+    for (rel_path, mut change) in deltas.into_iter().chain(held_deltas) {
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
         cancel.check()?;
@@ -11293,7 +11380,9 @@ pub(crate) fn collect_target_dirty_nodes(
             // target changes what the base holds there.
             let is_held = history.base != merge_base_sha
                 && history.holds(&merge_base_sha, git_dir, is_worktree, &rel_path, &change)?;
-            if !is_held {
+            if is_held {
+                repeated.insert(rel_path.clone());
+            } else {
                 delta.path_ends.insert(rel_path.clone(), path_end);
             }
             if history.base != merge_base_sha && !is_held {
@@ -11307,10 +11396,14 @@ pub(crate) fn collect_target_dirty_nodes(
                 );
             }
             #[cfg(feature = "parse")]
-            if let Some(target_source) =
-                read_target_file_text(git_dir, is_worktree, target, &rel_path)
-            {
-                extract_target_delta_for_added(&rel_path, &target_source, &mut delta);
+            match read_target_file_text(git_dir, is_worktree, target, &rel_path) {
+                Some(text) => {
+                    let parsed = extract_target_delta_for_added(&rel_path, &text, &mut delta);
+                    if !is_held {
+                        new_names.add(&rel_path, None, (&text, &parsed));
+                    }
+                }
+                None => new_names.is_partial |= !is_held && history.is_source(&rel_path),
             }
             continue;
         }
@@ -11335,11 +11428,7 @@ pub(crate) fn collect_target_dirty_nodes(
                     if !history.holds(&merge_base_sha, git_dir, is_worktree, new_path, moved)? {
                         target_path.clone_from(new_path);
                         kind = ConflictDeltaKind::Modified;
-                    } else if !written.keep_a_name_of(&rel_path, history)? {
-                        continue;
                     }
-                    // Otherwise a function of the file is elsewhere than in the
-                    // file the base moved, and all of it is marked.
                 }
             }
             InBase::Unknown(cause) => {
@@ -11357,29 +11446,36 @@ pub(crate) fn collect_target_dirty_nodes(
                 }
             }
         }
-        let gone = change.removed && in_base == InBase::Deleted;
-        if gone {
-            let moved = match &moved_by_target {
-                Some(moved) => moved,
-                None => moved_by_target.insert(history.moved_by_target(
-                    &merge_base_sha,
-                    git_dir,
-                    (!is_worktree).then_some(target),
-                    deletions,
-                    &additions,
-                )?),
-            };
-            // The base holds the same deletion, so the target changes nothing
-            // here, unless it keeps the file or a function of it in another one.
-            // Then the functions are compared by name.
-            if moved
+        // The base holds the same deletion or move, so the target changes nothing
+        // here, unless it keeps the file or a function of it in another one.
+        // Then the functions are compared by name, or all of them are marked.
+        if held.contains(&rel_path) {
+            if history.is_out_of_time() {
+                truncated = true;
+                continue;
+            }
+            let is_kept = new_names.has_own_file
+                && new_names
+                    .keep_one_of(&rel_path, history.names_at_fork(&merge_base_sha, &rel_path));
+            let is_moved = !is_kept
+                && in_base == InBase::Deleted
+                && match &moved_by_target {
+                    Some(moved) => moved,
+                    None => moved_by_target.insert(history.moved_by_target(
+                        &merge_base_sha,
+                        git_dir,
+                        (!is_worktree).then_some(target),
+                        deletions,
+                        &additions,
+                    )?),
+                }
                 .as_ref()
-                .is_some_and(|moved| !moved.contains_key(&rel_path))
-                && !written.keep_a_name_of(&rel_path, history)?
-            {
+                .is_none_or(|moved| moved.contains_key(&rel_path));
+            if !is_kept && !is_moved {
                 continue;
             }
         }
+        let gone = change.removed && in_base == InBase::Deleted;
         if kind != ConflictDeltaKind::Deleted {
             let end = ChangedPathEnd {
                 end: PathEnd::File,
@@ -11432,11 +11528,29 @@ pub(crate) fn collect_target_dirty_nodes(
                     Some((base_ext, target_ext))
                 }
                 (None, Some(target_source)) => {
-                    extract_target_delta_for_added(&graph_path, target_source, &mut delta);
+                    let parsed =
+                        extract_target_delta_for_added(&graph_path, target_source, &mut delta);
+                    new_names.add(&target_path, None, (target_source, &parsed));
                     None
                 }
                 _ => None,
             };
+        #[cfg(feature = "parse")]
+        if kind == ConflictDeltaKind::Modified {
+            // An edit on top of a move was compared with the base already.
+            let is_own = target_path != rel_path
+                || history.base == merge_base_sha
+                || !history.holds(&merge_base_sha, git_dir, is_worktree, &rel_path, &change)?;
+            if let Some((before, now)) = parsed_pair.as_ref().filter(|_| is_own) {
+                let (old, new) = (
+                    base_source_opt.as_deref().unwrap_or_default(),
+                    target_source_opt.as_deref().unwrap_or_default(),
+                );
+                new_names.add(&target_path, Some((old, before)), (new, now));
+            }
+            new_names.is_partial |=
+                is_own && target_source_opt.is_none() && history.is_source(&target_path);
+        }
 
         // No row, or rows the graph has no node of: there is nothing to mark, so
         // the changed symbols are kept by name.
@@ -11717,6 +11831,10 @@ pub(crate) fn collect_target_dirty_nodes(
             }
         }
     }
+
+    delta.repeated_from_base = repeated;
+    delta.changed_paths = changed_paths;
+    delta.newly_declared = new_names.declared;
 
     Ok(TargetDirtyCollection {
         commit_sha,
@@ -24576,6 +24694,70 @@ pub fn alpha() -> i32 {
             serde_json::from_str(&format!("[{}]", named.strip_suffix(" and 1 more").unwrap()))
                 .unwrap();
         assert_eq!(read, files[..5]);
+    }
+
+    /// A repeated deletion is judged by the files the target wrote, which are read
+    /// and parsed once for all that is asked of them, and not past the deadline.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_repeated_deletion_costs_no_second_read_of_the_target_and_has_a_deadline() {
+        let root = temp_repo_dir("held-deletion-cost");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(&anchor).unwrap();
+        let file = |i: usize, value: u32| {
+            fs::write(
+                anchor.join(format!("f{i:02}.rs")),
+                format!("pub fn f{i:02}() -> i32 {{\n    {value}\n}}\n"),
+            )
+            .unwrap();
+        };
+        (0..20).for_each(|i| file(i, 1));
+        for name in ["gone-a.rs", "gone-b.rs"] {
+            fs::write(anchor.join(name), "pub fn gone() -> i32 {\n    1\n}\n").unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "fork"]);
+        run_git_ok(&anchor, &["checkout", "-b", "lane"]);
+        (0..20).for_each(|i| file(i, 2));
+        run_git_ok(&anchor, &["rm", "-q", "gone-a.rs", "gone-b.rs"]);
+        run_git_ok(&anchor, &["commit", "-am", "lane"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["rm", "-q", "gone-a.rs", "gone-b.rs"]);
+        run_git_ok(&anchor, &["commit", "-m", "base"]);
+        let rels: Vec<String> = (0..20).map(|i| format!("f{i:02}.rs")).collect();
+        index_tree(
+            &anchor,
+            &rels.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let csr = store.open_latest_csr_sidecar().unwrap().unwrap();
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+        let cancel = crate::cancel::Cancel::new();
+        let git = std::ffi::OsStr::new("git");
+        let base = git_head_sha(&anchor).unwrap();
+
+        let mut history = BaseHistory::new(git, &anchor, &base, None, &cancel);
+        TARGET_READS.with(std::cell::Cell::take);
+        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut history).unwrap();
+        assert!(!col.truncated);
+        // The 20 files, and the two deleted ones as they were.
+        assert!(TARGET_READS.with(std::cell::Cell::take) <= 22);
+        // The next target asks for the deleted ones no more.
+        super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut history).unwrap();
+        assert!(TARGET_READS.with(std::cell::Cell::take) <= 20);
+
+        let mut late = BaseHistory::new(git, &anchor, &base, None, &cancel);
+        let merge_base = col.merge_base_sha;
+        assert!(late.locate(&merge_base, "gone-a.rs").unwrap() == InBase::Deleted);
+        late.deadline = Some(std::time::Instant::now());
+        let col = super::collect_target_dirty_nodes(&store, &lookup, "lane", &mut late).unwrap();
+        assert!(
+            col.truncated,
+            "what was not looked at is not reported as checked"
+        );
+        drop(csr);
+        let _ = remove_readonly_tree(&root);
     }
 
     /// Both lanes branched from a commit older than the indexed one, and the

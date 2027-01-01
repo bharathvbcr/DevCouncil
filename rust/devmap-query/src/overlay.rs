@@ -143,6 +143,13 @@ pub struct ChangedPathEnd {
 /// updated relative to) the base CSR graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetConflictDelta {
+    /// The files the target deletes, moves or adds as the base does. Such a change
+    /// is no conflict by itself.
+    pub repeated_from_base: BTreeSet<String>,
+    /// Every path the target changed since its merge base.
+    pub changed_paths: BTreeSet<String>,
+    /// The names the target's own files declare that they did not before.
+    pub newly_declared: BTreeSet<String>,
     /// Every path the target changed and the base has not changed alike.
     pub path_ends: BTreeMap<String, ChangedPathEnd>,
     pub added_files: BTreeSet<String>,
@@ -988,6 +995,28 @@ pub fn compare_dirty_bitmaps_with_csr_and_deltas(
     for sym in delta_a.delta_symbols.intersection(&delta_b.delta_symbols) {
         if direct_set.insert(sym.clone()) {
             direct_overlap += 1;
+        }
+    }
+
+    // Both changed a file that one of them changed as the base did, and both declare
+    // one new name somewhere: merged, it is declared twice.
+    if let Some(repeated) = delta_a
+        .repeated_from_base
+        .intersection(&delta_b.changed_paths)
+        .chain(
+            delta_b
+                .repeated_from_base
+                .intersection(&delta_a.changed_paths),
+        )
+        .next()
+    {
+        for name in delta_a.newly_declared.intersection(&delta_b.newly_declared) {
+            if direct_set.insert(SemanticSymbolRef {
+                file_path: repeated.clone(),
+                qualified_name: name.clone(),
+            }) {
+                direct_overlap += 1;
+            }
         }
     }
 

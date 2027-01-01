@@ -4477,6 +4477,129 @@ pub fn beta() -> i32 {
         assert_eq!(report.has_conflicts, Some(true), "report={report:?}");
     }
 
+    /// Deletes `deleted` and writes `path`.
+    #[cfg(feature = "parse")]
+    fn instead_of(
+        deleted: &'static str,
+        path: &'static str,
+        source: impl Into<String>,
+    ) -> impl Fn(&Path) {
+        let source = source.into();
+        move |repo: &Path| {
+            std::fs::remove_file(repo.join(deleted)).unwrap();
+            if !path.is_empty() {
+                std::fs::write(repo.join(path), &source).unwrap();
+            }
+        }
+    }
+
+    /// A Terraform block, a Ruby module and a TypeScript namespace are declared by
+    /// the file, unlike the package it says it belongs to.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_module_taken_out_of_a_file_the_base_deleted_still_conflicts() {
+        for (deleted, head_path, sibling_path, source) in [
+            (
+                "app.tf",
+                "h.tf",
+                "g.tf",
+                "resource \"x\" \"alpha\" {\n  size = 1\n}\n",
+            ),
+            (
+                "app.tf",
+                "h.tf",
+                "g.tf",
+                "module \"alpha\" {\n  source = \"./n\"\n  size = 1\n}\n",
+            ),
+            ("app.rb", "h.rb", "g.rb", "module Alpha\n  SIZE = 1\nend\n"),
+            (
+                "app.ts",
+                "h.ts",
+                "g.ts",
+                "namespace Alpha {\n  export const size = 1;\n}\n",
+            ),
+        ] {
+            let before = |repo: &Path| std::fs::write(repo.join(deleted), source).unwrap();
+            for merge_tree in [true, false] {
+                let report = plan_from_fork_point(
+                    "module-moved",
+                    &before,
+                    &instead_of(deleted, "", ""),
+                    &instead_of(deleted, head_path, source.replace('1', &"2".repeat(200))),
+                    &instead_of(deleted, sibling_path, source.replace('1', &"3".repeat(200))),
+                    false,
+                    &[],
+                    merge_tree,
+                );
+                assert_eq!(report.has_conflicts, Some(true), "{deleted}: {report:?}");
+                assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+            }
+        }
+
+        let class = |name: &str| {
+            let fields = format!("    int {name}Count;\n").repeat(20);
+            format!("namespace App.Core {{\n  class {name} {{\n{fields}  }}\n}}\n")
+        };
+        assert_clean(&plan_from_fork_point(
+            "same-namespace",
+            &|repo: &Path| std::fs::write(repo.join("app.cs"), class("Old")).unwrap(),
+            &instead_of("app.cs", "", ""),
+            &instead_of("app.cs", "h.cs", class("Head")),
+            &instead_of("app.cs", "g.cs", class("Sibling")),
+            false,
+            &[],
+            false,
+        ));
+    }
+
+    /// Two targets that repeat a deletion, or a move, of the base and declare one
+    /// new name in different files declare it twice once both are merged.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn one_new_name_next_to_a_repeated_deletion_or_move_conflicts() {
+        const ALL: &[(&str, u32)] = &[("alpha", 1), ("beta", 1), ("zeta", 1)];
+        for (name, base) in [
+            ("deletion", &instead_of_app(&[]) as Change<'_>),
+            ("move", &instead_of_app(&[("moved.go", ALL)])),
+        ] {
+            let with = |path: &'static str, new_name: &'static str, value: u32| {
+                move |repo: &Path| {
+                    base(repo);
+                    let own = std::fs::read_to_string(repo.join(path)).unwrap();
+                    let added = go_functions(&[(new_name, value)]).replace("package app\n", "");
+                    std::fs::write(repo.join(path), own + &added).unwrap();
+                }
+            };
+            for merge_tree in [true, false] {
+                let plan = |sibling: Change<'_>| {
+                    plan_from_fork_point(
+                        "one-new-name",
+                        &three_go_files,
+                        base,
+                        &with("o.go", "alpha2", 10),
+                        sibling,
+                        false,
+                        &[],
+                        merge_tree,
+                    )
+                };
+                let report = plan(&with("p.go", "alpha2", 20));
+                assert_eq!(report.has_conflicts, Some(true), "{name}: {report:?}");
+                let edge = &report.conflict_matrix[0];
+                assert_eq!(edge.relation, "same_csr_node", "{name}: {report:?}");
+                assert_eq!(edge.direct_symbols.len(), 1, "{name}: {report:?}");
+                assert_eq!(edge.direct_symbols[0].qualified_name, "alpha2");
+                assert_clean(&plan(&with("p.go", "other", 20)));
+                // Only one of them repeats the change of the base.
+                let drops_it = |repo: &Path| {
+                    instead_of_app(&[("p.go", &[("alpha2", 20)])])(repo);
+                };
+                let report = plan(&drops_it);
+                assert_eq!(report.has_conflicts, Some(true), "{name}: {report:?}");
+            }
+        }
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {
