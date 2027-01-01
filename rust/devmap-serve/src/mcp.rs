@@ -6566,10 +6566,21 @@ fn shaped_payload(
     store: &Store,
     stacked: Option<&devmap_query::stacked::StackedStore>,
     mut value: Value,
+    precomputed_health: Option<StoreHealthVerdict>,
     shape: AnswerShape,
     cancel: &devmap_query::Cancel,
 ) -> anyhow::Result<DispatchPayload> {
-    let store_health = derive_store_fallback_health(target, &value);
+    let store_health = if let Some(health) = precomputed_health {
+        Some(health)
+    } else if let Some(stacked) = stacked {
+        let (index_state, recovery_action) = stacked.apply_exit_gate(&mut value)?;
+        Some(StoreHealthVerdict {
+            index_state,
+            recovery_action,
+        })
+    } else {
+        derive_store_fallback_health(target, &value)
+    };
     devmap_query::contract::stamp_json_index_health(
         &mut value,
         &target.attribution().root,
@@ -6638,7 +6649,7 @@ fn dispatch_with_stacked_overlay(
                     if is_status {
                         return Ok(unshaped(value));
                     }
-                    return shaped_payload(target, engine, None, value, shape, cancel);
+                    return shaped_payload(target, engine, None, value, None, shape, cancel);
                 }
                 Err(error) => {
                     if is_lane_evictable_error(&error) {
@@ -6648,12 +6659,20 @@ fn dispatch_with_stacked_overlay(
                 }
             };
             lane_answer(&stacked, request, cancel, unapplied)
-                .and_then(|value| {
+                .and_then(|(value, stacked_health)| {
                     if is_status {
                         return Ok(unshaped(value));
                     }
                     let base = stacked.base_store();
-                    shaped_payload(target, base, Some(&stacked), value, shape, cancel)
+                    shaped_payload(
+                        target,
+                        base,
+                        Some(&stacked),
+                        value,
+                        stacked_health,
+                        shape,
+                        cancel,
+                    )
                 })
                 .map_err(|error| {
                     if is_lane_evictable_error(&error) {
@@ -6670,7 +6689,7 @@ fn lane_answer(
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<(Value, Option<StoreHealthVerdict>)> {
     let st = stacked.status()?;
     let is_status = matches!(request.command, IpcCommand::Status { .. });
     // The engine merges the delta itself (`keyword_page` for search, the merged
@@ -6697,12 +6716,19 @@ fn lane_answer(
                 );
             }
         }
-        return Ok(value);
+        return Ok((value, None));
     }
 
-    // One owner for what a lane answer may be missing, shared with the CLI.
-    stacked.attach_incompleteness(&mut value)?;
-    Ok(value)
+    // One unified stacked exit gate for honesty, source_freshness, walk_incomplete,
+    // index_state, and recovery_action, shared with the CLI.
+    let (index_state, recovery_action) = stacked.apply_exit_gate(&mut value)?;
+    Ok((
+        value,
+        Some(StoreHealthVerdict {
+            index_state,
+            recovery_action,
+        }),
+    ))
 }
 
 /// Explicit fallback mapping from a full-surface MCP tool name to a served
@@ -12298,6 +12324,76 @@ pub fn entry() -> i32 {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_with_stacked_overlay_uses_stacked_exit_gate_instead_of_donor_store_health() {
+        let (root, lane) =
+            crate::repo_scope::tests::setup_stacked_lane_fixture("mcp-stacked-exit-gate");
+        // Create an unsynced edit in the stacked worktree while the donor store
+        // remains clean and fresh.
+        std::fs::write(
+            lane.join("src/unsynced.rs"),
+            "pub fn extra() -> usize { 2 }\n",
+        )
+        .unwrap();
+
+        let donor_db = devmap_extract::paths::store_path(root.join("anchor"));
+        let donor_store = Store::open_read_only(&donor_db).unwrap();
+        let target = super::CheckedOutTarget::Store(
+            crate::repo_scope::StoreLease::detached(Arc::new(donor_store)),
+            super::RepositoryRef {
+                root: lane.clone(),
+                store: Some(donor_db),
+                resolved_from: "test",
+            },
+        );
+        let lanes = super::LaneCache::new();
+        let cancel = devmap_query::Cancel::new();
+        let unapplied = crate::protocol::UnappliedEdits::default();
+
+        let payload = super::dispatch_with_stacked_overlay(
+            &target,
+            &lanes,
+            super::IpcRequest {
+                version: super::PROTOCOL_VERSION,
+                command: super::IpcCommand::Routes {
+                    filter: None,
+                    budget: 4_000,
+                },
+            },
+            super::AnswerShape::Plain,
+            &cancel,
+            &unapplied,
+        )
+        .expect("stacked MCP dispatch");
+
+        let health = payload
+            .store_health
+            .expect("stacked MCP dispatch must return stacked store health");
+        assert_eq!(
+            health.index_state,
+            devmap_store::IndexState::Stale,
+            "stacked MCP health must downgrade unsynced worktree to stale: {}",
+            payload.value
+        );
+        assert!(health.recovery_action.is_some());
+        assert_eq!(payload.value["index_state"], "stale", "{}", payload.value);
+        assert_eq!(
+            payload.value["source_freshness"]["fresh"], false,
+            "stacked MCP response must replace donor freshness: {}",
+            payload.value
+        );
+        assert!(
+            payload.value["honesty"]["caveats"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty()),
+            "stacked MCP response must populate structured honesty caveats: {}",
+            payload.value
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
