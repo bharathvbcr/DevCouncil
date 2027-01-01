@@ -161,6 +161,37 @@ fn note_dropped(dropped: u32, band_nodes: u32, hidden_unclassified: u32) {
     outln!("left out {dropped} test caller(s){bands} (--no-tests){unseen}");
 }
 
+/// Attach explicit client-side test-filter metadata to a JSON impact answer
+/// when `--no-tests` is active. Never called when `--no-tests` is false so
+/// existing JSON consumers see zero schema drift.
+fn attach_no_tests_metadata(
+    value: &mut serde_json::Value,
+    dropped_callers: u32,
+    dropped_band_nodes: Option<u32>,
+    unclassified_hidden: u32,
+) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    object.insert("tests_excluded".to_string(), serde_json::json!(true));
+    object.insert(
+        "dropped_test_callers".to_string(),
+        serde_json::json!(dropped_callers),
+    );
+    if let Some(band_nodes) = dropped_band_nodes {
+        object.insert(
+            "dropped_test_band_nodes".to_string(),
+            serde_json::json!(band_nodes),
+        );
+    }
+    if unclassified_hidden > 0 {
+        object.insert(
+            "unclassified_hidden".to_string(),
+            serde_json::json!(unclassified_hidden),
+        );
+    }
+}
+
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args {
         target,
@@ -178,12 +209,6 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else {
         Some(devmap_query::parse_access_modes(access_modes).map_err(anyhow::Error::msg)?)
     };
-    if *no_tests && cli.json {
-        anyhow::bail!(
-            "--no-tests filters the text answer; with --json, filter the edges on \
-             their source_file and source_symbol instead, so the counts stay the engine's"
-        );
-    }
     let access_modes_param = (!access_modes.is_empty()).then_some(access_modes.as_slice());
     if !*no_tests {
         match try_query(
@@ -258,7 +283,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             cut_to_budget(&mut resp.edges, *budget);
         }
         if cli.json {
-            store.emit_answer(cli, serde_json::to_value(&resp)?)?;
+            let mut value = serde_json::to_value(&resp)?;
+            if *no_tests {
+                attach_no_tests_metadata(&mut value, dropped, Some(band_nodes), unclassified);
+            }
+            store.emit_answer(cli, value)?;
         } else {
             let available = emit_edges_section(&resp.edges, cli.verbose);
             emit_blast_radius(&resp.blast_radius, cli.verbose);
@@ -290,7 +319,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             cut_to_budget(&mut resp, *budget);
         }
         if cli.json {
-            store.emit_answer(cli, serde_json::to_value(&resp)?)?;
+            let mut value = serde_json::to_value(&resp)?;
+            if *no_tests {
+                attach_no_tests_metadata(&mut value, dropped, None, unclassified);
+            }
+            store.emit_answer(cli, value)?;
         } else {
             let available = emit_edges_section(&resp, cli.verbose);
             note_dropped(dropped, 0, unclassified);
@@ -417,5 +450,22 @@ mod tests {
         assert_eq!(radius.layers.items[0].node_count, 1);
         assert_eq!(radius.total_impacted, 1);
         assert_eq!(radius.next_cursor, Some(cursor));
+    }
+
+    #[test]
+    fn attach_no_tests_metadata_sets_flat_and_layered_fields() {
+        let mut flat = serde_json::json!({ "items": [], "shown": 0, "hidden": 0, "total": 0 });
+        attach_no_tests_metadata(&mut flat, 2, None, 0);
+        assert_eq!(flat["tests_excluded"], serde_json::json!(true));
+        assert_eq!(flat["dropped_test_callers"], serde_json::json!(2));
+        assert!(flat.get("dropped_test_band_nodes").is_none());
+        assert!(flat.get("unclassified_hidden").is_none());
+
+        let mut layered = serde_json::json!({ "items": [], "shown": 0, "hidden": 5, "total": 5 });
+        attach_no_tests_metadata(&mut layered, 3, Some(4), 5);
+        assert_eq!(layered["tests_excluded"], serde_json::json!(true));
+        assert_eq!(layered["dropped_test_callers"], serde_json::json!(3));
+        assert_eq!(layered["dropped_test_band_nodes"], serde_json::json!(4));
+        assert_eq!(layered["unclassified_hidden"], serde_json::json!(5));
     }
 }

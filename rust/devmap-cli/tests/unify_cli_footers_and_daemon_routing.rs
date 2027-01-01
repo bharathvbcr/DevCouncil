@@ -4,7 +4,7 @@
 //! 2. Mixed-version fallback: when a daemon omits `access_accounting` on an
 //!    `access_modes`-filtered request, the CLI falls back to local store execution.
 //! 3. `impact <symbol> --depth 1 --no-tests` prints sanitized `unresolved_namesakes`
-//!    in text mode while preserving the `--no-tests` + `--json` refusal.
+//!    in text mode and reports explicit filter metadata with `--json`.
 //! 4. All 21 query commands emit `warning: index is stale` exactly once on a
 //!    stale index.
 //! 5. Default `devmap status` prints a compact text summary under 2 KiB, while
@@ -514,14 +514,31 @@ fn impact_no_tests_renders_sanitized_unresolved_namesakes_in_text_mode() {
         "text output must not contain raw ESC bytes:\n{text}"
     );
 
-    // Guardrail: `--no-tests` with `--json` remains refused.
-    let refused = run_cli(
+    // `--no-tests` with `--json` succeeds and reports explicit filter metadata.
+    let filtered_json_out = run_cli(
         root,
         &["impact", "record_event", "--no-tests", "--json"],
         &[("DEVMAP_NO_DAEMON", "1")],
     );
-    assert!(!refused.status.success(), "--no-tests --json must fail");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("--no-tests filters the text answer"));
+    assert!(
+        filtered_json_out.status.success(),
+        "--no-tests --json must succeed: {}",
+        String::from_utf8_lossy(&filtered_json_out.stderr)
+    );
+    let filtered_json: serde_json::Value =
+        serde_json::from_slice(&filtered_json_out.stdout).expect("valid JSON output");
+    assert_eq!(filtered_json["tests_excluded"], serde_json::json!(true));
+    assert_eq!(filtered_json["dropped_test_callers"], serde_json::json!(1));
+    assert!(
+        !filtered_json["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .any(|item| item["source_symbol"]
+                .as_str()
+                .is_some_and(|s| s.contains("test_record"))),
+        "test_record must be omitted from filtered JSON items: {filtered_json}"
+    );
 }
 
 #[test]

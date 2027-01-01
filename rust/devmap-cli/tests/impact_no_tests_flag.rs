@@ -109,18 +109,215 @@ fn no_tests_leaves_out_file_and_inline_test_callers_and_counts_them() {
 }
 
 #[test]
-fn no_tests_is_refused_with_json_rather_than_silently_changing_the_counts() {
-    let root = corpus("json");
-    let out = run(&root, &["impact", "target", "--no-tests", "--json"]);
+fn no_tests_with_json_omits_test_callers_and_reports_filter_metadata() {
+    let root = corpus("json-flat");
+
+    let unfiltered = run(&root, &["impact", "target", "--depth", "1", "--json"]);
     assert!(
-        !out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
+        unfiltered.status.success(),
+        "unfiltered impact --json failed: {}",
+        String::from_utf8_lossy(&unfiltered.stderr)
+    );
+    let unfiltered_json: serde_json::Value =
+        serde_json::from_slice(&unfiltered.stdout).expect("unfiltered stdout is valid JSON");
+    assert!(
+        unfiltered_json.get("tests_excluded").is_none(),
+        "unfiltered JSON must not include tests_excluded: {unfiltered_json}"
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--no-tests filters the text answer"),
-        "{}",
+        unfiltered_json.get("dropped_test_callers").is_none(),
+        "unfiltered JSON must not include dropped_test_callers: {unfiltered_json}"
+    );
+    assert!(
+        unfiltered_json.get("dropped_test_band_nodes").is_none(),
+        "unfiltered JSON must not include dropped_test_band_nodes: {unfiltered_json}"
+    );
+    assert!(
+        unfiltered_json.get("unclassified_hidden").is_none(),
+        "unfiltered JSON must not include unclassified_hidden: {unfiltered_json}"
+    );
+    let unfiltered_items = unfiltered_json["items"]
+        .as_array()
+        .expect("unfiltered items array");
+    assert!(
+        unfiltered_items.iter().any(|item| {
+            item["source_symbol"]
+                .as_str()
+                .is_some_and(|s| s.contains("inline_test_calls_target"))
+        }),
+        "precondition: unfiltered JSON includes inline test caller: {unfiltered_json}"
+    );
+    assert!(
+        unfiltered_items.iter().any(|item| {
+            item["source_symbol"]
+                .as_str()
+                .is_some_and(|s| s.contains("file_test_calls_target"))
+        }),
+        "precondition: unfiltered JSON includes file test caller: {unfiltered_json}"
+    );
+
+    let out = run(
+        &root,
+        &["impact", "target", "--depth", "1", "--no-tests", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "impact --no-tests --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("filtered stdout is valid JSON");
+    let items = json["items"].as_array().expect("filtered items array");
+    assert!(
+        items.iter().any(|item| {
+            item["source_symbol"]
+                .as_str()
+                .is_some_and(|s| s.contains("production_caller"))
+        }),
+        "production caller must remain in items: {json}"
+    );
+    assert!(
+        !items.iter().any(|item| {
+            item["source_symbol"].as_str().is_some_and(|s| {
+                s.contains("inline_test_calls_target") || s.contains("file_test_calls_target")
+            })
+        }),
+        "test callers must be omitted from items: {json}"
+    );
+
+    let shown = json["shown"].as_u64().expect("shown count");
+    let hidden = json["hidden"].as_u64().expect("hidden count");
+    let total = json["total"].as_u64().expect("total count");
+    assert_eq!(
+        shown,
+        items.len() as u64,
+        "shown must match items.len(): {json}"
+    );
+    assert_eq!(
+        shown + hidden,
+        total,
+        "shown + hidden must equal total: {json}"
+    );
+    assert_eq!(
+        json["truncated"].as_bool(),
+        Some(hidden > 0),
+        "truncated must match hidden > 0: {json}"
+    );
+    assert!(
+        total < unfiltered_json["total"].as_u64().expect("unfiltered total"),
+        "total must shrink after dropping test callers: unfiltered={unfiltered_json} filtered={json}"
+    );
+    assert_eq!(
+        json["tests_excluded"].as_bool(),
+        Some(true),
+        "tests_excluded must be true: {json}"
+    );
+    assert_eq!(
+        json["dropped_test_callers"].as_u64(),
+        Some(2),
+        "dropped_test_callers must report both inline and file test callers: {json}"
+    );
+    assert!(
+        json.get("dropped_test_band_nodes").is_none(),
+        "flat --no-tests --json must not include dropped_test_band_nodes: {json}"
+    );
+    assert!(
+        json.get("unclassified_hidden").is_none(),
+        "unclassified_hidden must be omitted when 0: {json}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn no_tests_with_layers_and_json_omits_test_nodes_and_reports_band_metadata() {
+    let root = corpus("json-layers");
+    let out = run(
+        &root,
+        &[
+            "impact",
+            "target",
+            "--depth",
+            "1",
+            "--layers",
+            "--no-tests",
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "impact --layers --no-tests --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("layered filtered stdout is valid JSON");
+
+    let items = json["items"].as_array().expect("items array");
+    assert!(
+        items.iter().any(|item| {
+            item["source_symbol"]
+                .as_str()
+                .is_some_and(|s| s.contains("production_caller"))
+        }),
+        "production caller must remain in layered items: {json}"
+    );
+    assert!(
+        !items.iter().any(|item| {
+            item["source_symbol"].as_str().is_some_and(|s| {
+                s.contains("inline_test_calls_target") || s.contains("file_test_calls_target")
+            })
+        }),
+        "test callers must be omitted from layered items: {json}"
+    );
+
+    let layer_items = json["blast_radius"]["layers"]["items"]
+        .as_array()
+        .expect("blast_radius.layers.items array");
+    let all_nodes: Vec<&str> = layer_items
+        .iter()
+        .flat_map(|layer| {
+            layer["nodes"]
+                .as_array()
+                .expect("layer nodes array")
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+        })
+        .collect();
+    assert!(
+        all_nodes.iter().any(|n| n.contains("production_caller")),
+        "production_caller must remain in blast_radius layers: {json}"
+    );
+    assert!(
+        !all_nodes.iter().any(|n| {
+            n.contains("inline_test_calls_target") || n.contains("file_test_calls_target")
+        }),
+        "test nodes must be omitted from blast_radius layers: {json}"
+    );
+    assert_eq!(
+        json["blast_radius"]["total_impacted"].as_u64(),
+        Some(1),
+        "total_impacted must reflect only production callers: {json}"
+    );
+    assert!(
+        json["blast_radius"].get("next_cursor").is_none()
+            || json["blast_radius"]["next_cursor"].is_null(),
+        "next_cursor must be cleared when test nodes are dropped: {json}"
+    );
+    assert_eq!(
+        json["tests_excluded"].as_bool(),
+        Some(true),
+        "tests_excluded must be true: {json}"
+    );
+    assert_eq!(
+        json["dropped_test_callers"].as_u64(),
+        Some(2),
+        "dropped_test_callers must report 2: {json}"
+    );
+    assert_eq!(
+        json["dropped_test_band_nodes"].as_u64(),
+        Some(2),
+        "dropped_test_band_nodes must report 2: {json}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
