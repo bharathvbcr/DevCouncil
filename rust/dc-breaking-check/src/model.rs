@@ -242,6 +242,17 @@ pub struct BreakingCheckReport {
     pub route_contracts: Vec<RouteContractFinding>,
     pub degraded: Vec<DegradedReason>,
     pub cache_stats: CacheStats,
+    /// Legacy semicolon-joined incompleteness summary derived from `honesty`;
+    /// omitted from JSON when clean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
+    /// Canonical typed honesty caveats rolled up from store corpus health,
+    /// caller-walk bounds, and degraded conditions; omitted from JSON when empty.
+    #[serde(
+        default,
+        skip_serializing_if = "devmap_query::HonestySummary::is_empty"
+    )]
+    pub honesty: devmap_query::HonestySummary,
 }
 
 impl BreakingCheckReport {
@@ -264,6 +275,13 @@ impl BreakingCheckReport {
                 Some(devmap_store::RecoveryAction::build_index()),
             )
         };
+        let mut honesty = devmap_query::HonestySummary::default();
+        let msg = match &reason.path {
+            Some(path) => format!("[{}] ({path}): {}", reason.code, reason.message),
+            None => format!("[{}]: {}", reason.code, reason.message),
+        };
+        honesty.push_coverage_gap(devmap_query::HonestyCategory::CoverageGap, None, msg);
+        let walk_incomplete = honesty.legacy_walk_incomplete();
         Self {
             index_state,
             recovery_action,
@@ -287,6 +305,8 @@ impl BreakingCheckReport {
                 extractor_mode: extractor_mode.into(),
                 ..CacheStats::default()
             },
+            walk_incomplete,
+            honesty,
         }
     }
 }

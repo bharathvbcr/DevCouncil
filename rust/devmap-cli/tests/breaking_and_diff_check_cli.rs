@@ -1462,3 +1462,95 @@ fn a_cached_verdict_is_not_served_for_an_index_of_another_extractor() {
     drop(store);
     assert_eq!([cached(), cached()], [false, true]);
 }
+
+#[test]
+fn degraded_store_produces_matching_honesty_across_breaking_check_diff_check_and_slice_pr() {
+    let repo = ScratchRepo::new("degraded-honesty-parity");
+    // Include a pattern-recovered COBOL file and an unrepairable syntax error so
+    // `devmap build` genuinely records corpus parse gaps on the store.
+    write(&repo, "pkg/lib.py", "def ok():\n    return 1\n");
+    write(
+        &repo,
+        "pkg/broken.py",
+        "def broken(\n    x = [\n    return\n)))}}}\n",
+    );
+    write(
+        &repo,
+        "pkg/legacy.cob",
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. LEGACY.\n",
+    );
+    let _base = repo.commit("base");
+
+    // Body-only change to clean file pkg/lib.py over HEAD~1..HEAD.
+    write(&repo, "pkg/lib.py", "def ok():\n    return 2\n");
+    let _head = repo.commit("body change");
+    repo.build();
+
+    let breaking = json_report(&repo, &["breaking-check", "--base", "HEAD~1"]);
+    let diff = json_report(&repo, &["diff-check", "--since", "HEAD~1"]);
+    let slice = json_report(&repo, &["slice-pr", "--since", "HEAD~1"]);
+
+    assert_eq!(
+        breaking["verdict"],
+        Value::String("degraded".to_string()),
+        "breaking-check must degrade on a store with parse gaps: {breaking}"
+    );
+    assert!(
+        !breaking["degraded"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .is_empty(),
+        "breaking-check must populate degraded on a degraded store: {breaking}"
+    );
+    assert!(
+        breaking["walk_incomplete"].as_str().is_some(),
+        "breaking-check must populate walk_incomplete: {breaking}"
+    );
+
+    assert_eq!(
+        diff["complete"],
+        Value::Bool(false),
+        "diff-check must return complete=false on a degraded store: {diff}"
+    );
+    assert!(
+        !diff["degraded"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .is_empty(),
+        "diff-check must populate degraded on a degraded store: {diff}"
+    );
+    assert!(
+        diff["walk_incomplete"].as_str().is_some(),
+        "diff-check must populate walk_incomplete: {diff}"
+    );
+
+    // Corpus-gap caveats must match across breaking-check, diff-check, and slice-pr.
+    assert_eq!(
+        breaking["honesty"]["caveats"], diff["honesty"]["caveats"],
+        "breaking-check and diff-check must emit identical honesty caveats:\nbreaking={breaking}\ndiff={diff}"
+    );
+    assert_eq!(
+        breaking["honesty"]["caveats"][0], slice["honesty"]["caveats"][0],
+        "breaking-check and slice-pr must emit identical store corpus-gap caveat:\nbreaking={breaking}\nslice={slice}"
+    );
+
+    // Both commands must fail closed with exit code 1 under --strict.
+    let breaking_strict =
+        repo.run_devmap(&["--json", "breaking-check", "--base", "HEAD~1", "--strict"]);
+    assert_eq!(
+        breaking_strict.status.code(),
+        Some(1),
+        "breaking-check --strict must exit 1 on degraded store:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&breaking_strict.stdout),
+        String::from_utf8_lossy(&breaking_strict.stderr)
+    );
+
+    let diff_strict = repo.run_devmap(&["--json", "diff-check", "--since", "HEAD~1", "--strict"]);
+    assert_eq!(
+        diff_strict.status.code(),
+        Some(1),
+        "diff-check --strict must exit 1 on degraded store:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&diff_strict.stdout),
+        String::from_utf8_lossy(&diff_strict.stderr)
+    );
+}

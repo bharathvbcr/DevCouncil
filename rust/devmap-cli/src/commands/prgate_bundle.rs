@@ -305,11 +305,22 @@ fn run_diff_check_stage(
     since: &str,
 ) -> (Option<serde_json::Value>, Option<String>) {
     let options = devmap_query::DiffCheckOptions::default();
+    let cache_store = open_breaking_cache_store(read_store, root);
     let result = match read_store {
-        ReadStore::Plain(store) => devmap_query::diff_check_store(store, root, since, &options),
-        ReadStore::Stacked(stacked) => {
-            devmap_query::diff_check_stacked(stacked, root, since, &options)
-        }
+        ReadStore::Plain(store) => dc_breaking_check::diff_check_store_with_cache(
+            store,
+            cache_store.as_ref(),
+            root,
+            since,
+            &options,
+        ),
+        ReadStore::Stacked(stacked) => dc_breaking_check::diff_check_stacked_with_cache(
+            stacked,
+            cache_store.as_ref(),
+            root,
+            since,
+            &options,
+        ),
     };
     match result {
         Ok(report) => match serde_json::to_value(&report) {
