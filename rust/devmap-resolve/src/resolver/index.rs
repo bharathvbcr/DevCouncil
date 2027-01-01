@@ -36,33 +36,18 @@ impl Resolver {
         self.selector_symbols.clear();
         self.entry_names.clear();
         self.files_by_dir.clear();
-        self.py_files_by_name.clear();
-        self.path_module_bindings.clear();
-        self.py_search_dirs.clear();
-        self.rust_crate_roots.clear();
-        self.rust_crate_dep_roots.clear();
-        self.rust_declared_roots.clear();
-        self.rust_declared_libs.clear();
-        self.rust_signatures.clear();
-        self.rust_local_bindings.clear();
+        self.rust = None;
+        self.python = None;
+        self.go = None;
+        self.jvm = None;
+        self.swift = None;
+        self.svelte = None;
+        self.cpp = None;
         self.unexported_symbols.clear();
         self.names_with_unexported.clear();
         self.reexport_chains.clear();
         self.ts_export_graph.clear();
         self.reexport_glob_cutoff.set(None);
-        self.rust_restricted_reexports.clear();
-        self.rust_restricted_module_globs.clear();
-        self.rust_glob_collisions.clear();
-        self.rust_restricted_claims.clear();
-        self.rust_demoted_chains.clear();
-        self.rust_module_globs.clear();
-        self.rust_opaque_publishers.clear();
-        self.rust_crate_macros.clear();
-        self.rust_crate_of_file.clear();
-        self.rust_glob_names.clear();
-        self.rust_module_graph = super::rust_site_scope::RustModuleGraph::default();
-        self.rust_scope_globs.clear();
-        self.rust_scope_named.clear();
         self.default_exports.clear();
         self.inert_values.clear();
         self.star_export_files.clear();
@@ -72,24 +57,7 @@ impl Resolver {
         self.type_methods.clear();
         self.type_fields.clear();
         self.supertypes.clear();
-        self.python_bases.clear();
-        self.python_import_binds.clear();
-        self.python_decorated.clear();
-        self.python_class_enclosers.clear();
-        self.python_dynamic_all.clear();
         self.imported_names.clear();
-        self.python_scoped_import_bindings.clear();
-        self.python_ambiguous_scoped_imports.clear();
-        self.py_facts_extracted.clear();
-        self.py_local_rebindings.clear();
-        self.py_multi_bound_locals.clear();
-        self.py_callable_params.clear();
-        self.py_attr_assigns.clear();
-        self.py_tuple_unpacks.clear();
-        self.py_return_shapes.clear();
-        self.py_fixtures.clear();
-        self.py_fixture_functions.clear();
-        self.py_parametrized_params.clear();
         self.subtypes.clear();
         self.ruby_mixin_includers.clear();
         self.import_bindings.clear();
@@ -98,74 +66,63 @@ impl Resolver {
         self.module_value_types.clear();
         self.module_value_members.clear();
         self.js_objects.clear();
-        self.svelte_store_bindings.clear();
-        self.svelte_store_types.clear();
-        self.svelte_store_types_by_name.clear();
-        self.svelte_store_factories.clear();
         self.return_types.clear();
         self.module_value_factories.clear();
         self.declared_types.clear();
         self.external_imports.clear();
         self.unindexed_local_imports.clear();
         self.external_module_roots.clear();
-        self.rust_cargo_external_roots.clear();
-        self.rust_declared_method_names.clear();
         self.local_module_roots.clear();
         self.qualified_names.clear();
         self.shared_identities.clear();
         self.symbol_parents.clear();
         self.scope_children.clear();
-        self.go_package_by_file.clear();
-        self.go_package_symbols.clear();
-        self.go_package_methods.clear();
-        self.go_package_member_vetoes.clear();
-        self.go_package_dirs_unvouched.clear();
-        self.go_dirs_incomplete_on_disk.clear();
         self.declaration_loss_scopes.clear();
-        self.go_constrained_files.clear();
-        self.go_model = GoModel::default();
-        self.swift_module_by_file.clear();
-        self.jvm_package_by_file.clear();
-        self.swift_type_aliases.clear();
-        self.kotlin_fn_facts.clear();
-        self.kotlin_binding_type_args.clear();
-        self.cpp_template_fn_facts.clear();
-        self.cpp_binding_type_args.clear();
-        self.swift_unassigned_type_mentions.clear();
-        self.swift_type_header_mentions.clear();
-        self.jvm_package_symbols.clear();
-        self.clear_jvm_tables();
-        let jvm_symbols: usize = extractions
-            .iter()
-            .filter(|ext| ext.jvm_package.is_some() || ext.language == "java")
-            .map(|ext| ext.symbols.len())
-            .sum();
-        self.jvm_decl_rows.reserve(jvm_symbols);
-        self.jvm_decl_by_fqn.reserve(jvm_symbols);
-        self.jvm_members.reserve(jvm_symbols);
         self.field_initializers.clear();
-        self.swift_module_files.clear();
-        self.swift_module_symbols.clear();
         self.scope_locals.clear();
-        self.rust_inline_modules.clear();
-        self.rust_site_scope.clear();
-        self.rust_import_targets.clear();
-        self.rust_cfg_bodies.clear();
         self.rust_interim_files.clear();
-        self.rust_method_impls.clear();
-        self.rust_impl_row_files.clear();
-        self.rust_aliased_names.clear();
         self.uppercase_local_names.clear();
-        self.rust_deref_targets.clear();
-        self.rust_blanket_methods.clear();
-        self.rust_item_macro_names.clear();
-        self.cpp_index.clear();
         self.csharp_index.clear();
         self.php_index.clear();
         self.structural_types.clear();
         self.structural_aliases_by_name.clear();
-        self.rust_crate_of_file.replace(
-            extractions
+
+        let mut has_rust = false;
+        let mut has_python = false;
+        let mut has_go = false;
+        let mut has_jvm = false;
+        let mut has_swift = false;
+        let mut has_cpp = false;
+        for ext in extractions {
+            match LangTableGroup::for_extraction(ext) {
+                Some(LangTableGroup::Rust) => has_rust = true,
+                Some(LangTableGroup::Python) => has_python = true,
+                Some(LangTableGroup::Go) => has_go = true,
+                Some(LangTableGroup::Jvm) => has_jvm = true,
+                Some(LangTableGroup::Swift) => has_swift = true,
+                Some(LangTableGroup::Svelte) => {}
+                Some(LangTableGroup::Cpp) => has_cpp = true,
+                None => {}
+            }
+            if ext.jvm_package.is_some() {
+                has_jvm = true;
+            }
+        }
+        let _ = has_go;
+
+        if has_jvm {
+            let jvm_symbols: usize = extractions
+                .iter()
+                .filter(|ext| ext.jvm_package.is_some() || ext.language == "java")
+                .map(|ext| ext.symbols.len())
+                .sum();
+            let jvm = self.jvm_mut();
+            jvm.jvm_decl_rows.reserve(jvm_symbols);
+            jvm.jvm_decl_by_fqn.reserve(jvm_symbols);
+            jvm.jvm_members.reserve(jvm_symbols);
+        }
+        if has_rust {
+            let crate_of_file: BTreeMap<String, String> = extractions
                 .iter()
                 .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
                 .map(|ext| {
@@ -177,8 +134,9 @@ impl Resolver {
                         ),
                     )
                 })
-                .collect(),
-        );
+                .collect();
+            self.rust_mut().rust_crate_of_file.replace(crate_of_file);
+        }
         self.max_indexed_path_depth.set(
             extractions
                 .iter()
@@ -189,22 +147,19 @@ impl Resolver {
         let mut rust_slice_impl_types = BTreeSet::new();
         self.unique_basename.clear();
         for ext in extractions {
-            let basename = ext
-                .file_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&ext.file_path)
-                .to_string();
-            match self.unique_basename.entry(basename) {
+            let basename = ext.file_path.rsplit('/').next().unwrap_or(&ext.file_path);
+            let basename_id = self.interner.intern_str(basename);
+            let file_id = self.interner.intern_path(&ext.file_path);
+            match self.unique_basename.entry(basename_id) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(Some(ext.file_path.clone()));
+                    slot.insert(Some(file_id));
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
                     // Seen twice: poisoned, permanently. Not "the later one
                     // wins" — the rung that reads this exists to abstain when
                     // it cannot tell, and a winner picked by input order is
                     // exactly the confidently-wrong edge it must not produce.
-                    if slot.get().as_deref() != Some(ext.file_path.as_str()) {
+                    if *slot.get() != Some(file_id) {
                         slot.insert(None);
                     }
                 }
@@ -244,7 +199,9 @@ impl Resolver {
                 self.index_file_pass1(ext, &mut rust_slice_impl_types);
             }
         }
-        self.drop_kotlin_aliases_shadowing_a_declaration();
+        if has_jvm {
+            self.drop_kotlin_aliases_shadowing_a_declaration();
+        }
 
         // Group the indexed files by directory once, now that `file_symbols`
         // holds the complete set and before pass two asks the first "what is in
@@ -263,15 +220,12 @@ impl Resolver {
             .collect();
         all_paths.sort();
 
-        let mut files_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut files_by_dir: BTreeMap<PathId, Vec<PathId>> = BTreeMap::new();
         for path in &all_paths {
-            files_by_dir
-                .entry(Self::parent_dir(path))
-                .or_default()
-                .push(path.clone());
-        }
-        for files in files_by_dir.values_mut() {
-            files.sort();
+            let dir = Self::parent_dir(path);
+            let dir_id = self.interner.intern_path(&dir);
+            let file_id = self.interner.intern_path(path);
+            files_by_dir.entry(dir_id).or_default().push(file_id);
         }
         self.files_by_dir.replace(files_by_dir);
         self.synthetic_go_module_prefix = None;
@@ -281,169 +235,182 @@ impl Resolver {
                 self.go_modules.replace(vec![inferred]);
             }
         }
-        let mut py_files_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in all_paths.iter().filter(|path| path.ends_with(".py")) {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            py_files_by_name
-                .entry(name.to_string())
-                .or_default()
-                .push(path.clone());
-        }
-        self.py_files_by_name.replace(py_files_by_name);
-        let mut py_package_parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for path in &all_paths {
-            let Some(package_dir) = path.strip_suffix("/__init__.py") else {
-                continue;
-            };
-            let parent = Self::parent_dir(package_dir);
-            let is_top_level = !self.file_symbols_contains(&format!("{parent}/__init__.py"))
-                && !(parent.is_empty() && self.file_symbols_contains("__init__.py"));
-            if let (true, Some(name)) = (is_top_level, package_dir.rsplit('/').next()) {
-                py_package_parents
+        if has_python {
+            let mut py_files_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for path in all_paths.iter().filter(|path| path.ends_with(".py")) {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                py_files_by_name
                     .entry(name.to_string())
                     .or_default()
-                    .insert(parent);
+                    .push(path.clone());
             }
+            let mut py_package_parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for path in &all_paths {
+                let Some(package_dir) = path.strip_suffix("/__init__.py") else {
+                    continue;
+                };
+                let parent = Self::parent_dir(package_dir);
+                let is_top_level = !self.file_symbols_contains(&format!("{parent}/__init__.py"))
+                    && !(parent.is_empty() && self.file_symbols_contains("__init__.py"));
+                if let (true, Some(name)) = (is_top_level, package_dir.rsplit('/').next()) {
+                    py_package_parents
+                        .entry(name.to_string())
+                        .or_default()
+                        .insert(parent);
+                }
+            }
+            let py = self.python_mut();
+            py.py_files_by_name.replace(py_files_by_name);
+            py.py_package_parents.replace(py_package_parents);
         }
-        self.py_package_parents.replace(py_package_parents);
 
         // Which crate each indexed `src/lib.rs` or `src/main.rs` is the root
         // of, keyed by the name a `use` would spell. Built here for the same
         // reason `files_by_dir` is: `file_symbols` is complete and pass two is
         // about to start asking.
-        let mut rust_crate_roots: BTreeMap<String, Option<String>> = BTreeMap::new();
-        for path in &all_paths {
-            let Some(src_root) = path
-                .strip_suffix("/lib.rs")
-                .or_else(|| path.strip_suffix("/main.rs"))
-            else {
-                continue;
-            };
-            if src_root != "src" && !src_root.ends_with("/src") {
-                continue;
-            }
-            let crate_dir = Self::parent_dir(src_root);
-            let Some(name) = crate_dir.rsplit('/').next().filter(|name| !name.is_empty()) else {
-                continue;
-            };
-            let name = name.replace('-', "_");
-            let root = src_root.to_string();
-            Self::claim_rust_crate_name(&mut rust_crate_roots, name, root);
-        }
-        // The target roots a manifest places by hand. Only indexed ones: a
-        // path the manifest names that is not in the corpus is the manifest
-        // pass's refusal row, not a root to resolve against.
-        let mut declared_roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut declared_libs: BTreeMap<String, String> = BTreeMap::new();
-        let mut shared_lib_dirs: BTreeSet<String> = BTreeSet::new();
-        for manifest in &self.rust_manifest_crates {
-            for file in manifest.lib_path.iter().chain(&manifest.bin_paths) {
-                if self.file_symbols_contains(file) {
-                    declared_roots
-                        .entry(Self::parent_dir(file))
-                        .or_default()
-                        .insert(file.clone());
-                }
-            }
-            if let Some(lib) = manifest
-                .lib_path
-                .as_ref()
-                .filter(|lib| self.file_symbols_contains(lib))
-            {
-                let dir = Self::parent_dir(lib);
-                if declared_libs.get(&dir).is_some_and(|held| held != lib) {
-                    shared_lib_dirs.insert(dir);
-                } else {
-                    declared_libs.insert(dir, lib.clone());
-                }
-            }
-        }
-        // The names a manifest gives its roots. A package whose library is
-        // `[lib] name = "xlib"` is spelled `use xlib::…` by every caller, and
-        // its directory name is no help (GitPulse: `src-tauri`, package
-        // `gitpulse`, lib `gitpulse_lib`). Only where the crate's own root
-        // file is indexed. Two manifests claiming one name abstain, as two
-        // directories do; a manifest's name outranks a directory's guess at
-        // one, which is a convention and not a declaration.
-        let mut manifest_claims: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut manifest_src_by_dir: BTreeMap<String, String> = BTreeMap::new();
-        for manifest in &self.rust_manifest_crates {
-            let src_root = match &manifest.lib_path {
-                Some(lib) => {
-                    if !self.file_symbols_contains(lib) {
-                        continue;
-                    }
-                    Self::parent_dir(lib)
-                }
-                None => {
-                    let src_root = Self::rel_join(&manifest.dir, "src");
-                    let indexed = ["lib.rs", "main.rs"]
-                        .iter()
-                        .any(|file| self.file_symbols_contains(&format!("{src_root}/{file}")));
-                    if !indexed {
-                        continue;
-                    }
-                    src_root
-                }
-            };
-            if !shared_lib_dirs.contains(&src_root) {
-                manifest_src_by_dir.insert(manifest.dir.clone(), src_root.clone());
-            }
-            for name in &manifest.names {
-                // Two libraries rooted in one directory: the directory cannot
-                // say which root a name means.
-                if shared_lib_dirs.contains(&src_root) {
-                    manifest_claims.insert(name.clone(), None);
+        if has_rust {
+            let mut rust_crate_roots: BTreeMap<String, Option<String>> = BTreeMap::new();
+            for path in &all_paths {
+                let Some(src_root) = path
+                    .strip_suffix("/lib.rs")
+                    .or_else(|| path.strip_suffix("/main.rs"))
+                else {
+                    continue;
+                };
+                if src_root != "src" && !src_root.ends_with("/src") {
                     continue;
                 }
-                Self::claim_rust_crate_name(&mut manifest_claims, name.clone(), src_root.clone());
-            }
-        }
-        rust_crate_roots.extend(manifest_claims);
-        for dir in &shared_lib_dirs {
-            declared_libs.remove(dir);
-        }
-        let mut rust_crate_dep_roots: BTreeMap<String, BTreeMap<String, Option<String>>> =
-            BTreeMap::new();
-        for manifest in &self.rust_manifest_crates {
-            let deps_map = rust_crate_dep_roots
-                .entry(manifest.dir.clone())
-                .or_default();
-            for dep in &manifest.dependencies {
-                let resolved_root: Option<String> = if dep.unresolved_inherited {
-                    None
-                } else if let Some(dep_path) = &dep.path {
-                    Self::normalize_rel(&dep_path.base, &dep_path.path)
-                        .and_then(|target_dir| manifest_src_by_dir.get(&target_dir).cloned())
-                } else if let Some(pkg) = dep.package.as_deref() {
-                    rust_crate_roots.get(pkg).and_then(Clone::clone)
-                } else {
-                    None
+                let crate_dir = Self::parent_dir(src_root);
+                let Some(name) = crate_dir.rsplit('/').next().filter(|name| !name.is_empty())
+                else {
+                    continue;
                 };
-                match resolved_root {
-                    Some(src_root) => {
-                        Self::claim_rust_crate_name(deps_map, dep.name.clone(), src_root);
+                let name = name.replace('-', "_");
+                let root = src_root.to_string();
+                Self::claim_rust_crate_name(&mut rust_crate_roots, name, root);
+            }
+            // The target roots a manifest places by hand. Only indexed ones: a
+            // path the manifest names that is not in the corpus is the manifest
+            // pass's refusal row, not a root to resolve against.
+            let mut declared_roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut declared_libs: BTreeMap<String, String> = BTreeMap::new();
+            let mut shared_lib_dirs: BTreeSet<String> = BTreeSet::new();
+            for manifest in &self.rust_manifest_crates {
+                for file in manifest.lib_path.iter().chain(&manifest.bin_paths) {
+                    if self.file_symbols_contains(file) {
+                        declared_roots
+                            .entry(Self::parent_dir(file))
+                            .or_default()
+                            .insert(file.clone());
+                    }
+                }
+                if let Some(lib) = manifest
+                    .lib_path
+                    .as_ref()
+                    .filter(|lib| self.file_symbols_contains(lib))
+                {
+                    let dir = Self::parent_dir(lib);
+                    if declared_libs.get(&dir).is_some_and(|held| held != lib) {
+                        shared_lib_dirs.insert(dir);
+                    } else {
+                        declared_libs.insert(dir, lib.clone());
+                    }
+                }
+            }
+            // The names a manifest gives its roots. A package whose library is
+            // `[lib] name = "xlib"` is spelled `use xlib::…` by every caller, and
+            // its directory name is no help (GitPulse: `src-tauri`, package
+            // `gitpulse`, lib `gitpulse_lib`). Only where the crate's own root
+            // file is indexed. Two manifests claiming one name abstain, as two
+            // directories do; a manifest's name outranks a directory's guess at
+            // one, which is a convention and not a declaration.
+            let mut manifest_claims: BTreeMap<String, Option<String>> = BTreeMap::new();
+            let mut manifest_src_by_dir: BTreeMap<String, String> = BTreeMap::new();
+            for manifest in &self.rust_manifest_crates {
+                let src_root = match &manifest.lib_path {
+                    Some(lib) => {
+                        if !self.file_symbols_contains(lib) {
+                            continue;
+                        }
+                        Self::parent_dir(lib)
                     }
                     None => {
-                        deps_map.insert(dep.name.clone(), None);
+                        let src_root = Self::rel_join(&manifest.dir, "src");
+                        let indexed = ["lib.rs", "main.rs"]
+                            .iter()
+                            .any(|file| self.file_symbols_contains(&format!("{src_root}/{file}")));
+                        if !indexed {
+                            continue;
+                        }
+                        src_root
+                    }
+                };
+                if !shared_lib_dirs.contains(&src_root) {
+                    manifest_src_by_dir.insert(manifest.dir.clone(), src_root.clone());
+                }
+                for name in &manifest.names {
+                    // Two libraries rooted in one directory: the directory cannot
+                    // say which root a name means.
+                    if shared_lib_dirs.contains(&src_root) {
+                        manifest_claims.insert(name.clone(), None);
+                        continue;
+                    }
+                    Self::claim_rust_crate_name(
+                        &mut manifest_claims,
+                        name.clone(),
+                        src_root.clone(),
+                    );
+                }
+            }
+            rust_crate_roots.extend(manifest_claims);
+            for dir in &shared_lib_dirs {
+                declared_libs.remove(dir);
+            }
+            let mut rust_crate_dep_roots: BTreeMap<String, BTreeMap<String, Option<String>>> =
+                BTreeMap::new();
+            for manifest in &self.rust_manifest_crates {
+                let deps_map = rust_crate_dep_roots
+                    .entry(manifest.dir.clone())
+                    .or_default();
+                for dep in &manifest.dependencies {
+                    let resolved_root: Option<String> = if dep.unresolved_inherited {
+                        None
+                    } else if let Some(dep_path) = &dep.path {
+                        Self::normalize_rel(&dep_path.base, &dep_path.path)
+                            .and_then(|target_dir| manifest_src_by_dir.get(&target_dir).cloned())
+                    } else if let Some(pkg) = dep.package.as_deref() {
+                        rust_crate_roots.get(pkg).and_then(Clone::clone)
+                    } else {
+                        None
+                    };
+                    match resolved_root {
+                        Some(src_root) => {
+                            Self::claim_rust_crate_name(deps_map, dep.name.clone(), src_root);
+                        }
+                        None => {
+                            deps_map.insert(dep.name.clone(), None);
+                        }
+                    }
+                }
+                // A crate's own tests (`tests/*.rs`) and binaries (`src/bin/*.rs`)
+                // import its own library by `[package] name` or `[lib] name`.
+                if let Some(own_src) = manifest_src_by_dir.get(&manifest.dir) {
+                    for name in &manifest.names {
+                        deps_map
+                            .entry(name.clone())
+                            .or_insert_with(|| Some(own_src.clone()));
                     }
                 }
             }
-            // A crate's own tests (`tests/*.rs`) and binaries (`src/bin/*.rs`)
-            // import its own library by `[package] name` or `[lib] name`.
-            if let Some(own_src) = manifest_src_by_dir.get(&manifest.dir) {
-                for name in &manifest.names {
-                    deps_map
-                        .entry(name.clone())
-                        .or_insert_with(|| Some(own_src.clone()));
-                }
-            }
+            let rust = self.rust_mut();
+            rust.rust_crate_roots.replace(rust_crate_roots);
+            rust.rust_crate_dep_roots.replace(rust_crate_dep_roots);
+            rust.rust_declared_roots.replace(declared_roots);
+            rust.rust_declared_libs.replace(declared_libs);
         }
-        self.rust_crate_roots.replace(rust_crate_roots);
-        self.rust_crate_dep_roots.replace(rust_crate_dep_roots);
-        self.rust_declared_roots.replace(declared_roots);
-        self.rust_declared_libs.replace(declared_libs);
-        self.index_cpp_extractions(extractions);
+        if has_cpp {
+            self.index_cpp_extractions(extractions);
+        }
         self.index_csharp_extractions(extractions);
         self.index_php_extractions(extractions);
         let pass2_universe = self.build_pass2_universe();
@@ -468,55 +435,83 @@ impl Resolver {
         );
         // Build the root-down module/crate graph before reexport chains and
         // macro passes so `resolve_import_path` and visibility checks share one model.
-        self.rust_module_graph = super::rust_site_scope::RustModuleGraph::build(
-            extractions,
-            &self.rust_manifest_crates,
-            self.rust_site_scope.as_untracked(),
-        );
-        self.rust_restricted_claims
-            .replace(Self::collect_rust_restricted_claims(extractions));
+        if has_rust {
+            let _ = self.rust_mut();
+            let module_graph = super::rust_site_scope::RustModuleGraph::build(
+                extractions,
+                &self.rust_manifest_crates,
+                self.rust.as_deref().unwrap().rust_site_scope.as_untracked(),
+            );
+            let restricted_claims = Self::collect_rust_restricted_claims(extractions);
+            let rust = self.rust_mut();
+            rust.rust_module_graph = module_graph;
+            rust.rust_restricted_claims.replace(restricted_claims);
+        }
         let (chains, public_cutoff, glob_collisions) = self.compute_reexport_chains(extractions);
-        self.reexport_chains.replace(chains);
+        let interned_chains: BTreeMap<(PathId, SymbolStrId), SymbolStrId> = chains
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let (file, name) = k.split_once("::")?;
+                Some((
+                    (
+                        self.interner.intern_path(file),
+                        self.interner.intern_str(name),
+                    ),
+                    self.interner.intern_str(&v),
+                ))
+            })
+            .collect();
+        self.reexport_chains.replace(interned_chains);
         self.build_ts_export_graph(extractions);
-        self.rust_glob_collisions.replace(glob_collisions);
-        self.demote_restricted_rust_chains();
-        let restricted = self.compute_rust_restricted_reexports(extractions);
-        self.rust_restricted_reexports.replace(restricted.hops);
-        self.rust_restricted_module_globs
-            .replace(restricted.module_globs);
-        self.rust_glob_collisions.replace(restricted.collisions);
-        self.reexport_glob_cutoff
-            .set(Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff));
-        self.rust_module_globs
-            .replace(self.compute_rust_module_globs(extractions));
-        self.rust_scope_globs
-            .replace(self.compute_rust_scope_globs(extractions));
-        self.rust_scope_named
-            .replace(self.compute_rust_scope_named(extractions));
-        // After `rust_module_graph`: a `#[macro_use] mod m;` looks for its file
-        // beside the declaring file, wherever that was loaded from.
-        self.rust_crate_macros
-            .replace(self.compute_rust_crate_macros(extractions));
-        // After `rust_crate_macros`: whether a file's item macros are all the
-        // std `thread_local!` asks what the crate could have rebound.
-        self.rust_opaque_publishers
-            .replace(self.compute_rust_opaque_publishers(extractions));
-        self.apply_rust_macro_facts(extractions);
-        self.rust_glob_names
-            .replace(self.compute_rust_glob_names(extractions));
+        if has_rust {
+            self.rust_mut()
+                .rust_glob_collisions
+                .replace(glob_collisions);
+            self.demote_restricted_rust_chains();
+            let restricted = self.compute_rust_restricted_reexports(extractions);
+            {
+                let rust = self.rust_mut();
+                rust.rust_restricted_reexports.replace(restricted.hops);
+                rust.rust_restricted_module_globs
+                    .replace(restricted.module_globs);
+                rust.rust_glob_collisions.replace(restricted.collisions);
+            }
+            self.reexport_glob_cutoff
+                .set(Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff));
+            let module_globs = self.compute_rust_module_globs(extractions);
+            self.rust_mut().rust_module_globs.replace(module_globs);
+            let scope_globs = self.compute_rust_scope_globs(extractions);
+            self.rust_mut().rust_scope_globs.replace(scope_globs);
+            let scope_named = self.compute_rust_scope_named(extractions);
+            self.rust_mut().rust_scope_named.replace(scope_named);
+            // After `rust_module_graph`: a `#[macro_use] mod m;` looks for its file
+            // beside the declaring file, wherever that was loaded from.
+            let crate_macros = self.compute_rust_crate_macros(extractions);
+            self.rust_mut().rust_crate_macros.replace(crate_macros);
+            // After `rust_crate_macros`: whether a file's item macros are all the
+            // std `thread_local!` asks what the crate could have rebound.
+            let opaque_publishers = self.compute_rust_opaque_publishers(extractions);
+            self.rust_mut()
+                .rust_opaque_publishers
+                .replace(opaque_publishers);
+            self.apply_rust_macro_facts(extractions);
+            let glob_names = self.compute_rust_glob_names(extractions);
+            self.rust_mut().rust_glob_names.replace(glob_names);
+        } else {
+            self.reexport_glob_cutoff.set(public_cutoff);
+        }
 
         // Pass two resolves aliases and receiver hints against the complete
         // universe built above.
         if let Some(ref mut loader) = load_chunk {
-            let has_swift = extractions
-                .iter()
-                .any(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Swift);
             for start in (0..extractions.len()).step_by(chunk_size) {
                 let end = (start + chunk_size).min(extractions.len());
                 let chunk = loader(start..end)?;
                 for ext in &chunk {
                     self.index_file_pass2(ext, &pass2_universe, &mut rust_slice_impl_types);
-                    self.index_rust_local_bindings_for_file(ext);
+                    if has_rust {
+                        self.index_rust_local_bindings_for_file(ext);
+                    }
                     let digest = Self::compute_file_surface_digest(ext);
                     self.file_surface_digests
                         .insert(ext.file_path.clone(), digest);
@@ -544,11 +539,15 @@ impl Resolver {
             // Swift static-property initializer (`private let m = Mgr.shared`):
             // resolved after all files' `scoped_receiver_types` and `declared_types`
             // are indexed so cross-file singletons type their target member (`sw.T4`).
-            for ext in extractions {
-                self.index_swift_static_properties_for_file(ext);
+            if has_swift {
+                for ext in extractions {
+                    self.index_swift_static_properties_for_file(ext);
+                }
             }
-            for ext in extractions {
-                self.index_rust_local_bindings_for_file(ext);
+            if has_rust {
+                for ext in extractions {
+                    self.index_rust_local_bindings_for_file(ext);
+                }
             }
             for ext in extractions {
                 let digest = Self::compute_file_surface_digest(ext);
@@ -556,7 +555,11 @@ impl Resolver {
                     .insert(ext.file_path.clone(), digest);
             }
         }
-        self.rust_slice_impl_types.set(rust_slice_impl_types);
+        if has_rust {
+            self.rust_mut()
+                .rust_slice_impl_types
+                .set(rust_slice_impl_types);
+        }
         self.build_structural_types(extractions);
         self.rebuild_names_with_unexported();
         self.interner_indexed_bytes = self.interner.text_bytes();
@@ -697,11 +700,10 @@ impl Resolver {
             })
             .collect();
         let rust_crates: BTreeSet<String> = self
-            .rust_crate_roots
-            .as_untracked()
-            .keys()
-            .cloned()
-            .collect();
+            .rust
+            .as_deref()
+            .map(|r| r.rust_crate_roots.as_untracked().keys().cloned().collect())
+            .unwrap_or_default();
         let js_dir_names: BTreeSet<String> = self
             .file_symbols
             .as_untracked()
@@ -852,7 +854,7 @@ impl Resolver {
             let qname_id = self.interner.intern_str(&sym.qualified_name);
             if family == LangFamily::Rust {
                 if let Some(signature) = &sym.signature {
-                    self.rust_signatures.insert(
+                    self.rust_mut().rust_signatures.insert(
                         (ext.file_path.clone(), sym.qualified_name.clone()),
                         signature.clone(),
                     );
@@ -883,8 +885,7 @@ impl Resolver {
                     Self::innermost_container(ext, sym),
                 ))
             {
-                self.shared_identities
-                    .insert((ext.file_path.clone(), sym.qualified_name.clone()));
+                self.shared_identities.insert((file_id, qname_id));
             }
             self.symbol_index.entry(name_id).or_default().push((
                 file_id,
@@ -894,7 +895,9 @@ impl Resolver {
             ));
             if let Some((table, key)) = Self::type_member_key(family, sym, &value_names) {
                 if family == LangFamily::Rust && sym.kind == SymbolKind::Method {
-                    self.rust_declared_method_names.insert(sym.name.clone());
+                    self.rust_mut()
+                        .rust_declared_method_names
+                        .insert(sym.name.clone());
                     if Self::is_rust_slice_impl_key(&key.1) {
                         rust_slice_impl_types.insert(key.1.clone());
                     }
@@ -911,10 +914,8 @@ impl Resolver {
                     .push((file_id, qname_id));
             }
             if let Some(written) = &sym.return_type {
-                self.return_types.insert(
-                    (ext.file_path.clone(), sym.qualified_name.clone()),
-                    written.clone(),
-                );
+                let written_id = self.interner.intern_str(written);
+                self.return_types.insert((file_id, qname_id), written_id);
             }
             self.symbol_index.entry(qname_id).or_default().push((
                 file_id,
@@ -1008,7 +1009,9 @@ impl Resolver {
         if LangFamily::from_lang(&ext.language) == LangFamily::Python
             && pytypes::python_all_is_dynamic(ext)
         {
-            self.python_dynamic_all.insert(ext.file_path.clone());
+            self.python_mut()
+                .python_dynamic_all
+                .insert(ext.file_path.clone());
         }
         if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
             && ext
@@ -1019,7 +1022,8 @@ impl Resolver {
             self.star_export_files.insert(ext.file_path.clone());
         }
         for (owner, target) in &ext.rust_deref_targets {
-            self.rust_deref_targets
+            self.rust_mut()
+                .rust_deref_targets
                 .entry(owner.clone())
                 .and_modify(|known| {
                     if known.as_deref() != Some(target.as_str()) {
@@ -1029,14 +1033,16 @@ impl Resolver {
                 .or_insert_with(|| Some(target.clone()));
         }
         if family == LangFamily::Rust {
+            let rust = self.rust_mut();
             for name in super::call_chain::item_macro_names(ext) {
-                self.rust_item_macro_names
+                rust.rust_item_macro_names
                     .entry(name.to_string())
                     .or_default()
                     .push(ext.file_path.clone());
             }
         }
         if !ext.rust_blanket_impl_params.is_empty() {
+            let rust = self.rust_mut();
             for sym in ext
                 .symbols
                 .iter()
@@ -1049,7 +1055,7 @@ impl Resolver {
                     .is_some_and(|owner| ext.rust_blanket_impl_params.iter().any(|p| p == owner));
                 if blanket {
                     let hit = (ext.file_path.clone(), sym.qualified_name.clone());
-                    let hits = self
+                    let hits = rust
                         .rust_blanket_methods
                         .entry(sym.name.clone())
                         .or_default();
@@ -1065,7 +1071,8 @@ impl Resolver {
                     .insert(ext.file_path.clone(), "rust_scope_facts_missing");
             } else if let Some(facts) = ext.rust_scope_facts.as_ref() {
                 if !facts.method_impls.is_empty() {
-                    self.rust_impl_row_files.insert(ext.file_path.clone());
+                    let rust = self.rust_mut();
+                    rust.rust_impl_row_files.insert(ext.file_path.clone());
                     let by_span: BTreeMap<(usize, usize), &str> = ext
                         .symbols
                         .iter()
@@ -1089,7 +1096,7 @@ impl Resolver {
                             .copied()
                             .unwrap_or("")
                             .to_string();
-                        self.rust_method_impls
+                        rust.rust_method_impls
                             .entry((ext.file_path.clone(), tail, impl_entry.method_name.clone()))
                             .or_default()
                             .push(super::rust_site_scope::RustImplRecord {
@@ -1102,27 +1109,29 @@ impl Resolver {
                     }
                 }
             }
+            let rust = self.rust_mut();
             for sym in &ext.symbols {
                 if scope.is_under_cfg(sym.span.start_byte) {
-                    self.rust_cfg_bodies
+                    rust.rust_cfg_bodies
                         .insert((ext.file_path.clone(), sym.qualified_name.clone()));
                 }
             }
-            self.rust_site_scope.insert(ext.file_path.clone(), scope);
+            rust.rust_site_scope.insert(ext.file_path.clone(), scope);
         }
         if !ext.rust_inline_modules.is_empty() {
-            self.rust_inline_modules.insert(
+            self.rust_mut().rust_inline_modules.insert(
                 ext.file_path.clone(),
                 ext.rust_inline_modules.iter().cloned().collect(),
             );
         }
         if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
-            self.go_package_by_file
+            let dir = Self::parent_dir(&ext.file_path);
+            let go = self.go_mut();
+            go.go_package_by_file
                 .insert(ext.file_path.clone(), pkg.to_string());
             if ext.go_build_constrained {
-                self.go_constrained_files.insert(ext.file_path.clone());
+                go.go_constrained_files.insert(ext.file_path.clone());
             }
-            let dir = Self::parent_dir(&ext.file_path);
             for sym in &ext.symbols {
                 if sym.kind == SymbolKind::File {
                     continue;
@@ -1134,24 +1143,24 @@ impl Resolver {
                 if !file_level {
                     continue;
                 }
-                self.go_package_symbols
+                go.go_package_symbols
                     .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
                     .or_default()
                     .push((ext.file_path.clone(), sym.qualified_name.clone(), sym.kind));
             }
             for sym in &ext.symbols {
                 if sym.kind == SymbolKind::Method && Self::go_name_is_unexported(&sym.name) {
-                    self.go_package_methods
+                    go.go_package_methods
                         .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
                         .or_default()
                         .push((ext.file_path.clone(), sym.qualified_name.clone()));
                 }
             }
             if index_go_model {
-                self.go_model.index(ext, &dir, pkg);
+                go.go_model.index(ext, &dir, pkg);
             }
             for name in ext.go_member_names.iter().flatten() {
-                self.go_package_member_vetoes
+                go.go_package_member_vetoes
                     .insert((dir.clone(), pkg.to_string(), name.clone()));
             }
         }
@@ -1168,22 +1177,33 @@ impl Resolver {
                 ParseOutcome::Clean | ParseOutcome::Partial { .. }
             ) || ext.go_member_names.is_none())
         {
-            self.go_package_dirs_unvouched
+            self.go_mut()
+                .go_package_dirs_unvouched
                 .insert(Self::parent_dir(&ext.file_path));
         }
-        for alias in &ext.swift_type_aliases {
-            self.swift_type_aliases
-                .entry(alias.name.clone())
-                .or_default()
-                .push(alias.clone());
+        if !ext.swift_type_aliases.is_empty() {
+            let swift = self.swift_mut();
+            for alias in &ext.swift_type_aliases {
+                swift
+                    .swift_type_aliases
+                    .entry(alias.name.clone())
+                    .or_default()
+                    .push(alias.clone());
+            }
         }
-        for fact in &ext.kotlin_fn_facts {
-            self.kotlin_fn_facts
-                .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+        if !ext.kotlin_fn_facts.is_empty() {
+            let jvm = self.jvm_mut();
+            for fact in &ext.kotlin_fn_facts {
+                jvm.kotlin_fn_facts
+                    .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+            }
         }
-        for fact in &ext.cpp_template_fn_facts {
-            self.cpp_template_fn_facts
-                .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+        if !ext.cpp_template_fn_facts.is_empty() {
+            let cpp = self.cpp_mut();
+            for fact in &ext.cpp_template_fn_facts {
+                cpp.cpp_template_fn_facts
+                    .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+            }
         }
         if family == LangFamily::Swift {
             let type_identities: BTreeSet<&str> = ext
@@ -1200,6 +1220,7 @@ impl Resolver {
                 })
                 .map(|sym| sym.qualified_name.as_str())
                 .collect();
+            let swift = self.swift_mut();
             for reference in &ext.references {
                 if reference.kind != ReferenceKind::Type {
                     continue;
@@ -1217,10 +1238,11 @@ impl Resolver {
                     if type_identities.contains(owner) {
                         let bare = owner.rsplit("::").next().unwrap_or(owner);
                         let bare = bare.rsplit('.').next().unwrap_or(bare);
-                        self.swift_type_header_mentions
+                        swift
+                            .swift_type_header_mentions
                             .insert((bare.to_string(), written.clone()));
                     }
-                    *self
+                    *swift
                         .swift_unassigned_type_mentions
                         .entry((ext.file_path.clone(), owner.to_string(), written))
                         .or_insert(0) += 1;
@@ -1228,14 +1250,17 @@ impl Resolver {
             }
         }
         if let Some(package) = ext.jvm_package.as_deref() {
-            self.jvm_package_by_file
-                .insert(ext.file_path.clone(), package.to_string());
-            for sym in &ext.symbols {
-                if sym.kind != SymbolKind::File {
-                    self.jvm_package_symbols
-                        .entry((package.to_string(), sym.name.clone()))
-                        .or_default()
-                        .insert(ext.file_path.clone());
+            {
+                let jvm = self.jvm_mut();
+                jvm.jvm_package_by_file
+                    .insert(ext.file_path.clone(), package.to_string());
+                for sym in &ext.symbols {
+                    if sym.kind != SymbolKind::File {
+                        jvm.jvm_package_symbols
+                            .entry((package.to_string(), sym.name.clone()))
+                            .or_default()
+                            .insert(ext.file_path.clone());
+                    }
                 }
             }
             if let Some(package) = Package::new(package) {
@@ -1247,10 +1272,13 @@ impl Resolver {
         if ext.language == "swift" {
             let modules = self.swift_modules_of(&ext.file_path);
             if !modules.is_empty() {
-                self.swift_module_by_file
+                let swift = self.swift_mut();
+                swift
+                    .swift_module_by_file
                     .insert(ext.file_path.clone(), modules.clone());
                 for module in &modules {
-                    self.swift_module_files
+                    swift
+                        .swift_module_files
                         .entry(module.clone())
                         .or_default()
                         .insert(ext.file_path.clone());
@@ -1265,7 +1293,8 @@ impl Resolver {
                         if !file_level || !sym.is_exported {
                             continue;
                         }
-                        self.swift_module_symbols
+                        swift
+                            .swift_module_symbols
                             .entry((module.clone(), sym.name.clone()))
                             .or_default()
                             .push((ext.file_path.clone(), sym.qualified_name.clone(), sym.kind));
@@ -1339,7 +1368,8 @@ impl Resolver {
             }
             let sid = self.interner.intern_str(&scope);
             let nid = self.interner.intern_str(&name);
-            self.rust_local_bindings
+            self.rust_mut()
+                .rust_local_bindings
                 .insert((file_id, sid, nid), compressed);
         }
     }
@@ -1391,7 +1421,14 @@ impl Resolver {
         let ext_rust_dep_roots = (ext.language == "rust")
             .then(|| {
                 devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, &ext.file_path)
-                    .and_then(|m| self.rust_crate_dep_roots.get(&m.dir))
+                    .and_then(|m| {
+                        deps::opt_map_get(
+                            self.rust.as_deref(),
+                            deps::TableId::RustCrateDepRoots,
+                            |r| &r.rust_crate_dep_roots,
+                            &m.dir,
+                        )
+                    })
                     .cloned()
             })
             .flatten();
@@ -1449,7 +1486,8 @@ impl Resolver {
         // Before this file's imports are read: they consult it.
         let search_path = self.search_dirs_of(ext);
         if !search_path.entries.is_empty() {
-            self.py_search_dirs
+            self.python_mut()
+                .py_search_dirs
                 .insert(ext.file_path.clone(), search_path);
         }
         // A Python import written inside a function or class body binds a
@@ -1521,7 +1559,7 @@ impl Resolver {
                         })
                         .unwrap_or(name.as_str());
                     if ext.language == "rust" && local != name && local != "." && local != "_" {
-                        self.rust_aliased_names.insert(local.to_string());
+                        self.rust_mut().rust_aliased_names.insert(local.to_string());
                     }
                     let spec = Self::import_spec_for_name(&imp.module_specifier, name);
                     // A Swift kinded import (`import struct Foundation.Date`)
@@ -1590,8 +1628,7 @@ impl Resolver {
                     let via_reexport = (!declares_name)
                         .then(|| {
                             direct.as_deref().and_then(|file| {
-                                self.reexport_chains
-                                    .get(&format!("{file}::{name}"))
+                                self.reexport_chains_get(file, name)
                                     .and_then(|terminal| {
                                         terminal.rsplit_once("::").map(|(f, declared)| {
                                             (f.to_string(), declared.to_string())
@@ -1827,7 +1864,12 @@ impl Resolver {
                     // `import_bindings`.
                     let glob_pos = imp.span.start_byte;
                     let rust_scope = if ext.language == "rust" {
-                        self.rust_site_scope.get(&ext.file_path)
+                        deps::opt_map_get(
+                            self.rust.as_deref(),
+                            deps::TableId::RustSiteScope,
+                            |r| &r.rust_site_scope,
+                            &ext.file_path,
+                        )
                     } else {
                         None
                     };
@@ -1863,18 +1905,21 @@ impl Resolver {
                             for &name_id in syms {
                                 let name = self.resolve_str(name_id);
                                 if ext.language == "rust" {
-                                    let visible = self
-                                        .rust_site_scope
-                                        .get(file)
-                                        .filter(|scope| scope.is_known())
-                                        .and_then(|scope| scope.root_decl(name))
-                                        .is_some_and(|decl| {
-                                            self.rust_decl_is_visible_to(
-                                                &ext.file_path,
-                                                file,
-                                                &decl.vis,
-                                            )
-                                        });
+                                    let visible = deps::opt_map_get(
+                                        self.rust.as_deref(),
+                                        deps::TableId::RustSiteScope,
+                                        |r| &r.rust_site_scope,
+                                        file,
+                                    )
+                                    .filter(|scope| scope.is_known())
+                                    .and_then(|scope| scope.root_decl(name))
+                                    .is_some_and(|decl| {
+                                        self.rust_decl_is_visible_to(
+                                            &ext.file_path,
+                                            file,
+                                            &decl.vis,
+                                        )
+                                    });
                                     if shadowed(name) || !visible {
                                         continue;
                                     }
@@ -1888,7 +1933,7 @@ impl Resolver {
                         }
                         if ext.language == "rust"
                             && self
-                                .rust_module_graph
+                                .rust_module_graph()
                                 .is_path_attr_child(&ext.file_path, file)
                         {
                             for (name, declarer) in self.rust_scope_published(file) {
@@ -1923,34 +1968,40 @@ impl Resolver {
                     // the same population `swift_module_symbols` holds —
                     // so a method of some type cannot become a bare callee.
                     if let Some(module) = self.swift_module_named_by(&imp.module_specifier) {
-                        for ((owner, name), decls) in self.swift_module_symbols.iter() {
-                            if owner != module {
-                                continue;
+                        if let Some(swift) = self.swift.as_deref() {
+                            for ((owner, name), decls) in swift.swift_module_symbols.iter() {
+                                if owner != module {
+                                    continue;
+                                }
+                                let others: Vec<_> = decls
+                                    .iter()
+                                    .filter(|(path, symbol, _)| {
+                                        path != &ext.file_path
+                                            && self.candidate_is_visible_from(
+                                                LangFamily::Swift,
+                                                &ext.file_path,
+                                                path,
+                                                symbol,
+                                            )
+                                    })
+                                    .collect();
+                                if others.len() != 1 {
+                                    continue;
+                                }
+                                let (file, _, _) = others[0];
+                                // The importing file's own module shadows what an
+                                // import brings in under the same name.
+                                if self.own_module_declares(&ext.file_path, name) {
+                                    continue;
+                                }
+                                file_bindings
+                                    .entry(name.clone())
+                                    .or_insert_with(|| (file.clone(), name.clone()));
                             }
-                            let others: Vec<_> = decls
-                                .iter()
-                                .filter(|(path, symbol, _)| {
-                                    path != &ext.file_path
-                                        && self.candidate_is_visible_from(
-                                            LangFamily::Swift,
-                                            &ext.file_path,
-                                            path,
-                                            symbol,
-                                        )
-                                })
-                                .collect();
-                            if others.len() != 1 {
-                                continue;
-                            }
-                            let (file, _, _) = others[0];
-                            // The importing file's own module shadows what an
-                            // import brings in under the same name.
-                            if self.own_module_declares(&ext.file_path, name) {
-                                continue;
-                            }
-                            file_bindings
-                                .entry(name.clone())
-                                .or_insert_with(|| (file.clone(), name.clone()));
+                        } else {
+                            deps::record_bucket(deps::whole_bucket_id(
+                                deps::TableId::SwiftModuleSymbols,
+                            ));
                         }
                     }
                 }
@@ -2024,29 +2075,41 @@ impl Resolver {
         }
         for (name, targets) in targets_by_name {
             if targets.len() > 1 && !module_imported.contains(name) {
-                self.python_ambiguous_scoped_imports
+                self.python_mut()
+                    .python_ambiguous_scoped_imports
                     .insert((ext.file_path.clone(), name.to_string()));
             }
         }
-        for (scope, names) in file_scoped {
-            self.python_scoped_import_bindings
-                .insert((ext.file_path.clone(), scope), names);
+        if !file_scoped.is_empty() {
+            let py = self.python_mut();
+            for (scope, names) in file_scoped {
+                py.python_scoped_import_bindings
+                    .insert((ext.file_path.clone(), scope), names);
+            }
         }
         for (name, target_opt) in rust_glob_proposals {
             if let Some(target) = target_opt {
                 file_bindings.entry(name).or_insert(target);
             }
         }
-        for ((at, local), target) in file_rust_targets {
-            self.rust_import_targets
-                .insert((ext.file_path.clone(), at, local), target);
+        if !file_rust_targets.is_empty() {
+            let rust = self.rust_mut();
+            for ((at, local), target) in file_rust_targets {
+                rust.rust_import_targets
+                    .insert((ext.file_path.clone(), at, local), target);
+            }
         }
         let mut file_cargo_external_roots: BTreeSet<String> = BTreeSet::new();
         if ext.language == "rust" {
             if let Some(manifest) =
                 devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, &ext.file_path)
             {
-                if let Some(deps_map) = self.rust_crate_dep_roots.get(&manifest.dir) {
+                if let Some(deps_map) = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustCrateDepRoots,
+                    |r| &r.rust_crate_dep_roots,
+                    &manifest.dir,
+                ) {
                     let excluded_deps: BTreeSet<&str> = manifest
                         .dependencies
                         .iter()
@@ -2077,16 +2140,21 @@ impl Resolver {
                 }
             }
         }
+        let file_id = self.interner.intern_path(&ext.file_path);
         if !file_external.is_empty() {
-            self.external_imports
-                .insert(ext.file_path.clone(), file_external);
+            let interned: BTreeMap<SymbolStrId, SymbolStrId> = file_external
+                .into_iter()
+                .map(|(k, v)| (self.interner.intern_str(&k), self.interner.intern_str(&v)))
+                .collect();
+            self.external_imports.insert(file_id, interned);
         }
         if !file_external_roots.is_empty() {
             self.external_module_roots
                 .insert(ext.file_path.clone(), file_external_roots);
         }
         if !file_cargo_external_roots.is_empty() {
-            self.rust_cargo_external_roots
+            self.rust_mut()
+                .rust_cargo_external_roots
                 .insert(ext.file_path.clone(), file_cargo_external_roots);
         }
         if !file_local_roots.is_empty() {
@@ -2094,8 +2162,11 @@ impl Resolver {
                 .insert(ext.file_path.clone(), file_local_roots);
         }
         if !file_local_gap.is_empty() {
-            self.unindexed_local_imports
-                .insert(ext.file_path.clone(), file_local_gap);
+            let interned: BTreeMap<SymbolStrId, SymbolStrId> = file_local_gap
+                .into_iter()
+                .map(|(k, v)| (self.interner.intern_str(&k), self.interner.intern_str(&v)))
+                .collect();
+            self.unindexed_local_imports.insert(file_id, interned);
         }
         for (local, declared) in file_values {
             // A later whole-module import of the same local name replaces
@@ -2104,12 +2175,14 @@ impl Resolver {
                 .get(&local)
                 .is_some_and(|(target, _): &(String, String)| target == &declared.0);
             if still_value {
+                let local_id = self.interner.intern_str(&local);
+                let target_file_id = self.interner.intern_path(&declared.0);
+                let target_sym_id = self.interner.intern_str(&declared.1);
                 self.value_imports
-                    .insert((ext.file_path.clone(), local), declared);
+                    .insert((file_id, local_id), (target_file_id, target_sym_id));
             }
         }
         if !file_bindings.is_empty() {
-            let file_id = self.interner.intern_path(&ext.file_path);
             let interned_bindings: BTreeMap<SymbolStrId, (PathId, SymbolStrId)> = file_bindings
                 .into_iter()
                 .map(|(local, (target_file, target_sym))| {
@@ -2125,7 +2198,8 @@ impl Resolver {
             self.import_bindings.insert(file_id, interned_bindings);
         }
         if !file_path_modules.is_empty() {
-            self.path_module_bindings
+            self.python_mut()
+                .path_module_bindings
                 .insert(ext.file_path.clone(), file_path_modules);
         }
 
@@ -2133,39 +2207,39 @@ impl Resolver {
         let imported = self.imported_keys(ext);
         self.imported_names.extend(imported);
         if family == LangFamily::Python {
+            let py = self.python_mut();
             let binds = pytypes::python_import_binds(ext);
             if !binds.is_empty() {
-                self.python_import_binds
-                    .insert(ext.file_path.clone(), binds);
+                py.python_import_binds.insert(ext.file_path.clone(), binds);
             }
             for callable in pytypes::python_decorated_callables(ext) {
-                self.python_decorated
+                py.python_decorated
                     .insert((ext.file_path.clone(), callable));
             }
             for (key, encloser) in pytypes::python_class_enclosers(ext) {
-                self.python_class_enclosers
+                py.python_class_enclosers
                     .entry(key)
                     .or_default()
                     .push(encloser);
             }
             if let Some(facts) = ext.py_facts.as_ref().filter(|f| !f.capped) {
-                self.py_facts_extracted.insert(ext.file_path.clone());
+                py.py_facts_extracted.insert(ext.file_path.clone());
                 for item in &facts.local_rebindings {
-                    self.py_local_rebindings.insert((
+                    py.py_local_rebindings.insert((
                         ext.file_path.clone(),
                         item.scope.clone(),
                         item.name.clone(),
                     ));
                 }
                 for item in &facts.multi_bound_locals {
-                    self.py_multi_bound_locals.insert((
+                    py.py_multi_bound_locals.insert((
                         ext.file_path.clone(),
                         item.scope.clone(),
                         item.name.clone(),
                     ));
                 }
                 for item in &facts.callable_params {
-                    self.py_callable_params.insert((
+                    py.py_callable_params.insert((
                         ext.file_path.clone(),
                         item.scope.clone(),
                         item.name.clone(),
@@ -2173,7 +2247,7 @@ impl Resolver {
                 }
                 for item in &facts.attr_assigns {
                     if let Some(scope) = &item.scope {
-                        self.py_attr_assigns
+                        py.py_attr_assigns
                             .entry((ext.file_path.clone(), scope.clone(), item.target.clone()))
                             .or_default()
                             .push((item.receiver.clone(), item.attribute.clone()));
@@ -2183,7 +2257,7 @@ impl Resolver {
                     if let Some(scope) = &item.scope {
                         let arity = item.targets.len();
                         for (index, target) in item.targets.iter().enumerate() {
-                            self.py_tuple_unpacks
+                            py.py_tuple_unpacks
                                 .entry((ext.file_path.clone(), scope.clone(), target.clone()))
                                 .or_default()
                                 .push((item.callee.clone(), index, arity));
@@ -2191,21 +2265,21 @@ impl Resolver {
                     }
                 }
                 for item in &facts.return_shapes {
-                    self.py_return_shapes
+                    py.py_return_shapes
                         .entry((ext.file_path.clone(), item.function_qname.clone()))
                         .or_default()
                         .push(item.clone());
                 }
                 for item in &facts.pytest_fixtures {
-                    self.py_fixtures
+                    py.py_fixtures
                         .entry((ext.file_path.clone(), item.fixture_name.clone()))
                         .or_default()
                         .push(item.function_qname.clone());
-                    self.py_fixture_functions
+                    py.py_fixture_functions
                         .insert((ext.file_path.clone(), item.function_qname.clone()));
                 }
                 for item in &facts.pytest_parametrize {
-                    let entry = self
+                    let entry = py
                         .py_parametrized_params
                         .entry((ext.file_path.clone(), item.target_qname.clone()))
                         .or_insert_with(|| (BTreeSet::new(), false));
@@ -2265,6 +2339,7 @@ impl Resolver {
                 .unwrap_or(&reference.name);
             if family == LangFamily::Python && !reference.name.is_empty() {
                 let bases = self
+                    .python_mut()
                     .python_bases
                     .entry((ext.file_path.clone(), subtype.to_string()))
                     .or_default();
@@ -2507,7 +2582,8 @@ impl Resolver {
                                     && reference.span.end_byte <= call.span.end_byte
                             })
                     }) {
-                        self.kotlin_binding_type_args
+                        self.jvm_mut()
+                            .kotlin_binding_type_args
                             .entry((
                                 ext.file_path.clone(),
                                 scope.to_string(),
@@ -2535,12 +2611,13 @@ impl Resolver {
                         scope.to_string(),
                         receiver.to_string(),
                     );
-                    match self.cpp_binding_type_args.get(&key) {
+                    let cpp = self.cpp_mut();
+                    match cpp.cpp_binding_type_args.get(&key) {
                         None => {
-                            self.cpp_binding_type_args.insert(key, Some(cta.clone()));
+                            cpp.cpp_binding_type_args.insert(key, Some(cta.clone()));
                         }
                         Some(Some(existing)) if existing.type_args != cta.type_args => {
-                            self.cpp_binding_type_args.insert(key, None);
+                            cpp.cpp_binding_type_args.insert(key, None);
                         }
                         Some(_) => {}
                     }
@@ -3156,12 +3233,19 @@ impl Resolver {
     /// non-indexed `from numpy import *` is where a bare `zeros` may come from,
     /// so it counts under [`STAR_IMPORT`] exactly as a named import does.
     pub(super) fn names_a_non_local_import(&self, file: &str, name: &str) -> bool {
-        let names = |imports: &deps::TrackedMap<String, BTreeMap<String, String>>| {
-            imports.get(file).is_some_and(|imports| {
-                imports.contains_key(name) || imports.contains_key(STAR_IMPORT)
+        let in_file_map = |imports: Option<&BTreeMap<SymbolStrId, SymbolStrId>>| {
+            imports.is_some_and(|imports| {
+                self.interner
+                    .lookup_str(name)
+                    .is_some_and(|id| imports.contains_key(&id))
+                    || self
+                        .interner
+                        .lookup_str(STAR_IMPORT)
+                        .is_some_and(|id| imports.contains_key(&id))
             })
         };
-        names(&self.external_imports) || names(&self.unindexed_local_imports)
+        in_file_map(self.external_imports_file(file))
+            || in_file_map(self.unindexed_local_imports_file(file))
     }
 
     /// The `(file, declared name)` a default import of `target` binds.
@@ -3174,8 +3258,7 @@ impl Resolver {
     pub(super) fn default_binding(&self, target: &str, local: &str) -> (String, String) {
         if let Some(declared) = self.default_exports.get(target) {
             if let Some((file, terminal_name)) = self
-                .reexport_chains
-                .get(&format!("{target}::{declared}"))
+                .reexport_chains_get(target, declared)
                 .and_then(|terminal| terminal.rsplit_once("::"))
             {
                 return (file.to_string(), terminal_name.to_string());
@@ -3183,8 +3266,7 @@ impl Resolver {
             return (target.to_string(), declared.clone());
         }
         if let Some((file, declared)) = self
-            .reexport_chains
-            .get(&format!("{target}::default"))
+            .reexport_chains_get(target, "default")
             .and_then(|terminal| terminal.rsplit_once("::"))
         {
             return (file.to_string(), declared.to_string());
@@ -3302,14 +3384,19 @@ impl Resolver {
     ) -> (BTreeMap<String, Option<String>>, bool) {
         use super::rust_site_scope::RustVis;
         let mut published: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut complete = !self.rust_opaque_publishers.contains(file);
+        let mut complete = !deps::opt_set_contains(
+            self.rust.as_deref(),
+            deps::TableId::RustOpaquePublishers,
+            |r| &r.rust_opaque_publishers,
+            file,
+        );
         let mut visited: BTreeSet<String> = BTreeSet::new();
         let mut pending: Vec<String> = Vec::new();
         let mut root_blocked: BTreeSet<String> = BTreeSet::new();
 
         let sees_private = |target: &str| {
             matches!(
-                self.rust_module_graph.check_vis(
+                self.rust_module_graph().check_vis(
                     importer,
                     &self.rust_caller_inline_chain(importer, glob_site),
                     target,
@@ -3323,17 +3410,24 @@ impl Resolver {
 
         let push_globs_of = |node: &str, out: &mut Vec<String>| {
             out.extend(
-                self.rust_module_globs
-                    .get(node)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
-            for entry in self
-                .rust_restricted_module_globs
-                .get(node)
+                deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustModuleGlobs,
+                    |r| &r.rust_module_globs,
+                    node,
+                )
                 .into_iter()
                 .flatten()
+                .cloned(),
+            );
+            for entry in deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustRestrictedModuleGlobs,
+                |r| &r.rust_restricted_module_globs,
+                node,
+            )
+            .into_iter()
+            .flatten()
             {
                 if self.rust_restricted_glob_visible_to(importer, glob_site, entry) {
                     out.push(entry.target.clone());
@@ -3341,11 +3435,15 @@ impl Resolver {
             }
             if sees_private(node) {
                 out.extend(
-                    self.rust_scope_globs
-                        .get(node)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
+                    deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustScopeGlobs,
+                        |r| &r.rust_scope_globs,
+                        node,
+                    )
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
                 );
             }
         };
@@ -3358,7 +3456,15 @@ impl Resolver {
                                   pub_map: &mut BTreeMap<String, Option<String>>,
                                   merge_into_pub: bool| {
             if sees_private(holder) {
-                for (name, target) in self.rust_scope_named.get(holder).into_iter().flatten() {
+                for (name, target) in deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustScopeNamed,
+                    |r| &r.rust_scope_named,
+                    holder,
+                )
+                .into_iter()
+                .flatten()
+                {
                     blocked.insert(name.clone());
                     if merge_into_pub {
                         pub_map
@@ -3373,81 +3479,90 @@ impl Resolver {
                 }
             }
             let prefix = format!("{holder}::");
-            for (full_key, _) in self
-                .rust_restricted_claims
-                .range::<str, _>((
-                    std::ops::Bound::Included(prefix.as_str()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .take_while(|k| k.starts_with(&prefix))
-                .map(|k| (k, ()))
-            {
-                if let Some(name) = full_key.strip_prefix(&prefix) {
-                    if !name.contains("::") {
+            if let Some(rust) = self.rust.as_deref() {
+                for (full_key, _) in rust
+                    .rust_restricted_claims
+                    .range::<str, _>((
+                        std::ops::Bound::Included(prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|k| k.starts_with(&prefix))
+                    .map(|k| (k, ()))
+                {
+                    if let Some(name) = full_key.strip_prefix(&prefix) {
+                        if !name.contains("::") {
+                            blocked.insert(name.to_string());
+                        }
+                    }
+                }
+            } else {
+                deps::record_bucket(deps::whole_bucket_id(deps::TableId::RustRestrictedClaims));
+            }
+            deps::record_bucket(deps::whole_bucket_id(TableId::ReexportChains));
+            if let Some(holder_id) = self.interner.lookup_path(holder) {
+                for (&(_, name_id), &terminal_id) in self
+                    .reexport_chains
+                    .as_untracked()
+                    .range((holder_id, SymbolStrId::MIN)..=(holder_id, SymbolStrId::MAX))
+                {
+                    let name = self.resolve_str(name_id);
+                    if name.is_empty() || name.contains("::") || name == "*" {
+                        continue;
+                    }
+                    let terminal = self.resolve_str(terminal_id);
+                    if let Some((term_file, term_name)) = terminal.rsplit_once("::") {
+                        if !self.rust_declared_file_level(term_file, term_name) {
+                            continue;
+                        }
                         blocked.insert(name.to_string());
+                        if merge_into_pub {
+                            pub_map
+                                .entry(name.to_string())
+                                .and_modify(|seen| {
+                                    if seen.as_deref() != Some(term_file) {
+                                        *seen = None;
+                                    }
+                                })
+                                .or_insert_with(|| Some(term_file.to_string()));
+                        }
                     }
                 }
             }
-            for (k, terminal) in self
-                .reexport_chains
-                .range::<str, _>((
-                    std::ops::Bound::Included(prefix.as_str()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .take_while(|(k, _)| k.starts_with(&prefix))
-            {
-                let Some(name) = k.strip_prefix(&prefix) else {
-                    continue;
-                };
-                if name.is_empty() || name.contains("::") || name == "*" {
-                    continue;
-                }
-                if let Some((term_file, term_name)) = terminal.rsplit_once("::") {
-                    if !self.rust_declared_file_level(term_file, term_name) {
+            if let Some(rust) = self.rust.as_deref() {
+                for (k, _hop) in rust
+                    .rust_restricted_reexports
+                    .range::<str, _>((
+                        std::ops::Bound::Included(prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(k, _)| k.starts_with(&prefix))
+                {
+                    let Some(name) = k.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    if name.is_empty() || name.contains("::") {
                         continue;
                     }
                     blocked.insert(name.to_string());
                     if merge_into_pub {
-                        pub_map
-                            .entry(name.to_string())
-                            .and_modify(|seen| {
-                                if seen.as_deref() != Some(term_file) {
-                                    *seen = None;
-                                }
-                            })
-                            .or_insert_with(|| Some(term_file.to_string()));
+                        if let Some((term_file, _)) =
+                            self.rust_restricted_terminal_at(importer, glob_site, holder, name)
+                        {
+                            pub_map
+                                .entry(name.to_string())
+                                .and_modify(|seen| {
+                                    if seen.as_deref() != Some(term_file.as_str()) {
+                                        *seen = None;
+                                    }
+                                })
+                                .or_insert_with(|| Some(term_file));
+                        }
                     }
                 }
-            }
-            for (k, _hop) in self
-                .rust_restricted_reexports
-                .range::<str, _>((
-                    std::ops::Bound::Included(prefix.as_str()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .take_while(|(k, _)| k.starts_with(&prefix))
-            {
-                let Some(name) = k.strip_prefix(&prefix) else {
-                    continue;
-                };
-                if name.is_empty() || name.contains("::") {
-                    continue;
-                }
-                blocked.insert(name.to_string());
-                if merge_into_pub {
-                    if let Some((term_file, _)) =
-                        self.rust_restricted_terminal_at(importer, glob_site, holder, name)
-                    {
-                        pub_map
-                            .entry(name.to_string())
-                            .and_modify(|seen| {
-                                if seen.as_deref() != Some(term_file.as_str()) {
-                                    *seen = None;
-                                }
-                            })
-                            .or_insert_with(|| Some(term_file));
-                    }
-                }
+            } else {
+                deps::record_bucket(deps::whole_bucket_id(
+                    deps::TableId::RustRestrictedReexports,
+                ));
             }
         };
 
@@ -3457,31 +3572,46 @@ impl Resolver {
         // A `thread_local!` static is a name of its module the symbol table
         // does not hold: present, from no declaration this walk can name. One
         // in the target itself shadows what the target's globs bring.
-        let mut statics: BTreeSet<String> = self
-            .rust_site_scope
-            .get(file)
-            .map(|scope| scope.root_macro_statics().clone())
-            .unwrap_or_default();
+        let mut statics: BTreeSet<String> = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |r| &r.rust_site_scope,
+            file,
+        )
+        .map(|scope| scope.root_macro_statics().clone())
+        .unwrap_or_default();
 
         while let Some(globbed) = pending.pop() {
             if !visited.insert(globbed.clone()) {
                 continue;
             }
-            if self.rust_opaque_publishers.contains(&globbed) {
+            if deps::opt_set_contains(
+                self.rust.as_deref(),
+                deps::TableId::RustOpaquePublishers,
+                |r| &r.rust_opaque_publishers,
+                &globbed,
+            ) {
                 complete = false;
             }
-            let Some(globbed_scope) = self.rust_site_scope.get(&globbed).filter(|s| s.is_known())
-            else {
+            let Some(globbed_scope) = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |r| &r.rust_site_scope,
+                &globbed,
+            )
+            .filter(|s| s.is_known()) else {
                 complete = false;
                 continue;
             };
             for &name_id in self.file_symbols_get(&globbed).into_iter().flatten() {
                 let name = self.resolve_str(name_id);
                 if root_blocked.contains(name)
-                    || Self::glob_name_collides(
-                        &self.rust_restricted_claims,
-                        &format!("{file}::{name}"),
-                    )
+                    || self.rust.as_deref().is_some_and(|r| {
+                        Self::glob_name_collides(
+                            &r.rust_restricted_claims,
+                            &format!("{file}::{name}"),
+                        )
+                    })
                 {
                     continue;
                 }
@@ -3506,10 +3636,12 @@ impl Resolver {
             record_explicit_of(&globbed, &mut sub_blocked, &mut sub_explicit, true);
             for (name, target_opt) in sub_explicit {
                 if root_blocked.contains(&name)
-                    || Self::glob_name_collides(
-                        &self.rust_restricted_claims,
-                        &format!("{file}::{name}"),
-                    )
+                    || self.rust.as_deref().is_some_and(|r| {
+                        Self::glob_name_collides(
+                            &r.rust_restricted_claims,
+                            &format!("{file}::{name}"),
+                        )
+                    })
                 {
                     continue;
                 }
@@ -3585,11 +3717,13 @@ impl Resolver {
     ) -> bool {
         const NAME: &str = "thread_local";
         let key = self.rust_crate_key(file);
-        let Some(env) = self
-            .rust_crate_macros
-            .get(&key)
-            .filter(|env| env.complete && !env.macro_use)
-        else {
+        let Some(env) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustCrateMacros,
+            |r| &r.rust_crate_macros,
+            &key,
+        )
+        .filter(|env| env.complete && !env.macro_use) else {
             return false;
         };
         if !env.prelude_binds(NAME)
@@ -3623,7 +3757,12 @@ impl Resolver {
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
         {
-            let scope = self.rust_site_scope.get(&ext.file_path);
+            let scope = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |r| &r.rust_site_scope,
+                &ext.file_path,
+            );
             for import in ext
                 .imports
                 .iter()
@@ -3658,7 +3797,12 @@ impl Resolver {
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
         {
-            let scope = self.rust_site_scope.get(&ext.file_path);
+            let scope = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |r| &r.rust_site_scope,
+                &ext.file_path,
+            );
             for import in ext
                 .imports
                 .iter()
@@ -3714,7 +3858,15 @@ impl Resolver {
     /// `use super::*;` brought in.
     pub(super) fn rust_scope_published(&self, file: &str) -> BTreeMap<String, Option<String>> {
         let mut scope: BTreeMap<String, Option<String>> = BTreeMap::new();
-        for (name, target) in self.rust_scope_named.get(file).into_iter().flatten() {
+        for (name, target) in deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustScopeNamed,
+            |r| &r.rust_scope_named,
+            file,
+        )
+        .into_iter()
+        .flatten()
+        {
             scope
                 .entry(name.clone())
                 .and_modify(|seen| {
@@ -3724,7 +3876,15 @@ impl Resolver {
                 })
                 .or_insert_with(|| Some(target.clone()));
         }
-        for globbed in self.rust_scope_globs.get(file).into_iter().flatten() {
+        for globbed in deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustScopeGlobs,
+            |r| &r.rust_scope_globs,
+            file,
+        )
+        .into_iter()
+        .flatten()
+        {
             let mut merge = |name: &str, declarer: Option<String>| {
                 scope
                     .entry(name.to_string())
@@ -3848,7 +4008,7 @@ impl Resolver {
                 // children in their own directory; any other file in `dir/stem`.
                 let base = if matches!(stem, "lib" | "main" | "mod")
                     || declared_roots.contains(ext.file_path.as_str())
-                    || self.rust_module_graph.is_mod_base_root(&ext.file_path)
+                    || self.rust_module_graph().is_mod_base_root(&ext.file_path)
                 {
                     dir
                 } else {
@@ -4041,7 +4201,12 @@ impl Resolver {
             .collect();
         let mut out = BTreeMap::new();
         for ext in by_file.values() {
-            let Some(scope) = self.rust_site_scope.get(&ext.file_path) else {
+            let Some(scope) = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |r| &r.rust_site_scope,
+                &ext.file_path,
+            ) else {
                 continue;
             };
             for imp in ext.imports.iter().filter(|imp| {
@@ -4095,10 +4260,21 @@ impl Resolver {
             if !visited.insert(file) {
                 continue;
             }
-            if self.rust_opaque_publishers.contains(file) {
+            if deps::opt_set_contains(
+                self.rust.as_deref(),
+                deps::TableId::RustOpaquePublishers,
+                |r| &r.rust_opaque_publishers,
+                file,
+            ) {
                 return None;
             }
-            let scope = self.rust_site_scope.get(file).filter(|s| s.is_known())?;
+            let scope = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |r| &r.rust_site_scope,
+                file,
+            )
+            .filter(|s| s.is_known())?;
             let ext = by_file.get(file)?;
             // A glob that is not a `pub use` is private to the module, yet a
             // descendant that globs the module sees what it brought in.
@@ -4142,11 +4318,15 @@ impl Resolver {
                 names.insert(name.clone(), None);
             }
             pending.extend(
-                self.rust_module_globs
-                    .get(file)
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
+                deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustModuleGlobs,
+                    |r| &r.rust_module_globs,
+                    file,
+                )
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
             );
         }
         Some(names)
@@ -4160,11 +4340,13 @@ impl Resolver {
         if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
             return true;
         }
-        let Some(scope) = self
-            .rust_site_scope
-            .get(&ext.file_path)
-            .filter(|s| s.is_known())
-        else {
+        let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |r| &r.rust_site_scope,
+            &ext.file_path,
+        )
+        .filter(|s| s.is_known()) else {
             return true;
         };
         let Some(spec) = export.module_specifier.as_deref() else {
@@ -4306,7 +4488,13 @@ impl Resolver {
             .iter()
             .map(|(&file_id, names)| {
                 let file = self.resolve_path(file_id);
-                let is_rust = file.ends_with(".rs") || self.rust_site_scope.contains_key(file);
+                let is_rust = file.ends_with(".rs")
+                    || deps::opt_map_contains_key(
+                        self.rust.as_deref(),
+                        deps::TableId::RustSiteScope,
+                        |r| &r.rust_site_scope,
+                        file,
+                    );
                 if !is_rust {
                     return (
                         file.to_string(),
@@ -4325,10 +4513,15 @@ impl Resolver {
                 (file.to_string(), filtered)
             })
             .collect();
+        let empty_claims = BTreeSet::new();
+        let restricted_claims = self
+            .rust
+            .as_deref()
+            .map_or(&empty_claims, |r| r.rust_restricted_claims.as_untracked());
         let cutoff = Self::expand_glob_hops_with_claims(
             &mut hops,
             &globs,
-            self.rust_restricted_claims.as_untracked(),
+            restricted_claims,
             &mut collisions,
             &glob_symbols,
             Self::REEXPORT_GLOB_MAX_HOPS,

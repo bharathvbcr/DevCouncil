@@ -505,22 +505,38 @@ const UNIVERSE_FUNCS: &[&str] = &[
 
 impl Resolver {
     fn go_dir_incomplete(&self, dir: &str) -> bool {
-        self.go_model.incomplete_dirs.contains(dir) || self.go_package_dirs_unvouched.contains(dir)
+        deps::opt_set_contains(
+            self.go.as_deref(),
+            TableId::GoModelIncompleteDirs,
+            |g| &g.go_model.incomplete_dirs,
+            dir,
+        ) || deps::opt_set_contains(
+            self.go.as_deref(),
+            TableId::GoPackageDirsUnvouched,
+            |g| &g.go_package_dirs_unvouched,
+            dir,
+        )
     }
 
     fn go_pkg_of_file(&self, file: &str) -> Option<PkgKey> {
-        let package = self.go_package_by_file.get(file)?;
+        let package = deps::opt_map_get(
+            self.go.as_deref(),
+            TableId::GoPackageByFile,
+            |g| &g.go_package_by_file,
+            file,
+        )?;
         Some((Self::parent_dir(file), package.clone()))
     }
 
     /// The imports of `file`, local name to target, resolved once.
     fn go_imports(&self, file: &str) -> Option<&BTreeMap<String, ImportTarget>> {
         deps::record_bucket(deps::bucket_id(TableId::GoModelImports, file));
-        let cell = self.go_model.resolved_imports.get(file)?;
+        let go_model = &self.go.as_deref()?.go_model;
+        let cell = go_model.resolved_imports.get(file)?;
         let (imports, captured) = cell.get_or_init(|| {
             let guard = deps::DepRecordGuard::push();
             let mut out = BTreeMap::new();
-            for (alias, spec) in self.go_model.imports.get(file).into_iter().flatten() {
+            for (alias, spec) in go_model.imports.get(file).into_iter().flatten() {
                 if matches!(alias.as_deref(), Some("_") | Some(".")) {
                     continue;
                 }
@@ -567,7 +583,14 @@ impl Resolver {
 
     /// The single declaration of `name` in `pkg`, visible from `from`.
     fn go_type_info(&self, pkg: &PkgKey, name: &str, from: &str) -> Option<&TypeInfo> {
-        let hits = self.go_model.pkgs.get(pkg)?.types.get(name)?;
+        let hits = deps::opt_map_get(
+            self.go.as_deref(),
+            TableId::GoModelPkgs,
+            |g| &g.go_model.pkgs,
+            pkg,
+        )?
+        .types
+        .get(name)?;
         let from_test = from.ends_with("_test.go");
         let mut visible = hits
             .iter()
@@ -629,11 +652,13 @@ impl Resolver {
                             return Ty::Unknown;
                         }
                         if let Some(key) = self.go_pkg_of_file(cx.file) {
-                            if self
-                                .go_model
-                                .pkgs
-                                .get(&key)
-                                .is_some_and(|pkg| pkg.types.contains_key(name.as_str()))
+                            if deps::opt_map_get(
+                                self.go.as_deref(),
+                                TableId::GoModelPkgs,
+                                |g| &g.go_model.pkgs,
+                                &key,
+                            )
+                            .is_some_and(|pkg| pkg.types.contains_key(name.as_str()))
                             {
                                 let args = resolved_args(nodes);
                                 return self.go_named_within(cx, &key, name, args, depth, nodes);
@@ -809,7 +834,12 @@ impl Resolver {
                             .cloned()
                             .zip(args.iter().cloned())
                             .collect();
-                        let Some(pkg) = self.go_model.pkgs.get(&key.pkg) else {
+                        let Some(pkg) = deps::opt_map_get(
+                            self.go.as_deref(),
+                            TableId::GoModelPkgs,
+                            |g| &g.go_model.pkgs,
+                            &key.pkg,
+                        ) else {
                             incomplete = true;
                             continue;
                         };
@@ -1045,9 +1075,12 @@ impl Resolver {
 
     /// Method names `ty` has, declared or promoted.
     fn go_method_names(&self, key: &TypeKey, from: &str) -> Arc<BTreeSet<String>> {
+        let Some(go_model) = self.go.as_deref().map(|g| &g.go_model) else {
+            deps::record_bucket(deps::bucket_id(TableId::GoModelPkgs, &key.pkg));
+            return Arc::new(BTreeSet::new());
+        };
         let cache_key = (key.clone(), from.ends_with("_test.go"));
-        if let Some((cached, captured)) = self
-            .go_model
+        if let Some((cached, captured)) = go_model
             .type_method_names
             .lock()
             .ok()
@@ -1066,7 +1099,7 @@ impl Resolver {
                 if !seen.insert(current.clone()) {
                     continue;
                 }
-                let Some(pkg) = self.go_model.pkgs.get(&current.pkg) else {
+                let Some(pkg) = go_model.pkgs.get(&current.pkg) else {
                     continue;
                 };
                 for (type_name, method) in pkg.methods.keys() {
@@ -1104,7 +1137,7 @@ impl Resolver {
         let captured = guard.finish_sorted();
         deps::record_buckets(&captured);
         let names = Arc::new(names);
-        if let Ok(mut cache) = self.go_model.type_method_names.lock() {
+        if let Ok(mut cache) = go_model.type_method_names.lock() {
             cache.insert(cache_key, (Arc::clone(&names), captured));
         }
         names
@@ -1121,10 +1154,13 @@ impl Resolver {
     /// bound of a dispatch edge. An interface with an unexported method is
     /// satisfied only by types of its own package, as Go requires.
     fn go_implementers(&self, iface: &TypeKey, from: &str) -> Option<Arc<Vec<TypeKey>>> {
+        let Some(go_model) = self.go.as_deref().map(|g| &g.go_model) else {
+            deps::record_bucket(deps::bucket_id(TableId::GoModelPkgs, &iface.pkg));
+            return None;
+        };
         let caller_test_dir = from.ends_with("_test.go").then(|| Self::parent_dir(from));
         let cache_key = (iface.clone(), caller_test_dir);
-        if let Some((cached, captured)) = self
-            .go_model
+        if let Some((cached, captured)) = go_model
             .implementers
             .lock()
             .ok()
@@ -1137,7 +1173,7 @@ impl Resolver {
         let computed = self.compute_go_implementers(iface, from).map(Arc::new);
         let captured = guard.finish_sorted();
         deps::record_buckets(&captured);
-        if let Ok(mut cache) = self.go_model.implementers.lock() {
+        if let Ok(mut cache) = go_model.implementers.lock() {
             cache.insert(cache_key, (computed.clone(), captured));
         }
         computed
@@ -1153,7 +1189,11 @@ impl Resolver {
             .any(|method| Self::go_name_is_unexported(&method.name));
         let caller_test_dir = from.ends_with("_test.go").then(|| Self::parent_dir(from));
         let mut out = Vec::new();
-        for (pkg_key, pkg) in self.go_model.pkgs.iter() {
+        let Some(go_model) = self.go.as_deref().map(|g| &g.go_model) else {
+            deps::record_bucket(deps::whole_bucket_id(TableId::GoModelPkgs));
+            return Some(out);
+        };
+        for (pkg_key, pkg) in go_model.pkgs.iter() {
             if same_package_only && *pkg_key != iface.pkg {
                 continue;
             }
@@ -1205,7 +1245,12 @@ impl Resolver {
     /// `depth` is the caller's: a package variable is evaluated through its
     /// initializer, which may name the variable again (`var a = a()`).
     fn go_pkg_member<'a>(&'a self, pkg: &PkgKey, name: &str, from: &str, depth: usize) -> Op<'a> {
-        let Some(go_pkg) = self.go_model.pkgs.get(pkg) else {
+        let Some(go_pkg) = deps::opt_map_get(
+            self.go.as_deref(),
+            TableId::GoModelPkgs,
+            |g| &g.go_model.pkgs,
+            pkg,
+        ) else {
             return Op::Unknown;
         };
         let from_test = from.ends_with("_test.go");
@@ -1350,7 +1395,13 @@ impl Resolver {
             if !matches!(member, Op::Unknown) {
                 return member;
             }
-            if self.go_model.pkgs.get(&pkg).is_some_and(|go_pkg| {
+            if deps::opt_map_get(
+                self.go.as_deref(),
+                TableId::GoModelPkgs,
+                |g| &g.go_model.pkgs,
+                &pkg,
+            )
+            .is_some_and(|go_pkg| {
                 go_pkg.types.contains_key(name) || go_pkg.funcs.contains_key(name)
             }) {
                 // Declared in this package and not readable (ambiguous, or a
@@ -1576,7 +1627,12 @@ impl Resolver {
         // A dot-import puts another package's exported names in this file's
         // scope: a bare type name may be that package's, so nothing here can
         // be identified.
-        if self.go_model.dot_importers.contains(&ext.file_path) {
+        if deps::opt_set_contains(
+            self.go.as_deref(),
+            TableId::GoModelDotImporters,
+            |g| &g.go_model.dot_importers,
+            ext.file_path.as_str(),
+        ) {
             return GoCall::Pass;
         }
         let Some(site) = index
@@ -1670,7 +1726,14 @@ impl Resolver {
         index: &GoFileIndex,
         reference: &devmap_extract::model::ExtractedReference,
     ) -> GoMemberRef {
-        if index.facts.truncated || self.go_model.dot_importers.contains(&ext.file_path) {
+        if index.facts.truncated
+            || deps::opt_set_contains(
+                self.go.as_deref(),
+                TableId::GoModelDotImporters,
+                |g| &g.go_model.dot_importers,
+                ext.file_path.as_str(),
+            )
+        {
             return GoMemberRef::Pass;
         }
         let Some(site) = index

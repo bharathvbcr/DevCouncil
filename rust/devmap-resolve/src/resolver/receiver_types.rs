@@ -238,7 +238,12 @@ impl Resolver {
             .and_then(|s| self.self_type_at(file, LangFamily::Swift, s))
             .map(|owner| owner.rsplit('.').next().unwrap_or(&owner).to_string());
         for _ in 0..4 {
-            let Some(aliases) = self.swift_type_aliases.get(current.as_str()) else {
+            let Some(aliases) = deps::opt_map_get(
+                self.swift.as_deref(),
+                deps::TableId::SwiftTypeAliases,
+                |t| &t.swift_type_aliases,
+                current.as_str(),
+            ) else {
                 return Some(current);
             };
             let member_hits: Vec<&devmap_extract::model::SwiftTypeAlias> = owner_bare
@@ -327,10 +332,7 @@ impl Resolver {
             Some(member) => member?,
             None => self.resolve_factory_callee(LangFamily::Swift, file, scope, source_shape)?,
         };
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?
-            .trim();
+        let written = self.return_types_get(&callee_file, &callee)?.trim();
         // Extract element type from `[T]` or `Array<T>` (refuse optionals and dictionaries).
         let inner = if let Some(body) = written.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
         {
@@ -566,7 +568,12 @@ impl Resolver {
     ) -> Option<String> {
         let (callee_file, callee) =
             self.resolve_factory_callee(LangFamily::Kotlin, file, scope, callee_shape)?;
-        let fact = self.kotlin_fn_facts.get(&(callee_file, callee))?;
+        let fact = deps::opt_map_get(
+            self.jvm.as_deref(),
+            deps::TableId::KotlinFnFacts,
+            |t| &t.kotlin_fn_facts,
+            &(callee_file, callee),
+        )?;
         let raw = fact.lambda_param_types.get(param_idx)?.as_deref()?;
         let nominal = Self::admissible_nominal_type(raw)?;
         if fact.type_params.contains(&nominal) {
@@ -728,19 +735,24 @@ impl Resolver {
                         .as_deref()
                         .or(scope)
                         .and_then(|bscope| {
-                            self.kotlin_binding_type_args.get(&(
-                                file.to_string(),
-                                bscope.to_string(),
-                                binding.name.clone(),
-                            ))
+                            deps::opt_map_get(
+                                self.jvm.as_deref(),
+                                deps::TableId::KotlinBindingTypeArgs,
+                                |t| &t.kotlin_binding_type_args,
+                                &(file.to_string(), bscope.to_string(), binding.name.clone()),
+                            )
                         })
                         .map(value_types::CallTypeArgs::Kotlin),
                     LangFamily::CStyle => {
                         let bscope = binding.scope.as_deref().or(scope).unwrap_or(file);
-                        self.cpp_binding_type_args
-                            .get(&(file.to_string(), bscope.to_string(), binding.name.clone()))
-                            .and_then(Option::as_ref)
-                            .map(value_types::CallTypeArgs::Cpp)
+                        deps::opt_map_get(
+                            self.cpp.as_deref(),
+                            deps::TableId::CppBindingTypeArgs,
+                            |t| &t.cpp_binding_type_args,
+                            &(file.to_string(), bscope.to_string(), binding.name.clone()),
+                        )
+                        .and_then(Option::as_ref)
+                        .map(value_types::CallTypeArgs::Cpp)
                     }
                     _ => None,
                 };
@@ -1075,30 +1087,34 @@ impl Resolver {
             }
         }
 
+        if ext.svelte_store_payloads.is_empty() {
+            return;
+        }
+        let svelte = self.svelte_mut();
         for fact in &ext.svelte_store_payloads {
             match fact.kind {
                 SvelteStorePayloadKind::Binding => {
                     merge_payload(
-                        &mut self.svelte_store_bindings,
+                        &mut svelte.svelte_store_bindings,
                         (ext.file_path.clone(), fact.scope.clone(), fact.name.clone()),
                         &fact.payload_type,
                     );
                 }
                 SvelteStorePayloadKind::StoreType => {
                     merge_payload(
-                        &mut self.svelte_store_types,
+                        &mut svelte.svelte_store_types,
                         (ext.file_path.clone(), fact.name.clone()),
                         &fact.payload_type,
                     );
                     merge_payload(
-                        &mut self.svelte_store_types_by_name,
+                        &mut svelte.svelte_store_types_by_name,
                         fact.name.clone(),
                         &fact.payload_type,
                     );
                 }
                 SvelteStorePayloadKind::Factory => {
                     merge_payload(
-                        &mut self.svelte_store_factories,
+                        &mut svelte.svelte_store_factories,
                         (ext.file_path.clone(), fact.name.clone()),
                         &fact.payload_type,
                     );
@@ -1137,14 +1153,17 @@ impl Resolver {
 
         // 1. Scoped binding in the current function/method.
         if let Some(s) = scope {
-            if let Some(payload) = self
-                .svelte_store_bindings
-                .get(&(
+            if let Some(payload) = deps::opt_map_get(
+                self.svelte.as_deref(),
+                deps::TableId::SvelteStoreBindings,
+                |t| &t.svelte_store_bindings,
+                &(
                     file.to_string(),
                     Some(s.to_string()),
                     store_name.to_string(),
-                ))
-                .and_then(Option::as_deref)
+                ),
+            )
+            .and_then(Option::as_deref)
             {
                 return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
             }
@@ -1167,19 +1186,13 @@ impl Resolver {
         }
 
         // 3. Named import (following re-export chains).
-        if let Some((declaring_file, declared)) = self
-            .value_imports
-            .get(&(file.to_string(), store_name.to_string()))
-        {
+        if let Some((declaring_file, declared)) = self.value_imports_get(file, store_name) {
             if let Some(payload) =
                 self.svelte_store_payload_in_module(declaring_file, declared, depth + 1)
             {
                 return Some(payload);
             }
-            if let Some(terminal) = self
-                .reexport_chains
-                .get(&format!("{declaring_file}::{declared}"))
-            {
+            if let Some(terminal) = self.reexport_chains_get(declaring_file, declared) {
                 if let Some((orig_file, orig_name)) = terminal.rsplit_once("::") {
                     return self.svelte_store_payload_in_module(orig_file, orig_name, depth + 1);
                 }
@@ -1203,10 +1216,13 @@ impl Resolver {
 
         // Direct store binding (`Readable<T>`, `Writable<T>`, `writable<T>`,
         // `readable<T>`, typed `derived`, or module-level `{ subscribe }` object).
-        if let Some(payload) = self
-            .svelte_store_bindings
-            .get(&(file.to_string(), None, name.to_string()))
-            .and_then(Option::as_deref)
+        if let Some(payload) = deps::opt_map_get(
+            self.svelte.as_deref(),
+            deps::TableId::SvelteStoreBindings,
+            |t| &t.svelte_store_bindings,
+            &(file.to_string(), None, name.to_string()),
+        )
+        .and_then(Option::as_deref)
         {
             return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
         }
@@ -1231,14 +1247,17 @@ impl Resolver {
                     self.resolve_factory_callee(LangFamily::JsTs, file, None, shape)
                 {
                     let bare_callee = callee_qn.rsplit("::").next().unwrap_or(&callee_qn);
-                    if let Some(payload) = self
-                        .svelte_store_factories
-                        .get(&(callee_file.clone(), bare_callee.to_string()))
-                        .and_then(Option::as_deref)
+                    if let Some(payload) = deps::opt_map_get(
+                        self.svelte.as_deref(),
+                        deps::TableId::SvelteStoreFactories,
+                        |t| &t.svelte_store_factories,
+                        &(callee_file.clone(), bare_callee.to_string()),
+                    )
+                    .and_then(Option::as_deref)
                     {
                         return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
                     }
-                    if let Some(ret) = self.return_types.get(&(callee_file.clone(), callee_qn)) {
+                    if let Some(ret) = self.return_types_get(&callee_file, &callee_qn) {
                         if let Some(payload) = self.svelte_store_type_payload(&callee_file, ret) {
                             return Some(payload);
                         }
@@ -1268,9 +1287,7 @@ impl Resolver {
                 // Typed object property whose interface declares `prop: Readable<T>`
                 // (e.g., `const diagnosticHealth = diagnostics.health`).
                 let owner_ty = self.receiver_type_for(file, None, obj, None).or_else(|| {
-                    let (decl_file, decl_name) = self
-                        .value_imports
-                        .get(&(file.to_string(), obj.to_string()))?;
+                    let (decl_file, decl_name) = self.value_imports_get(file, obj)?;
                     self.receiver_types_get(decl_file, decl_name)
                         .or_else(|| {
                             self.declared_types_get(decl_file, None, decl_name, DeclaredSlot::Type)
@@ -1281,10 +1298,13 @@ impl Resolver {
                     if let Some(owner_bare) =
                         Self::admissible_nominal_type_for(Some(LangFamily::JsTs), &owner_ty)
                     {
-                        if let Some(payload) = self
-                            .svelte_store_bindings
-                            .get(&(file.to_string(), Some(owner_bare.clone()), prop.to_string()))
-                            .and_then(Option::as_deref)
+                        if let Some(payload) = deps::opt_map_get(
+                            self.svelte.as_deref(),
+                            deps::TableId::SvelteStoreBindings,
+                            |t| &t.svelte_store_bindings,
+                            &(file.to_string(), Some(owner_bare.clone()), prop.to_string()),
+                        )
+                        .and_then(Option::as_deref)
                         {
                             return Self::admissible_nominal_type_for(
                                 Some(LangFamily::JsTs),
@@ -1294,10 +1314,13 @@ impl Resolver {
                         if let Some((owner_file, owner_name)) =
                             self.jsts_type_elsewhere(file, &owner_bare)
                         {
-                            if let Some(payload) = self
-                                .svelte_store_bindings
-                                .get(&(owner_file, Some(owner_name), prop.to_string()))
-                                .and_then(Option::as_deref)
+                            if let Some(payload) = deps::opt_map_get(
+                                self.svelte.as_deref(),
+                                deps::TableId::SvelteStoreBindings,
+                                |t| &t.svelte_store_bindings,
+                                &(owner_file, Some(owner_name), prop.to_string()),
+                            )
+                            .and_then(Option::as_deref)
                             {
                                 return Self::admissible_nominal_type_for(
                                     Some(LangFamily::JsTs),
@@ -1319,15 +1342,22 @@ impl Resolver {
     /// to its nominal payload type `T`.
     fn svelte_store_type_payload(&self, file: &str, raw_type: &str) -> Option<String> {
         let type_name = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), raw_type)?;
-        let payload = self
-            .svelte_store_types
-            .get(&(file.to_string(), type_name.clone()))
+        let payload = deps::opt_map_get(
+            self.svelte.as_deref(),
+            deps::TableId::SvelteStoreTypes,
+            |t| &t.svelte_store_types,
+            &(file.to_string(), type_name.clone()),
+        )
+        .and_then(Option::as_deref)
+        .or_else(|| {
+            deps::opt_map_get(
+                self.svelte.as_deref(),
+                deps::TableId::SvelteStoreTypesByName,
+                |t| &t.svelte_store_types_by_name,
+                &type_name,
+            )
             .and_then(Option::as_deref)
-            .or_else(|| {
-                self.svelte_store_types_by_name
-                    .get(&type_name)
-                    .and_then(Option::as_deref)
-            })?;
+        })?;
         Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload)
     }
 
@@ -1411,7 +1441,13 @@ impl Resolver {
             if family != LangFamily::Rust {
                 return None;
             }
-            class_type = self.rust_deref_targets.get(&class_type)?.clone()?;
+            class_type = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustDerefTargets,
+                |t| &t.rust_deref_targets,
+                &class_type,
+            )?
+            .clone()?;
         }
         None
     }
@@ -1438,21 +1474,24 @@ impl Resolver {
         scope: Option<&str>,
         method: &str,
     ) -> Option<&(String, String)> {
-        let mut eligible =
-            self.rust_blanket_methods
-                .get(method)?
-                .iter()
-                .filter(|(target_file, target_symbol)| {
-                    self.rust_blanket_target_in_crate_scope(caller_file, target_file)
-                        && self.rust_blanket_trait_in_scope(
-                            caller_file,
-                            site_pos,
-                            scope,
-                            target_file,
-                            target_symbol,
-                            method,
-                        )
-                });
+        let mut eligible = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustBlanketMethods,
+            |t| &t.rust_blanket_methods,
+            method,
+        )?
+        .iter()
+        .filter(|(target_file, target_symbol)| {
+            self.rust_blanket_target_in_crate_scope(caller_file, target_file)
+                && self.rust_blanket_trait_in_scope(
+                    caller_file,
+                    site_pos,
+                    scope,
+                    target_file,
+                    target_symbol,
+                    method,
+                )
+        });
         let first = eligible.next()?;
         if eligible.next().is_some() {
             return None;
@@ -1804,10 +1843,13 @@ impl Resolver {
         if !Self::is_plain_ident(recv) || self.member_reachable(LangFamily::Rust, ty, callee) {
             return false;
         }
-        let scope_id = self
-            .rust_site_scope
-            .get(file)
-            .map_or(0, |scope| scope.module_of(scope.scope_at(site.pos)));
+        let scope_id = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .map_or(0, |scope| scope.module_of(scope.scope_at(site.pos)));
         let path = format!("{recv}::{callee}");
         self.rust_called_function(file, None, &path).is_some()
             || self
@@ -1834,9 +1876,7 @@ impl Resolver {
         callee: &str,
         unwrapped: bool,
     ) -> Option<String> {
-        let written = self
-            .return_types
-            .get(&(callee_file.to_string(), callee.to_string()))?;
+        let written = self.return_types_get(callee_file, callee)?;
         let value = if unwrapped {
             devmap_extract::rustsig::peel_result_or_option(written)
                 .or_else(|| devmap_extract::rustsig::value_type(written, true))?
@@ -1946,10 +1986,13 @@ impl Resolver {
                     // `w::x::T` beside an inline `mod w { pub mod x; }`: the
                     // module is this file's own, which `self::` says outright.
                     RustPathRoot::Unknown
-                        if self
-                            .rust_site_scope
-                            .get(file)
-                            .is_some_and(|scope| scope.declares_inline_module(scope_id, root)) =>
+                        if deps::opt_map_get(
+                            self.rust.as_deref(),
+                            deps::TableId::RustSiteScope,
+                            |t| &t.rust_site_scope,
+                            file,
+                        )
+                        .is_some_and(|scope| scope.declares_inline_module(scope_id, root)) =>
                     {
                         return depth < 4
                             && self.rust_type_path_may_be_indexed(
@@ -2022,10 +2065,7 @@ impl Resolver {
     /// function `(callee_file, callee)`, with standalone `Self` substituted by
     /// its declaring type. Preserves `Result`, `Option`, and `RUST_PRELUDE_TYPES`.
     fn rust_fn_raw_return_type(&self, callee_file: &str, callee: &str) -> Option<String> {
-        let written = self
-            .return_types
-            .get(&(callee_file.to_string(), callee.to_string()))?
-            .trim();
+        let written = self.return_types_get(callee_file, callee)?.trim();
         if written.is_empty() {
             return None;
         }
@@ -2089,10 +2129,13 @@ impl Resolver {
                 callee_hit = Some((found_file, found, current_type.clone()));
                 break;
             }
-            match self
-                .rust_deref_targets
-                .get(&current_type)
-                .and_then(|target| target.as_ref())
+            match deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustDerefTargets,
+                |t| &t.rust_deref_targets,
+                &current_type,
+            )
+            .and_then(|target| target.as_ref())
             {
                 Some(next) => current_type = next.clone(),
                 None => break,
@@ -2106,10 +2149,7 @@ impl Resolver {
                 bare_base.to_string(),
             ))
         })?;
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?
-            .trim();
+        let written = self.return_types_get(&callee_file, &callee)?.trim();
         if written.is_empty() {
             return None;
         }
@@ -2149,7 +2189,13 @@ impl Resolver {
             if let Some(ty) = self.field_type_through(file, None, &current, field) {
                 return Some(ty);
             }
-            current = self.rust_deref_targets.get(&current)?.clone()?;
+            current = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustDerefTargets,
+                |t| &t.rust_deref_targets,
+                &current,
+            )?
+            .clone()?;
         }
         None
     }
@@ -2640,8 +2686,12 @@ impl Resolver {
         }
         let Some(header) = caller
             .and_then(|caller| {
-                self.rust_signatures
-                    .get(&(file.to_string(), caller.to_string()))
+                deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSignatures,
+                    |t| &t.rust_signatures,
+                    &(file.to_string(), caller.to_string()),
+                )
             })
             .filter(|signature| signature.contains('<'))
             .and_then(|signature| parse_header(signature))
@@ -2722,7 +2772,12 @@ impl Resolver {
                         self.declaring_site(target_file, target_symbol);
                     self.lookup_in_package(&target_file, &target_symbol)
                 })?;
-            let header = self.rust_signatures.get(&(callee_file, callee_identity))?;
+            let header = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSignatures,
+                |t| &t.rust_signatures,
+                &(callee_file, callee_identity),
+            )?;
             let header = rustsig::parse_header(header)?;
             return Self::admissible_nominal_type_for(
                 Some(LangFamily::Rust),
@@ -2793,10 +2848,14 @@ impl Resolver {
         };
         let every_hit_returns_it = hits.iter().all(|&hit| {
             let (hit_file, hit_identity) = (self.resolve_path(hit.0), self.resolve_str(hit.1));
-            self.rust_signatures
-                .get(&(hit_file.to_string(), hit_identity.to_string()))
-                .and_then(|header| rustsig::parse_header(header))
-                .is_some_and(|header| rustsig::returns_type(&header, &type_name, unwrapped))
+            deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSignatures,
+                |t| &t.rust_signatures,
+                &(hit_file.to_string(), hit_identity.to_string()),
+            )
+            .and_then(|header| rustsig::parse_header(header))
+            .is_some_and(|header| rustsig::returns_type(&header, &type_name, unwrapped))
                 && self
                     .return_type_of_method(hit)
                     .and_then(|written| rustsig::value_type(written, unwrapped))
@@ -2917,7 +2976,7 @@ impl Resolver {
                         let factory_ty = self
                             .resolve_factory_callee(family, file, scope, &shape)
                             .and_then(|(callee_file, callee)| {
-                                let written = self.return_types.get(&(callee_file, callee))?.trim();
+                                let written = self.return_types_get(&callee_file, &callee)?.trim();
                                 Self::admissible_nominal_type_for(Some(family), written)
                             });
                         match factory_ty {
@@ -2965,7 +3024,7 @@ impl Resolver {
                         let factory_ty = self
                             .resolve_factory_callee(family, file, scope, &first.name)
                             .and_then(|(callee_file, callee)| {
-                                let written = self.return_types.get(&(callee_file, callee))?.trim();
+                                let written = self.return_types_get(&callee_file, &callee)?.trim();
                                 Self::admissible_nominal_type_for(Some(family), written)
                             });
                         match factory_ty {
@@ -3239,7 +3298,7 @@ impl Resolver {
             if let Some((callee_file, callee)) =
                 self.resolve_factory_callee(family, file, scope, &format!("{prefix}.{member}"))
             {
-                if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                if let Some(written) = self.return_types_get(&callee_file, &callee) {
                     if let Some(ty) =
                         Self::admissible_nominal_type_for(Some(family), written.trim())
                     {
@@ -3354,9 +3413,7 @@ impl Resolver {
             return None;
         };
 
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?;
+        let written = self.return_types_get(&callee_file, &callee)?;
         let written = written.trim();
         // A call on a nullable result is a call on the value in it. Kotlin
         // refuses any other (`x.me()?.end()`, `x.me()!!.end()`). In C# the
@@ -3444,7 +3501,7 @@ impl Resolver {
             } else {
                 return None;
             };
-        let written = self.return_types.get(&(callee_file, callee))?.trim();
+        let written = self.return_types_get(&callee_file, &callee)?.trim();
         self.ts_admissible_nominal_return_type(written, Some(bare_base))
     }
 
@@ -3610,7 +3667,7 @@ impl Resolver {
                     &ns_prefix,
                     factory_name,
                 ) {
-                    if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                    if let Some(written) = self.return_types_get(&callee_file, &callee) {
                         if let Some(ty) =
                             self.ts_admissible_nominal_return_type(written.trim(), None)
                         {
@@ -3627,7 +3684,7 @@ impl Resolver {
             if let Some((callee_file, callee)) =
                 self.resolve_factory_callee(LangFamily::JsTs, file, scope, root_name)
             {
-                if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                if let Some(written) = self.return_types_get(&callee_file, &callee) {
                     if let Some(ty) = self.ts_admissible_nominal_return_type(written.trim(), None) {
                         start = Some((ty, 1));
                     }
@@ -4250,11 +4307,16 @@ impl Resolver {
         let owner_scope = (family == LangFamily::Kotlin).then(|| format!("{file}::{owner}"));
         let cta = (family == LangFamily::Kotlin)
             .then(|| {
-                self.kotlin_binding_type_args.get(&(
-                    file.to_string(),
-                    format!("{file}::{owner}"),
-                    field.to_string(),
-                ))
+                deps::opt_map_get(
+                    self.jvm.as_deref(),
+                    deps::TableId::KotlinBindingTypeArgs,
+                    |t| &t.kotlin_binding_type_args,
+                    &(
+                        file.to_string(),
+                        format!("{file}::{owner}"),
+                        field.to_string(),
+                    ),
+                )
             })
             .flatten()
             .map(value_types::CallTypeArgs::Kotlin);
@@ -4677,11 +4739,11 @@ impl Resolver {
     /// crate root, or, when the module graph places either in none, the same
     /// manifest. A file neither can place shares a crate with nothing.
     fn rust_same_crate_as(&self, file: &str) -> impl Fn(&str) -> bool + '_ {
-        let file_roots = self.rust_module_graph.crate_roots_of(file);
+        let file_roots = self.rust_module_graph().crate_roots_of(file);
         let file_crate_key = self.rust_crate_key(file);
         move |other| {
             if !file_roots.is_empty() {
-                let other_roots = self.rust_module_graph.crate_roots_of(other);
+                let other_roots = self.rust_module_graph().crate_roots_of(other);
                 if !other_roots.is_empty() {
                     return other_roots.iter().any(|r| file_roots.contains(r));
                 }
@@ -4777,7 +4839,13 @@ impl Resolver {
             && self
                 .rust_nominal_declarations(type_name)
                 .any(|(path, _)| in_target_crate(path))
-            && self.rust_site_scope.get(file).is_none_or(|scopes| {
+            && deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |t| &t.rust_site_scope,
+                file,
+            )
+            .is_none_or(|scopes| {
                 self.rust_type_origin(file, scopes.scope_at(site_pos), type_name)
                     .one()
                     .is_none_or(|(origin, _)| in_crate(&origin))
@@ -4911,9 +4979,7 @@ impl Resolver {
                 };
                 let callee_file = self.resolve_path(callee_file_id).to_string();
                 let callee = self.resolve_str(callee_id).to_string();
-                let written = self
-                    .return_types
-                    .get(&(callee_file.clone(), callee.clone()))?;
+                let written = self.return_types_get(&callee_file, &callee)?;
                 let mut paths = written
                     .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == ':'))
                     .filter(|path| path.rsplit("::").next() == Some(type_name));
@@ -4948,9 +5014,13 @@ impl Resolver {
             .unwrap_or(written_on)
             .rsplit_once("::")
             .map_or("", |(module, _)| module);
-        self.rust_site_scope
-            .get(written_file)
-            .and_then(|scope| scope.module_scope_for_path_str(module))
+        deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            written_file,
+        )
+        .and_then(|scope| scope.module_scope_for_path_str(module))
     }
 
     /// The file declaring the Rust struct `owner` when it is not `file`: the
@@ -4998,7 +5068,7 @@ impl Resolver {
                 .map(|&(path, ..)| self.resolve_path(path))
                 .collect();
             if family == LangFamily::Rust {
-                let parents = self.rust_module_graph.parent_files_of(file);
+                let parents = self.rust_module_graph().parent_files_of(file);
                 if !parents.is_empty() {
                     let parent_hits: Vec<&str> = candidates
                         .iter()

@@ -914,14 +914,8 @@ impl Resolver {
     /// as one question: does this file state where that module comes from?
     pub(super) fn qualifier_is_bound(&self, file: &str, qualifier: &str) -> bool {
         self.import_bindings_get(file, qualifier).is_some()
-            || self
-                .external_imports
-                .get(file)
-                .is_some_and(|imports| imports.contains_key(qualifier))
-            || self
-                .unindexed_local_imports
-                .get(file)
-                .is_some_and(|imports| imports.contains_key(qualifier))
+            || self.external_imports_get(file, qualifier).is_some()
+            || self.unindexed_local_imports_get(file, qualifier).is_some()
     }
 
     pub(super) fn resolve_name_reference(
@@ -2060,10 +2054,13 @@ impl Resolver {
         // The standard library owns its names: a repository directory called
         // `logging` is not evidence about `import logging`, so the fallback
         // abstains for them like it does for a name two directories hold.
-        if let Some(parents) = self
-            .py_package_parents
-            .get(first)
-            .filter(|_| !crate::builtins::is_python_stdlib_module(first))
+        if let Some(parents) = deps::opt_map_get(
+            self.python.as_deref(),
+            TableId::PyPackageParents,
+            |p| &p.py_package_parents,
+            first,
+        )
+        .filter(|_| !crate::builtins::is_python_stdlib_module(first))
         {
             // Held by two directories, it names neither: abstain.
             if parents.len() == 1 {

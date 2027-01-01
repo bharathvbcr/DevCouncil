@@ -308,13 +308,21 @@ impl Resolver {
             return NameVerdict::Unmodelled;
         }
         deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
-        let package = match self
-            .jvm_package_by_file
-            .get(site.file)
-            .and_then(|raw| Package::new(raw))
+        let package = match deps::opt_map_get(
+            self.jvm.as_deref(),
+            deps::TableId::JvmPackageByFile,
+            |t| &t.jvm_package_by_file,
+            site.file,
+        )
+        .and_then(|raw| Package::new(raw))
         {
             Some(package) => package,
-            None if site.language == "java" && self.jvm_decl_index.contains_key(site.file) => {
+            None if site.language == "java"
+                && self
+                    .jvm
+                    .as_deref()
+                    .is_some_and(|jvm| jvm.jvm_decl_index.contains_key(site.file)) =>
+            {
                 Package::unnamed()
             }
             None => return NameVerdict::Unmodelled,
@@ -400,10 +408,13 @@ impl Resolver {
         if name.contains('.') {
             return None;
         }
-        let package = self
-            .jvm_package_by_file
-            .get(file)
-            .and_then(|raw| Package::new(raw))?;
+        let package = deps::opt_map_get(
+            self.jvm.as_deref(),
+            deps::TableId::JvmPackageByFile,
+            |t| &t.jvm_package_by_file,
+            file,
+        )
+        .and_then(|raw| Package::new(raw))?;
         let site = NameSite {
             file,
             language: "kotlin",
@@ -475,13 +486,22 @@ impl Resolver {
         ) {
             return true;
         }
-        let package = match self
-            .jvm_package_by_file
-            .get(site.file)
-            .and_then(|raw| Package::new(raw))
+        let package = match deps::opt_map_get(
+            self.jvm.as_deref(),
+            deps::TableId::JvmPackageByFile,
+            |t| &t.jvm_package_by_file,
+            site.file,
+        )
+        .and_then(|raw| Package::new(raw))
         {
             Some(package) => package,
-            None if self.jvm_decl_index.contains_key(site.file) => Package::unnamed(),
+            None if self
+                .jvm
+                .as_deref()
+                .is_some_and(|jvm| jvm.jvm_decl_index.contains_key(site.file)) =>
+            {
+                Package::unnamed()
+            }
             None => return false,
         };
         let scope = self.scope_at(site.file, site.byte_offset);
@@ -508,10 +528,12 @@ impl Resolver {
         head.chars()
             .next()
             .is_some_and(|ch| ch.is_ascii_uppercase())
-            && self.jvm_imports.get(site.file).is_some_and(|imports| {
-                imports.stars.iter().any(|star| {
-                    !self.jvm_known_packages.contains(&star.source)
-                        && !self.jvm_decl_by_fqn.contains_key(star.source.as_str())
+            && self.jvm.as_deref().is_some_and(|jvm| {
+                jvm.jvm_imports.get(site.file).is_some_and(|imports| {
+                    imports.stars.iter().any(|star| {
+                        !jvm.jvm_known_packages.contains(&star.source)
+                            && !jvm.jvm_decl_by_fqn.contains_key(star.source.as_str())
+                    })
                 })
             })
     }
@@ -520,27 +542,34 @@ impl Resolver {
 
     /// Whether `offset` is inside the body of a class declared inside a callable.
     fn inside_local_class(&self, file: &str, offset: usize) -> bool {
-        self.jvm_local_decls.get(file).is_some_and(|locals| {
-            locals.iter().any(|local| {
-                local
-                    .body
-                    .is_some_and(|(start, end)| start <= offset && offset < end)
+        self.jvm
+            .as_deref()
+            .and_then(|jvm| jvm.jvm_local_decls.get(file))
+            .is_some_and(|locals| {
+                locals.iter().any(|local| {
+                    local
+                        .body
+                        .is_some_and(|(start, end)| start <= offset && offset < end)
+                })
             })
-        })
     }
 
     fn local_state(&self, site: &NameSite<'_>, name: &str, namespace: Namespace) -> Local {
         if namespace == Namespace::Method {
             return Local::Nothing;
         }
-        let declared = self.jvm_local_decls.get(site.file).is_some_and(|locals| {
-            locals.iter().any(|local| {
-                local.name == name
-                    && (namespace == Namespace::Value || local.is_type)
-                    && local.visible.0 <= site.byte_offset
-                    && site.byte_offset < local.visible.1
-            })
-        });
+        let declared = self
+            .jvm
+            .as_deref()
+            .and_then(|jvm| jvm.jvm_local_decls.get(site.file))
+            .is_some_and(|locals| {
+                locals.iter().any(|local| {
+                    local.name == name
+                        && (namespace == Namespace::Value || local.is_type)
+                        && local.visible.0 <= site.byte_offset
+                        && site.byte_offset < local.visible.1
+                })
+            });
         if declared {
             return Local::Declared;
         }
@@ -584,12 +613,13 @@ impl Resolver {
             star_fallback,
             check_ext_super_types,
         };
-        let known = self
-            .name_memo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned();
+        let known = self.jvm.as_deref().and_then(|jvm| {
+            jvm.name_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+        });
         if let Some(verdict) = known.and_then(MemoEntry::answer_here) {
             return verdict;
         }
@@ -606,10 +636,12 @@ impl Resolver {
         );
         let entry = lookup.finish(verdict);
         let verdict = entry.verdict();
-        self.name_memo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, entry);
+        if let Some(jvm) = self.jvm.as_deref() {
+            jvm.name_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, entry);
+        }
         verdict
     }
 
@@ -642,15 +674,16 @@ impl Resolver {
                 // its own body and all nested/anonymous types within it, and is
                 // never shadowed by an external supertype of itself.
                 if language == "java" && namespace == Namespace::Type {
-                    let decl = &self.jvm_decl_rows[owner];
-                    let simple = decl
-                        .id
-                        .path
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or(decl.id.path.as_ref());
-                    if is_type_kind(decl.kind) && simple == name && !simple.starts_with('<') {
-                        return NameVerdict::Decl(decl.id.clone());
+                    if let Some(decl) = self.jvm.as_deref().map(|jvm| &jvm.jvm_decl_rows[owner]) {
+                        let simple = decl
+                            .id
+                            .path
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(decl.id.path.as_ref());
+                        if is_type_kind(decl.kind) && simple == name && !simple.starts_with('<') {
+                            return NameVerdict::Decl(decl.id.clone());
+                        }
                     }
                 }
             }
@@ -709,9 +742,12 @@ impl Resolver {
     }
 
     fn is_type_verdict(&self, verdict: &NameVerdict) -> bool {
+        let Some(jvm) = self.jvm.as_deref() else {
+            return false;
+        };
         let kind_of = |id: &DeclId| {
             self.jvm_row_of(id)
-                .map(|row| self.jvm_decl_rows[row].kind)
+                .map(|row| jvm.jvm_decl_rows[row].kind)
                 .is_some_and(is_type_kind)
         };
         match verdict {
@@ -724,15 +760,18 @@ impl Resolver {
     /// The type rows enclosing `row`, itself first, outermost last.
     fn type_chain(&self, row: usize) -> Vec<usize> {
         let mut chain = vec![row];
-        let decl = &self.jvm_decl_rows[row];
-        if let Some(types) = self.jvm_file_types.get(&decl.id.file) {
+        let Some(jvm) = self.jvm.as_deref() else {
+            return chain;
+        };
+        let decl = &jvm.jvm_decl_rows[row];
+        if let Some(types) = jvm.jvm_file_types.get(&decl.id.file) {
             let mut outer: Vec<usize> = types
                 .iter()
                 .copied()
                 .filter(|&other| other != row && self.type_contains(other, row))
                 .collect();
             outer.sort_by_key(|&other| {
-                let span = self.jvm_decl_rows[other].span;
+                let span = jvm.jvm_decl_rows[other].span;
                 span.1 - span.0
             });
             chain.extend(outer);
@@ -742,19 +781,20 @@ impl Resolver {
 
     /// Whether type row `outer` strictly contains row `inner`.
     fn type_contains(&self, outer: usize, inner: usize) -> bool {
-        let (o, i) = (
-            self.jvm_decl_rows[outer].span,
-            self.jvm_decl_rows[inner].span,
-        );
+        let Some(jvm) = self.jvm.as_deref() else {
+            return false;
+        };
+        let (o, i) = (jvm.jvm_decl_rows[outer].span, jvm.jvm_decl_rows[inner].span);
         o.0 <= i.0 && i.1 <= o.1 && o != i
     }
 
     /// The lexical scope a name written at `offset` is resolved in: the
     /// innermost type whose *body* holds it.
     fn scope_at(&self, file: &str, offset: usize) -> Option<usize> {
+        let jvm = self.jvm.as_deref()?;
         let mut scope = self.innermost_type_at(file, offset);
         while let Some(row) = scope {
-            let decl = &self.jvm_decl_rows[row];
+            let decl = &jvm.jvm_decl_rows[row];
             if decl.header_end > 0 && decl.span.0 <= offset && offset < decl.header_end {
                 scope = self.parent_type(row);
             } else {
@@ -766,29 +806,31 @@ impl Resolver {
 
     /// The smallest type of `file` whose span holds `offset`.
     fn innermost_type_at(&self, file: &str, offset: usize) -> Option<usize> {
-        self.jvm_file_types
+        let jvm = self.jvm.as_deref()?;
+        jvm.jvm_file_types
             .get(file)?
             .iter()
             .copied()
             .filter(|&row| {
-                let span = self.jvm_decl_rows[row].span;
+                let span = jvm.jvm_decl_rows[row].span;
                 span.0 <= offset && offset < span.1
             })
             .min_by_key(|&row| {
-                let span = self.jvm_decl_rows[row].span;
+                let span = jvm.jvm_decl_rows[row].span;
                 span.1 - span.0
             })
     }
 
     /// The smallest type strictly containing type row `row`.
     fn parent_type(&self, row: usize) -> Option<usize> {
-        let types = self.jvm_file_types.get(&self.jvm_decl_rows[row].id.file)?;
+        let jvm = self.jvm.as_deref()?;
+        let types = jvm.jvm_file_types.get(&jvm.jvm_decl_rows[row].id.file)?;
         types
             .iter()
             .copied()
             .filter(|&other| other != row && self.type_contains(other, row))
             .min_by_key(|&other| {
-                let span = self.jvm_decl_rows[other].span;
+                let span = jvm.jvm_decl_rows[other].span;
                 span.1 - span.0
             })
     }
@@ -802,11 +844,14 @@ impl Resolver {
         name: &str,
         namespace: Namespace,
     ) -> Vec<&JvmDecl> {
-        self.jvm_members
+        let Some(jvm) = self.jvm.as_deref() else {
+            return Vec::new();
+        };
+        jvm.jvm_members
             .get(&(owner, name.to_string()))
             .map(|rows| {
                 rows.iter()
-                    .map(|row| &self.jvm_decl_rows[row])
+                    .map(|row| &jvm.jvm_decl_rows[row])
                     .filter(|row| kind_in(row.kind, namespace) && visible_from(row, file))
                     .collect()
             })
@@ -848,7 +893,10 @@ impl Resolver {
         depth: usize,
         visited: &mut HashSet<usize>,
     ) -> Inherited {
-        let Some(heritage) = self.jvm_heritage.get(&owner) else {
+        let Some(jvm) = self.jvm.as_deref() else {
+            return Inherited::Nothing;
+        };
+        let Some(heritage) = jvm.jvm_heritage.get(&owner) else {
             return Inherited::Nothing;
         };
         if depth >= INHERITANCE_DEPTH_MAX {
@@ -857,7 +905,7 @@ impl Resolver {
         let Some(_frame) = MemberFrame::descend() else {
             return Inherited::MaybeSupplied;
         };
-        let decl = &self.jvm_decl_rows[owner];
+        let decl = &jvm.jvm_decl_rows[owner];
         let declaring_scope = self.parent_type(owner);
         let language = if decl.id.file.ends_with(".java") {
             "java"
@@ -904,7 +952,7 @@ impl Resolver {
             if !visited.insert(super_row) {
                 continue;
             }
-            let super_kind = self.jvm_decl_rows[super_row].kind;
+            let super_kind = jvm.jvm_decl_rows[super_row].kind;
             let own: Vec<&JvmDecl> = self
                 .own_members(file, super_row, name, namespace)
                 .into_iter()
@@ -984,8 +1032,9 @@ impl Resolver {
         let NameVerdict::Decl(id) = verdict else {
             return None;
         };
+        let jvm = self.jvm.as_deref()?;
         let row = self.jvm_row_of(id)?;
-        let decl = &self.jvm_decl_rows[row];
+        let decl = &jvm.jvm_decl_rows[row];
         if decl.container.is_empty() {
             return None;
         }
@@ -994,7 +1043,7 @@ impl Resolver {
             path: decl.container.clone(),
         };
         let owner_row = self.jvm_row_of(&owner_id)?;
-        Some(self.jvm_decl_rows[owner_row].kind)
+        Some(jvm.jvm_decl_rows[owner_row].kind)
     }
 
     /// Package-aware Java `super.m()`, `super::m`, and qualified
@@ -1011,13 +1060,14 @@ impl Resolver {
         qualifier: Option<&str>,
     ) -> Option<DeclId> {
         deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
+        let jvm = self.jvm.as_deref()?;
         let owner = self.scope_at(site.file, site.byte_offset)?;
         if let Some(qual) = qualifier {
             let NameVerdict::Decl(qual_id) = self.resolve_name(site, qual, Namespace::Type) else {
                 return None;
             };
             let qual_row = self.jvm_row_of(&qual_id)?;
-            let qual_kind = self.jvm_decl_rows[qual_row].kind;
+            let qual_kind = jvm.jvm_decl_rows[qual_row].kind;
             if qual_kind == SymbolKind::Interface {
                 let in_heritage = self
                     .type_chain(owner)
@@ -1048,7 +1098,7 @@ impl Resolver {
         super_row: usize,
         method: &str,
     ) -> Option<NameVerdict> {
-        let super_kind = self.jvm_decl_rows[super_row].kind;
+        let super_kind = self.jvm.as_deref()?.jvm_decl_rows[super_row].kind;
         let own: Vec<&JvmDecl> = self
             .own_members(file, super_row, method, Namespace::Method)
             .into_iter()
@@ -1066,7 +1116,7 @@ impl Resolver {
         if spelling == devmap_extract::model::OPAQUE_BASE {
             return None;
         }
-        let decl = &self.jvm_decl_rows[owner];
+        let decl = &self.jvm.as_deref()?.jvm_decl_rows[owner];
         let declaring_scope = self.parent_type(owner);
         let language = if decl.id.file.ends_with(".java") {
             "java"
@@ -1102,7 +1152,11 @@ impl Resolver {
 
     /// Whether `target_row` is a direct `jvm_heritage` supertype of `owner`.
     fn java_type_has_direct_heritage(&self, owner: usize, target_row: usize) -> bool {
-        let Some(heritage) = self.jvm_heritage.get(&owner) else {
+        let Some(heritage) = self
+            .jvm
+            .as_deref()
+            .and_then(|jvm| jvm.jvm_heritage.get(&owner))
+        else {
             return false;
         };
         heritage.iter().any(|(spelling, _)| {
@@ -1113,7 +1167,8 @@ impl Resolver {
     /// Bounded BFS walk over `jvm_heritage` starting from `start_owner`'s
     /// direct supertypes (never inspecting `start_owner` itself).
     fn java_super_walk(&self, file: &str, start_owner: usize, method: &str) -> Option<DeclId> {
-        self.jvm_heritage.get(&start_owner)?;
+        let jvm = self.jvm.as_deref()?;
+        jvm.jvm_heritage.get(&start_owner)?;
         let mut visited: HashSet<usize> = HashSet::from([start_owner]);
         let mut parents: Vec<usize> = vec![start_owner];
         let mut iface_hits: Vec<DeclId> = Vec::new();
@@ -1127,7 +1182,7 @@ impl Resolver {
             let mut next_parents: Vec<usize> = Vec::new();
 
             for parent in parents {
-                let Some(heritage) = self.jvm_heritage.get(&parent) else {
+                let Some(heritage) = jvm.jvm_heritage.get(&parent) else {
                     continue;
                 };
                 for (spelling, _offset) in heritage {
@@ -1138,7 +1193,7 @@ impl Resolver {
                     if !visited.insert(super_row) {
                         continue;
                     }
-                    let super_kind = self.jvm_decl_rows[super_row].kind;
+                    let super_kind = jvm.jvm_decl_rows[super_row].kind;
                     match self.java_super_own_method(file, super_row, method) {
                         Some(NameVerdict::Decl(id)) => {
                             if super_kind == SymbolKind::Interface {
@@ -1182,7 +1237,7 @@ impl Resolver {
         name: &str,
         namespace: Namespace,
     ) -> Option<NameVerdict> {
-        let imports = self.jvm_imports.get(file)?;
+        let imports = self.jvm.as_deref()?.jvm_imports.get(file)?;
         let mut paths: Vec<&str> = imports
             .explicit
             .iter()
@@ -1256,10 +1311,12 @@ impl Resolver {
                 },
             );
         }
-        let in_repo = (1..segments.len()).any(|split| {
-            let prefix = segments[..split].join(".");
-            self.jvm_known_packages.contains(&prefix)
-                || self.jvm_decl_by_fqn.contains_key(prefix.as_str())
+        let in_repo = self.jvm.as_deref().is_some_and(|jvm| {
+            (1..segments.len()).any(|split| {
+                let prefix = segments[..split].join(".");
+                jvm.jvm_known_packages.contains(&prefix)
+                    || jvm.jvm_decl_by_fqn.contains_key(prefix.as_str())
+            })
         });
         Some(if in_repo {
             NameVerdict::MaybeExternal
@@ -1280,16 +1337,19 @@ impl Resolver {
         row: usize,
         ignore_memberless_jdk: bool,
     ) -> bool {
+        let Some(jvm) = self.jvm.as_deref() else {
+            return false;
+        };
         let mut seen: HashSet<usize> = HashSet::new();
         let mut pending = self.type_chain(row);
         while let Some(owner) = pending.pop() {
             if !seen.insert(owner) {
                 continue;
             }
-            let Some(heritage) = self.jvm_heritage.get(&owner) else {
+            let Some(heritage) = jvm.jvm_heritage.get(&owner) else {
                 continue;
             };
-            let decl = &self.jvm_decl_rows[owner];
+            let decl = &jvm.jvm_decl_rows[owner];
             let declaring_scope = self.parent_type(owner);
             for (spelling, _offset) in heritage {
                 if spelling == devmap_extract::model::OPAQUE_BASE {
@@ -1349,13 +1409,16 @@ impl Resolver {
     /// via `import java.*.*;` (e.g. `import java.io.*;` for `Serializable`),
     /// with no non-JDK unindexed star import that could supply a competing type.
     fn java_star_imports_prove_memberless_jdk(&self, file: &str, spelling: &str) -> bool {
-        let Some(imports) = self.jvm_imports.get(file) else {
+        let Some(jvm) = self.jvm.as_deref() else {
+            return false;
+        };
+        let Some(imports) = jvm.jvm_imports.get(file) else {
             return false;
         };
         let mut matched_jdk = false;
         for star in imports.stars.iter().filter(|star| !star.is_static) {
-            if self.jvm_known_packages.contains(&star.source)
-                || self.jvm_decl_by_fqn.contains_key(star.source.as_str())
+            if jvm.jvm_known_packages.contains(&star.source)
+                || jvm.jvm_decl_by_fqn.contains_key(star.source.as_str())
             {
                 continue;
             }
@@ -1403,7 +1466,9 @@ impl Resolver {
     /// The extractor's symbol of the class declared inside a callable that the bare
     /// type name `name` means at `site`, when the verdict was [`NameVerdict::Local`].
     pub(super) fn java_local_type(&self, site: &NameSite<'_>, name: &str) -> Option<&str> {
-        self.jvm_local_decls
+        self.jvm
+            .as_deref()?
+            .jvm_local_decls
             .get(site.file)?
             .iter()
             .filter(|local| {
@@ -1436,7 +1501,10 @@ impl Resolver {
             }
         }
         let method = namespace == Namespace::Method;
-        let imports = self.jvm_imports.get(file);
+        let imports = self
+            .jvm
+            .as_deref()
+            .and_then(|jvm| jvm.jvm_imports.get(file));
         if let Some(import) = imports.and_then(|imports| {
             imports
                 .explicit
@@ -1446,11 +1514,14 @@ impl Resolver {
             return JavaRoute::Import(import.path.clone());
         }
         if !method && target.top_level {
-            let same_package = self
-                .jvm_package_by_file
-                .get(file)
-                .and_then(|raw| Package::new(raw))
-                .unwrap_or_else(Package::unnamed);
+            let same_package = deps::opt_map_get(
+                self.jvm.as_deref(),
+                deps::TableId::JvmPackageByFile,
+                |t| &t.jvm_package_by_file,
+                file,
+            )
+            .and_then(|raw| Package::new(raw))
+            .unwrap_or_else(Package::unnamed);
             if same_package == target.package {
                 return JavaRoute::SamePackage;
             }
@@ -1518,7 +1589,8 @@ impl Resolver {
         namespace: Namespace,
         star_fallback: bool,
     ) -> Option<NameVerdict> {
-        let imports = self.jvm_imports.get(file)?;
+        let jvm = self.jvm.as_deref()?;
+        let imports = jvm.jvm_imports.get(file)?;
         if imports.stars.is_empty() {
             return None;
         }
@@ -1532,8 +1604,8 @@ impl Resolver {
         let mut unindexed = false;
         for star in &imports.stars {
             let source = star.source.as_str();
-            let is_type_source = self.jvm_decl_by_fqn.contains_key(source);
-            let is_package = self.jvm_known_packages.contains(source);
+            let is_type_source = jvm.jvm_decl_by_fqn.contains_key(source);
+            let is_package = jvm.jvm_known_packages.contains(source);
             if !is_type_source && !is_package {
                 unindexed = true;
                 continue;
@@ -1561,7 +1633,7 @@ impl Resolver {
     }
 
     fn static_star_rank(&self, file: &str, name: &str) -> Option<NameVerdict> {
-        let imports = self.jvm_imports.get(file)?;
+        let imports = self.jvm.as_deref()?.jvm_imports.get(file)?;
         let mut hits: Vec<NameVerdict> = Vec::new();
         let mut unindexed = false;
         for star in imports.stars.iter().filter(|star| star.is_static) {
@@ -1717,10 +1789,12 @@ impl Resolver {
                     return NameVerdict::Unbound;
                 }
                 let segments: Vec<&str> = name.split('.').collect();
-                let in_repo = (1..segments.len()).any(|split| {
-                    let prefix = segments[..split].join(".");
-                    self.jvm_known_packages.contains(&prefix)
-                        || self.jvm_decl_by_fqn.contains_key(prefix.as_str())
+                let in_repo = self.jvm.as_deref().is_some_and(|jvm| {
+                    (1..segments.len()).any(|split| {
+                        let prefix = segments[..split].join(".");
+                        jvm.jvm_known_packages.contains(&prefix)
+                            || jvm.jvm_decl_by_fqn.contains_key(prefix.as_str())
+                    })
                 });
                 if in_repo {
                     NameVerdict::MaybeExternal
@@ -1749,7 +1823,11 @@ impl Resolver {
             let Some(owner) = self.jvm_row_of(&current) else {
                 return NameVerdict::Unbound;
             };
-            if !is_type_kind(self.jvm_decl_rows[owner].kind) {
+            if !self
+                .jvm
+                .as_deref()
+                .is_some_and(|jvm| is_type_kind(jvm.jvm_decl_rows[owner].kind))
+            {
                 return NameVerdict::Unbound;
             }
             let wanted = if last { namespace } else { Namespace::Type };

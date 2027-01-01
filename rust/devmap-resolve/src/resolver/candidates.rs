@@ -43,9 +43,11 @@ impl Resolver {
             CandidateViewRef::Path(dir_buf.as_ref())
         } else if hidden_somewhere && Self::visibility_hides_from_global_rung(family) {
             match family {
-                LangFamily::Rust => {
-                    CandidateViewRef::RustCrateSet(self.rust_module_graph.crate_set_id(file))
-                }
+                LangFamily::Rust => CandidateViewRef::RustCrateSet(
+                    self.rust
+                        .as_deref()
+                        .and_then(|r| r.rust_module_graph.crate_set_id(file)),
+                ),
                 _ => CandidateViewRef::Path(file),
             }
         } else {
@@ -401,7 +403,11 @@ impl Resolver {
         if !self.unexported_symbols_contains(path, identity) {
             return true;
         }
-        family == LangFamily::Rust && self.rust_module_graph.shares_crate_or_unowned(file, path)
+        family == LangFamily::Rust
+            && self
+                .rust
+                .as_deref()
+                .is_none_or(|r| r.rust_module_graph.shares_crate_or_unowned(file, path))
     }
 
     /// Swift: whether the member `hit` (a `type_methods` entry) of the type
@@ -524,11 +530,12 @@ impl Resolver {
             .collect::<BTreeSet<&str>>()
             .into_iter()
             .filter_map(|key| {
-                self.rust_method_impls.get(&(
-                    hit.0.to_string(),
-                    key.to_string(),
-                    method.to_string(),
-                ))
+                deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustMethodImpls,
+                    |r| &r.rust_method_impls,
+                    &(hit.0.to_string(), key.to_string(), method.to_string()),
+                )
             })
             .flatten()
             .collect();
@@ -721,11 +728,18 @@ impl Resolver {
 
     /// Whether the package scope containing `file` declares `name`.
     pub(super) fn package_scope_declares(&self, file: &str, name: &str) -> bool {
-        if let Some(package) = self.jvm_package_by_file.get(file) {
-            if let Some(files) = self
-                .jvm_package_symbols
-                .get(&(package.clone(), name.to_string()))
-            {
+        if let Some(package) = deps::opt_map_get(
+            self.jvm.as_deref(),
+            deps::TableId::JvmPackageByFile,
+            |j| &j.jvm_package_by_file,
+            file,
+        ) {
+            if let Some(files) = deps::opt_map_get(
+                self.jvm.as_deref(),
+                deps::TableId::JvmPackageSymbols,
+                |j| &j.jvm_package_symbols,
+                &(package.clone(), name.to_string()),
+            ) {
                 return !files.is_empty();
             }
         }
@@ -1027,7 +1041,10 @@ impl Resolver {
     /// A build that updates a stored index compares them with the disk as it is
     /// now, and indexes in full when they differ.
     pub fn go_dirs_incomplete_on_disk(&self) -> &BTreeSet<String> {
-        &self.go_dirs_incomplete_on_disk
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
+        self.go
+            .as_deref()
+            .map_or(&EMPTY, |g| &g.go_dirs_incomplete_on_disk)
     }
 
     /// Mark Go package directories whose files on disk the index does not
@@ -1040,11 +1057,17 @@ impl Resolver {
     /// Call it **after** [`Self::index_extractions`], which resets the set.
     pub fn mark_go_dirs_incomplete(&mut self, dirs: impl IntoIterator<Item = String>) {
         let dirs: Vec<String> = dirs.into_iter().collect();
-        self.go_dirs_incomplete_on_disk.extend(dirs.iter().cloned());
-        self.go_package_dirs_unvouched.extend(dirs);
+        if dirs.is_empty() {
+            return;
+        }
+        let go = self.go_mut();
+        go.go_dirs_incomplete_on_disk.extend(dirs.iter().cloned());
+        go.go_package_dirs_unvouched.extend(dirs);
         if self.fingerprints_built {
-            self.go_package_dirs_unvouched
-                .write_fingerprints(&mut self.bucket_fingerprints);
+            if let Some(go) = self.go.as_deref() {
+                go.go_package_dirs_unvouched
+                    .write_fingerprints(&mut self.bucket_fingerprints);
+            }
         }
     }
 

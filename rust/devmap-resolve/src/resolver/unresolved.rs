@@ -289,9 +289,7 @@ impl Resolver {
         };
         target_symbol == caller
             && target_file == file
-            && self
-                .shared_identities
-                .contains(&(file.to_string(), caller.to_string()))
+            && self.shared_identities_contains(file, caller)
     }
 
     /// The leftmost segment of a dotted, scoped or slashed path.
@@ -345,9 +343,13 @@ impl Resolver {
     /// for its SwiftUI `View`, so it does not veto the SDK's.
     fn swift_can_name(&self, file: &str, name: &str) -> bool {
         let modules_of = |path: &str| {
-            self.swift_module_by_file
-                .get(path)
-                .filter(|modules| !modules.is_empty())
+            deps::opt_map_get(
+                self.swift.as_deref(),
+                TableId::SwiftModuleByFile,
+                |s| &s.swift_module_by_file,
+                path,
+            )
+            .filter(|modules| !modules.is_empty())
         };
         self.symbol_index_get(name).is_some_and(|hits| {
             hits.iter().any(|(target_id, _, family, _)| {
@@ -478,11 +480,10 @@ impl Resolver {
             return true;
         }
         if matches!(type_name, "Vec" | "[T]") || Self::is_rust_slice_impl_key(type_name) {
-            return self
-                .rust_slice_impl_types
-                .get()
-                .iter()
-                .any(|slice_ty| has_on(slice_ty));
+            return deps::opt_value_get(self.rust.as_deref(), TableId::RustSliceImplTypes, |r| {
+                &r.rust_slice_impl_types
+            })
+            .is_some_and(|slice_types| slice_types.iter().any(|slice_ty| has_on(slice_ty)));
         }
         false
     }
@@ -778,22 +779,19 @@ impl Resolver {
             if let Some(qualifier) = qualifier {
                 let root = qualifier.split("::").next().unwrap_or(qualifier);
                 if let Some(module) = self
-                    .external_imports
-                    .get(file_path)
-                    .and_then(|imports| imports.get(qualifier).or_else(|| imports.get(root)))
+                    .external_imports_get(file_path, qualifier)
+                    .or_else(|| self.external_imports_get(file_path, root))
                 {
                     return UnresolvedClass::External {
-                        module: module.clone(),
+                        module: module.to_string(),
                     };
                 }
                 // A repo-relative qualifier that named no indexed file is an
                 // index gap, exactly as it is for a call — never `External`.
                 if self
-                    .unindexed_local_imports
-                    .get(file_path)
-                    .is_some_and(|imports| {
-                        imports.contains_key(qualifier) || imports.contains_key(root)
-                    })
+                    .unindexed_local_imports_get(file_path, qualifier)
+                    .is_some()
+                    || self.unindexed_local_imports_get(file_path, root).is_some()
                 {
                     return UnresolvedClass::Unresolved;
                 }
@@ -831,27 +829,32 @@ impl Resolver {
             return UnresolvedClass::LocalBinding;
         }
 
-        let external = self.external_imports.get(file_path);
+        let external = self.external_imports_file(file_path);
         // An import whose specifier is repo-relative and whose target is not
         // indexed. Consulted at every point `external` is, and *ahead* of it in
         // no case — the two maps are disjoint by construction — but ahead of the
         // host-global table for the same reason `external` is: `from .helpers
         // import fetch` is file-specific evidence about what `fetch` is, and it
         // must not be answered from a list of runtime globals.
-        let local_gap = self.unindexed_local_imports.get(file_path);
+        let local_gap = self.unindexed_local_imports_file(file_path);
+        let lookup_in = |map: Option<&BTreeMap<SymbolStrId, SymbolStrId>>, name: &str| {
+            let map = map?;
+            let id = self.interner.lookup_str(name)?;
+            map.get(&id).map(|&spec_id| self.resolve_str(spec_id))
+        };
 
         let Some(receiver) = receiver else {
             // `useState()`: the bare name is itself an imported binding.
-            if let Some(module) = external.and_then(|imports| imports.get(callee_name)) {
+            if let Some(module) = lookup_in(external, callee_name) {
                 return UnresolvedClass::External {
-                    module: module.clone(),
+                    module: module.to_string(),
                 };
             }
             // `from .helpers import thing`: the import proves the name is
             // *inside* this repository, so failing to resolve it is an index
             // gap. That is the tier that means "this may be a defect", never
             // `External`, which is printed as expected and not worth acting on.
-            if local_gap.is_some_and(|imports| imports.contains_key(callee_name)) {
+            if lookup_in(local_gap, callee_name).is_some() {
                 return UnresolvedClass::Unresolved;
             }
             // A module-scope binding of the file itself (`const fetchThing =
@@ -929,12 +932,12 @@ impl Resolver {
             // that kept it from a namesake. Last, so that a name an explicit
             // import, a builtin or a host global already accounts for keeps
             // the more specific label.
-            if let Some(module) = external.and_then(|imports| imports.get(STAR_IMPORT)) {
+            if let Some(module) = lookup_in(external, STAR_IMPORT) {
                 return UnresolvedClass::External {
-                    module: module.clone(),
+                    module: module.to_string(),
                 };
             }
-            if local_gap.is_some_and(|imports| imports.contains_key(STAR_IMPORT)) {
+            if lookup_in(local_gap, STAR_IMPORT).is_some() {
                 return UnresolvedClass::Unresolved;
             }
             // A namesake that differs only in case is one where names have none.
@@ -986,16 +989,16 @@ impl Resolver {
         let rust_direct_extension_guard = rust_direct_type
             .is_some_and(|ty| self.rust_type_has_local_method_or_extension(ty, callee_name));
 
-        if let Some(imports) = external {
+        if external.is_some() {
             // `strings.TrimSpace()` / `assert.Equal()`: the receiver is the
             // local handle for a module that resolved to no indexed file.
             // A captured value or local binding bearing that name is a different binding.
             if receiver_binding.is_none()
                 && !self.scope_declares_local(file_path, enclosing_symbol, root)
             {
-                if let Some(module) = imports.get(root) {
+                if let Some(module) = lookup_in(external, root) {
                     return UnresolvedClass::External {
-                        module: module.clone(),
+                        module: module.to_string(),
                     };
                 }
             }
@@ -1027,9 +1030,9 @@ impl Resolver {
                 } else {
                     declared("@mod")
                 };
-                if let Some(module) = mod_qual.and_then(|q| imports.get(q)) {
+                if let Some(module) = mod_qual.and_then(|q| lookup_in(external, q)) {
                     return UnresolvedClass::External {
-                        module: module.clone(),
+                        module: module.to_string(),
                     };
                 }
                 // `use reqwest::Client; c: &Client`: no qualifier survives at the
@@ -1039,9 +1042,9 @@ impl Resolver {
                 } else {
                     declared("@type")
                 };
-                if let Some(module) = typed.and_then(|t| imports.get(t)) {
+                if let Some(module) = typed.and_then(|t| lookup_in(external, t)) {
                     return UnresolvedClass::External {
-                        module: module.clone(),
+                        module: module.to_string(),
                     };
                 }
             }
@@ -1128,9 +1131,9 @@ impl Resolver {
             };
             if let Some(declared_type) = declared_type {
                 let vetoed_by_local_gap = matches!(family, LangFamily::Rust | LangFamily::JsTs)
-                    && local_gap.is_some_and(|imports| imports.contains_key(declared_type));
-                let vetoed_by_external = family == LangFamily::JsTs
-                    && external.is_some_and(|imports| imports.contains_key(declared_type));
+                    && lookup_in(local_gap, declared_type).is_some();
+                let vetoed_by_external =
+                    family == LangFamily::JsTs && lookup_in(external, declared_type).is_some();
                 let open_index_record = family == LangFamily::JsTs && declared_type == "Record";
                 if !vetoed_by_local_gap
                     && !vetoed_by_external
@@ -1159,8 +1162,7 @@ impl Resolver {
         // and that module is not indexed. The receiver *is* typed — by an
         // import — so this is not an uninferred receiver; it is the same index
         // gap as the bare case above.
-        if receiver_binding.is_none() && local_gap.is_some_and(|imports| imports.contains_key(root))
-        {
+        if receiver_binding.is_none() && lookup_in(local_gap, root).is_some() {
             return UnresolvedClass::Unresolved;
         }
 
@@ -1268,12 +1270,20 @@ impl Resolver {
                 .local_module_roots
                 .get(file_path)
                 .is_some_and(|roots| roots.contains(root))
-            && self
-                .rust_cargo_external_roots
-                .get(file_path)
-                .is_some_and(|roots| roots.contains(root))
+            && deps::opt_map_get(
+                self.rust.as_deref(),
+                TableId::RustCargoExternalRoots,
+                |r| &r.rust_cargo_external_roots,
+                file_path,
+            )
+            .is_some_and(|roots| roots.contains(root))
             && !rust_direct_extension_guard
-            && !self.rust_declared_method_names.contains(callee_name)
+            && !deps::opt_set_contains(
+                self.rust.as_deref(),
+                TableId::RustDeclaredMethodNames,
+                |r| &r.rust_declared_method_names,
+                callee_name,
+            )
             && self.rust_chain_is_clean_external(receiver)
         {
             return UnresolvedClass::External {
@@ -1371,11 +1381,10 @@ impl Resolver {
             });
             if let Some(dom_type) = dom_type {
                 let dom_name = dom_type.as_str();
-                let vetoed_by_import = local_gap.is_some_and(|imports| {
-                    imports.contains_key("Document") || imports.contains_key(dom_name)
-                }) || external.is_some_and(|imports| {
-                    imports.contains_key("Document") || imports.contains_key(dom_name)
-                });
+                let vetoed_by_import = lookup_in(local_gap, "Document").is_some()
+                    || lookup_in(local_gap, dom_name).is_some()
+                    || lookup_in(external, "Document").is_some()
+                    || lookup_in(external, dom_name).is_some();
                 if !vetoed_by_import
                     && !self.host_global_is_shadowed(family, "document")
                     && !self.prelude_type_is_shadowed(family, "Document")

@@ -281,7 +281,7 @@ impl Resolver {
         if let Some(found) = self.module_value_type_in(file, name) {
             return Some(found);
         }
-        if let Some(terminal) = self.reexport_chains.get(&format!("{file}::{name}")) {
+        if let Some(terminal) = self.reexport_chains_get(file, name) {
             let (declaring_file, declared) = terminal.rsplit_once("::")?;
             return self.module_value_type_in(declaring_file, declared);
         }
@@ -333,10 +333,22 @@ impl Resolver {
         if !file.ends_with(".go") || !Self::is_plain_ident(name) {
             return None;
         }
-        let package = self.go_package_by_file.get(file)?;
+        let package = deps::opt_map_get(
+            self.go.as_deref(),
+            TableId::GoPackageByFile,
+            |g| &g.go_package_by_file,
+            file,
+        )?;
         let mut found: Option<String> = None;
         for sibling in self.go_files_in_dir(&Self::parent_dir(file)) {
-            if sibling == file || self.go_package_by_file.get(&sibling) != Some(package) {
+            if sibling == file
+                || deps::opt_map_get(
+                    self.go.as_deref(),
+                    TableId::GoPackageByFile,
+                    |g| &g.go_package_by_file,
+                    &sibling,
+                ) != Some(package)
+            {
                 continue;
             }
             let key = (sibling.clone(), name.to_string());
@@ -550,8 +562,7 @@ impl Resolver {
                 return Some((module_file.to_string(), shape.clone()));
             }
             if let Some((terminal_file, terminal_name)) = self
-                .reexport_chains
-                .get(&format!("{module_file}::{name}"))
+                .reexport_chains_get(module_file, name)
                 .and_then(|terminal| terminal.rsplit_once("::"))
             {
                 if let Some((LangFamily::JsTs, shape)) = self
@@ -567,10 +578,7 @@ impl Resolver {
             if let Some(found) = lookup_in(file, receiver) {
                 return Some(found);
             }
-            if let Some((declaring_file, declared)) = self
-                .value_imports
-                .get(&(file.to_string(), receiver.to_string()))
-            {
+            if let Some((declaring_file, declared)) = self.value_imports_get(file, receiver) {
                 return lookup_in(declaring_file, declared);
             }
             if let Some((module_file, _)) = self.import_bindings_get(file, receiver) {
@@ -658,16 +666,16 @@ impl Resolver {
         // A Python callable a decorator may wrap returns whatever the decorator
         // makes of it, not what its own annotation says.
         if family == LangFamily::Python
-            && self
-                .python_decorated
-                .contains(&(callee_file.clone(), callee.clone()))
+            && deps::opt_set_contains(
+                self.python.as_deref(),
+                TableId::PythonDecorated,
+                |p| &p.python_decorated,
+                &(callee_file.clone(), callee.clone()),
+            )
         {
             return None;
         }
-        let Some(written) = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))
-        else {
+        let Some(written) = self.return_types_get(&callee_file, &callee) else {
             if family == LangFamily::JsTs {
                 return self.structural_value_nominal_type(file, scope, shape);
             }
@@ -675,10 +683,12 @@ impl Resolver {
         };
         let mut from_call_site = false;
         let instantiated_cpp: Option<String> = if family == LangFamily::CStyle {
-            if let Some(fact) = self
-                .cpp_template_fn_facts
-                .get(&(callee_file.clone(), callee.clone()))
-            {
+            if let Some(fact) = deps::opt_map_get(
+                self.cpp.as_deref(),
+                TableId::CppTemplateFnFacts,
+                |c| &c.cpp_template_fn_facts,
+                &(callee_file.clone(), callee.clone()),
+            ) {
                 let (substituted, did_sub) =
                     Self::cpp_instantiate_template_return(written, &fact.type_params, cpp_cta)?;
                 from_call_site = did_sub;
@@ -689,7 +699,7 @@ impl Resolver {
         } else {
             None
         };
-        let effective_written = instantiated_cpp.as_deref().unwrap_or(written.as_str());
+        let effective_written = instantiated_cpp.as_deref().unwrap_or(written);
         let mut nominal = if awaited {
             Self::admissible_awaited_nominal_type_for(Some(family), effective_written)?
         } else {
@@ -699,10 +709,12 @@ impl Resolver {
             nominal = self.declaring_type_of(&callee_file, &callee)?.to_string();
         }
         if family == LangFamily::Kotlin {
-            if let Some(fact) = self
-                .kotlin_fn_facts
-                .get(&(callee_file.clone(), callee.clone()))
-            {
+            if let Some(fact) = deps::opt_map_get(
+                self.jvm.as_deref(),
+                TableId::KotlinFnFacts,
+                |j| &j.kotlin_fn_facts,
+                &(callee_file.clone(), callee.clone()),
+            ) {
                 if let Some(tp_idx) = fact.type_params.iter().position(|tp| tp == &nominal) {
                     let Some(CallTypeArgs::Kotlin(cta)) = call_type_args else {
                         return None;
@@ -742,8 +754,7 @@ impl Resolver {
                     // Java class, a nested type reached bare, or a `typealias`
                     // which the Kotlin extractor records as `SymbolKind::Struct`).
                     let is_kotlin_top_level = id.file.ends_with(".kt")
-                        && self.jvm_row_of(&id).is_some_and(|idx| {
-                            let row = &self.jvm_decl_rows[idx];
+                        && self.jvm_decl(&id).is_some_and(|row| {
                             row.top_level
                                 && matches!(row.kind, SymbolKind::Class | SymbolKind::Interface)
                         });
@@ -772,14 +783,12 @@ impl Resolver {
                     if !from_call_site
                         && callee_file == file
                         && !self.has_any_indexed_type(LangFamily::Kotlin, &nominal)
-                        && !self
-                            .external_imports
-                            .get(type_site_file)
-                            .is_some_and(|m| m.contains_key(&nominal))
-                        && !self
-                            .unindexed_local_imports
-                            .get(type_site_file)
-                            .is_some_and(|m| m.contains_key(&nominal))
+                        && self
+                            .external_imports_get(type_site_file, &nominal)
+                            .is_none()
+                        && self
+                            .unindexed_local_imports_get(type_site_file, &nominal)
+                            .is_none()
                     {
                         return Some(nominal);
                     }
@@ -1051,9 +1060,7 @@ impl Resolver {
     /// `service_module.service`).
     pub(super) fn imported_receiver_type(&self, file: &str, receiver: &str) -> Option<String> {
         if Self::is_plain_ident(receiver) {
-            let (declaring_file, declared) = self
-                .value_imports
-                .get(&(file.to_string(), receiver.to_string()))?;
+            let (declaring_file, declared) = self.value_imports_get(file, receiver)?;
             return self.module_value_type(declaring_file, declared);
         }
         let (root, member) = Self::one_hop_field(receiver)?;
@@ -1074,10 +1081,7 @@ impl Resolver {
     /// (`api = { get }`), and never when it is a typed instance — rung 1 owns
     /// that answer, and a method its class lacks is not the module's function.
     pub(super) fn module_member_admitted(&self, file: &str, receiver: &str, member: &str) -> bool {
-        let Some((declaring_file, declared)) = self
-            .value_imports
-            .get(&(file.to_string(), receiver.to_string()))
-        else {
+        let Some((declaring_file, declared)) = self.value_imports_get(file, receiver) else {
             return true;
         };
         if self.imports_a_type(file, receiver) {
@@ -1087,15 +1091,14 @@ impl Resolver {
             return false;
         }
         self.module_value_members
-            .get(&(declaring_file.clone(), declared.clone()))
+            .get(&(declaring_file.to_string(), declared.to_string()))
             .is_some_and(|members| members.contains(member))
     }
 
     /// Whether `local` in `file` is a named import of a declared value rather
     /// than a module handle. See [`Self::value_imports`].
     pub(super) fn is_value_import(&self, file: &str, local: &str) -> bool {
-        self.value_imports
-            .contains_key(&(file.to_string(), local.to_string()))
+        self.value_imports_contains(file, local)
     }
 
     /// Whether the value `local` imports into `file` is itself a type
@@ -1103,10 +1106,7 @@ impl Resolver {
     /// and the literal-type rung below the import rungs answers it; only a
     /// non-type value stops the ladder when its type is unknown.
     pub(super) fn imports_a_type(&self, file: &str, local: &str) -> bool {
-        let Some((declaring_file, declared)) = self
-            .value_imports
-            .get(&(file.to_string(), local.to_string()))
-        else {
+        let Some((declaring_file, declared)) = self.value_imports_get(file, local) else {
             return false;
         };
         self.declares_type_at(Some(declaring_file), declared)
@@ -1143,10 +1143,7 @@ impl Resolver {
         local: &str,
         member: &str,
     ) -> bool {
-        let Some((declaring_file, declared)) = self
-            .value_imports
-            .get(&(file.to_string(), local.to_string()))
-        else {
+        let Some((declaring_file, declared)) = self.value_imports_get(file, local) else {
             return false;
         };
         self.type_methods_get(family, declared, member)

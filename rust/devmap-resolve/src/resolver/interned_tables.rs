@@ -143,16 +143,168 @@ impl Resolver {
     }
 
     /// The written return type of a method `type_methods` lists.
+    #[inline]
     pub(super) fn return_type_of_method(
         &self,
         (file, symbol): (PathId, SymbolStrId),
     ) -> Option<&str> {
+        let key = (self.resolve_path(file), self.resolve_str(symbol));
+        deps::record_bucket(deps::bucket_id(TableId::ReturnTypes, &key));
         self.return_types
-            .get(&(
-                self.resolve_path(file).to_string(),
-                self.resolve_str(symbol).to_string(),
-            ))
-            .map(String::as_str)
+            .as_untracked()
+            .get(&(file, symbol))
+            .map(|&id| self.interner.resolve_str(id))
+    }
+
+    #[inline]
+    pub(super) fn return_types_get(&self, file: &str, qname: &str) -> Option<&str> {
+        deps::record_bucket(deps::bucket_id(TableId::ReturnTypes, &(file, qname)));
+        let pid = self.interner.lookup_path(file)?;
+        let sid = self.interner.lookup_str(qname)?;
+        self.return_types
+            .as_untracked()
+            .get(&(pid, sid))
+            .map(|&id| self.interner.resolve_str(id))
+    }
+
+    #[inline]
+    pub(super) fn return_types_contains(&self, file: &str, qname: &str) -> bool {
+        deps::record_bucket(deps::bucket_id(TableId::ReturnTypes, &(file, qname)));
+        let (Some(pid), Some(sid)) = (
+            self.interner.lookup_path(file),
+            self.interner.lookup_str(qname),
+        ) else {
+            return false;
+        };
+        self.return_types.as_untracked().contains_key(&(pid, sid))
+    }
+
+    #[inline]
+    pub(super) fn files_by_dir_get(&self, dir: &str) -> Option<&[PathId]> {
+        deps::record_bucket(deps::bucket_id(TableId::FilesByDir, dir));
+        let did = self.interner.lookup_path(dir)?;
+        self.files_by_dir
+            .as_untracked()
+            .get(&did)
+            .map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub(super) fn reexport_chains_get(&self, file: &str, name: &str) -> Option<&str> {
+        deps::record_bucket(deps::bucket_id(TableId::ReexportChains, &(file, name)));
+        let pid = self.interner.lookup_path(file)?;
+        let nid = self.interner.lookup_str(name)?;
+        self.reexport_chains
+            .as_untracked()
+            .get(&(pid, nid))
+            .map(|&id| self.interner.resolve_str(id))
+    }
+
+    #[inline]
+    pub(super) fn reexport_chains_contains(&self, file: &str, name: &str) -> bool {
+        deps::record_bucket(deps::bucket_id(TableId::ReexportChains, &(file, name)));
+        let (Some(pid), Some(nid)) = (
+            self.interner.lookup_path(file),
+            self.interner.lookup_str(name),
+        ) else {
+            return false;
+        };
+        self.reexport_chains
+            .as_untracked()
+            .contains_key(&(pid, nid))
+    }
+
+    /// Materialize `reexport_chains` into the legacy `BTreeMap<String, String>`
+    /// shape (`"{file}::{name}" -> terminal`) for `ResolutionResult`.
+    pub(super) fn materialize_reexport_chains(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (&(pid, nid), &tid) in self.reexport_chains.as_untracked() {
+            let file = self.interner.resolve_path(pid);
+            let name = self.interner.resolve_str(nid);
+            let target = self.interner.resolve_str(tid);
+            out.insert(format!("{file}::{name}"), target.to_string());
+        }
+        out
+    }
+
+    #[inline]
+    pub(super) fn value_imports_get(&self, file: &str, local: &str) -> Option<(&str, &str)> {
+        deps::record_bucket(deps::bucket_id(TableId::ValueImports, &(file, local)));
+        let pid = self.interner.lookup_path(file)?;
+        let lid = self.interner.lookup_str(local)?;
+        let &(target_file, target_sym) = self.value_imports.as_untracked().get(&(pid, lid))?;
+        Some((
+            self.interner.resolve_path(target_file),
+            self.interner.resolve_str(target_sym),
+        ))
+    }
+
+    #[inline]
+    pub(super) fn value_imports_contains(&self, file: &str, local: &str) -> bool {
+        deps::record_bucket(deps::bucket_id(TableId::ValueImports, &(file, local)));
+        let (Some(pid), Some(lid)) = (
+            self.interner.lookup_path(file),
+            self.interner.lookup_str(local),
+        ) else {
+            return false;
+        };
+        self.value_imports.as_untracked().contains_key(&(pid, lid))
+    }
+
+    #[inline]
+    pub(super) fn external_imports_file(
+        &self,
+        file: &str,
+    ) -> Option<&BTreeMap<SymbolStrId, SymbolStrId>> {
+        deps::record_bucket(deps::bucket_id(TableId::ExternalImports, file));
+        let pid = self.interner.lookup_path(file)?;
+        self.external_imports.as_untracked().get(&pid)
+    }
+
+    #[inline]
+    pub(super) fn external_imports_get(&self, file: &str, local: &str) -> Option<&str> {
+        let map = self.external_imports_file(file)?;
+        let lid = self.interner.lookup_str(local)?;
+        map.get(&lid).map(|&id| self.interner.resolve_str(id))
+    }
+
+    #[inline]
+    pub(super) fn unindexed_local_imports_file(
+        &self,
+        file: &str,
+    ) -> Option<&BTreeMap<SymbolStrId, SymbolStrId>> {
+        deps::record_bucket(deps::bucket_id(TableId::UnindexedLocalImports, file));
+        let pid = self.interner.lookup_path(file)?;
+        self.unindexed_local_imports.as_untracked().get(&pid)
+    }
+
+    #[inline]
+    pub(super) fn unindexed_local_imports_get(&self, file: &str, local: &str) -> Option<&str> {
+        let map = self.unindexed_local_imports_file(file)?;
+        let lid = self.interner.lookup_str(local)?;
+        map.get(&lid).map(|&id| self.interner.resolve_str(id))
+    }
+
+    #[inline]
+    pub(super) fn shared_identities_contains(&self, file: &str, qname: &str) -> bool {
+        deps::record_bucket(deps::bucket_id(TableId::SharedIdentities, &(file, qname)));
+        let (Some(pid), Some(sid)) = (
+            self.interner.lookup_path(file),
+            self.interner.lookup_str(qname),
+        ) else {
+            return false;
+        };
+        self.shared_identities.as_untracked().contains(&(pid, sid))
+    }
+
+    #[inline]
+    pub(super) fn unique_basename_get(&self, basename: &str) -> Option<Option<&str>> {
+        deps::record_bucket(deps::bucket_id(TableId::UniqueBasename, basename));
+        let bid = self.interner.lookup_str(basename)?;
+        self.unique_basename
+            .as_untracked()
+            .get(&bid)
+            .map(|opt| opt.map(|id| self.interner.resolve_path(id)))
     }
 
     #[inline]
@@ -354,7 +506,9 @@ impl Resolver {
         let pid = self.interner.lookup_path(file)?;
         let sid = self.interner.lookup_str(scope)?;
         let nid = self.interner.lookup_str(name)?;
-        self.rust_local_bindings
+        self.rust
+            .as_deref()?
+            .rust_local_bindings
             .as_untracked()
             .get(&(pid, sid, nid))
             .map(Vec::as_slice)

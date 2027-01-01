@@ -585,20 +585,22 @@ impl Resolver {
             }
         };
         if !matches!(ext.parse_outcome, ParseOutcome::Clean) {
-            self.jvm_unsure_packages
+            self.jvm_mut()
+                .jvm_unsure_packages
                 .insert(package.as_str().to_string());
         }
 
         let file: Arc<str> = Arc::from(ext.file_path.as_str());
         let pre_qualifier = is_pre_qualifier_java_payload(ext);
         let pre_qualifier_adjacent = if pre_qualifier {
-            self.jvm_pre_qualifier_files.insert(file.clone());
+            self.jvm_mut().jvm_pre_qualifier_files.insert(file.clone());
             pre_qualifier_adjacent_type_leaves(ext)
         } else {
             Vec::new()
         };
         if !pre_qualifier_adjacent.is_empty() {
-            self.jvm_pre_qualifier_adjacent
+            self.jvm_mut()
+                .jvm_pre_qualifier_adjacent
                 .insert(file.clone(), pre_qualifier_adjacent.clone());
         }
 
@@ -617,17 +619,18 @@ impl Resolver {
             .map_or(&[], |facts| facts.interface_static_methods.as_slice());
 
         if let Some(facts) = ext.java_facts.as_ref().filter(|_| !pre_qualifier) {
-            self.jvm_files_with_java_facts.insert(file.clone());
+            let jvm = self.jvm_mut();
+            jvm.jvm_files_with_java_facts.insert(file.clone());
             if !facts.type_parameters.is_empty() {
-                self.jvm_type_params
+                jvm.jvm_type_params
                     .insert(file.clone(), facts.type_parameters.clone());
             }
             if !facts.constructor_type_spans.is_empty() {
-                self.jvm_ctor_type_spans
+                jvm.jvm_ctor_type_spans
                     .insert(file.clone(), facts.constructor_type_spans.clone());
             }
             if !facts.static_receiver_sites.is_empty() {
-                self.jvm_static_receiver_sites
+                jvm.jvm_static_receiver_sites
                     .insert(file.clone(), facts.static_receiver_sites.clone());
             }
         }
@@ -653,12 +656,13 @@ impl Resolver {
         let empty: Arc<str> = Arc::from("");
         let mut scratch = String::new();
         let mut file_index: FxMap<Arc<str>, usize> = FxMap::default();
-        if !self.jvm_known_packages.contains(package.as_str()) {
-            self.jvm_known_packages.insert(package.as_str().to_string());
-        }
         self.index_jvm_imports(ext, &file);
+        let jvm = self.jvm_mut();
+        if !jvm.jvm_known_packages.contains(package.as_str()) {
+            jvm.jvm_known_packages.insert(package.as_str().to_string());
+        }
         if !qualified.is_empty() {
-            self.jvm_qualified_types.insert(file.clone(), qualified);
+            jvm.jvm_qualified_types.insert(file.clone(), qualified);
         }
         let mut stack: Vec<Frame> = Vec::new();
         for symbol in order {
@@ -674,8 +678,7 @@ impl Resolver {
             }
             let too_deep = stack.len() > MAX_NESTING;
             if too_deep {
-                self.jvm_unsure_packages
-                    .insert(package.as_str().to_string());
+                jvm.jvm_unsure_packages.insert(package.as_str().to_string());
             }
             let is_java_enum_constant_body = ext.language == "java"
                 && stack.len() >= 2
@@ -690,7 +693,7 @@ impl Resolver {
                 Some(parent) if is_type_kind(parent.symbol.kind) || is_java_enum_constant_body => {
                     if is_java_enum_constant_body {
                         if let Some(body_row) = parent.row {
-                            let file_types = self.jvm_file_types.entry(file.clone()).or_default();
+                            let file_types = jvm.jvm_file_types.entry(file.clone()).or_default();
                             if !file_types.contains(&body_row) {
                                 file_types.push(body_row);
                             }
@@ -713,7 +716,7 @@ impl Resolver {
                     .last()
                     .filter(|frame| is_callable_kind(frame.symbol.kind))
                 {
-                    self.jvm_local_decls
+                    jvm.jvm_local_decls
                         .entry(file.clone())
                         .or_default()
                         .push(LocalDecl {
@@ -760,13 +763,13 @@ impl Resolver {
                 let is_type = is_type_kind(symbol.kind);
                 let mut found = file_index.get(&path).copied();
                 if let Some(existing) = found {
-                    let existing_is_type = is_type_kind(self.jvm_decl_rows[existing].kind);
+                    let existing_is_type = is_type_kind(jvm.jvm_decl_rows[existing].kind);
                     if existing_is_type != is_type {
                         let callable_path: Arc<str> = Arc::from(format!("{path}()"));
                         if is_type {
                             file_index.remove(&path);
                             file_index.insert(callable_path.clone(), existing);
-                            self.jvm_decl_rows[existing].id.path = callable_path;
+                            jvm.jvm_decl_rows[existing].id.path = callable_path;
                             found = None;
                         } else {
                             path = callable_path;
@@ -785,7 +788,7 @@ impl Resolver {
                         .is_ok();
                 let index = match found {
                     Some(index) => {
-                        let existing = &mut self.jvm_decl_rows[index];
+                        let existing = &mut jvm.jvm_decl_rows[index];
                         existing.copies += 1;
                         if matches!(placement, Placement::Uncertain(_)) {
                             existing.placement = placement;
@@ -799,7 +802,7 @@ impl Resolver {
                         index
                     }
                     None => {
-                        let index = self.jvm_decl_rows.len();
+                        let index = jvm.jvm_decl_rows.len();
                         file_index.insert(path.clone(), index);
                         let fqn = if container.is_empty() {
                             format!("{}.{}", package.as_str(), symbol.name)
@@ -808,16 +811,16 @@ impl Resolver {
                         };
                         let mut header_end = 0;
                         if is_type {
-                            self.jvm_file_types
+                            jvm.jvm_file_types
                                 .entry(file.clone())
                                 .or_default()
                                 .push(index);
                             if let Some(named) = heritage.get(symbol.qualified_name.as_str()) {
-                                self.jvm_heritage.insert(index, named.supertypes.clone());
+                                jvm.jvm_heritage.insert(index, named.supertypes.clone());
                                 header_end = named.header_end;
                             }
                         }
-                        self.jvm_decl_rows.push(JvmDecl {
+                        jvm.jvm_decl_rows.push(JvmDecl {
                             id: DeclId {
                                 file: file.clone(),
                                 path: path.clone(),
@@ -838,9 +841,9 @@ impl Resolver {
                             header_end,
                             copies: 1,
                         });
-                        push_row(&mut self.jvm_decl_by_fqn, fqn, index);
+                        push_row(&mut jvm.jvm_decl_by_fqn, fqn, index);
                         if let Some(owner) = owner_row {
-                            push_row(&mut self.jvm_members, (owner, symbol.name.clone()), index);
+                            push_row(&mut jvm.jvm_members, (owner, symbol.name.clone()), index);
                         }
                         index
                     }
@@ -865,15 +868,15 @@ impl Resolver {
         if let Some(facts) = ext.java_facts.as_ref().filter(|_| !pre_qualifier) {
             for anon in &facts.anonymous_subclasses {
                 let anon_path: Arc<str> = Arc::from(format!("<anon@{}>", anon.body_start));
-                let index = self.jvm_decl_rows.len();
+                let index = jvm.jvm_decl_rows.len();
                 file_index.insert(anon_path.clone(), index);
-                self.jvm_file_types
+                jvm.jvm_file_types
                     .entry(file.clone())
                     .or_default()
                     .push(index);
-                self.jvm_heritage
+                jvm.jvm_heritage
                     .insert(index, vec![(anon.supertype.clone(), anon.type_start)]);
-                self.jvm_decl_rows.push(JvmDecl {
+                jvm.jvm_decl_rows.push(JvmDecl {
                     id: DeclId {
                         file: file.clone(),
                         path: anon_path,
@@ -895,32 +898,7 @@ impl Resolver {
             }
         }
 
-        self.jvm_decl_index.insert(file, file_index);
-    }
-
-    /// Empty every JVM table and the verdict memo, keeping their capacity.
-    pub(super) fn clear_jvm_tables(&mut self) {
-        self.jvm_decl_by_fqn.clear();
-        self.jvm_members.clear();
-        self.jvm_decl_rows.clear();
-        self.jvm_decl_index.clear();
-        self.jvm_unsure_packages.clear();
-        self.jvm_file_types.clear();
-        self.jvm_known_packages.clear();
-        self.jvm_local_decls.clear();
-        self.jvm_heritage.clear();
-        self.jvm_qualified_types.clear();
-        self.jvm_imports.clear();
-        self.jvm_type_params.clear();
-        self.jvm_ctor_type_spans.clear();
-        self.jvm_pre_qualifier_files.clear();
-        self.jvm_pre_qualifier_adjacent.clear();
-        self.jvm_files_with_java_facts.clear();
-        self.jvm_static_receiver_sites.clear();
-        self.name_memo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        jvm.jvm_decl_index.insert(file, file_index);
     }
 
     /// Whether `name` is declared as a Java type parameter in any enclosing
@@ -932,45 +910,60 @@ impl Resolver {
         byte_offset: usize,
         name: &str,
     ) -> bool {
-        self.jvm_type_params.get(file).is_some_and(|params| {
-            params.iter().any(|tp| {
-                tp.name == name && tp.scope_start <= byte_offset && byte_offset < tp.scope_end
+        self.jvm
+            .as_deref()
+            .and_then(|jvm| jvm.jvm_type_params.get(file))
+            .is_some_and(|params| {
+                params.iter().any(|tp| {
+                    tp.name == name && tp.scope_start <= byte_offset && byte_offset < tp.scope_end
+                })
             })
-        })
     }
 
     /// Whether `file` was extracted with fresh `JavaFacts` (capability marker).
     pub(super) fn file_has_java_facts(&self, file: &str) -> bool {
-        self.jvm_files_with_java_facts.contains(file)
+        self.jvm
+            .as_deref()
+            .is_some_and(|jvm| jvm.jvm_files_with_java_facts.contains(file))
     }
 
     /// Whether `region` in a pre-`TypeQualifier` Java payload holds a plain
     /// `Type` leaf immediately preceded by another plain `Type` leaf
     /// (`p.Base` / `a.Repo`), requiring fail-closed abstention.
     pub(super) fn is_pre_qualifier_adjacent(&self, file: &str, region: &Span) -> bool {
-        self.jvm_pre_qualifier_adjacent
-            .get(file)
+        self.jvm
+            .as_deref()
+            .and_then(|jvm| jvm.jvm_pre_qualifier_adjacent.get(file))
             .is_some_and(|adjacent| region_has_pre_qualifier_adjacent(adjacent, region))
     }
 
     /// Every JVM declaration spelled `fqn` (`package.Container.name`).
     pub fn jvm_decls(&self, fqn: &str) -> Vec<&JvmDecl> {
         deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
-        self.jvm_decl_by_fqn.get(fqn).map_or_else(Vec::new, |rows| {
-            rows.iter().map(|row| &self.jvm_decl_rows[row]).collect()
+        let Some(jvm) = self.jvm.as_deref() else {
+            return Vec::new();
+        };
+        jvm.jvm_decl_by_fqn.get(fqn).map_or_else(Vec::new, |rows| {
+            rows.iter().map(|row| &jvm.jvm_decl_rows[row]).collect()
         })
     }
 
     /// The declaration with this identity.
     pub fn jvm_decl(&self, id: &DeclId) -> Option<&JvmDecl> {
         deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
-        self.jvm_row_of(id).map(|row| &self.jvm_decl_rows[row])
+        let jvm = self.jvm.as_deref()?;
+        self.jvm_row_of(id).map(|row| &jvm.jvm_decl_rows[row])
     }
 
     /// The row of the declaration with this identity.
     pub(super) fn jvm_row_of(&self, id: &DeclId) -> Option<usize> {
         deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
-        self.jvm_decl_index.get(&id.file)?.get(&id.path).copied()
+        self.jvm
+            .as_deref()?
+            .jvm_decl_index
+            .get(&id.file)?
+            .get(&id.path)
+            .copied()
     }
 
     /// The members named `name` that `owner` declares directly.
@@ -979,13 +972,16 @@ impl Resolver {
         let Owner::Decl(id) = owner else {
             return Vec::new();
         };
+        let Some(jvm) = self.jvm.as_deref() else {
+            return Vec::new();
+        };
         let Some(owner_row) = self.jvm_row_of(id) else {
             return Vec::new();
         };
-        self.jvm_members
+        jvm.jvm_members
             .get(&(owner_row, name.to_string()))
             .map_or_else(Vec::new, |rows| {
-                rows.iter().map(|row| &self.jvm_decl_rows[row]).collect()
+                rows.iter().map(|row| &jvm.jvm_decl_rows[row]).collect()
             })
     }
 
@@ -993,6 +989,8 @@ impl Resolver {
     /// passed the cap: it may declare names no row records.
     pub fn jvm_package_is_unsure(&self, package: &Package) -> bool {
         deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
-        self.jvm_unsure_packages.contains(package.as_str())
+        self.jvm
+            .as_deref()
+            .is_some_and(|jvm| jvm.jvm_unsure_packages.contains(package.as_str()))
     }
 }

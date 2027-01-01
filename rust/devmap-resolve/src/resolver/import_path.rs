@@ -248,7 +248,11 @@ impl Resolver {
                     .then(|| ResolvedImportTarget::exact(current_file.to_string()));
             }
             if clean_spec == "crate" {
-                let roots = self.rust_module_graph.crate_roots_of(current_file);
+                let roots = self
+                    .rust
+                    .as_deref()
+                    .map(|r| r.rust_module_graph.crate_roots_of(current_file))
+                    .unwrap_or_default();
                 if let Some(first) = roots.into_iter().next() {
                     if self.file_symbols_contains(&first) {
                         return Some(ResolvedImportTarget::exact(first));
@@ -261,7 +265,11 @@ impl Resolver {
                 }
             }
             if clean_spec == "super" {
-                let parents = self.rust_module_graph.parent_files_of(current_file);
+                let parents = self
+                    .rust
+                    .as_deref()
+                    .map(|r| r.rust_module_graph.parent_files_of(current_file))
+                    .unwrap_or_default();
                 if parents.len() == 1 {
                     if self.file_symbols_contains(&parents[0]) {
                         return Some(ResolvedImportTarget::exact(parents[0].clone()));
@@ -293,8 +301,10 @@ impl Resolver {
             self.trim_to_indexed_depth(&mut parts);
             while !parts.is_empty() {
                 let mut graph_files: Vec<String> = self
-                    .rust_module_graph
-                    .resolve_crate_path(current_file, &parts)
+                    .rust
+                    .as_deref()
+                    .map(|r| r.rust_module_graph.resolve_crate_path(current_file, &parts))
+                    .unwrap_or_default()
                     .into_iter()
                     .filter(|(file, inline)| inline.is_empty() && self.file_symbols_contains(file))
                     .map(|(file, _)| file)
@@ -305,16 +315,22 @@ impl Resolver {
                     return Some(ResolvedImportTarget::exact(graph_files.remove(0)));
                 }
                 let rust_path = parts.join("/");
-                for root in self.rust_module_graph.crate_src_dirs_of(current_file) {
+                let src_dirs = self
+                    .rust
+                    .as_deref()
+                    .map(|r| r.rust_module_graph.crate_src_dirs_of(current_file))
+                    .unwrap_or_else(|| vec!["src".to_string()]);
+                for root in src_dirs {
                     let candidates = [
                         Self::rel_join(&root, &format!("{rust_path}.rs")),
                         Self::rel_join(&root, &format!("{rust_path}/mod.rs")),
                     ];
                     for cand in &candidates {
                         if self.file_symbols_contains(cand)
-                            && !self
-                                .rust_module_graph
-                                .is_owned_by_disjoint_crate(current_file, cand)
+                            && !self.rust.as_deref().is_some_and(|r| {
+                                r.rust_module_graph
+                                    .is_owned_by_disjoint_crate(current_file, cand)
+                            })
                         {
                             return Some(ResolvedImportTarget::exact(cand.clone()));
                         }
@@ -349,8 +365,13 @@ impl Resolver {
                 let mut probe = parts.clone();
                 while !probe.is_empty() {
                     let mut graph_files: Vec<String> = self
-                        .rust_module_graph
-                        .resolve_rel_path(current_file, hops, &probe)
+                        .rust
+                        .as_deref()
+                        .map(|r| {
+                            r.rust_module_graph
+                                .resolve_rel_path(current_file, hops, &probe)
+                        })
+                        .unwrap_or_default()
                         .into_iter()
                         .filter(|(file, inline)| {
                             inline.is_empty() && self.file_symbols_contains(file)
@@ -366,8 +387,16 @@ impl Resolver {
                 }
             }
             let bases: Vec<String> = self
-                .rust_module_graph
-                .child_base_dirs(current_file, rust_uniform_path && hops == 0)
+                .rust
+                .as_deref()
+                .map(|r| {
+                    r.rust_module_graph
+                        .child_base_dirs(current_file, rust_uniform_path && hops == 0)
+                })
+                .unwrap_or_else(|| {
+                    rust_site_scope::RustModuleGraph::default()
+                        .child_base_dirs(current_file, rust_uniform_path && hops == 0)
+                })
                 .into_iter()
                 .map(|mut module_dir| {
                     for _ in 0..hops {
@@ -406,8 +435,12 @@ impl Resolver {
                 self.trim_to_indexed_depth(&mut parts);
                 while !parts.is_empty() {
                     if let Some((file, _inline)) = self
-                        .rust_module_graph
-                        .resolve_from_crate_root_file(&lib_file, &parts)
+                        .rust
+                        .as_deref()
+                        .and_then(|r| {
+                            r.rust_module_graph
+                                .resolve_from_crate_root_file(&lib_file, &parts)
+                        })
                         .filter(|(file, inline)| {
                             inline.is_empty() && self.file_symbols_contains(file)
                         })
@@ -536,8 +569,8 @@ impl Resolver {
             {
                 for candidate in &candidates {
                     let basename = candidate.rsplit('/').next().unwrap_or(candidate);
-                    if let Some(Some(unique)) = self.unique_basename.get(basename) {
-                        return Some(ResolvedImportTarget::basename_fallback(unique.clone()));
+                    if let Some(Some(unique)) = self.unique_basename_get(basename) {
+                        return Some(ResolvedImportTarget::basename_fallback(unique.to_string()));
                     }
                 }
             }

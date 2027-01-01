@@ -1359,6 +1359,21 @@ pub fn encode_resolver_snapshot_zst_to_temp_file(
     Ok(TempBlobFile::from_path(path))
 }
 
+/// Stream-decompress a [`Resolver`] snapshot from a zstd temp file written by
+/// [`encode_resolver_snapshot_zst_to_temp_file`].
+#[cfg(feature = "parse")]
+pub fn decode_resolver_snapshot_zst_from_file(
+    path: &Path,
+    manifests: &devmap_extract::ProjectManifests,
+) -> Result<Resolver, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("open resolver snapshot temp {}: {e}", path.display()))?;
+    let buf = std::io::BufReader::with_capacity(64 * 1024, file);
+    let decoder =
+        zstd::stream::Decoder::new(buf).map_err(|e| format!("zstd decoder init failed: {e}"))?;
+    Resolver::read_snapshot(decoder, manifests)
+}
+
 /// Compress a `SeamIndexState` into a checksummed zstd byte buffer for
 /// `delta_resolution_meta.seam_state_blob`.
 #[cfg(feature = "parse")]

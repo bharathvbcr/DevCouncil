@@ -68,16 +68,28 @@ impl Resolver {
         from_test: bool,
     ) -> Option<Arc<Resolution>> {
         let package = package?;
-        let hits =
-            self.go_package_symbols
-                .get(&(dir.to_string(), package.clone(), name.to_string()))?;
+        let key = (dir.to_string(), package.clone(), name.to_string());
+        let hits = deps::opt_map_get(
+            self.go.as_deref(),
+            TableId::GoPackageSymbols,
+            |g| &g.go_package_symbols,
+            &key,
+        )?;
         let mut declared = GoVariantDeclarations::default();
         let mut candidates: Vec<(String, String)> = Vec::new();
         for (path, qualified, kind) in hits {
             if *kind != SymbolKind::Function || (!from_test && path.ends_with("_test.go")) {
                 continue;
             }
-            declared.declare(path, self.go_constrained_files.contains(path));
+            declared.declare(
+                path,
+                deps::opt_set_contains(
+                    self.go.as_deref(),
+                    TableId::GoConstrainedFiles,
+                    |g| &g.go_constrained_files,
+                    path,
+                ),
+            );
             candidates.push((path.clone(), qualified.clone()));
         }
         if !declared.are_variants() {

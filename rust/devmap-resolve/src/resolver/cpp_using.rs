@@ -275,9 +275,9 @@ fn parse_cpp_qualifier(recv: &str) -> Option<(bool, Vec<String>)> {
 }
 
 impl Resolver {
-    /// Populate [`Resolver::cpp_index`] from all indexed CStyle extractions.
+    /// Populate [`CppTables::cpp_index`] from all indexed CStyle extractions.
     pub(super) fn index_cpp_extractions(&mut self, extractions: &[Extraction]) {
-        self.cpp_index.clear();
+        self.cpp_mut().cpp_index.clear();
 
         // Pass 1: discover every declared C++ namespace, inline namespace, and
         // CStyle type across the corpus.
@@ -285,18 +285,17 @@ impl Resolver {
             if LangFamily::from_lang(&ext.language) != LangFamily::CStyle {
                 continue;
             }
+            let cpp_index = &mut self.cpp_mut().cpp_index;
             for scope in &ext.cpp_namespace_scopes {
                 let clean = non_anon_segments(&scope.path);
                 if !clean.is_empty() {
                     for depth in 1..=clean.len() {
-                        self.cpp_index
-                            .known_namespaces
-                            .insert(clean[..depth].join("::"));
+                        cpp_index.known_namespaces.insert(clean[..depth].join("::"));
                     }
                     if scope.is_inline && !scope.is_anonymous {
                         let parent = clean[..clean.len() - 1].join("::");
                         let full = clean.join("::");
-                        let children = self.cpp_index.inline_namespaces.entry(parent).or_default();
+                        let children = cpp_index.inline_namespaces.entry(parent).or_default();
                         if !children.contains(&full) {
                             children.push(full);
                         }
@@ -311,8 +310,8 @@ impl Resolver {
                         | SymbolKind::Enum
                         | SymbolKind::Interface
                 ) {
-                    self.cpp_index.type_names.insert(sym.name.clone());
-                    self.cpp_index
+                    cpp_index.type_names.insert(sym.name.clone());
+                    cpp_index
                         .type_identities
                         .insert((ext.file_path.clone(), sym.qualified_name.clone()));
                 }
@@ -350,31 +349,33 @@ impl Resolver {
                 };
                 let tu_private = is_tu_static || is_anon;
 
+                let cpp_index = &mut self.cpp_mut().cpp_index;
                 // Collect every inline-propagated enclosing namespace path for
                 // this symbol (e.g. `foo::v1` also registers in `foo` when `v1`
                 // is `inline namespace v1`).
-                let visible_ns_paths = |base_segs: &[String]| -> Vec<String> {
-                    let mut paths = vec![base_segs.join("::")];
-                    let mut cur = base_segs.to_vec();
-                    while !cur.is_empty() {
-                        let full = cur.join("::");
-                        let parent = cur[..cur.len() - 1].join("::");
-                        let is_inline = self
-                            .cpp_index
-                            .inline_namespaces
-                            .get(&parent)
-                            .is_some_and(|children| children.contains(&full));
-                        if is_inline {
-                            if !paths.contains(&parent) {
-                                paths.push(parent);
+                let visible_ns_paths =
+                    |inline_namespaces: &deps::TrackedMap<String, Vec<String>>,
+                     base_segs: &[String]|
+                     -> Vec<String> {
+                        let mut paths = vec![base_segs.join("::")];
+                        let mut cur = base_segs.to_vec();
+                        while !cur.is_empty() {
+                            let full = cur.join("::");
+                            let parent = cur[..cur.len() - 1].join("::");
+                            let is_inline = inline_namespaces
+                                .get(&parent)
+                                .is_some_and(|children| children.contains(&full));
+                            if is_inline {
+                                if !paths.contains(&parent) {
+                                    paths.push(parent);
+                                }
+                                cur.pop();
+                            } else {
+                                break;
                             }
-                            cur.pop();
-                        } else {
-                            break;
                         }
-                    }
-                    paths
-                };
+                        paths
+                    };
 
                 if sym.kind == SymbolKind::Method {
                     let parent_sym = sym.parent_symbol.as_deref().unwrap_or(&ext.file_path);
@@ -382,21 +383,18 @@ impl Resolver {
                         .strip_prefix(&format!("{}::", ext.file_path))
                         .unwrap_or(parent_sym);
                     let parent_as_ns = parent_tail.replace('.', "::");
-                    let parent_is_known_type = self
-                        .cpp_index
+                    let parent_is_known_type = cpp_index
                         .type_identities
                         .contains(&(ext.file_path.clone(), parent_sym.to_string()))
                         || parent_tail
                             .rsplit('.')
                             .next()
-                            .is_some_and(|leaf| self.cpp_index.type_names.contains(leaf));
+                            .is_some_and(|leaf| cpp_index.type_names.contains(leaf));
 
                     // Out-of-line namespace function `int mylib::trimx(int v) {}`
                     // parses with `owner = "mylib"` (`SymbolKind::Method`) when
                     // `mylib` is a namespace rather than a class.
-                    if !parent_is_known_type
-                        && self.cpp_index.known_namespaces.contains(&parent_as_ns)
-                    {
+                    if !parent_is_known_type && cpp_index.known_namespaces.contains(&parent_as_ns) {
                         let mut full_segs = ns_segs.clone();
                         for seg in parent_tail.split('.') {
                             if seg != "anon" && !seg.is_empty() {
@@ -411,18 +409,15 @@ impl Resolver {
                             .filter(|seg| !seg.is_empty() && *seg != "anon")
                             .map(str::to_string)
                             .collect();
-                        let use_segs = if self
-                            .cpp_index
-                            .known_namespaces
-                            .contains(&target_segs.join("::"))
-                        {
-                            target_segs
-                        } else {
-                            full_segs
-                        };
-                        for ns_path in visible_ns_paths(&use_segs) {
-                            let entries = self
-                                .cpp_index
+                        let use_segs =
+                            if cpp_index.known_namespaces.contains(&target_segs.join("::")) {
+                                target_segs
+                            } else {
+                                full_segs
+                            };
+                        let paths = visible_ns_paths(&cpp_index.inline_namespaces, &use_segs);
+                        for ns_path in paths {
+                            let entries = cpp_index
                                 .ns_symbols
                                 .entry((ns_path, sym.name.clone()))
                                 .or_default();
@@ -447,9 +442,9 @@ impl Resolver {
                                 .collect(),
                             None => ns_segs.clone(),
                         };
-                        for ns_path in visible_ns_paths(&type_ns_segs) {
-                            let members = self
-                                .cpp_index
+                        let paths = visible_ns_paths(&cpp_index.inline_namespaces, &type_ns_segs);
+                        for ns_path in paths {
+                            let members = cpp_index
                                 .ns_type_members
                                 .entry((ns_path, type_name.to_string(), sym.name.clone()))
                                 .or_default();
@@ -460,9 +455,9 @@ impl Resolver {
                         }
                     }
                 } else if is_anon {
-                    for ns_path in visible_ns_paths(&ns_segs) {
-                        let entries = self
-                            .cpp_index
+                    let paths = visible_ns_paths(&cpp_index.inline_namespaces, &ns_segs);
+                    for ns_path in paths {
+                        let entries = cpp_index
                             .anon_symbols
                             .entry((ext.file_path.clone(), ns_path, sym.name.clone()))
                             .or_default();
@@ -479,9 +474,9 @@ impl Resolver {
                         }
                     }
                 } else {
-                    for ns_path in visible_ns_paths(&ns_segs) {
-                        let entries = self
-                            .cpp_index
+                    let paths = visible_ns_paths(&cpp_index.inline_namespaces, &ns_segs);
+                    for ns_path in paths {
+                        let entries = cpp_index
                             .ns_symbols
                             .entry((ns_path, sym.name.clone()))
                             .or_default();
@@ -537,7 +532,11 @@ impl Resolver {
             if parts.len() >= 2 {
                 for prefix_len in (1..parts.len()).rev() {
                     let candidate = parts[..prefix_len].join("::");
-                    if self.cpp_index.known_namespaces.contains(&candidate) {
+                    if self
+                        .cpp
+                        .as_deref()
+                        .is_some_and(|c| c.cpp_index.known_namespaces.contains(&candidate))
+                    {
                         return parts[..prefix_len]
                             .iter()
                             .map(|s| (*s).to_string())
@@ -620,18 +619,21 @@ impl Resolver {
         if ns_segments.is_empty() {
             return (String::new(), true);
         }
+        let Some(cpp) = self.cpp.as_deref() else {
+            return (ns_segments.join("::"), false);
+        };
         if !leading_global {
             for depth in (1..=enclosing_ns.len()).rev() {
                 let mut combined = enclosing_ns[..depth].to_vec();
                 combined.extend(ns_segments.iter().cloned());
                 let candidate = combined.join("::");
-                if self.cpp_index.known_namespaces.contains(&candidate) {
+                if cpp.cpp_index.known_namespaces.contains(&candidate) {
                     return (candidate, true);
                 }
             }
         }
         let global_candidate = ns_segments.join("::");
-        let in_repo = self.cpp_index.known_namespaces.contains(&global_candidate);
+        let in_repo = cpp.cpp_index.known_namespaces.contains(&global_candidate);
         (global_candidate, in_repo)
     }
 
@@ -642,7 +644,10 @@ impl Resolver {
         ns_path: &str,
         name: &str,
     ) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
+        let Some(cpp) = self.cpp.as_deref() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String)> = cpp
             .cpp_index
             .ns_symbols
             .get(&(ns_path.to_string(), name.to_string()))
@@ -667,7 +672,10 @@ impl Resolver {
         ns_path: &str,
         name: &str,
     ) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
+        let Some(cpp) = self.cpp.as_deref() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String)> = cpp
             .cpp_index
             .anon_symbols
             .get(&(
@@ -723,11 +731,13 @@ impl Resolver {
                 if let Some((type_name, type_ns_raw)) = expanded_ns.split_last() {
                     let (type_ns, _) =
                         self.cpp_resolve_namespace_path(&encl, leading_global, type_ns_raw);
-                    if let Some(members) = self.cpp_index.ns_type_members.get(&(
-                        type_ns,
-                        type_name.clone(),
-                        member.clone(),
-                    )) {
+                    if let Some(members) = self.cpp.as_deref().and_then(|c| {
+                        c.cpp_index.ns_type_members.get(&(
+                            type_ns,
+                            type_name.clone(),
+                            member.clone(),
+                        ))
+                    }) {
                         return UsingDeclEval {
                             in_repo_hits: members.clone(),
                             ..UsingDeclEval::default()
@@ -1342,11 +1352,13 @@ impl Resolver {
             let (type_ns, type_ns_in_repo) =
                 self.cpp_resolve_namespace_path(&caller_ns, eff_global, type_ns_raw);
             if type_ns_in_repo {
-                if let Some(members) = self.cpp_index.ns_type_members.get(&(
-                    type_ns.clone(),
-                    type_name.clone(),
-                    callee.to_string(),
-                )) {
+                if let Some(members) = self.cpp.as_deref().and_then(|c| {
+                    c.cpp_index.ns_type_members.get(&(
+                        type_ns.clone(),
+                        type_name.clone(),
+                        callee.to_string(),
+                    ))
+                }) {
                     let mut uniq = members.clone();
                     uniq.sort();
                     uniq.dedup();

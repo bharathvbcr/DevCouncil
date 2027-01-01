@@ -37,7 +37,10 @@ impl Resolver {
             let file = ext.file_path.as_str();
             match LangFamily::from_lang(&ext.language) {
                 LangFamily::Rust => {
-                    let opaque = self.rust_opaque_publishers.as_untracked().contains(file);
+                    let opaque = self
+                        .rust
+                        .as_deref()
+                        .is_some_and(|r| r.rust_opaque_publishers.as_untracked().contains(file));
                     if opaque != self.rust_file_is_opaque(ext) && self.is_rust_glob_target(file) {
                         return Some(format!(
                             "whether the globbed file {file} was read whole changed"
@@ -45,9 +48,9 @@ impl Resolver {
                     }
                     let key = self.rust_crate_key(file);
                     let gaps = crates.entry(key).or_insert_with_key(|key| {
-                        self.rust_crate_macros
-                            .as_untracked()
-                            .get(key)
+                        self.rust
+                            .as_deref()
+                            .and_then(|r| r.rust_crate_macros.as_untracked().get(key))
                             .map(|env| env.parse_gaps.clone())
                             .unwrap_or_default()
                     });
@@ -58,7 +61,10 @@ impl Resolver {
                     }
                 }
                 LangFamily::Python => {
-                    let dynamic = self.python_dynamic_all.as_untracked().contains(file);
+                    let dynamic = self
+                        .python
+                        .as_deref()
+                        .is_some_and(|p| p.python_dynamic_all.as_untracked().contains(file));
                     if dynamic != pytypes::python_all_is_dynamic(ext) && self.is_star_imported(file)
                     {
                         return Some(format!("what a star import takes from {file} changed"));
@@ -69,9 +75,9 @@ impl Resolver {
         }
         for (key, gaps) in &crates {
             let had = self
-                .rust_crate_macros
-                .as_untracked()
-                .get(key)
+                .rust
+                .as_deref()
+                .and_then(|r| r.rust_crate_macros.as_untracked().get(key))
                 .is_some_and(|env| !env.parse_gaps.is_empty());
             if had == gaps.is_empty() && self.may_ask_a_crate_for_macros(key) {
                 return Some(format!(
@@ -86,17 +92,21 @@ impl Resolver {
     fn is_rust_glob_target(&self, file: &str) -> bool {
         self.is_star_imported(file)
             || self.is_glob_reexport_target(file)
-            || self
-                .rust_scope_globs
-                .as_untracked()
-                .values()
-                .any(|targets| targets.iter().any(|target| target == file))
+            || self.rust.as_deref().is_some_and(|r| {
+                r.rust_scope_globs
+                    .as_untracked()
+                    .values()
+                    .any(|targets| targets.iter().any(|target| target == file))
+            })
     }
 
     /// Whether a glob or a `#[macro_use]` of another crate names the crate `key`.
     /// Asked only when an edit breaks the crate's first file or mends its last.
     fn may_ask_a_crate_for_macros(&self, key: &str) -> bool {
-        let by_extern = self.rust_crate_macros.as_untracked().values().any(|env| {
+        let Some(rust) = self.rust.as_deref() else {
+            return false;
+        };
+        let by_extern = rust.rust_crate_macros.as_untracked().values().any(|env| {
             env.externs
                 .iter()
                 .filter(|item| item.macro_use)
@@ -110,7 +120,7 @@ impl Resolver {
                 })
         });
         by_extern
-            || self
+            || rust
                 .rust_site_scope
                 .as_untracked()
                 .iter()
@@ -143,8 +153,9 @@ impl Resolver {
                 LangFamily::Go => continue,
                 LangFamily::Rust => {
                     let key = self.rust_crate_key(file);
-                    self.rust_crate_macros.note_fingerprint(&key, before);
-                    if let Some(env) = self.rust_crate_macros.as_mut_untracked().get_mut(&key) {
+                    let rust = self.rust_mut();
+                    rust.rust_crate_macros.note_fingerprint(&key, before);
+                    if let Some(env) = rust.rust_crate_macros.as_mut_untracked().get_mut(&key) {
                         if is_clean(ext) {
                             env.parse_gaps.remove(file);
                         } else {
@@ -155,8 +166,9 @@ impl Resolver {
                 }
                 LangFamily::Python => {
                     // The first pass puts it back where it still holds.
-                    self.python_dynamic_all.note_fingerprint(file, before);
-                    self.python_dynamic_all.remove(file);
+                    let py = self.python_mut();
+                    py.python_dynamic_all.note_fingerprint(file, before);
+                    py.python_dynamic_all.remove(file);
                 }
                 _ => {}
             }
@@ -180,11 +192,12 @@ impl Resolver {
             }
             let file = ext.file_path.as_str();
             let opaque = self.rust_file_is_opaque(ext);
-            self.rust_opaque_publishers.note_fingerprint(file, before);
+            let rust = self.rust_mut();
+            rust.rust_opaque_publishers.note_fingerprint(file, before);
             if opaque {
-                self.rust_opaque_publishers.insert(file.to_string());
+                rust.rust_opaque_publishers.insert(file.to_string());
             } else {
-                self.rust_opaque_publishers.remove(file);
+                rust.rust_opaque_publishers.remove(file);
             }
         }
     }

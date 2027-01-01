@@ -8,4 +8,4 @@ pub mod scip;
 
 pub use interned::*;
 pub use model::*;
-pub use resolver::Resolver;
+pub use resolver::{LangTableGroup, Resolver};

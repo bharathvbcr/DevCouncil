@@ -227,7 +227,7 @@ impl Resolver {
             }
         }
         if !imports.explicit.is_empty() || !imports.stars.is_empty() || imports.unreadable_static {
-            self.jvm_imports.insert(file.clone(), imports);
+            self.jvm_mut().jvm_imports.insert(file.clone(), imports);
         }
     }
 }

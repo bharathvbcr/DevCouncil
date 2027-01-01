@@ -42,10 +42,13 @@ impl Resolver {
             if family == LangFamily::Rust
                 && self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
                 && self.symbol_kind_in(file, &enclosing) != Some(SymbolKind::Trait)
-                && self
-                    .rust_site_scope
-                    .get(file)
-                    .is_some_and(|scope| scope.is_known())
+                && deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |r| &r.rust_site_scope,
+                    file,
+                )
+                .is_some_and(|scope| scope.is_known())
             {
                 if let Some((target_file, target_symbol)) =
                     self.rust_self_method_elsewhere(file, site_pos, &enclosing, method, hits)
@@ -201,11 +204,13 @@ impl Resolver {
         if family == LangFamily::Rust {
             let mut deref_ty = enclosing.clone();
             for _ in 0..Self::RUST_DEREF_HOPS {
-                let Some(next) = self
-                    .rust_deref_targets
-                    .get(&deref_ty)
-                    .and_then(|t| t.clone())
-                else {
+                let Some(next) = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustDerefTargets,
+                    |r| &r.rust_deref_targets,
+                    deref_ty.as_str(),
+                )
+                .and_then(|t| t.clone()) else {
                     break;
                 };
                 deref_ty = next;
@@ -540,13 +545,19 @@ impl Resolver {
         name: &str,
         accept: impl Fn(SymbolKind) -> bool,
     ) -> Option<(String, String, String)> {
-        let package = self.go_package_by_file.get(file)?;
+        let package = deps::opt_map_get(
+            self.go.as_deref(),
+            deps::TableId::GoPackageByFile,
+            |g| &g.go_package_by_file,
+            file,
+        )?;
         let source_is_test = file.ends_with("_test.go");
-        let hits = self.go_package_symbols.get(&(
-            Self::parent_dir(file),
-            package.clone(),
-            name.to_string(),
-        ))?;
+        let hits = deps::opt_map_get(
+            self.go.as_deref(),
+            deps::TableId::GoPackageSymbols,
+            |g| &g.go_package_symbols,
+            &(Self::parent_dir(file), package.clone(), name.to_string()),
+        )?;
         let mut visible = hits.iter().filter(|(path, _, kind)| {
             path != file && accept(*kind) && (source_is_test || !path.ends_with("_test.go"))
         });
@@ -599,20 +610,38 @@ impl Resolver {
             return None;
         }
         let dir = Self::parent_dir(file);
-        if self.go_package_dirs_unvouched.contains(&dir) {
+        if deps::opt_set_contains(
+            self.go.as_deref(),
+            deps::TableId::GoPackageDirsUnvouched,
+            |g| &g.go_package_dirs_unvouched,
+            dir.as_str(),
+        ) {
             return None;
         }
-        let package = self.go_package_by_file.get(file)?;
+        let package = deps::opt_map_get(
+            self.go.as_deref(),
+            deps::TableId::GoPackageByFile,
+            |g| &g.go_package_by_file,
+            file,
+        )?;
         let key = (dir, package.clone(), name.to_string());
-        if self.go_package_member_vetoes.contains(&key) {
+        if deps::opt_set_contains(
+            self.go.as_deref(),
+            deps::TableId::GoPackageMemberVetoes,
+            |g| &g.go_package_member_vetoes,
+            &key,
+        ) {
             return None;
         }
         let source_is_test = file.ends_with("_test.go");
-        let mut visible = self
-            .go_package_methods
-            .get(&key)?
-            .iter()
-            .filter(|(path, _)| source_is_test || !path.ends_with("_test.go"));
+        let mut visible = deps::opt_map_get(
+            self.go.as_deref(),
+            deps::TableId::GoPackageMethods,
+            |g| &g.go_package_methods,
+            &key,
+        )?
+        .iter()
+        .filter(|(path, _)| source_is_test || !path.ends_with("_test.go"));
         let (target_file, target_symbol) = visible.next()?;
         visible
             .next()
@@ -703,14 +732,23 @@ impl Resolver {
         // Swift: a type the caller's own module declares shadows the same name
         // an import brings in, and a module is where `Theme` is looked up first.
         // When some hits sit in the caller's modules, only those are candidates.
-        if let Some(own) = self.swift_module_by_file.get(call_file) {
+        if let Some(own) = deps::opt_map_get(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleByFile,
+            |s| &s.swift_module_by_file,
+            call_file,
+        ) {
             let in_own: Vec<(&'a str, &'a str)> = uniq
                 .iter()
                 .copied()
                 .filter(|hit| {
-                    self.swift_module_by_file
-                        .get(hit.0)
-                        .is_some_and(|modules| modules.iter().any(|m| own.contains(m)))
+                    deps::opt_map_get(
+                        self.swift.as_deref(),
+                        deps::TableId::SwiftModuleByFile,
+                        |s| &s.swift_module_by_file,
+                        hit.0,
+                    )
+                    .is_some_and(|modules| modules.iter().any(|m| own.contains(m)))
                 })
                 .collect();
             if !in_own.is_empty() {
@@ -780,8 +818,14 @@ impl Resolver {
                 .is_some_and(|(imp_target_file, _)| {
                     imp_target_file == target_file
                         || match (
-                            self.swift_module_by_file.get(imp_target_file),
-                            self.swift_module_by_file.get(target_file),
+                            deps::opt_map_get(
+                                self.swift.as_deref(), deps::TableId::SwiftModuleByFile, |s| &s.swift_module_by_file,
+                                imp_target_file,
+                            ),
+                            deps::opt_map_get(
+                                self.swift.as_deref(), deps::TableId::SwiftModuleByFile, |s| &s.swift_module_by_file,
+                                target_file,
+                            ),
                         ) {
                             (Some(imp_mods), Some(target_mods)) => {
                                 imp_mods.iter().any(|module| target_mods.contains(module))
@@ -792,8 +836,14 @@ impl Resolver {
             || (call_file.ends_with(".rs")
                 && rust_origin.is_some_and(|o| o != RustOrigin::Absent && o != RustOrigin::Unknown))
             || match (
-                self.swift_module_by_file.get(call_file),
-                self.swift_module_by_file.get(target_file),
+                deps::opt_map_get(
+                    self.swift.as_deref(), deps::TableId::SwiftModuleByFile, |s| &s.swift_module_by_file,
+                    call_file,
+                ),
+                deps::opt_map_get(
+                    self.swift.as_deref(), deps::TableId::SwiftModuleByFile, |s| &s.swift_module_by_file,
+                    target_file,
+                ),
             ) {
                 (Some(caller), Some(target)) => caller.iter().any(|module| target.contains(module)),
                 _ => false,
@@ -806,8 +856,14 @@ impl Resolver {
                 .is_some_and(|(file, _)| file == target_file)
             // A Kotlin type of the caller's own package needs no import.
             || match (
-                self.jvm_package_by_file.get(call_file),
-                self.jvm_package_by_file.get(target_file),
+                deps::opt_map_get(
+                    self.jvm.as_deref(), deps::TableId::JvmPackageByFile, |j| &j.jvm_package_by_file,
+                    call_file,
+                ),
+                deps::opt_map_get(
+                    self.jvm.as_deref(), deps::TableId::JvmPackageByFile, |j| &j.jvm_package_by_file,
+                    target_file,
+                ),
             ) {
                 (Some(caller_package), Some(target_package)) => caller_package == target_package,
                 _ => false,
@@ -843,10 +899,13 @@ impl Resolver {
         // own, or binds the name elsewhere, holds a namesake's.
         let foreign_impl = all_hits.iter().any(|hit| {
             hit.0 != chosen
-                && !self
-                    .rust_site_scope
-                    .get(hit.0)
-                    .is_some_and(|scope| scope.declares_anywhere(type_name))
+                && !deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |r| &r.rust_site_scope,
+                    hit.0,
+                )
+                .is_some_and(|scope| scope.declares_anywhere(type_name))
                 && self
                     .import_bindings_get(hit.0, type_name)
                     .is_some_and(|(file, _)| file == chosen)
@@ -859,16 +918,23 @@ impl Resolver {
         let live: Vec<&&(&str, &str)> = own
             .iter()
             .filter(|hit| {
-                !self
-                    .rust_cfg_bodies
-                    .contains(&(hit.0.to_string(), hit.1.to_string()))
+                !deps::opt_set_contains(
+                    self.rust.as_deref(),
+                    deps::TableId::RustCfgBodies,
+                    |r| &r.rust_cfg_bodies,
+                    &(hit.0.to_string(), hit.1.to_string()),
+                )
             })
             .collect();
         let signatures: BTreeSet<Option<&String>> = live
             .iter()
             .map(|hit| {
-                self.rust_signatures
-                    .get(&(hit.0.to_string(), hit.1.to_string()))
+                deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSignatures,
+                    |r| &r.rust_signatures,
+                    &(hit.0.to_string(), hit.1.to_string()),
+                )
             })
             .collect();
         live.len() > 1 && signatures.len() > 1
@@ -919,11 +985,13 @@ impl Resolver {
         call_file: &str,
         hits: &[(PathId, SymbolStrId)],
     ) -> Vec<(&'a str, &'a str)> {
-        let Some(own) = self
-            .swift_module_by_file
-            .get(call_file)
-            .filter(|m| m.len() > 1)
-        else {
+        let Some(own) = deps::opt_map_get(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleByFile,
+            |s| &s.swift_module_by_file,
+            call_file,
+        )
+        .filter(|m| m.len() > 1) else {
             return Vec::new();
         };
         let mut found: Vec<(&'a str, &'a str)> = Vec::new();
@@ -932,9 +1000,13 @@ impl Resolver {
                 .iter()
                 .map(|(f, s)| (self.resolve_path(*f), self.resolve_str(*s)))
                 .filter(|(hit_file, _)| {
-                    self.swift_module_by_file
-                        .get(*hit_file)
-                        .is_some_and(|modules| modules.contains(module))
+                    deps::opt_map_get(
+                        self.swift.as_deref(),
+                        deps::TableId::SwiftModuleByFile,
+                        |s| &s.swift_module_by_file,
+                        *hit_file,
+                    )
+                    .is_some_and(|modules| modules.contains(module))
                 })
                 .collect();
             let files: BTreeSet<&str> = in_module.iter().map(|hit| hit.0).collect();

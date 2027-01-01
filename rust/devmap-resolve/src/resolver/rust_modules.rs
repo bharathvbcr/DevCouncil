@@ -28,7 +28,7 @@ impl Resolver {
     /// file that is not there, so the worst case is the answer this rung gave
     /// before.
     pub(super) fn rust_module_dirs(&self, file: &str) -> Vec<String> {
-        self.rust_module_graph.child_base_dirs(file, false)
+        self.rust_module_graph().child_base_dirs(file, false)
     }
 
     /// `rest` under the repo-relative directory `dir`; the root is `""`.
@@ -45,12 +45,25 @@ impl Resolver {
     /// `main.rs`, then any binary root a manifest declares there.
     pub(super) fn rust_root_file_candidates(&self, src_root: &str) -> Vec<String> {
         let mut files = Vec::new();
-        match self.rust_declared_libs.get(src_root) {
+        match deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustDeclaredLibs,
+            |t| &t.rust_declared_libs,
+            src_root,
+        ) {
             Some(lib) => files.push(lib.clone()),
             None => files.push(Self::rel_join(src_root, "lib.rs")),
         }
         files.push(Self::rel_join(src_root, "main.rs"));
-        for declared in self.rust_declared_roots.get(src_root).into_iter().flatten() {
+        for declared in deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustDeclaredRoots,
+            |t| &t.rust_declared_roots,
+            src_root,
+        )
+        .into_iter()
+        .flatten()
+        {
             if !files.contains(declared) {
                 files.push(declared.clone());
             }
@@ -60,10 +73,14 @@ impl Resolver {
 
     /// The library root of the crate at `src_root`: what a bare crate name is.
     pub(super) fn rust_library_file(&self, src_root: &str) -> String {
-        self.rust_declared_libs
-            .get(src_root)
-            .cloned()
-            .unwrap_or_else(|| Self::rel_join(src_root, "lib.rs"))
+        deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustDeclaredLibs,
+            |t| &t.rust_declared_libs,
+            src_root,
+        )
+        .cloned()
+        .unwrap_or_else(|| Self::rel_join(src_root, "lib.rs"))
     }
 
     /// The directory this file's own child modules live in.
@@ -110,15 +127,23 @@ impl Resolver {
         if let Some(manifest) =
             devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, file)
         {
-            if let Some(entry) = self
-                .rust_crate_dep_roots
-                .get(&manifest.dir)
-                .and_then(|deps| deps.get(name))
+            if let Some(entry) = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustCrateDepRoots,
+                |t| &t.rust_crate_dep_roots,
+                &manifest.dir,
+            )
+            .and_then(|deps| deps.get(name))
             {
                 return Some(entry);
             }
         }
-        self.rust_crate_roots.get(name)
+        deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustCrateRoots,
+            |t| &t.rust_crate_roots,
+            name,
+        )
     }
 
     pub(super) fn rust_path_root(&self, file: &str, path: &str) -> RustPathRoot {
@@ -144,14 +169,14 @@ impl Resolver {
 
     /// The root file(s) `crate` names from `file`.
     pub(super) fn consider_crate_root_files(&self, found: &mut Vec<String>, file: &str) {
-        let roots = self.rust_module_graph.crate_roots_of(file);
+        let roots = self.rust_module_graph().crate_roots_of(file);
         if !roots.is_empty() {
             for candidate in roots {
                 self.consider_indexed(found, candidate);
             }
             return;
         }
-        for src_root in self.rust_module_graph.crate_src_dirs_of(file) {
+        for src_root in self.rust_module_graph().crate_src_dirs_of(file) {
             for candidate in self.rust_root_file_candidates(&src_root) {
                 self.consider_indexed(found, candidate);
             }
@@ -210,19 +235,32 @@ impl Resolver {
             // A name the file itself declares shadows anything a glob brings,
             // and a restricted explicit `use` of the same identifier collides
             // with globs over it.
-            let collides = Self::glob_name_collides(
-                &self.rust_restricted_claims,
+            let collides = deps::opt_set_contains(
+                self.rust.as_deref(),
+                deps::TableId::RustRestrictedClaims,
+                |t| &t.rust_restricted_claims,
                 &format!("{current}::{segment}"),
             );
             if next.is_empty() && !collides && self.symbol_kind_in(&current, segment).is_none() {
-                for glob in self.rust_module_globs.get(&current).into_iter().flatten() {
+                for glob in deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustModuleGlobs,
+                    |t| &t.rust_module_globs,
+                    &current,
+                )
+                .into_iter()
+                .flatten()
+                {
                     self.consider_module_rel(&mut next, &self.rust_call_base(glob), segment);
                 }
-                for entry in self
-                    .rust_restricted_module_globs
-                    .get(&current)
-                    .into_iter()
-                    .flatten()
+                for entry in deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustRestrictedModuleGlobs,
+                    |t| &t.rust_restricted_module_globs,
+                    &current,
+                )
+                .into_iter()
+                .flatten()
                 {
                     if self.rust_restricted_glob_visible_to(caller, site, entry) {
                         self.consider_module_rel(
@@ -250,11 +288,14 @@ impl Resolver {
         path: &str,
     ) -> Vec<(String, Vec<String>)> {
         let mut found = Vec::new();
-        let inline_chain = self
-            .rust_site_scope
-            .get(file)
-            .map(|s| s.inline_chain_at(site.pos))
-            .unwrap_or_default();
+        let inline_chain = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .map(|s| s.inline_chain_at(site.pos))
+        .unwrap_or_default();
         if path == "self" {
             if self.file_symbols_contains(file) {
                 found.push((file.to_string(), Vec::new()));
@@ -268,7 +309,7 @@ impl Resolver {
         }
         if path == "super" {
             let graph_hits: Vec<(String, Vec<String>)> = self
-                .rust_module_graph
+                .rust_module_graph()
                 .resolve_rel_path(file, 1, &[])
                 .into_iter()
                 .filter(|(f, _)| self.file_symbols_contains(f))
@@ -276,7 +317,7 @@ impl Resolver {
             if !graph_hits.is_empty() {
                 return graph_hits;
             }
-            if self.rust_module_graph.crate_roots_of(file).is_empty() {
+            if self.rust_module_graph().crate_roots_of(file).is_empty() {
                 let parent = Self::parent_dir(&self.rust_call_base(file));
                 let mut dirs = Vec::new();
                 self.consider_module_dir(&mut dirs, &parent);
@@ -287,7 +328,7 @@ impl Resolver {
         if let Some(tail) = path.strip_prefix("crate::") {
             let segs: Vec<&str> = tail.split("::").collect();
             let graph_hits: Vec<(String, Vec<String>)> = self
-                .rust_module_graph
+                .rust_module_graph()
                 .resolve_crate_path(file, &segs)
                 .into_iter()
                 .filter(|(f, _)| self.file_symbols_contains(f))
@@ -302,27 +343,30 @@ impl Resolver {
                 return glob_hits.into_iter().map(|f| (f, Vec::new())).collect();
             }
             let mut rel_hits = Vec::new();
-            for src_root in self.rust_module_graph.crate_src_dirs_of(file) {
+            for src_root in self.rust_module_graph().crate_src_dirs_of(file) {
                 self.consider_module_rel(&mut rel_hits, &src_root, tail);
             }
             rel_hits.retain(|cand| {
                 !self
-                    .rust_module_graph
+                    .rust_module_graph()
                     .is_owned_by_disjoint_crate(file, cand)
             });
             return rel_hits.into_iter().map(|f| (f, Vec::new())).collect();
         }
         if let Some(tail) = path.strip_prefix("self::") {
             let segs: Vec<&str> = tail.split("::").collect();
-            let spent_super = self
-                .rust_site_scope
-                .get(file)
-                .map_or(0, |s| s.absorbed_super_at(site.pos));
+            let spent_super = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |t| &t.rust_site_scope,
+                file,
+            )
+            .map_or(0, |s| s.absorbed_super_at(site.pos));
             let effective_len = inline_chain.len().saturating_sub(spent_super);
             let effective_chain = &inline_chain[..effective_len];
             if !effective_chain.is_empty() {
                 let scoped_hits: Vec<(String, Vec<String>)> = self
-                    .rust_module_graph
+                    .rust_module_graph()
                     .resolve_self_path_from(file, effective_chain, &segs)
                     .into_iter()
                     .filter(|(f, _)| self.file_symbols_contains(f))
@@ -330,7 +374,12 @@ impl Resolver {
                 if !scoped_hits.is_empty() {
                     return scoped_hits;
                 }
-                if let Some(scope) = self.rust_site_scope.get(file) {
+                if let Some(scope) = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |t| &t.rust_site_scope,
+                    file,
+                ) {
                     let mut candidate_chain = effective_chain.to_vec();
                     candidate_chain.extend(segs.iter().map(|s| (*s).to_string()));
                     if scope.module_scope_for_chain(&candidate_chain).is_some() {
@@ -340,7 +389,7 @@ impl Resolver {
                 return Vec::new();
             }
             let graph_hits: Vec<(String, Vec<String>)> = self
-                .rust_module_graph
+                .rust_module_graph()
                 .resolve_self_path(file, &segs)
                 .into_iter()
                 .filter(|(f, _)| self.file_symbols_contains(f))
@@ -348,7 +397,12 @@ impl Resolver {
             if !graph_hits.is_empty() {
                 return graph_hits;
             }
-            if let Some(scope) = self.rust_site_scope.get(file) {
+            if let Some(scope) = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |t| &t.rust_site_scope,
+                file,
+            ) {
                 let root_chain: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
                 if scope.module_scope_for_chain(&root_chain).is_some() {
                     return vec![(file.to_string(), root_chain)];
@@ -358,7 +412,7 @@ impl Resolver {
             self.consider_module_rel(&mut rel_hits, &self.rust_call_base(file), tail);
             rel_hits.retain(|cand| {
                 !self
-                    .rust_module_graph
+                    .rust_module_graph()
                     .is_owned_by_disjoint_crate(file, cand)
             });
             return rel_hits.into_iter().map(|f| (f, Vec::new())).collect();
@@ -376,7 +430,7 @@ impl Resolver {
                 tail.split("::").collect()
             };
             let graph_hits: Vec<(String, Vec<String>)> = self
-                .rust_module_graph
+                .rust_module_graph()
                 .resolve_rel_path(file, hops, &segs)
                 .into_iter()
                 .filter(|(f, _)| self.file_symbols_contains(f))
@@ -384,7 +438,7 @@ impl Resolver {
             if !graph_hits.is_empty() {
                 return graph_hits;
             }
-            if self.rust_module_graph.crate_roots_of(file).is_empty() {
+            if self.rust_module_graph().crate_roots_of(file).is_empty() {
                 let mut base = self.rust_call_base(file);
                 for _ in 0..hops {
                     base = Self::parent_dir(&base);
@@ -405,7 +459,7 @@ impl Resolver {
                 if let Some((_, tail)) = path.split_once("::") {
                     let segs: Vec<&str> = tail.split("::").collect();
                     if let Some((f, inline)) = self
-                        .rust_module_graph
+                        .rust_module_graph()
                         .resolve_from_crate_root_file(&lib_file, &segs)
                         .filter(|(f, _)| self.file_symbols_contains(f))
                     {
@@ -430,7 +484,7 @@ impl Resolver {
             }
             RustPathRoot::Child => {
                 let graph_hits: Vec<(String, Vec<String>)> = self
-                    .rust_module_graph
+                    .rust_module_graph()
                     .resolve_self_path(file, &[path])
                     .into_iter()
                     .filter(|(f, _)| self.file_symbols_contains(f))
@@ -444,7 +498,12 @@ impl Resolver {
             }
             RustPathRoot::Keyword | RustPathRoot::Ambiguous | RustPathRoot::Unknown => {}
         }
-        if let Some(scope) = self.rust_site_scope.get(file) {
+        if let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        ) {
             let mut candidate = inline_chain;
             candidate.extend(path.split("::").map(String::from));
             if scope.module_scope_for_chain(&candidate).is_some() {
@@ -482,7 +541,12 @@ impl Resolver {
         }
         match self.rust_path_root(file, path) {
             RustPathRoot::Unknown => {
-                if let Some(scope) = self.rust_site_scope.get(file) {
+                if let Some(scope) = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |t| &t.rust_site_scope,
+                    file,
+                ) {
                     let mut candidate = scope.inline_chain_at(site.pos);
                     candidate.extend(path.split("::").map(String::from));
                     if scope.module_scope_for_chain(&candidate).is_some() {
@@ -612,7 +676,13 @@ impl Resolver {
             && matches!(self.rust_path_root(file, receiver), RustPathRoot::Crate(_));
         let bare_inline = bare_root_is_free
             && Self::is_plain_ident(receiver)
-            && self.rust_site_scope.get(file).is_some_and(|s| {
+            && deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |t| &t.rust_site_scope,
+                file,
+            )
+            .is_some_and(|s| {
                 let mut chain = s.inline_chain_at(site.pos);
                 chain.push(receiver.to_string());
                 s.module_scope_for_chain(&chain).is_some()
@@ -628,7 +698,12 @@ impl Resolver {
             Some(Err(())) => return None,
             Some(Ok((module_file, inline_chain))) => {
                 if !inline_chain.is_empty() {
-                    let scope = self.rust_site_scope.get(&module_file)?;
+                    let scope = deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustSiteScope,
+                        |t| &t.rust_site_scope,
+                        &module_file,
+                    )?;
                     let target_scope_id = scope.module_scope_for_chain(&inline_chain)?;
                     if let Some((decl_symbol, kind)) =
                         self.rust_symbol_in_scope(&module_file, target_scope_id, callee)
@@ -684,10 +759,13 @@ impl Resolver {
                     {
                         decl_file = barrel_file;
                         decl_name = barrel_name;
-                    } else if self
-                        .rust_site_scope
-                        .get(&module_file)
-                        .is_some_and(|s| s.is_known())
+                    } else if deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustSiteScope,
+                        |t| &t.rust_site_scope,
+                        &module_file,
+                    )
+                    .is_some_and(|s| s.is_known())
                     {
                         return None;
                     }
@@ -719,7 +797,12 @@ impl Resolver {
                 _ => return None,
             };
         let home = if !inline_chain.is_empty() {
-            let scope = self.rust_site_scope.get(&module_file)?;
+            let scope = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |t| &t.rust_site_scope,
+                &module_file,
+            )?;
             let target_scope_id = scope.module_scope_for_chain(&inline_chain)?;
             if self
                 .rust_symbol_in_scope(&module_file, target_scope_id, type_name)
@@ -761,10 +844,13 @@ impl Resolver {
         };
         let hits = self.type_methods_get(LangFamily::Rust, &home.1, callee)?;
         let (target_file, target_symbol) = if self.rung_enabled(super::RUST_TYPE_PATH_RUNG) {
-            let site_scope_id = self
-                .rust_site_scope
-                .get(file)
-                .map_or(0, |s| s.scope_at(site.pos));
+            let site_scope_id = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |t| &t.rust_site_scope,
+                file,
+            )
+            .map_or(0, |s| s.scope_at(site.pos));
             match self.rust_pick_method(&home, hits, callee, file, site_scope_id) {
                 super::rust_site_scope::RustPick::One(only) => only,
                 super::rust_site_scope::RustPick::None => return None,
@@ -809,7 +895,12 @@ impl Resolver {
     /// Whether every segment of the Rust path `receiver` (a leading `self::`
     /// allowed) is an inline module `file` declares.
     pub(super) fn names_inline_modules_only(&self, file: &str, receiver: &str) -> bool {
-        let Some(modules) = self.rust_inline_modules.get(file) else {
+        let Some(modules) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustInlineModules,
+            |t| &t.rust_inline_modules,
+            file,
+        ) else {
             return false;
         };
         let path = receiver.trim_prefix("self::");
@@ -851,8 +942,7 @@ impl Resolver {
         };
         if !declared_here {
             if let Some((terminal_file, terminal_name)) = self
-                .reexport_chains
-                .get(&format!("{file}::{name}"))
+                .reexport_chains_get(file, name)
                 .and_then(|terminal| terminal.rsplit_once("::"))
             {
                 return (terminal_file.to_string(), terminal_name.to_string());
