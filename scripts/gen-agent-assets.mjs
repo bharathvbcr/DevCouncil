@@ -261,7 +261,7 @@ export function renderIntegrateGo(existingGo, cursorRuleText) {
 }
 
 const COMPACT_PREFLIGHT =
-  "Query directly first with `--root <absolute repo path>`. Run `devmap paths --json` only when resolving an unfamiliar checkout's `repo_map` path (do not assume `.devcouncil` rather than `.devmap`), and run `devmap status --json` only on demand when diagnosing a missing, stale, or partially parsed index (it is ~27 KB; in Code Mode pick `query_ready`, `is_fresh`, `rebuild_required`, `schema_outdated`, and `degraded_reason`). Rebuild with `devmap build --manifest` when needed and authorized.";
+  "Query directly first with `--root <absolute repo path>`. Use `devmap status --summary` (< 2 KiB) for quick index checks, run `devmap paths --json` only when resolving an unfamiliar checkout's `repo_map` path (do not assume `.devcouncil` rather than `.devmap`), and reserve `devmap status --json` (~27 KB) for on-demand diagnostics when investigating a missing, stale, or partially parsed index (in Code Mode pick `query_ready`, `is_fresh`, `rebuild_required`, `schema_outdated`, and `degraded_reason`). Rebuild with `devmap build --manifest` when needed and authorized.";
 
 const SHARED_CLI_MCP_LEAD =
   "Lead with the CLI: `devmap <cmd> … --json --root <absolute repo path>` works in any host and reads this checkout's own store. The `devmap_*` MCP tools named below are the alternative when the MCP server is connected and targets this checkout; on those calls (and `waylode_codeintel_*` (or the old `gitpulse_codeintel_*`)) always pass `repo_path` (the absolute repository path) and check `repository.root` in the envelope before trusting the answer — Cursor shares one `devmap mcp` process across tabs. A host need not expose every CLI capability or MCP tool; check `devmap --help` and the tool schemas.";
@@ -318,7 +318,11 @@ export function renderDevmapSkills(manifest) {
   for (const name of coreTools) {
     if (included.has(name)) continue;
     const entry = toolByName(manifest, name);
-    rows.push(`| ${entry.ipc_cmd} | \`${cliJson(entry)}\` | \`${entry.name}\` |`);
+    const cliCol =
+      name === "devmap_status"
+        ? `\`devmap status --summary\` (< 2 KiB, quick check) or \`${cliJson(entry)}\` (~27 KB, full diagnostics)`
+        : `\`${cliJson(entry)}\``;
+    rows.push(`| ${entry.ipc_cmd} | ${cliCol} | \`${entry.name}\` |`);
   }
 
   const tSearch = toolByName(manifest, "devmap_search");
@@ -356,7 +360,7 @@ Read \`available\` or \`resolution\`, \`reason\`, \`shown\`, \`total\`, \`trunca
 
 ## Code Mode (hosts with a JavaScript REPL tool)
 
-Where the agent writes JavaScript in a REPL (Claude Code's Code Mode), call the CLI as \`$\` shell commands, fan independent queries out with \`Promise.all\`, and return only what you need to read. \`$\` passes an array value as separate arguments. Both answers carry \`total\`, \`truncated\` and \`walk_incomplete\`; return them with the rows — \`total\` is what shows that a sliced list is a sample. \`status --json\` is large (about 27 KB), so call it only on demand and pick the fields you need (\`query_ready\`, \`is_fresh\`, \`rebuild_required\`, \`schema_outdated\`, \`degraded_reason\`) instead of returning it whole.
+Where the agent writes JavaScript in a REPL (Claude Code's Code Mode), call the CLI as \`$\` shell commands, fan independent queries out with \`Promise.all\`, and return only what you need to read. \`$\` passes an array value as separate arguments. Both answers carry \`total\`, \`truncated\` and \`walk_incomplete\`; return them with the rows — \`total\` is what shows that a sliced list is a sample. Use \`devmap status --summary\` (< 2 KiB) for quick index checks; \`devmap status --json\` is large (about 27 KB), so call it only on demand for deep diagnostics and pick the fields you need (\`query_ready\`, \`is_fresh\`, \`rebuild_required\`, \`schema_outdated\`, \`degraded_reason\`) instead of returning it whole.
 
 \`\`\`js
 const R = '/abs/repo';
