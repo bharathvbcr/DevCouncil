@@ -1768,6 +1768,16 @@ impl Resolver {
                 .lookup_in_package(&decl_file, &decl_name)
                 .filter(|(found_file, found)| {
                     self.symbol_kind_in(found_file, found) == Some(SymbolKind::Function)
+                        && !matches!(
+                            self.rust_item_visible_at(
+                                LangFamily::Rust,
+                                file,
+                                super::rust_site_scope::Site::of(0),
+                                found_file,
+                                found,
+                            ),
+                            super::rust_site_scope::RustVisResult::Hidden { .. }
+                        )
                 });
         }
         let owner = module.rsplit("::").next()?;
@@ -2565,6 +2575,12 @@ impl Resolver {
             // Static associated function (`Type::f`, `crate::Type::f`, `Self::f`)
             // or module-qualified free function (`mod::f`).
             if !prefix.contains('.') && !prefix.ends_with('?') {
+                if Self::is_rust_module_path_root(prefix) {
+                    let site = super::rust_site_scope::Site::of(site_byte.unwrap_or(0));
+                    let (callee_file, callee_id) =
+                        self.resolve_rust_module_factory_target(file, prefix, member, site)?;
+                    return self.rust_fn_raw_return_type(&callee_file, &callee_id);
+                }
                 let valid_path = prefix.split("::").all(Self::is_plain_ident);
                 if valid_path {
                     if prefix == "Self" {
@@ -2852,6 +2868,49 @@ impl Resolver {
         visible.then(|| type_name.to_string())
     }
 
+    /// Whether `name` is a Rust module-path root (`crate`, `crate::...`,
+    /// `super`, `super::...`, `self::`, or `self::...`).
+    fn is_rust_module_path_root(name: &str) -> bool {
+        matches!(name, "crate" | "super" | "self::")
+            || name.starts_with("crate::")
+            || name.starts_with("super::")
+            || name.starts_with("self::")
+    }
+
+    /// Resolves a Rust module-qualified factory call `(module_root, callee)`
+    /// via [`Self::rust_qualified_call`] so visibility rules are enforced,
+    /// returning `(target_file, target_symbol)` only when visible and resolved.
+    fn resolve_rust_module_factory_target(
+        &self,
+        file: &str,
+        module_root: &str,
+        callee: &str,
+        site: super::rust_site_scope::Site,
+    ) -> Option<(String, String)> {
+        let receiver = if Self::rust_module_self_path(module_root) {
+            "self"
+        } else {
+            module_root
+        };
+        match self.rust_qualified_call(file, receiver, callee, true, site, false)? {
+            Resolution::SameFile {
+                target_file,
+                target_symbol,
+            }
+            | Resolution::ImportScoped {
+                target_file,
+                target_symbol,
+                ..
+            }
+            | Resolution::ReceiverType {
+                target_file,
+                target_symbol,
+                ..
+            } => Some((target_file, target_symbol)),
+            _ => None,
+        }
+    }
+
     /// Walks a structured `ReceiverChainKind::ValueChain` (`ctx.engine`,
     /// `this.engine.clock`, `new ServiceBuilder().client.getStore()`) through
     /// typed steps: [`Self::field_type_through`] for fields,
@@ -2866,6 +2925,7 @@ impl Resolver {
         scope: Option<&str>,
         chain: &devmap_extract::model::ReceiverChain,
         binding: Option<&devmap_extract::model::LocalBinding>,
+        site: super::rust_site_scope::Site,
     ) -> Option<ChainReceiverOutcome> {
         use devmap_extract::model::{ReceiverChainKind, ReceiverChainStepKind};
 
@@ -2929,6 +2989,43 @@ impl Resolver {
                                 return Some(ChainReceiverOutcome::UninferredHop {
                                     last_type: None,
                                     failed_step: shape,
+                                });
+                            }
+                        }
+                    } else if family == LangFamily::Rust
+                        && Self::is_rust_module_path_root(&first.name)
+                        && rest
+                            .first()
+                            .is_some_and(|step| step.kind == ReceiverChainStepKind::MethodCall)
+                    {
+                        let (callee_name, unwrapped) = match rest[0].name.strip_suffix('?') {
+                            Some(name) => (name.strip_suffix("()").unwrap_or(name), true),
+                            None => (rest[0].name.as_str(), false),
+                        };
+                        let factory_ty = self
+                            .resolve_rust_module_factory_target(
+                                file,
+                                &first.name,
+                                callee_name,
+                                site,
+                            )
+                            .and_then(|(callee_file, callee)| {
+                                self.rust_function_value_type(
+                                    file,
+                                    &callee_file,
+                                    &callee,
+                                    unwrapped,
+                                )
+                            });
+                        match factory_ty {
+                            Some(ty) => {
+                                remaining = &rest[1..];
+                                ty
+                            }
+                            None => {
+                                return Some(ChainReceiverOutcome::UninferredHop {
+                                    last_type: None,
+                                    failed_step: format!("{}::{}", first.name, rest[0].name),
                                 });
                             }
                         }

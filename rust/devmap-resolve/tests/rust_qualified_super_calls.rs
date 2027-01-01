@@ -220,3 +220,80 @@ fn a_multi_segment_super_receiver_spends_inline_supers() {
         call.receiver_expr
     );
 }
+
+#[test]
+fn a_super_factory_call_types_a_chained_method() {
+    let (_, result) = resolve(&[
+        (
+            "src/deep/mod.rs",
+            "pub mod leaf;\n\
+             pub struct Client;\n\
+             impl Client {\n    pub fn send(&self) {}\n}\n\
+             pub fn make_client() -> Client {\n    Client\n}\n",
+        ),
+        (
+            "src/deep/leaf.rs",
+            "pub fn run() {\n    super::make_client().send();\n}\n",
+        ),
+        (
+            "src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n}\n",
+        ),
+    ]);
+
+    let edge = call_edge(&result, "Client.send").expect(
+        "`super::make_client().send()` should resolve through parent module factory return type",
+    );
+    assert_eq!(edge.source_file, "src/deep/leaf.rs");
+    assert_eq!(edge.target_file, "src/deep/mod.rs");
+}
+
+#[test]
+fn a_super_super_factory_call_types_a_chained_method() {
+    let (_, result) = resolve(&[
+        (
+            "src/lib.rs",
+            "pub mod a;\n\
+             pub struct Client;\n\
+             impl Client {\n    pub fn send(&self) {}\n}\n\
+             pub fn make_client() -> Client {\n    Client\n}\n",
+        ),
+        ("src/a/mod.rs", "pub mod b;\n"),
+        (
+            "src/a/b.rs",
+            "pub fn run() {\n    super::super::make_client().send();\n}\n",
+        ),
+        (
+            "src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n}\n",
+        ),
+    ]);
+
+    let edge = call_edge(&result, "Client.send").expect(
+        "`super::super::make_client().send()` should resolve through grandparent module factory return type",
+    );
+    assert_eq!(edge.source_file, "src/a/b.rs");
+    assert_eq!(edge.target_file, "src/lib.rs");
+}
+
+#[test]
+fn a_self_path_factory_call_types_a_chained_method() {
+    let (_, result) = resolve(&[
+        (
+            "crates/thing/src/work.rs",
+            "pub struct Client;\n\
+             impl Client {\n    pub fn send(&self) {}\n}\n\
+             pub fn make_client() -> Client {\n    Client\n}\n\
+             pub fn run() {\n    self::make_client().send();\n}\n",
+        ),
+        (
+            "crates/thing/src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n}\n",
+        ),
+    ]);
+
+    let edge = call_edge(&result, "Client.send")
+        .expect("`self::make_client().send()` should resolve through current module factory");
+    assert_eq!(edge.source_file, "crates/thing/src/work.rs");
+    assert_eq!(edge.target_file, "crates/thing/src/work.rs");
+}

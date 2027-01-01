@@ -2589,6 +2589,7 @@ impl Resolver {
                         call.caller_symbol.as_deref(),
                         chain,
                         site_binding,
+                        Site::of(call.span.start_byte),
                     ) {
                         Some(receiver_types::ChainReceiverOutcome::Resolved(ty)) => Some(ty),
                         Some(hop @ receiver_types::ChainReceiverOutcome::UninferredHop { .. }) => {

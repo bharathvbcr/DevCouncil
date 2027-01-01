@@ -370,6 +370,10 @@ impl Resolver {
                 hops += 1;
                 tail = more;
             }
+            if tail == "super" {
+                hops += 1;
+                tail = "";
+            }
             let segs: Vec<&str> = if tail.is_empty() {
                 Vec::new()
             } else {
