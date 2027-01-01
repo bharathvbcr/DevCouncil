@@ -144,9 +144,11 @@ pub struct ChangedPathEnd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadFile {
     pub cause: String,
-    /// The hashes of its [`name_parts`], or `None` when nobody could read it and
-    /// any name can be in it.
+    /// The hashes of its [`name_parts`] that can be declared there, or `None` when
+    /// nobody could read it and any name can be in it.
     pub words: Option<HashSet<u64>>,
+    /// Whether a name outside of ASCII can be in it and is not in `words`.
+    pub is_lossy: bool,
 }
 
 impl UnreadFile {
@@ -155,6 +157,9 @@ impl UnreadFile {
         let Some(words) = &self.words else {
             return true;
         };
+        if self.is_lossy && !name.is_ascii() {
+            return true;
+        }
         let is_operator = !name.chars().any(is_word_char);
         name_parts(name)
             .filter(|part| is_operator || part.chars().any(is_word_char))
@@ -162,7 +167,7 @@ impl UnreadFile {
     }
 }
 
-fn is_word_char(c: char) -> bool {
+pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

@@ -5219,6 +5219,196 @@ pub fn beta() -> i32 {
         }
     }
 
+    /// A function can go to a file whose name does not say that it is source, and
+    /// that file, or the one that was deleted, can be in another encoding or too large
+    /// for the usual bound.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_function_moved_from_or_to_a_foreign_text_is_not_lost() {
+        let c = |n: u8| format!("int alpha(int a)\n{{\n\treturn a + {n};\n}}\n");
+        let sh = |n: u8| format!("alpha() {{\n  echo {n}\n}}\n");
+        let latin_1 = |text: &str| [text.as_bytes(), b"/* caf\xe9 */\n"].concat();
+        let sh_latin_1 = |text: &str| [text.as_bytes(), b"# caf\xe9\n"].concat();
+        let huge = |text: &str| format!("{text}{}", "/* filler */\n".repeat(700_000)).into_bytes();
+        let plain = |text: &str| text.as_bytes().to_vec();
+        let (kept, twin) = (c(2), c(3));
+        for (what, deleted, old, head, new, sibling, other) in [
+            (
+                "latin-1",
+                "old.c",
+                plain(&c(1)),
+                "impl.inc",
+                latin_1(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "utf-16",
+                "old.c",
+                plain(&c(1)),
+                "impl.inc",
+                utf_16(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "huge",
+                "old.c",
+                plain(&c(1)),
+                "impl.inc",
+                huge(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "script",
+                "old.sh",
+                plain(&sh(1)),
+                "tool",
+                sh_latin_1(&sh(2)),
+                "s.sh",
+                plain(&sh(3)),
+            ),
+            (
+                "old latin-1",
+                "old.c",
+                latin_1(&c(1)),
+                "impl.inc",
+                plain(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "old huge",
+                "old.c",
+                huge(&c(1)),
+                "impl.inc",
+                plain(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "old script",
+                "old.sh",
+                sh_latin_1(&sh(1)),
+                "tool",
+                plain(&sh(2)),
+                "s.sh",
+                plain(&sh(3)),
+            ),
+            // A name that the encoding hides.
+            (
+                "name",
+                "old.py",
+                plain("def gr\u{f6}\u{df}e():\n    return 1\n"),
+                "tool",
+                b"def gr\xf6\xdfe():\n    return 2\n".to_vec(),
+                "s.py",
+                plain("def gr\u{f6}\u{df}e():\n    return 3\n"),
+            ),
+        ] {
+            for merge_tree in [true, false] {
+                let report = plan_next_to_a_deletion(
+                    (deleted, &old),
+                    &[],
+                    (head, &new),
+                    (sibling, &other),
+                    merge_tree,
+                );
+                assert_ne!(report.status, "clean", "{what}: {report:?}");
+            }
+        }
+        // None of these declares or holds a name of the deleted file.
+        for (what, new) in [
+            ("latin-1", latin_1("int beta;\n")),
+            ("utf-16", utf_16("int beta;\n")),
+            ("huge", huge("int beta;\n")),
+            ("picture", b"\x89PNG\0alpha".to_vec()),
+        ] {
+            for head in ["impl.inc", "h.c"] {
+                if (what, head) == ("picture", "h.c") {
+                    continue;
+                }
+                let report = plan_next_to_a_deletion(
+                    ("old.c", c(1).as_bytes()),
+                    &[],
+                    (head, &new),
+                    ("s.c", b"int gamma(void)\n{\n\treturn 1;\n}\n"),
+                    true,
+                );
+                assert_eq!(report.status, "clean", "{what} {head}: {report:?}");
+                assert!(report.verified, "{what} {head}: {report:?}");
+            }
+        }
+    }
+
+    /// Macros leave most C and C++ parsed in part. What such a file only mentions is no
+    /// declaration of it, and what it can declare leaves the target unverified.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_name_that_c_source_only_mentions_keeps_the_target_verified() {
+        let plan = |head: &str, text: &str, sibling: &str| {
+            let write = |repo: &Path, path: &str, text: &str| {
+                std::fs::write(repo.join("LICENSE"), "free\n").unwrap();
+                std::fs::write(repo.join(path), text).unwrap();
+            };
+            plan_from_fork_point(
+                "c-mentions",
+                &|_: &Path| {},
+                &|repo: &Path| write(repo, "LICENSE", "free\n"),
+                &|repo: &Path| write(repo, head, text),
+                &|repo: &Path| write(repo, "b.cpp", sibling),
+                false,
+                &[],
+                true,
+            )
+        };
+        let sibling = "int render(int a)\n{\n\treturn a;\n}\nclass Pane {\npublic:\n  int size() { return 2; }\n};\n";
+        for (path, text, unverified) in [
+            (
+                "a.h",
+                "__BEGIN_DECLS\nextern int start(int render) __THROW __nonnull((1));\n__END_DECLS\n",
+                0,
+            ),
+            (
+                "a.c",
+                "static int __init start(void)\n{\n\treturn render(1);\n}\nmodule_init(start);\n",
+                0,
+            ),
+            (
+                "a.cpp",
+                "class API_EXPORT W : public Q {\n  Q_OBJECT\npublic:\n  // see render\n  int f() { return 1; }\n};\n",
+                0,
+            ),
+            (
+                "a.c",
+                "static int __init start(void)\n{\n\treturn 1;\n}\nDEFINE(render)\n",
+                1,
+            ),
+            (
+                "a.cpp",
+                "class API_EXPORT render : public Q {\n  Q_OBJECT\npublic:\n  int f() { return 1; }\n};\n",
+                1,
+            ),
+            // A member of another class, and of the same one.
+            (
+                "a.cpp",
+                "class API_EXPORT W : public Q {\n  Q_OBJECT\npublic:\n  int size() { return 1; }\n};\n",
+                0,
+            ),
+            (
+                "a.cpp",
+                "class API_EXPORT Pane : public Q {\n  Q_OBJECT\npublic:\n  int size() { return 1; }\n};\n",
+                1,
+            ),
+        ] {
+            let report = plan(path, text, sibling);
+            let found = report.unverified_targets.len();
+            assert_eq!(found, unverified, "{text}: {report:?}");
+            assert_eq!(report.status == "clean", unverified == 0, "{text}: {report:?}");
+        }
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {

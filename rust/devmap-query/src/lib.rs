@@ -18,6 +18,8 @@ pub mod artifacts;
 pub mod ast;
 pub mod block_layout;
 pub mod bounded;
+#[cfg(feature = "parse")]
+mod c_names;
 pub mod cancel;
 pub mod cas;
 pub mod code_graph;
