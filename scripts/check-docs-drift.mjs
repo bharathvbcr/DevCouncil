@@ -71,6 +71,20 @@ export function countMcpTools(repoRoot = DEFAULT_REPO_ROOT) {
 }
 
 /**
+ * Counts the tools `devmap mcp` serves by default: those the tool manifest puts
+ * in the `core` profile.
+ * @param {string} [repoRoot]
+ * @returns {number}
+ */
+export function countCoreMcpTools(repoRoot = DEFAULT_REPO_ROOT) {
+  const file = path.join(repoRoot, "protocols", "devmap", "tools.v1.json");
+  const { tools } = JSON.parse(fs.readFileSync(file, "utf8"));
+  const core = tools.filter((/** @type {{ profiles?: string[] }} */ t) => t.profiles?.includes("core"));
+  if (core.length === 0) throw new Error(`${file}: no tool is in the "core" profile`);
+  return core.length;
+}
+
+/**
  * Checks a single document's text against expected live numbers and invariants.
  * Returns an array of human-readable drift messages naming the file and mismatch.
  */

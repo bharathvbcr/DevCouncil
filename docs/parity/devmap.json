@@ -177,11 +177,11 @@
       "tool_id": "devmap",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "39 native MCP tools served via devmap mcp over stdio",
+      "summary": "39 native MCP tools in the read-only catalog, 11 of them in the core set; `devmap mcp` serves the core set by default and all 39 with `--tools all`",
       "pinned_version": "0.2.5",
       "verified_date": "2027-01-01",
       "source_type": "public_doc",
-      "source_ref": "docs/STACK.md"
+      "source_ref": "docs/cli-reference.md"
     },
     {
       "tool_id": "devmap",

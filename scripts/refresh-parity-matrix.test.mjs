@@ -162,6 +162,7 @@ function refresh(currentData, { manifest = makeSampleManifest(), onKept } = {}) 
     competitionRunDirRel: RUN_DIR,
     schemas: { devmapStoreCurrent: 48, devmapStoreMinReader: 30 },
     mcpToolCount: 39,
+    mcpCoreToolCount: 11,
     updatedDate: "2027-01-01",
     onKept,
   });
@@ -296,6 +297,11 @@ test("a refreshed matrix is valid and carries the live tool count", () => {
   const after = refresh(checkedInData);
   assert.equal(after.updated_date, "2027-01-01");
   assert.match(cellOf(after, "devmap", "mcp_tool_coverage").summary, /^39 native MCP tools/);
+  // The default is the smaller set, and the cell must not read as if it were all.
+  assert.match(
+    cellOf(after, "devmap", "mcp_tool_coverage").summary,
+    /11 of them in the core set; `devmap mcp` serves the core set by default and all 39 with `--tools all`$/
+  );
   assert.equal(findStaleCells(after, { maxAgeDays: 90, asOfDate: "2027-01-01" }).length, 0);
   // Without repoRoot, because the run directory of the sample does not exist.
   const errors = validateParityMatrix(after, {

@@ -34,6 +34,8 @@
 | DevCouncil | GitNexus | — | — | — | — | — | — |
 | DevCouncil | Gortex | — | — | — | — | — | — |
 
+GitNexus and Gortex have no values: their cold build did not finish within the 180 s limit.
+
 ## Fixture Symbol & Edit Visibility Checks
 
 | Tool | Definitions | Edit Visibility | Languages Benchmarked |
@@ -44,6 +46,8 @@
 | Graphify | 2/4 | 2/2 | Rust, Go, TypeScript, Python |
 | GitNexus | 0/0 | 0/0 | Rust, Go, TypeScript, Python |
 | Gortex | 0/0 | 0/0 | Rust, Go, TypeScript, Python |
+
+"Definitions" counts the search after an edit and the one after its undo. DevMap found every added symbol. After an undo the check did not accept its answer. Repeated on another machine with the same commit, the search returned no hit after an undo, and said that three files over the size limit were never indexed and may declare the name; the check accepts only an answer without that reservation.
 
 ## Artifacts
 
