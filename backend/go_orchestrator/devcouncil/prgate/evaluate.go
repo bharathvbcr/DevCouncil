@@ -1082,11 +1082,34 @@ var (
 	separatorInText = lazyRegexp(`[,;:](?:\s|$)`)
 )
 
+const (
+	// maxRedactedText is as much of a message as is looked at. What comes after
+	// it is withheld.
+	maxRedactedText = 16 << 10
+	// A path has no more places than this where another path can start, and no
+	// more bytes. What has is withheld as it is.
+	maxStartsInPath = 16
+	maxPathBytes    = 4096
+)
+
+// endOfText cuts a message that is too long before the last name in it, which
+// can be the start of a secret path only.
+func endOfText(text string) string {
+	text = text[:maxRedactedText]
+	if strings.Count(text, `"`)%2 == 1 {
+		return text[:strings.LastIndexByte(text, '"')]
+	}
+	return text[:strings.LastIndexAny(text, " \t\r\n")+1]
+}
+
 // redactPathsInText withholds the secret-spelled paths a message names. The
 // planner writes each path as a JSON string, so one that holds spaces, commas,
 // semicolons or quotes is judged, and withheld, as a whole. An older planner and
 // git's own messages name paths in any form; see withholdFreePaths.
 func redactPathsInText(text string) string {
+	if len(text) > maxRedactedText {
+		return redactPathsInText(endOfText(text)) + policy.WithheldSecretPath
+	}
 	spans := jsonStringInText().FindAllStringIndex(text, -1)
 	if !areJSONStrings(text, spans) {
 		return withholdFreePaths(text, true)
@@ -1146,15 +1169,20 @@ func withholdFreePaths(text string, wholeLine bool) string {
 			return b.String() + text
 		}
 		b.WriteString(text[:start] + policy.WithheldSecretPath)
-		line, rest := text[start:], ""
+		closer := ""
+		if start > 0 {
+			closer = closing[text[start-1]]
+		}
+		text = text[start:]
+		line := text
 		if end := strings.IndexAny(line, "\r\n"); end >= 0 {
-			line, rest = line[:end], line[end:]
+			line = line[:end]
 		}
 		end := len(line)
 		if !wholeLine {
 			closed := -1
-			if start > 0 && closing[text[start-1]] != "" {
-				closed = strings.LastIndex(line, closing[text[start-1]])
+			if closer != "" {
+				closed = strings.LastIndex(line, closer)
 			}
 			if closed >= 0 {
 				end = closed
@@ -1162,7 +1190,7 @@ func withholdFreePaths(text string, wholeLine bool) string {
 				end = sep[0]
 			}
 		}
-		text = line[end:] + rest
+		text = text[end:]
 	}
 }
 
@@ -1170,20 +1198,43 @@ func withholdFreePaths(text string, wholeLine bool) string {
 // -1. A path can follow any character that it does not hold itself, as in
 // a.go:secrets/x or (secrets/x).
 func secretPathStart(text string) int {
-	previous := utf8.RuneError
-	for i, r := range text {
-		starts := !isPathRune(previous)
-		previous = r
-		if !starts || !isPathRune(r) {
+	const ends = " \t\r\n,;'\"`()[]{}<>|"
+	for from := 0; from < len(text); {
+		at := strings.IndexAny(text[from:], ends)
+		if at == 0 {
+			from++
 			continue
 		}
-		name := text[i:]
-		if end := strings.IndexAny(name, " \t\r\n,;'\"`()[]{}<>|"); end >= 0 {
-			name = name[:end]
+		run := text[from:]
+		if at > 0 {
+			run = run[:at]
 		}
+		if start := secretStartInRun(run); start >= 0 {
+			return from + start
+		}
+		from += len(run)
+	}
+	return -1
+}
+
+// secretStartInRun is [secretPathStart] for a text without spaces, quotes and
+// brackets. Each start has the rest of the run judged, so their number and its
+// length are bounded.
+func secretStartInRun(run string) int {
+	previous, starts := utf8.RuneError, 0
+	for i, r := range run {
+		isStart := !isPathRune(previous) && isPathRune(r)
+		previous = r
+		if !isStart {
+			continue
+		}
+		if starts++; starts > maxStartsInPath || len(run) > maxPathBytes {
+			return i
+		}
+		name := run[i:]
 		upToColon, _, _ := strings.Cut(name, ":")
-		for _, path := range []string{name, strings.TrimRight(name, ".:!?"), upToColon} {
-			if path != "" && policy.SecretPathSpelling(path) {
+		for n, path := range []string{name, strings.TrimRight(name, ".:!?"), upToColon} {
+			if path != "" && (n == 0 || path != name) && policy.SecretPathSpelling(path) {
 				return i
 			}
 		}

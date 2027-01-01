@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
@@ -283,6 +284,54 @@ func TestSecretPathsInFreeTextAreWithheldInDoubt(t *testing.T) {
 		if got := redactPathsInText(text); got != want {
 			t.Errorf("redactPathsInText(%q) = %q, want %q", text, got, want)
 		}
+	}
+}
+
+// A message is as long as what a pull request can name, so what it costs to read
+// it must not grow faster than its length.
+func TestRedactingALongTextIsBounded(t *testing.T) {
+	const secret = "deploy/.env.production"
+	// Words that are short enough to be judged, with 2,000 starts each.
+	word := strings.Repeat("=a", 2000) + " "
+	start := time.Now()
+	redactPathsInText(strings.Repeat(word, 4))
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("4 words of %d bytes took %v", len(word), took)
+	}
+	for name, text := range map[string]string{
+		"starts":   strings.Repeat("=a", 1<<20),
+		"names":    strings.Repeat("a.go, ", 1<<17),
+		"secrets":  strings.Repeat(secret+", ", 1<<16),
+		"quoted":   strings.Repeat(`"`+secret+`", `, 1<<16),
+		"one path": strings.Repeat("a", 1<<20),
+		"quotes":   strings.Repeat(`"'`, 1<<19),
+		"brackets": strings.Repeat("(secrets/a", 1<<17),
+	} {
+		start := time.Now()
+		got := redactPathsInText(text)
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("%s: %d bytes took %v", name, len(text), took)
+		}
+		if strings.Contains(got, ".env") || strings.Contains(got, "secrets/") {
+			t.Errorf("%s: a secret path is left", name)
+		}
+		if !strings.HasSuffix(got, policy.WithheldSecretPath) {
+			t.Errorf("%s: the text that was not looked at is not withheld", name)
+		}
+	}
+
+	// The cut can fall inside a path, and what is left of it must not show.
+	for cut := range len(secret) + 4 {
+		for _, quote := range []string{"", `"`} {
+			filler := strings.Repeat(strings.Repeat("x", 63)+" ", maxRedactedText/64)[:maxRedactedText-cut]
+			got := redactPathsInText(filler + " " + quote + "my-private.key" + quote + strings.Repeat(" tail", 100))
+			if strings.Contains(got, "my") || strings.Contains(got, ".key") {
+				t.Errorf("cut %d, quote %q: %q is left", cut, quote, got[len(filler)-4:])
+			}
+		}
+	}
+	if got := redactPathsInText("x=1 a=b:c?d=e " + secret + " z"); !strings.HasPrefix(got, "x=1 a=b:c?d=e secret_path") {
+		t.Errorf("an ordinary text was changed: %q", got)
 	}
 }
 
