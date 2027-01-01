@@ -1931,9 +1931,20 @@ pub(crate) fn run_git_checked(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 /// [`run_git_checked`] with the wall-clock bound named, capped at the default.
 fn run_git_within(root: &Path, args: &[&str], deadline: std::time::Duration) -> Result<Vec<u8>> {
+    run_git_capped(root, args, deadline, GIT_BOUNDS.stdout_cap)
+}
+
+/// [`run_git_within`] with the bound on the answer named as well.
+fn run_git_capped(
+    root: &Path,
+    args: &[&str],
+    deadline: std::time::Duration,
+    stdout_cap: usize,
+) -> Result<Vec<u8>> {
     use devmap_extract::subprocess::{git, run_bounded};
     let bounds = devmap_extract::subprocess::Bounds {
         deadline: deadline.min(GIT_BOUNDS.deadline),
+        stdout_cap,
         ..GIT_BOUNDS
     };
     let mut cmd = git(root, args.iter().copied())
@@ -1952,7 +1963,7 @@ fn run_git_within(root: &Path, args: &[&str], deadline: std::time::Duration) -> 
         bail!(
             "git {args:?} in {} produced more than {} bytes; the answer would be incomplete",
             root.display(),
-            GIT_BOUNDS.stdout_cap
+            stdout_cap
         );
     }
     Ok(out.stdout)
@@ -10209,9 +10220,93 @@ thread_local! {
 #[cfg(feature = "parse")]
 enum TargetFile {
     Text(String),
-    /// It is no file, not UTF-8 or larger than git may answer, or git failed.
+    /// A text that is not UTF-8 or is over [`GIT_BOUNDS`]. It is not parsed as what
+    /// it is, but the names in it are looked for.
+    Foreign {
+        text: String,
+        /// Whether its encoding is a guess, so that a name outside of ASCII can be in
+        /// it and is not found.
+        is_lossy: bool,
+    },
+    /// It is larger than [`MAX_FOREIGN_BYTES`], so that nobody looked for names in it.
+    TooLarge,
+    /// It is no file or a picture, or git failed.
     Unreadable,
 }
+
+#[cfg(feature = "parse")]
+impl TargetFile {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) | Self::Foreign { text, .. } => Some(text),
+            Self::TooLarge | Self::Unreadable => None,
+        }
+    }
+
+    fn is_lossy(&self) -> bool {
+        matches!(self, Self::Foreign { is_lossy: true, .. })
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        let wide = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
+            let mut is_lossy = bytes.len() % 2 == 1;
+            let units = bytes.as_chunks::<2>().0.iter().map(|unit| from(*unit));
+            let text: String = char::decode_utf16(units)
+                .map(|unit| {
+                    is_lossy |= unit.is_err();
+                    unit.unwrap_or(char::REPLACEMENT_CHARACTER)
+                })
+                .collect();
+            // No text holds this, so it is UTF-32 or a picture.
+            match text.contains('\0') {
+                true => Self::Unreadable,
+                false => Self::Foreign { text, is_lossy },
+            }
+        };
+        match bytes[..] {
+            [0xff, 0xfe, ..] => return wide(&bytes[2..], u16::from_le_bytes),
+            [0xfe, 0xff, ..] => return wide(&bytes[2..], u16::from_be_bytes),
+            _ => {}
+        }
+        if bytes.contains(&0) {
+            // Source is mostly ASCII, of which UTF-16 makes a zero and the character.
+            let units = bytes.as_chunks::<2>().0;
+            let ascii = |zero: usize| {
+                let is_ascii =
+                    |unit: &&[u8; 2]| unit[zero] == 0 && matches!(unit[1 - zero], 9..=126);
+                units.iter().filter(is_ascii).count()
+            };
+            // A few bytes say nothing, and declare nothing either.
+            let most = (units.len() * 3 / 4).max(8);
+            return match (ascii(1) > most, ascii(0) > most) {
+                (true, _) => wide(&bytes, u16::from_le_bytes),
+                (_, true) => wide(&bytes, u16::from_be_bytes),
+                _ => Self::Unreadable,
+            };
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) if text.len() <= GIT_BOUNDS.stdout_cap => Self::Text(text),
+            Ok(text) => Self::Foreign {
+                text,
+                is_lossy: false,
+            },
+            // Most often it is Latin-1, whose bytes are the first characters of Unicode.
+            Err(error) => Self::Foreign {
+                text: error
+                    .as_bytes()
+                    .iter()
+                    .map(|&byte| char::from(byte))
+                    .collect(),
+                is_lossy: true,
+            },
+        }
+    }
+}
+
+/// The largest file that is searched for names. Git hosts refuse one that is not much
+/// larger, and no source is near it.
+#[cfg(feature = "parse")]
+const MAX_FOREIGN_BYTES: usize = 64 * 1024 * 1024;
 
 /// Whether the name of a file says that it declares functions or types. Prose,
 /// data and pictures do not.
@@ -10239,7 +10334,14 @@ fn unread_cause(
         return None;
     }
     let (TargetFile::Text(_), Some(parsed)) = (file, parsed) else {
-        return Some("it is no text that could be read");
+        return Some(match file {
+            TargetFile::Foreign {
+                is_lossy: false, ..
+            } => "it is too large or not UTF-8",
+            TargetFile::Foreign { .. } => "it is not UTF-8",
+            TargetFile::TooLarge => "it is too large",
+            _ => "it is no text that could be read",
+        });
     };
     if is_link {
         return Some("it is a link");
@@ -10266,29 +10368,34 @@ fn unread_cause(
 fn read_target_file(git_dir: &Path, is_worktree: bool, target: &str, rel_path: &str) -> TargetFile {
     #[cfg(test)]
     TARGET_READS.with(|reads| reads.set(reads.get() + 1));
-    let read = || {
-        if !is_worktree {
-            return run_git_checked(git_dir, &["show", &format!("{target}:{rel_path}")]).ok();
+    if !is_worktree {
+        let spec = format!("{target}:{rel_path}");
+        let show = ["show", &spec];
+        if let Ok(bytes) = run_git_capped(git_dir, &show, GIT_BOUNDS.deadline, MAX_FOREIGN_BYTES) {
+            return TargetFile::from_bytes(bytes);
         }
-        let full_path = git_dir.join(rel_path);
-        let meta = fs::symlink_metadata(&full_path).ok()?;
-        if meta.is_symlink() {
-            // What git stores for a link is the path in it.
-            let link = fs::read_link(&full_path).ok()?;
-            return link.to_str().map(|link| link.as_bytes().to_vec());
-        }
-        if !meta.is_file() || meta.len() > GIT_BOUNDS.stdout_cap as u64 {
-            return None;
-        }
-        fs::read(&full_path).ok()
-    };
-    let Some(bytes) = read() else {
-        return TargetFile::Unreadable;
-    };
-    if bytes.contains(&0) {
-        return TargetFile::Unreadable;
+        let size = run_git_checked(git_dir, &["cat-file", "-s", &spec]).ok();
+        let size = size.and_then(|size| String::from_utf8(size).ok()?.trim().parse::<usize>().ok());
+        return match size.is_some_and(|size| size > MAX_FOREIGN_BYTES) {
+            true => TargetFile::TooLarge,
+            false => TargetFile::Unreadable,
+        };
     }
-    String::from_utf8(bytes).map_or(TargetFile::Unreadable, TargetFile::Text)
+    let full_path = git_dir.join(rel_path);
+    let Ok(meta) = fs::symlink_metadata(&full_path) else {
+        return TargetFile::Unreadable;
+    };
+    if meta.is_file() && meta.len() > MAX_FOREIGN_BYTES as u64 {
+        return TargetFile::TooLarge;
+    }
+    let bytes = if meta.is_symlink() {
+        // What git stores for a link is the path in it.
+        let link = fs::read_link(&full_path).ok();
+        link.and_then(|link| link.to_str().map(|link| link.as_bytes().to_vec()))
+    } else {
+        meta.is_file().then(|| fs::read(&full_path).ok()).flatten()
+    };
+    bytes.map_or(TargetFile::Unreadable, TargetFile::from_bytes)
 }
 
 #[cfg(feature = "parse")]
@@ -10625,7 +10732,20 @@ pub(crate) struct BaseHistory<'a> {
     changes: HashMap<String, std::result::Result<BaseChanges, String>>,
     renames: HashMap<String, std::result::Result<Renames, String>>,
     /// What a file of a merge base declares, by both.
-    names_at_fork: HashMap<(String, String), Arc<HashSet<String>>>,
+    names_at_fork: HashMap<(String, String), Arc<NamesAtFork>>,
+}
+
+/// The names of a file that the merge base holds and the base does not.
+#[derive(Default)]
+struct NamesAtFork {
+    /// The last part of each name that it declares.
+    declared: Arc<HashSet<String>>,
+    /// The words of a file that was not parsed in full, which can be such a name.
+    #[cfg(feature = "parse")]
+    mentioned: HashSet<String>,
+    /// Whether it can declare any other name as well, since nobody could read it.
+    #[cfg(feature = "parse")]
+    is_unread: bool,
 }
 
 impl<'a> BaseHistory<'a> {
@@ -10655,30 +10775,48 @@ impl<'a> BaseHistory<'a> {
     }
 
     /// The names `path` declares at `merge_base`, read once for all targets.
-    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> &Arc<HashSet<String>> {
+    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> &Arc<NamesAtFork> {
         let key = (merge_base.to_string(), path.to_string());
         if !self.names_at_fork.contains_key(&key) {
             #[cfg(feature = "parse")]
             let names = {
                 let file = read_target_file(self.repo_root, false, merge_base, path);
-                let mut names = HashSet::new();
-                if let TargetFile::Text(text) = &file {
+                let mut names = NamesAtFork {
+                    is_unread: is_code(path),
+                    ..NamesAtFork::default()
+                };
+                if let Some(text) = file.text() {
                     let leaf = |name: &str| crate::overlay::symbol_leaf_name(name).to_string();
                     let parsed = devmap_extract::extract_file(path, text);
-                    names.extend(declared_names(text, &parsed).keys().map(|name| leaf(name)));
+                    let mut declared: HashSet<String> = declared_names(text, &parsed)
+                        .keys()
+                        .map(|name| leaf(name))
+                        .collect();
+                    names.is_unread = false;
                     if unread_cause(path, false, &file, Some(&parsed)).is_some() {
                         let more = devmap_extract::fallback::scan_declarations(path, text);
                         // Many files share the package they belong to.
                         let own = |symbol: &&devmap_extract::model::ExtractedSymbol| {
                             symbol.kind != SymbolKind::Module
                         };
-                        names.extend(more.symbols.iter().filter(own).map(|s| leaf(&s.name)));
+                        declared.extend(more.symbols.iter().filter(own).map(|s| leaf(&s.name)));
+                        for_each_word_of(path, &file, text, |word| {
+                            if names.mentioned.len() < MAX_WORDS_SEARCHED {
+                                names.mentioned.insert(word.to_string());
+                            } else {
+                                names.is_unread = true;
+                            }
+                        });
+                        // Nobody knows how another file writes such a name.
+                        names.is_unread |=
+                            file.is_lossy() && declared.iter().any(|name| !name.is_ascii());
                     }
+                    names.declared = Arc::new(declared);
                 }
                 names
             };
             #[cfg(not(feature = "parse"))]
-            let names = HashSet::new();
+            let names = NamesAtFork::default();
             self.names_at_fork.insert(key.clone(), Arc::new(names));
         }
         &self.names_at_fork[&key]
@@ -11098,7 +11236,10 @@ fn declared_names(text: &str, extraction: &Extraction) -> HashMap<String, usize>
             SymbolKind::File | SymbolKind::Dependency => false,
             SymbolKind::Module if !is_typescript => !text
                 .get(symbol.span.start_byte..symbol.span.end_byte)
-                .and_then(|declaration| declaration.split_whitespace().next())
+                .and_then(|declaration| {
+                    let mut words = declaration.split_whitespace();
+                    words.find(|word| *word != "inline")
+                })
                 .is_some_and(|word| matches!(word, "namespace" | "package")),
             _ => true,
         };
@@ -11125,6 +11266,24 @@ fn extension_of(path: &str) -> &str {
 #[cfg(feature = "parse")]
 const MAX_WORDS_SEARCHED: usize = 1 << 20;
 
+/// Calls `found` with every word of a file that was not parsed in full and can be a
+/// name it declares.
+#[cfg(feature = "parse")]
+fn for_each_word_of(path: &str, file: &TargetFile, text: &str, mut found: impl FnMut(&str)) {
+    let mut add_words = |text: &str| {
+        text.split(|c| !crate::overlay::is_word_char(c))
+            .filter(|word| !word.is_empty())
+            .for_each(&mut found);
+    };
+    let language = devmap_extract::languages::detect_language(Path::new(path));
+    // In some encodings the second byte of a character is a backslash.
+    if matches!(language, "c" | "cpp") && !file.is_lossy() {
+        crate::c_comments::for_each_part(text, add_words);
+    } else {
+        add_words(text);
+    }
+}
+
 /// What a target wrote next to a deletion or a move that the base holds as well:
 /// the names its files declare that they did not before. It is filled from the
 /// texts the collection reads and parses anyway.
@@ -11135,8 +11294,8 @@ struct NewNames {
     has_own_file: bool,
     /// Those of them that can declare more than is known.
     unread: BTreeMap<String, UnreadFile>,
-    /// The last part of every name the deleted files declared, by their extension.
-    deleted: HashMap<String, HashSet<String>>,
+    /// What the deleted files declared, by their extension.
+    deleted: HashMap<String, Vec<Arc<NamesAtFork>>>,
     declared: BTreeSet<String>,
     /// What files of another kind declare when they are read as a deleted one, by
     /// that extension: source can be kept under a name that says something else.
@@ -11150,6 +11309,7 @@ impl NewNames {
         path: &str,
         is_link: bool,
         before: Option<(&str, &Extraction)>,
+        text_before: Option<&str>,
         file: &TargetFile,
         parsed: Option<&Extraction>,
     ) {
@@ -11167,49 +11327,81 @@ impl NewNames {
         if let Some(cause) = unread_cause(path, is_link, file, parsed) {
             self.add_unread(path, is_link, file, cause);
         }
-        let (TargetFile::Text(text), Some(parsed)) = (file, parsed) else {
+        let has_unread_deletion = self.deleted.values().flatten().any(|names| names.is_unread);
+        if !is_code(path) && !is_link && !self.deleted.is_empty() {
+            if matches!(file, TargetFile::TooLarge) {
+                self.add_unread(path, is_link, file, "it is too large");
+            } else if has_unread_deletion && file.text().is_some() {
+                self.add_unread(path, is_link, file, "a deleted file could not be read");
+            }
+        }
+        let Some(text) = file.text() else {
             return;
         };
-        let now = (text.as_str(), parsed);
-        self.declared.extend(new_in(before, now));
+        if let Some(parsed) = parsed {
+            self.declared.extend(new_in(before, (text, parsed)));
+        }
         if self.deleted.is_empty() {
             return;
         }
-        let words: HashSet<&str> = now
-            .0
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
+        let words: HashSet<&str> = text
+            .split(|c: char| !crate::overlay::is_word_char(c))
             .collect();
-        let mut is_too_large = false;
+        let mut unsure = None;
         for (extension, deleted) in &self.deleted {
-            let holds_one = extension_of(path) != extension
-                && deleted.iter().any(|name| {
-                    let is_word = name.chars().all(|c| c.is_alphanumeric() || c == '_');
-                    match is_word {
-                        true => words.contains(name.as_str()),
-                        false => now.0.contains(name.as_str()),
-                    }
-                });
-            if !holds_one {
+            if extension_of(path) == extension {
+                continue;
+            }
+            let declared = || deleted.iter().flat_map(|names| names.declared.iter());
+            // The name is there and is not found when the encoding is not known.
+            if file.is_lossy() && declared().any(|name| !name.is_ascii()) {
+                unsure = Some("it is not UTF-8");
+            }
+            let is_word = |name: &str| name.chars().all(crate::overlay::is_word_char);
+            let holds = |name: &String| match is_word(name) {
+                true => words.contains(name.as_str()),
+                // There can be many such names, and each costs a search of the text.
+                false => {
+                    name.split(|c| !crate::overlay::is_word_char(c))
+                        .all(|word| words.contains(word) || word.is_empty())
+                        && text.contains(name.as_str())
+                }
+            };
+            let mut mentioned = deleted.iter().flat_map(|names| names.mentioned.iter());
+            if !declared().any(holds) && !mentioned.any(holds) {
                 continue;
             }
             let as_deleted = format!("{path}.{extension}");
             let before =
-                before.map(|(text, _)| (text, devmap_extract::extract_file(&as_deleted, text)));
-            let parsed = devmap_extract::extract_file(&as_deleted, now.0);
+                text_before.map(|text| (text, devmap_extract::extract_file(&as_deleted, text)));
+            let parsed = devmap_extract::extract_file(&as_deleted, text);
             if is_unparsed(&as_deleted, &parsed) {
-                is_too_large = true;
+                unsure = Some("it is too large to parse");
             }
             let names = new_in(
                 before.as_ref().map(|(text, parsed)| (*text, parsed)),
-                (now.0, &parsed),
+                (text, &parsed),
             );
+            let names: HashSet<String> = names
+                .map(|name| crate::overlay::symbol_leaf_name(&name).to_string())
+                .collect();
+            // Whether the deleted file declared it, nobody knows.
+            let is_mentioned = |names: &NamesAtFork, name| {
+                names.mentioned.contains(name) && !names.declared.contains(name)
+            };
+            if names
+                .iter()
+                .any(|name| deleted.iter().any(|gone| is_mentioned(gone, name)))
+            {
+                unsure = Some("a deleted file could not be parsed in full");
+            }
             self.read_as
                 .entry(extension.clone())
                 .or_default()
-                .extend(names.map(|name| crate::overlay::symbol_leaf_name(&name).to_string()));
+                .extend(names);
         }
-        if is_too_large {
-            self.add_unread(path, is_link, file, "it is too large to parse");
+        if let Some(cause) = unsure {
+            self.add_unread(path, is_link, file, cause);
         }
     }
 
@@ -11220,36 +11412,50 @@ impl NewNames {
         use crate::overlay::{hash_of, name_parts};
         let known = self.unread.values().filter_map(|file| file.words.as_ref());
         let room = MAX_WORDS_SEARCHED.saturating_sub(known.map(HashSet::len).sum());
-        let words = match file {
-            TargetFile::Text(text) if !is_link => {
-                let mut words = HashSet::new();
-                name_parts(text)
-                    .all(|part| {
-                        words.insert(hash_of(part));
-                        words.len() <= room
-                    })
-                    .then_some(words)
-            }
-            _ => None,
-        };
+        // A source file that was not parsed can declare a new name that the other
+        // target has in such a file as well, where neither would say so.
+        let is_searched = !is_link && (!is_code(path) || matches!(file, TargetFile::Text(_)));
+        let words = file.text().filter(|_| is_searched).and_then(|text| {
+            let mut words = HashSet::new();
+            let mut is_all = true;
+            let mut add = |part: &str| {
+                let word = hash_of(part);
+                if words.len() < room {
+                    words.insert(word);
+                } else {
+                    is_all &= words.contains(&word);
+                }
+            };
+            for_each_word_of(path, file, text, &mut add);
+            name_parts(text)
+                .filter(|part| !part.contains(crate::overlay::is_word_char))
+                .for_each(add);
+            is_all.then_some(words)
+        });
         let cause = cause.to_string();
-        self.unread
-            .insert(path.to_string(), UnreadFile { cause, words });
+        self.unread.insert(
+            path.to_string(),
+            UnreadFile {
+                cause,
+                words,
+                is_lossy: file.is_lossy(),
+            },
+        );
     }
 
     /// Whether the target kept a name that `deleted` declared, in a file of its
     /// own that was read.
     #[cfg(feature = "parse")]
-    fn keep_one_of(&self, deleted: &str, names: &HashSet<String>) -> bool {
+    fn keep_one_of(&self, deleted: &str, names: &NamesAtFork) -> bool {
         let read_as = self.read_as.get(extension_of(deleted));
-        self.declared
-            .iter()
-            .any(|name| names.contains(crate::overlay::symbol_leaf_name(name)))
-            || read_as.is_some_and(|read_as| !read_as.is_disjoint(names))
+        self.declared.iter().any(|name| {
+            let name = crate::overlay::symbol_leaf_name(name);
+            names.declared.contains(name)
+        }) || read_as.is_some_and(|read_as| !read_as.is_disjoint(&names.declared))
     }
 
     #[cfg(not(feature = "parse"))]
-    fn keep_one_of(&self, _deleted: &str, _names: &HashSet<String>) -> bool {
+    fn keep_one_of(&self, _deleted: &str, _names: &NamesAtFork) -> bool {
         true
     }
 }
@@ -11513,13 +11719,15 @@ pub(crate) fn collect_target_dirty_nodes(
                 truncated = true;
                 break;
             }
-            let at_fork = history.names_at_fork(&merge_base_sha, path);
+            let at_fork = history.names_at_fork(&merge_base_sha, path).clone();
+            delta
+                .names_of_gone
+                .insert(path.clone(), at_fork.declared.clone());
             new_names
                 .deleted
                 .entry(extension_of(path).to_string())
                 .or_default()
-                .extend(at_fork.iter().cloned());
-            delta.names_of_gone.insert(path.clone(), at_fork.clone());
+                .push(at_fork);
         }
     }
     let changed_paths = deltas.iter().map(|(path, _)| path.clone()).collect();
@@ -11534,6 +11742,10 @@ pub(crate) fn collect_target_dirty_nodes(
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
         cancel.check()?;
+        if new_names.has_own_file && history.is_out_of_time() {
+            truncated = true;
+            break;
+        }
         let mut kind = change.kind;
         if change.is_submodule || change.was_submodule {
             if is_worktree && change.is_submodule && change.new_blob.is_none() {
@@ -11587,9 +11799,16 @@ pub(crate) fn collect_target_dirty_nodes(
                     TargetFile::Text(text) => {
                         Some(extract_target_delta_for_added(&rel_path, text, &mut delta))
                     }
-                    TargetFile::Unreadable => None,
+                    _ => None,
                 };
-                new_names.add(&rel_path, change.is_link, None, &file, parsed.as_ref());
+                new_names.add(
+                    &rel_path,
+                    change.is_link,
+                    None,
+                    None,
+                    &file,
+                    parsed.as_ref(),
+                );
             }
             continue;
         }
@@ -11706,6 +11925,16 @@ pub(crate) fn collect_target_dirty_nodes(
         let is_utf_16 = base_blob
             .as_deref()
             .is_some_and(|bytes| matches!(bytes, [0xff, 0xfe, ..] | [0xfe, 0xff, ..]));
+        // UTF-16 does not have to start with a mark.
+        #[cfg(feature = "parse")]
+        let is_utf_16 = is_utf_16
+            || base_is_binary
+                && base_blob.as_ref().is_some_and(|bytes| {
+                    matches!(
+                        TargetFile::from_bytes(bytes.clone()),
+                        TargetFile::Foreign { .. }
+                    )
+                });
         let base_source_opt = base_blob
             .filter(|_| !base_is_binary)
             .and_then(|bytes| String::from_utf8(bytes).ok());
@@ -11715,7 +11944,7 @@ pub(crate) fn collect_target_dirty_nodes(
         #[cfg(feature = "parse")]
         let target_source_opt = match &target_file {
             TargetFile::Text(text) => Some(text.as_str()),
-            TargetFile::Unreadable => None,
+            _ => None,
         };
         #[cfg(feature = "parse")]
         let mut parsed_alone: Option<Extraction> = None;
@@ -11774,7 +12003,20 @@ pub(crate) fn collect_target_dirty_nodes(
                     ),
                 };
                 let before = base_source_opt.as_deref().zip(before);
-                new_names.add(&target_path, is_link, before, &target_file, now);
+                // Its text is read as a deleted file, so what it was is read alike.
+                let foreign = (base_source_opt.is_none() && !new_names.deleted.is_empty())
+                    .then(|| read_target_file(git_dir, false, &merge_base_sha, &rel_path));
+                let text_before = base_source_opt
+                    .as_deref()
+                    .or_else(|| foreign.as_ref()?.text());
+                new_names.add(
+                    &target_path,
+                    is_link,
+                    before,
+                    text_before,
+                    &target_file,
+                    now,
+                );
             }
         }
 

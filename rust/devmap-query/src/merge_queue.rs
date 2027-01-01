@@ -5219,6 +5219,356 @@ pub fn beta() -> i32 {
         }
     }
 
+    /// A function can go to a file whose name does not say that it is source, and
+    /// that file, or the one that was deleted, can be in another encoding or too large
+    /// for the usual bound.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_function_moved_from_or_to_a_foreign_text_is_not_lost() {
+        let c = |n: u8| format!("int alpha(int a)\n{{\n\treturn a + {n};\n}}\n");
+        let sh = |n: u8| format!("alpha() {{\n  echo {n}\n}}\n");
+        let latin_1 = |text: &str| [text.as_bytes(), b"/* caf\xe9 */\n"].concat();
+        let sh_latin_1 = |text: &str| [text.as_bytes(), b"# caf\xe9\n"].concat();
+        let huge = |text: &str| format!("{text}{}", "/* filler */\n".repeat(700_000)).into_bytes();
+        let plain = |text: &str| text.as_bytes().to_vec();
+        let (kept, twin) = (c(2), c(3));
+        for (what, deleted, old, head, new, sibling, other) in [
+            (
+                "latin-1",
+                "old.c",
+                plain(&c(1)),
+                "impl.inc",
+                latin_1(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "utf-16",
+                "old.c",
+                plain(&c(1)),
+                "impl.inc",
+                utf_16(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "huge",
+                "old.c",
+                plain(&c(1)),
+                "impl.inc",
+                huge(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "script",
+                "old.sh",
+                plain(&sh(1)),
+                "tool",
+                sh_latin_1(&sh(2)),
+                "s.sh",
+                plain(&sh(3)),
+            ),
+            (
+                "old latin-1",
+                "old.c",
+                latin_1(&c(1)),
+                "impl.inc",
+                plain(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "old huge",
+                "old.c",
+                huge(&c(1)),
+                "impl.inc",
+                plain(&kept),
+                "s.c",
+                plain(&twin),
+            ),
+            (
+                "old script",
+                "old.sh",
+                sh_latin_1(&sh(1)),
+                "tool",
+                plain(&sh(2)),
+                "s.sh",
+                plain(&sh(3)),
+            ),
+            // A name that the encoding hides.
+            (
+                "name",
+                "old.py",
+                plain("def gr\u{f6}\u{df}e():\n    return 1\n"),
+                "tool",
+                b"def gr\xf6\xdfe():\n    return 2\n".to_vec(),
+                "s.py",
+                plain("def gr\u{f6}\u{df}e():\n    return 3\n"),
+            ),
+        ] {
+            for merge_tree in [true, false] {
+                let report = plan_next_to_a_deletion(
+                    (deleted, &old),
+                    &[],
+                    (head, &new),
+                    (sibling, &other),
+                    merge_tree,
+                );
+                assert_ne!(report.status, "clean", "{what}: {report:?}");
+            }
+        }
+        // The same name in two encodings, one without a mark of its own, and a file that
+        // the encoding of is not known.
+        let name = |n: u8| format!("int gr\u{f6}\u{df}e(int a)\n{{\n\treturn a + {n};\n}}\n");
+        let as_latin_1 = |text: &str| text.chars().map(|c| c as u8).collect::<Vec<u8>>();
+        let unmarked = |text: &str| utf_16(text)[2..].to_vec();
+        let big_end = |text: &str| {
+            let units = utf_16(text);
+            units
+                .chunks(2)
+                .flat_map(|unit| [unit[1], unit[0]])
+                .collect::<Vec<u8>>()
+        };
+        let utf_32 = |text: &str| {
+            let text = std::iter::once('\u{feff}').chain(text.chars());
+            text.flat_map(|c| (c as u32).to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        for (what, old, head, new, other) in [
+            (
+                "latin-1 to utf-8",
+                as_latin_1(&name(1)),
+                "x.inc",
+                plain(&name(2)),
+                plain(&name(3)),
+            ),
+            (
+                "latin-1 twice",
+                as_latin_1(&name(1)),
+                "x.inc",
+                as_latin_1(&name(2)),
+                plain(&name(3)),
+            ),
+            (
+                "unmarked",
+                plain(&c(1)),
+                "x.inc",
+                unmarked(&kept),
+                plain(&twin),
+            ),
+            (
+                "old unmarked",
+                unmarked(&c(1)),
+                "x.inc",
+                plain(&kept),
+                plain(&twin),
+            ),
+            (
+                "other end",
+                plain(&c(1)),
+                "x.inc",
+                big_end(&kept),
+                plain(&twin),
+            ),
+            (
+                "other end, unmarked",
+                plain(&c(1)),
+                "x.inc",
+                big_end(&kept)[2..].to_vec(),
+                plain(&twin),
+            ),
+            ("utf-32", plain(&c(1)), "n.c", utf_32(&kept), plain(&twin)),
+        ] {
+            let report =
+                plan_next_to_a_deletion(("old.c", &old), &[], (head, &new), ("s.c", &other), true);
+            assert_ne!(report.status, "clean", "{what}: {report:?}");
+        }
+        // Git pairs a small file with almost any other, and the plan then sees a rename.
+        let filler: String = (0..200)
+            .map(|n| format!("int part_{n}(int a) {{ return a * {n}; }}\n"))
+            .collect();
+        let other_c = b"int beta(int a)\n{\n\treturn a;\n}\n";
+        let old = format!("{filler}{}", c(1));
+        for (what, new) in [
+            ("unmarked", unmarked(&kept)),
+            ("other end", big_end(&kept)[2..].to_vec()),
+        ] {
+            let plan = |sibling: &[u8]| {
+                plan_next_to_a_deletion(
+                    ("old.c", old.as_bytes()),
+                    &[],
+                    ("x.inc", &new),
+                    ("s.c", sibling),
+                    true,
+                )
+            };
+            let report = plan(twin.as_bytes());
+            assert_ne!(report.status, "clean", "{what}: {report:?}");
+            let report = plan(other_c);
+            assert_eq!(report.status, "clean", "{what}: {report:?}");
+        }
+        // Nobody can read the deleted file, so the new one can hold what it declared.
+        let report = plan_next_to_a_deletion(
+            ("old.c", &utf_32(&old)),
+            &[],
+            ("x.inc", kept.as_bytes()),
+            ("s.c", twin.as_bytes()),
+            true,
+        );
+        assert_ne!(report.status, "clean", "{report:?}");
+        // The function was there before the edit, in either encoding.
+        for encode in [latin_1, |text: &str| utf_16(text)] {
+            let (before, after) = (encode(&kept), encode(&format!("{kept}int beta;\n")));
+            let report = plan_next_to_a_deletion(
+                ("old.c", old.as_bytes()),
+                &[("x.inc", &before)],
+                ("x.inc", &after),
+                ("s.c", twin.as_bytes()),
+                true,
+            );
+            assert_eq!(report.status, "clean", "{report:?}");
+        }
+        // A deleted file too large to parse says nothing about prose that only shares a
+        // word with the other target.
+        let report = plan_next_to_a_deletion(
+            ("old.c", &huge(&c(1))),
+            &[],
+            ("notes.md", b"Run gamma to get a result.\n"),
+            ("s.c", b"int gamma(void)\n{\n\treturn 1;\n}\n"),
+            true,
+        );
+        assert_eq!(report.status, "clean", "{report:?}");
+        // None of these declares or holds a name of the deleted file.
+        for (what, new) in [
+            ("latin-1", latin_1("int beta;\n")),
+            ("utf-16", utf_16("int beta;\n")),
+            ("huge", huge("int beta;\n")),
+            ("picture", b"\x89PNG\0alpha".to_vec()),
+        ] {
+            for head in ["impl.inc", "h.c"] {
+                if (what, head) == ("picture", "h.c") {
+                    continue;
+                }
+                let report = plan_next_to_a_deletion(
+                    ("old.c", c(1).as_bytes()),
+                    &[],
+                    (head, &new),
+                    ("s.c", b"int gamma(void)\n{\n\treturn 1;\n}\n"),
+                    true,
+                );
+                // What is not parsed and says that it is source can declare any name.
+                let is_clean = head == "impl.inc";
+                assert_eq!(report.verified, is_clean, "{what} {head}: {report:?}");
+                assert_eq!(
+                    report.status == "clean",
+                    is_clean,
+                    "{what} {head}: {report:?}"
+                );
+            }
+        }
+    }
+
+    /// Two targets that each repeat a change of the base, and then add `head` and
+    /// `sibling`.
+    #[cfg(feature = "parse")]
+    fn plan_next_to_a_repeat(head: (&str, &[u8]), sibling: (&str, &[u8])) -> MergeQueuePlanReport {
+        let write = |repo: &Path, path: &str, bytes: &[u8]| {
+            std::fs::write(repo.join("LICENSE"), "free\n").unwrap();
+            std::fs::write(repo.join(path), bytes).unwrap();
+        };
+        plan_from_fork_point(
+            "next-to-a-repeat",
+            &|_: &Path| {},
+            &|repo: &Path| write(repo, "LICENSE", b"free\n"),
+            &|repo: &Path| write(repo, head.0, head.1),
+            &|repo: &Path| write(repo, sibling.0, sibling.1),
+            false,
+            &[],
+            true,
+        )
+    }
+
+    /// Macros leave most C and C++ parsed in part. A comment in such a file is no
+    /// declaration, and every other word leaves the target unverified.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_name_in_a_comment_of_c_source_keeps_the_target_verified() {
+        let start = "static int __init start(void)\n{\n\treturn 1;\n}\n";
+        let sibling = "int render(int a)\n{\n\treturn a;\n}\nclass Pane {\npublic:\n  int size() { return 2; }\n};\nnamespace lib {\nint area(int a) { return a; }\n}\nstruct V {};\nint operator^(V a, V b) { return 1; }\n";
+        for (path, text, is_clean) in [
+            ("a.c", format!("{start}// see render\n"), true),
+            ("a.h", format!("/* render\n * size */\n{start}"), true),
+            ("a.cpp", format!("{start}const char *s = \"//\"; DEF(beta)\n"), true),
+            ("a.cpp", format!("{start}const char *s = \"//\"; DEF(render)\n"), false),
+            ("a.c", format!("{start}DEFINE(render)\n"), false),
+            ("a.cpp", format!("{start}DEFINE_FOR(V, operator^)\n"), false),
+            ("a.c", "typedef int (WINAPI *render)(int a, int b);\n".to_string(), false),
+            ("a.c", format!("#define OPS(X) X(render) X(beta)\nOPS(DEF)\n{start}"), false),
+            // A macro opens the namespace, or ends the value before the function.
+            (
+                "a.cpp",
+                "LIB_BEGIN\nint API_EXPORT area(int a) { return a; }\nLIB_END\n".to_string(),
+                false,
+            ),
+            (
+                "a.c",
+                "ASN1_SEQUENCE(SIG) = {\n\tASN1_SIMPLE(SIG, a, B)\n} ASN1_SEQUENCE_END(SIG)\n\nIMPLEMENT(SIG)\n\nint render(int a)\n{\n\treturn a + 1;\n}\n".to_string(),
+                false,
+            ),
+            (
+                "a.cpp",
+                "class API_EXPORT W : public Q {\n  Q_OBJECT\npublic:\n  int size() { return 1; }\n};\n".to_string(),
+                false,
+            ),
+        ] {
+            let report = plan_next_to_a_repeat((path, text.as_bytes()), ("b.cpp", sibling.as_bytes()));
+            assert_eq!(report.status == "clean", is_clean, "{text}: {report:?}");
+            assert_eq!(report.unverified_targets.is_empty(), is_clean, "{text}: {report:?}");
+        }
+    }
+
+    /// Neither of two source files in another encoding is parsed, so a function that is
+    /// new in both is in what neither target is known to declare.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_new_function_in_two_foreign_texts_is_not_lost() {
+        let c = |n: u8| format!("int alpha(int a)\n{{\n\treturn a + {n};\n}}\n");
+        let py = |n: u8| format!("def alpha():\n    return {n}\n");
+        let latin_1 =
+            |text: &str, comment: &str| [text.as_bytes(), comment.as_bytes(), b" \xe9\n"].concat();
+        let huge = |text: &str| format!("{text}{}", "/* filler */\n".repeat(700_000)).into_bytes();
+        for (what, head, new, sibling, other) in [
+            (
+                "latin-1",
+                "n.c",
+                latin_1(&c(1), "//"),
+                "s.c",
+                latin_1(&c(2), "//"),
+            ),
+            (
+                "python",
+                "n.py",
+                latin_1(&py(1), "#"),
+                "s.py",
+                latin_1(&py(2), "#"),
+            ),
+            ("utf-16", "n.c", utf_16(&c(1)), "s.c", utf_16(&c(2))),
+            ("mixed", "n.c", utf_16(&c(1)), "s.c", latin_1(&c(2), "//")),
+            ("huge", "n.c", huge(&c(1)), "s.c", huge(&c(2))),
+            (
+                "hidden by a macro",
+                "n.c",
+                latin_1(&c(1), "//"),
+                "s.c",
+                b"DEFINE(alpha)\n{\n\treturn 1;\n}\n".to_vec(),
+            ),
+        ] {
+            let report = plan_next_to_a_repeat((head, &new), (sibling, &other));
+            assert_ne!(report.status, "clean", "{what}: {report:?}");
+        }
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {

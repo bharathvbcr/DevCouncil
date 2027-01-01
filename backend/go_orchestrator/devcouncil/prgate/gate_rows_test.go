@@ -327,13 +327,15 @@ func TestATextThatNamesASecretPathIsWithheldAsAWhole(t *testing.T) {
 
 // A message is as long as what a pull request can name, so what it costs to read
 // it must not grow faster than its length. The price of a byte is compared
-// between two lengths: a time limit alone measures the machine, and the race
-// detector on a busy runner took six seconds for work that is linear.
+// between one length and the next: a time limit alone measures the machine, and
+// the race detector on a busy runner took six seconds for work that is linear.
+// Three lengths, because a spelling that is very long is given up at once, which
+// makes work that is quadratic up to there look cheap in the longest text.
 func TestRedactingALongTextIsBounded(t *testing.T) {
 	const (
-		shorter = maxRedactedText / 8
-		// Work that grows with the square of the length costs eight times as
-		// much per byte in the longer text.
+		// From one length to the next. Work that grows with the square of the
+		// length costs as many times as much per byte in the longer text.
+		step      = 8
 		maxGrowth = 3
 		// Below this a time is mostly noise.
 		measurable = 50 * time.Millisecond
@@ -350,24 +352,34 @@ func TestRedactingALongTextIsBounded(t *testing.T) {
 		"slashes":  func(n int) string { return strings.Repeat("a/ ", n/3) },
 		"colons":   func(n int) string { return strings.Repeat("a:", n/2-1) + "/x" },
 	} {
-		// The least of three runs, because other work on the machine only adds.
-		cost := func(n int) (time.Duration, float64) {
-			in := text(n)
-			least := ceiling
-			for range 3 {
-				start := time.Now()
-				got := redactPathsInText(in)
-				least = min(least, time.Since(start))
-				if strings.Contains(got, "secrets/") {
-					t.Errorf("%s: a secret path is left", name)
+		// What one reading of in takes, out of as many as asked.
+		cost := func(in string, times int) time.Duration {
+			start := time.Now()
+			for range times {
+				if strings.Contains(redactPathsInText(in), "secrets/") {
+					t.Fatalf("%s: a secret path is left", name)
 				}
 			}
-			return least, float64(least) / float64(len(in))
+			return time.Since(start) / time.Duration(times)
 		}
-		_, short := cost(shorter)
-		took, long := cost(maxRedactedText)
-		if took >= ceiling || took > measurable && long > maxGrowth*short {
-			t.Errorf("%s: %d bytes took %v, %.1f times as much per byte as %d bytes", name, maxRedactedText, took, long/short, shorter)
+		for longer := maxRedactedText / step; longer <= maxRedactedText; longer *= step {
+			short, long := text(longer/step), text(longer)
+			// The least of some attempts, because other work on the machine only
+			// adds. It interrupts a long run more often than a short one, so both
+			// read as many bytes.
+			tookShort, tookLong := ceiling, ceiling
+			var growth float64
+			for range 6 {
+				tookShort = min(tookShort, cost(short, step))
+				tookLong = min(tookLong, cost(long, 1))
+				growth = float64(tookLong) / float64(len(long)) * float64(len(short)) / float64(tookShort)
+				if tookLong >= ceiling || tookLong <= measurable || growth <= maxGrowth {
+					break
+				}
+			}
+			if tookLong >= ceiling || tookLong > measurable && growth > maxGrowth {
+				t.Errorf("%s: %d bytes took %v, %.1f times as much per byte as %d bytes", name, len(long), tookLong, growth, len(short))
+			}
 		}
 	}
 	if got := redactPathsInText(strings.Repeat("a ", maxRedactedText)); got != withheldText {
