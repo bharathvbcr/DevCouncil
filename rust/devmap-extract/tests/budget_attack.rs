@@ -107,21 +107,22 @@ fn file_exceeding_symbol_ceiling_is_refused_as_budget_refusal() {
 
 #[test]
 fn file_exceeding_call_ceiling_truncates_calls_and_notes_diagnostic() {
+    let ceiling = devmap_extract::treesitter::MAX_FILE_CALLS;
     let mut source = String::from("fn run() {\n");
-    for _ in 0..30_500 {
-        source.push_str("    f();\n");
+    for _ in 0..(ceiling + 500) {
+        source.push_str("f();");
     }
-    source.push_str("}\n");
+    source.push_str("\n}\n");
     assert!(source.len() < 1024 * 1024);
-    let ext = extract_file_with_budget("huge_calls.rs", &source, Duration::from_secs(20));
+    let ext = extract_file_with_budget("huge_calls.rs", &source, Duration::from_secs(60));
     assert!(
-        !ext.is_parse_failure(),
-        "calls ceiling does not refuse file: {:?}",
+        matches!(ext.parse_outcome, ParseOutcome::Clean),
+        "calls ceiling must keep a valid file Clean: {:?}",
         ext.parse_outcome
     );
     assert_eq!(
         ext.calls.len(),
-        devmap_extract::treesitter::MAX_FILE_CALLS,
+        ceiling,
         "calls must be capped at MAX_FILE_CALLS"
     );
     assert!(
@@ -205,16 +206,43 @@ fn assert_cut_is_stored_as_the_unread_tail(
 }
 
 #[test]
-fn a_file_cut_at_the_call_ceiling_stores_as_partial_over_the_unread_tail() {
+fn a_file_cut_at_the_call_ceiling_stores_durable_call_truncation_while_staying_clean() {
+    let ceiling = devmap_extract::treesitter::MAX_FILE_CALLS;
     let mut source = String::from("fn run() {\n");
-    for _ in 0..30_500 {
-        source.push_str("    f();\n");
+    for _ in 0..(ceiling + 500) {
+        source.push_str("f();");
     }
-    source.push_str("}\n");
-    let ext = extract_file_with_budget("huge_calls.rs", &source, Duration::from_secs(20));
-    assert_eq!(ext.calls.len(), devmap_extract::treesitter::MAX_FILE_CALLS);
-    let starts = ext.calls.iter().map(|call| call.span.start_byte).collect();
-    assert_cut_is_stored_as_the_unread_tail(&ext, source.len(), starts, "call");
+    source.push_str("\n}\n");
+    let ext = extract_file_with_budget("huge_calls.rs", &source, Duration::from_secs(60));
+    assert_eq!(ext.calls.len(), ceiling);
+    let stored = ext.for_durable_store();
+    assert!(
+        stored.diagnostics.is_empty(),
+        "precondition: durable store clears diagnostics"
+    );
+    assert!(
+        matches!(stored.parse_outcome, ParseOutcome::Clean),
+        "call-cap truncation must not forge ParseOutcome::Partial: {:?}",
+        stored.parse_outcome
+    );
+    let trunc = stored
+        .calls_truncated
+        .as_ref()
+        .expect("call-cap truncation must survive for_durable_store");
+    assert_eq!(trunc.dropped_calls, 500);
+    assert_eq!(trunc.limit, ceiling);
+    let last_kept = ext
+        .calls
+        .iter()
+        .map(|call| call.span.start_byte)
+        .max()
+        .expect("something was kept");
+    assert!(
+        last_kept <= trunc.truncated_from_byte,
+        "call: the items kept must be a byte prefix of the file (last kept starts at \
+         {last_kept}, cut is at {})",
+        trunc.truncated_from_byte
+    );
 }
 
 #[test]

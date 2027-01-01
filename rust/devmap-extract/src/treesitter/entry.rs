@@ -58,7 +58,7 @@ pub const RETRY_BUDGET_FACTOR: u32 = 5;
 pub const MAX_FILE_SYMBOLS: usize = 20_000;
 
 /// Maximum calls retained for a single file.
-pub const MAX_FILE_CALLS: usize = 30_000;
+pub const MAX_FILE_CALLS: usize = 100_000;
 
 /// Maximum references retained for a single file.
 pub const MAX_FILE_REFERENCES: usize = 40_000;
@@ -1343,10 +1343,44 @@ pub(super) fn extract_treesitter_before_deadline(
                 // read; it is carried on `parse_outcome` below.
                 let mut unread_from: Option<usize> = None;
                 let dropped_references = if references.len() > MAX_FILE_REFERENCES {
-                    let dropped = references.len() - MAX_FILE_REFERENCES;
-                    unread_from = Some(references[MAX_FILE_REFERENCES].span.start_byte);
-                    references.truncate(MAX_FILE_REFERENCES);
-                    dropped
+                    // Duplicate call-kind references mirror entries in `calls`
+                    // and are stripped by `for_durable_store`. Trim those first
+                    // so a call-heavy file does not lose real name/type
+                    // references or forge a `Partial` parse over
+                    // `MAX_FILE_REFERENCES`.
+                    let constructor_is_the_record = matches!(lang, "csharp" | "php");
+                    let is_dup_call_ref = |reference: &ExtractedReference| -> bool {
+                        reference.assigned_to.is_none()
+                            && !(constructor_is_the_record
+                                && reference.kind == ReferenceKind::Constructor)
+                            && matches!(
+                                reference.kind,
+                                ReferenceKind::Call
+                                    | ReferenceKind::Constructor
+                                    | ReferenceKind::JsxTag
+                            )
+                    };
+                    let non_dup_count = references.iter().filter(|r| !is_dup_call_ref(r)).count();
+                    if non_dup_count <= MAX_FILE_REFERENCES {
+                        let mut dup_budget = MAX_FILE_REFERENCES - non_dup_count;
+                        references.retain(|r| {
+                            if !is_dup_call_ref(r) {
+                                true
+                            } else if dup_budget > 0 {
+                                dup_budget -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        0
+                    } else {
+                        references.retain(|r| !is_dup_call_ref(r));
+                        let dropped = references.len() - MAX_FILE_REFERENCES;
+                        unread_from = Some(references[MAX_FILE_REFERENCES].span.start_byte);
+                        references.truncate(MAX_FILE_REFERENCES);
+                        dropped
+                    }
                 } else {
                     0
                 };
@@ -1375,6 +1409,7 @@ pub(super) fn extract_treesitter_before_deadline(
                         "references dropped at the single-file ceiling: {dropped_references} reference(s) exceeded the {MAX_FILE_REFERENCES} ceiling"
                     ));
                 }
+                let mut calls_truncated: Option<crate::model::CallTruncation> = None;
                 if calls.len() > MAX_FILE_CALLS {
                     let dropped = calls.len() - MAX_FILE_CALLS;
                     // Only a file over the ceiling is reordered, so every other
@@ -1382,8 +1417,18 @@ pub(super) fn extract_treesitter_before_deadline(
                     // emission order of calls that share a span.
                     calls.sort_by_key(|call| (call.span.start_byte, call.span.end_byte));
                     let cut = calls[MAX_FILE_CALLS].span.start_byte;
-                    unread_from = Some(unread_from.map_or(cut, |from| from.min(cut)));
                     calls.truncate(MAX_FILE_CALLS);
+                    // Record call truncation durably on `Extraction` rather than
+                    // folding it into `parse_outcome` via `with_unread_range`:
+                    // a syntactically valid file stays `ParseOutcome::Clean`
+                    // (and non-opaque in Rust resolution) while dead-code
+                    // analysis still sees the cap after `for_durable_store`
+                    // clears `diagnostics`.
+                    calls_truncated = Some(crate::model::CallTruncation {
+                        dropped_calls: dropped,
+                        truncated_from_byte: cut,
+                        limit: MAX_FILE_CALLS,
+                    });
                     diagnostics.push(format!(
                         "{}{dropped} call site(s) were dropped at the single-file ceiling of {MAX_FILE_CALLS}",
                         crate::model::CALLS_DROPPED_PREFIX
@@ -1625,6 +1670,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     go_binary_hints: Vec::new(),
                     embedded_assets: Vec::new(),
                     http_client_calls: Vec::new(),
+                    calls_truncated,
                 };
                 if !php_using_extraction.diagnostics.is_empty() {
                     extraction

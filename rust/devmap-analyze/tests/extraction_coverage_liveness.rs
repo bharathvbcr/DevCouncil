@@ -746,17 +746,17 @@ fn a_powershell_recovery_does_not_cap_python_findings() {
 const FIXTURE_PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(180);
 
 #[test]
-fn a_file_whose_calls_were_cut_at_the_ceiling_is_still_a_partial_parse_once_stored() {
+fn a_file_whose_calls_were_cut_at_the_ceiling_reports_a_call_cap_gap_once_stored() {
     let ceiling = devmap_extract::treesitter::MAX_FILE_CALLS;
     let mut source = String::from("fn f() {\n");
-    for _ in 0..=ceiling {
-        source.push_str("    other();\n");
+    for _ in 0..(ceiling + 2) {
+        source.push_str("other();");
     }
-    source.push_str("}\nfn other() {}\n");
+    source.push_str("\n}\nfn other() {}\nfn orphan() {}\n");
     // This test is about the call ceiling, not about parse speed, so the file
     // gets a budget no runner reaches. Under the default 5 s one a loaded macOS
-    // CI runner refuses this ~400 KB file outright (a budget refusal keeps no
-    // calls at all), and the test then measured the clock, not the ceiling.
+    // CI runner refuses this file outright (a budget refusal keeps no calls at
+    // all), and the test then measured the clock, not the ceiling.
     let fresh = extract_file_with_budget("big.rs", &source, FIXTURE_PARSE_BUDGET);
     assert!(
         !fresh.is_budget_refusal(),
@@ -764,23 +764,54 @@ fn a_file_whose_calls_were_cut_at_the_ceiling_is_still_a_partial_parse_once_stor
          ceiling: {:?}",
         fresh.parse_outcome
     );
+    assert!(
+        matches!(
+            fresh.parse_outcome,
+            devmap_extract::model::ParseOutcome::Clean
+        ),
+        "a syntactically valid file over MAX_FILE_CALLS must stay Clean: {:?}",
+        fresh.parse_outcome
+    );
     assert_eq!(
         fresh.calls.len(),
         ceiling,
         "precondition: the file must really have been cut at the ceiling"
     );
+    assert_eq!(
+        fresh.calls_truncated.as_ref().map(|t| t.dropped_calls),
+        Some(2)
+    );
 
+    let fresh_gaps = extraction_gaps(std::slice::from_ref(&fresh));
     let stored = vec![fresh.for_durable_store()];
     assert!(
         stored[0].diagnostics.is_empty(),
         "precondition: the stored form carries no diagnostics, so the cut cannot ride on them"
     );
-    let gaps = extraction_gaps(&stored);
+    let stored_gaps = extraction_gaps(&stored);
+    assert_eq!(
+        fresh_gaps, stored_gaps,
+        "fresh and stored extractions must produce identical coverage gaps"
+    );
     assert!(
-        gaps.iter()
-            .any(|gap| gap.path == "big.rs" && gap.gap == ExtractionGap::PartialParse),
-        "a stored file whose calls were cut must be a partial parse, or a re-resolve from cached \
-         payloads forgets the cut: {gaps:?}"
+        !stored_gaps
+            .iter()
+            .any(|gap| gap.gap == ExtractionGap::PartialParse),
+        "a syntactically valid call-capped file must not emit PartialParse: {stored_gaps:?}"
+    );
+    let call_gap = stored_gaps
+        .iter()
+        .find(|gap| gap.path == "big.rs" && gap.gap == ExtractionGap::CallBlind)
+        .expect("a stored file whose calls were cut must emit a call-cap gap");
+    assert!(
+        !call_gap.reason.contains("ERROR/MISSING"),
+        "call-cap gap must not blame tree-sitter ERROR/MISSING nodes: {}",
+        call_gap.reason
+    );
+    assert!(
+        call_gap.reason.contains("2 call site(s) were dropped"),
+        "call-cap gap must name the dropped call count: {}",
+        call_gap.reason
     );
 
     let mut resolver = Resolver::new();
@@ -788,8 +819,101 @@ fn a_file_whose_calls_were_cut_at_the_ceiling_is_still_a_partial_parse_once_stor
     let resolution = resolver.resolve_all(&stored).unwrap();
     let outcome = analyze_liveness_with_coverage(&stored, &resolution, DiscoveryCoverage::none());
     assert_eq!(
-        outcome.coverage.partial_parse_files, 1,
-        "the stored cut must be counted as a partial parse: {:?}",
+        outcome.coverage.partial_parse_files, 0,
+        "call-cap truncation must not be counted as a partial parse: {:?}",
         outcome.coverage
     );
+    assert_eq!(
+        outcome.coverage.call_blind_files, 1,
+        "the stored call cut must be counted as a call-coverage gap: {:?}",
+        outcome.coverage
+    );
+    assert!(
+        !outcome.coverage.is_complete_for("rust"),
+        "dead-code confidence capping must stay active for Rust when calls are truncated: {:?}",
+        outcome.coverage
+    );
+}
+
+#[test]
+fn valid_rust_file_with_30002_calls_is_clean_with_zero_gaps() {
+    let mut source = String::from("pub fn run() {\n");
+    for _ in 0..30_002 {
+        source.push_str("helper();");
+    }
+    source.push_str("\n}\npub fn helper() {}\n");
+
+    let fresh = extract_file_with_budget("land_queue.rs", &source, FIXTURE_PARSE_BUDGET);
+    assert!(
+        matches!(
+            fresh.parse_outcome,
+            devmap_extract::model::ParseOutcome::Clean
+        ),
+        "30,002 calls must stay ParseOutcome::Clean: {:?}",
+        fresh.parse_outcome
+    );
+    assert_eq!(
+        fresh.calls.len(),
+        30_002,
+        "all 30,002 tail calls must be retained"
+    );
+    assert!(fresh.calls_truncated.is_none());
+
+    let stored = vec![fresh.for_durable_store()];
+    let gaps = extraction_gaps(&stored);
+    assert!(
+        gaps.is_empty(),
+        "valid 30,002-call Rust file must produce zero coverage gaps: {gaps:?}"
+    );
+    let coverage = extraction_coverage(&stored);
+    assert!(
+        coverage.is_complete(),
+        "coverage must be complete for valid 30,002-call Rust file: {coverage:?}"
+    );
+}
+
+#[test]
+fn file_with_real_syntax_error_and_call_cap_records_both_without_double_counting() {
+    let ceiling = devmap_extract::treesitter::MAX_FILE_CALLS;
+    let mut source = String::from("fn broken( {\n}\nfn run() {\n");
+    for _ in 0..(ceiling + 3) {
+        source.push_str("other();");
+    }
+    source.push_str("\n}\nfn other() {}\n");
+
+    let fresh = extract_file_with_budget("both.rs", &source, FIXTURE_PARSE_BUDGET);
+    let devmap_extract::model::ParseOutcome::Partial { error_ranges, .. } = &fresh.parse_outcome
+    else {
+        panic!(
+            "real syntax error must still produce ParseOutcome::Partial: {:?}",
+            fresh.parse_outcome
+        );
+    };
+    assert!(
+        error_ranges.iter().all(|r| r.end_byte < source.len()),
+        "error_ranges must hold only real syntax errors, not a synthetic call-cap tail: {error_ranges:?}"
+    );
+    assert_eq!(
+        fresh.calls_truncated.as_ref().map(|t| t.dropped_calls),
+        Some(3)
+    );
+
+    let stored = vec![fresh.for_durable_store()];
+    let gaps = extraction_gaps(&stored);
+    assert!(
+        gaps.iter()
+            .any(|g| g.path == "both.rs" && g.gap == ExtractionGap::PartialParse),
+        "real syntax error must still emit PartialParse: {gaps:?}"
+    );
+    assert!(
+        gaps.iter().any(|g| g.path == "both.rs"
+            && g.gap == ExtractionGap::CallBlind
+            && g.reason.contains("3 call site(s) were dropped")),
+        "call-cap truncation must also emit a CallBlind gap: {gaps:?}"
+    );
+
+    let coverage = extraction_coverage(&stored);
+    assert_eq!(coverage.call_blind_files, 1);
+    assert_eq!(coverage.blind_by_language.get("rust").copied(), Some(1));
+    assert_eq!(coverage.files_with_call_extraction, 0);
 }

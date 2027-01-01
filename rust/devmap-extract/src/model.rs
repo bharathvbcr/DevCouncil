@@ -3260,6 +3260,27 @@ pub struct Extraction {
     /// deterministic client-to-route seam resolution. Sorted and deduplicated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub http_client_calls: Vec<HttpClientCallSite>,
+    /// Durable record of call-site truncation when a file exceeds
+    /// `MAX_FILE_CALLS`.
+    ///
+    /// Stored separately from `parse_outcome` so a syntactically valid file
+    /// stays [`ParseOutcome::Clean`] (and non-opaque in Rust resolution) while
+    /// dead-code analysis still sees the call-cap gap after
+    /// [`Self::for_durable_store`] clears `diagnostics`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls_truncated: Option<CallTruncation>,
+}
+
+/// Durable record that a file's extracted calls were truncated at the
+/// single-file call ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallTruncation {
+    /// Number of call sites dropped above the ceiling.
+    pub dropped_calls: usize,
+    /// Byte offset of the first dropped call site.
+    pub truncated_from_byte: usize,
+    /// Single-file call ceiling that triggered truncation.
+    pub limit: usize,
 }
 
 /// The schema written in one SQL routine's declaration: `audit` for `CREATE
@@ -4381,6 +4402,7 @@ impl Extraction {
             go_binary_hints: Vec::new(),
             embedded_assets: Vec::new(),
             http_client_calls: Vec::new(),
+            calls_truncated: self.calls_truncated.clone(),
         }
     }
 
@@ -4546,6 +4568,7 @@ impl Extraction {
             go_binary_hints: Vec::new(),
             embedded_assets: Vec::new(),
             http_client_calls: Vec::new(),
+            calls_truncated: self.calls_truncated,
         }
     }
 
