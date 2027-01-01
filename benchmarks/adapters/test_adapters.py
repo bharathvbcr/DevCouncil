@@ -27,7 +27,7 @@ from adapters import (
     run_preflight,
 )
 from adapters.aider import parse_aider_repo_map
-from adapters.codeql import query_file_for
+from adapters.codeql import codeql_language, query_file_for
 import competition_bench as cb
 import run_accuracy as ra
 
@@ -178,6 +178,125 @@ class FabricatedFlagRejectionTests(unittest.TestCase):
             ctx = PeerContext(binary="/bin/codeql", root=Path("/r"), state=Path("/s"), project="p", language=language)
             argv = get_plugin("codeql").build_command(ctx).argv
             self.assertEqual("--extractor-option=go.extract_tests=true" in argv, included)
+
+    def test_codeql_maps_all_8_corpus_languages_has_all_packs_and_fails_closed(self) -> None:
+        corpus = json.loads(
+            (Path(__file__).resolve().parent.parent / "accuracy" / "corpus.json").read_text()
+        )
+        expected_langs = {
+            "rust": ("rust", "rust"),
+            "go": ("go", "go"),
+            "typescript": ("javascript-typescript", "javascript"),
+            "python": ("python", "python"),
+            "swift": ("swift", "swift"),
+            "kotlin": ("java-kotlin", "java-kotlin"),
+            "c": ("cpp", "cpp"),
+            "java": ("java-kotlin", "java-kotlin"),
+        }
+        seen_languages = {r["language"] for r in corpus["repositories"]}
+        self.assertEqual(seen_languages, set(expected_langs.keys()))
+
+        for repo_lang, (expected_cql, expected_family) in expected_langs.items():
+            ctx = PeerContext(binary="/bin/codeql", root=Path("/r"), state=Path("/s"), project="p", language=repo_lang)
+            resolved = codeql_language(ctx)
+            self.assertEqual(resolved, expected_cql, repo_lang)
+            for kind in ("definitions", "callers", "impact"):
+                ql = query_file_for(kind, resolved)
+                self.assertTrue(ql.is_file(), f"missing {ql}")
+                self.assertEqual(ql.parent.name, expected_family, (repo_lang, kind, ql))
+                self.assertTrue((ql.parent / "qlpack.yml").is_file(), f"missing qlpack.yml in {ql.parent}")
+                if kind == "impact":
+                    text = ql.read_text(encoding="utf-8")
+                    self.assertIn("callsWithin3", text, f"impact query missing 3-hop predicate: {ql}")
+
+        # Unknown languages must fail closed rather than silently falling back to python.
+        with self.assertRaises(ValueError):
+            query_file_for("callers", "cobol")
+        with self.assertRaises(ValueError):
+            query_file_for("impact", "unknown-lang")
+        with self.assertRaises(ValueError):
+            codeql_language(PeerContext(binary="/bin/codeql", root=Path("/r"), state=Path("/s"), project="p", language="cobol"))
+
+    def test_codeql_build_command_passes_offline_flags_for_compiled_languages(self) -> None:
+        plugin = get_plugin("codeql")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            for lang, expected_cql in (("java", "java-kotlin"), ("kotlin", "java-kotlin"), ("c", "cpp"), ("cpp", "cpp")):
+                ctx = PeerContext(binary="/bin/codeql", root=root, state=state, project="p", language=lang)
+                argv = plugin.build_command(ctx).argv
+                self.assertIn(f"--language={expected_cql}", argv, lang)
+                self.assertIn("--build-mode=none", argv, lang)
+
+            swift_ctx = PeerContext(binary="/bin/codeql", root=root, state=state, project="p", language="swift")
+            swift_auto = plugin.build_command(swift_ctx).argv
+            self.assertIn("--language=swift", swift_auto)
+            self.assertIn("--build-mode=autobuild", swift_auto)
+
+            (root / "Package.swift").write_text("// swift-tools-version:5.9\n")
+            swift_pkg = plugin.build_command(swift_ctx).argv
+            self.assertIn("--build-mode=manual", swift_pkg)
+            self.assertIn("--command=swift build", swift_pkg)
+
+    def test_codeql_callers_pipeline_preserves_1hop_callers_ql(self) -> None:
+        plugin = get_plugin("codeql")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            ctx = PeerContext(binary="/bin/codeql", root=root, state=state, project="p", language="kotlin")
+            seen_ql: list[Path] = []
+
+            def fake_run_step(label: str, argv: list[str], cwd: Path, env: dict[str, str]) -> dict[str, object]:
+                if label == "codeql-query-callers":
+                    seen_ql.append(Path(argv[-1]))
+                    return {"ok": True, "wall_ms": 1.0}
+                return {
+                    "ok": True,
+                    "wall_ms": 1.0,
+                    "stdout_text": json.dumps({"#select": {"tuples": [["Caller.kt", "fn", "target"]]}}),
+                }
+
+            res = plugin.execute_callers_pipeline(ctx, "target", fake_run_step, {})
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(seen_ql), 1)
+            self.assertEqual(seen_ql[0].name, "callers.ql")
+            self.assertEqual(seen_ql[0].parent.name, "java-kotlin")
+
+    def test_serena_3hop_bfs_handles_nested_callbacks_and_cycles(self) -> None:
+        plugin = get_plugin("serena")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            fake_serena = _write_exec(
+                root / "fake-serena",
+                "import json, sys\n"
+                "graph = {\n"
+                "    ('Mod/target', 'a.py'): {'b.py': {'Function': [{'name_path': 'b_fn/map() callback'}]}},\n"
+                "    ('b_fn', 'b.py'): {'c.py': {'Variable': [{'name_path': 'c_fn/tmp'}]}},\n"
+                "    ('c_fn', 'c.py'): {'d.py': {'Function': [{'name_path': 'd_fn'}]}, 'b.py': {'Function': [{'name_path': 'b_fn'}]}},\n"
+                "    ('d_fn', 'd.py'): {'e.py': {'Function': [{'name_path': 'e_fn'}]}},\n"
+                "}\n"
+                "for line in sys.stdin:\n"
+                "    req = json.loads(line)\n"
+                "    if 'id' not in req: continue\n"
+                "    m = req['method']\n"
+                "    if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "    elif m == 'tools/list': res = {'tools': [{'name': 'find_symbol'}, {'name': 'find_referencing_symbols'}]}\n"
+                "    elif m == 'tools/call':\n"
+                "        name = req['params']['name']\n"
+                "        args = req['params']['arguments']\n"
+                "        if name == 'find_symbol':\n"
+                "            res = {'structuredContent': {'result': json.dumps([{'name_path': 'Mod/target', 'relative_path': 'a.py', 'kind': 'Function'}])}}\n"
+                "        else:\n"
+                "            res = {'structuredContent': {'result': json.dumps(graph.get((args.get('name_path'), args.get('relative_path')), {}))}}\n"
+                "    else: res = {}\n"
+                "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n",
+            )
+            ctx = PeerContext(binary=str(fake_serena), root=root, state=state, project="p", language="python")
+            res = plugin.execute_blast_callers(ctx, "target", "a.py", lambda *a, **kw: None)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["files"], ["b.py", "c.py", "d.py"])
 
     def test_impact_names_the_defining_file_and_cbm_owns_its_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

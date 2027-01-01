@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable
@@ -25,6 +26,7 @@ _CODEQL_LANGUAGE_MAP: dict[str, str] = {
     "typescript": "javascript-typescript",
     "rust": "rust",
     "java": "java-kotlin",
+    "kotlin": "java-kotlin",
     "c": "cpp",
     "cpp": "cpp",
     "ruby": "ruby",
@@ -36,35 +38,68 @@ _QUERY_FAMILY_MAP: dict[str, str] = {
     "go": "go",
     "javascript-typescript": "javascript",
     "rust": "rust",
+    "java-kotlin": "java-kotlin",
+    "cpp": "cpp",
+    "swift": "swift",
 }
 
 
 def codeql_language(ctx: PeerContext) -> str:
     lang = detect_repo_language(ctx.root, explicit=ctx.language, def_file=ctx.def_file)
-    return _CODEQL_LANGUAGE_MAP.get(lang, "python")
+    mapped = _CODEQL_LANGUAGE_MAP.get(lang)
+    if mapped is None:
+        raise ValueError(f"unsupported CodeQL language: {lang!r}")
+    return mapped
 
 
 def query_file_for(kind: str, lang: str) -> Path:
-    """Return the checked-in `.ql` query path for `kind` ('definitions' or 'callers') and `lang`."""
-    family = _QUERY_FAMILY_MAP.get(lang, "python")
+    """Return the checked-in `.ql` query path for `kind` ('definitions', 'callers', or 'impact') and `lang`."""
+    family = _QUERY_FAMILY_MAP.get(lang)
+    if family is None:
+        raise ValueError(f"unsupported CodeQL query language: {lang!r}")
     path = _QUERIES_DIR / family / f"{kind}.ql"
     if not path.is_file():
         raise FileNotFoundError(f"missing checked-in CodeQL query file: {path}")
     return path
 
 
-def _filter_bqrs_tuples(payload: dict[str, Any], *, target_symbol: str | None = None, kind: str = "callers") -> list[list[str]]:
+def _normalize_rel_path(raw: str, root: Path | None = None) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    p = Path(cleaned)
+    if p.is_absolute() and root is not None:
+        try:
+            return p.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            return ""
+    return cleaned.lstrip("./")
+
+
+def _filter_bqrs_tuples(
+    payload: dict[str, Any],
+    *,
+    target_symbol: str | None = None,
+    def_file: str | None = None,
+    root: Path | None = None,
+    kind: str = "callers",
+) -> list[list[str]]:
     select = payload.get("#select")
     if not isinstance(select, dict) or not isinstance(select.get("tuples"), list):
         raise ValueError("CodeQL bqrs decode JSON missing '#select.tuples'")
+    norm_def_file = _normalize_rel_path(def_file, root) if def_file else None
     filtered: list[list[str]] = []
     for tup in select["tuples"]:
         if not isinstance(tup, list) or len(tup) < 2:
             continue
         if len(tup) >= 3 and target_symbol is not None:
             file_path, sym, callee = str(tup[0]), str(tup[1]), str(tup[2])
-            if kind == "callers":
+            if kind in ("callers", "impact"):
                 if callee.rsplit("::", 1)[-1].rsplit(".", 1)[-1] == target_symbol:
+                    if len(tup) >= 4 and norm_def_file:
+                        target_file = _normalize_rel_path(str(tup[3]), root)
+                        if target_file and target_file != norm_def_file:
+                            continue
                     filtered.append([file_path, sym])
             else:
                 if sym.rsplit("::", 1)[-1].rsplit(".", 1)[-1] == target_symbol:
@@ -115,6 +150,22 @@ class CodeQLPlugin(PeerAdapterPlugin):
     def db_path(self, state: Path) -> Path:
         return state / "codeql-db"
 
+    def _build_mode_args(self, ctx: PeerContext, lang: str) -> list[str]:
+        if lang == "go":
+            # Test files are left out of a Go database by default; the truth has them.
+            return ["--extractor-option=go.extract_tests=true"]
+        if lang in ("java-kotlin", "cpp", "swift"):
+            env_key = f"CODEQL_BUILD_COMMAND_{lang.upper().replace('-', '_')}"
+            override = (os.environ.get(env_key) or os.environ.get("CODEQL_BUILD_COMMAND") or "").strip()
+            if override:
+                return ["--build-mode=manual", f"--command={override}"]
+            if lang == "swift":
+                if (ctx.root / "Package.swift").is_file():
+                    return ["--build-mode=manual", "--command=swift build"]
+                return ["--build-mode=autobuild"]
+            return ["--build-mode=none"]
+        return []
+
     def build_command(self, ctx: PeerContext, *, cold: bool = False) -> CommandSpec:
         lang = codeql_language(ctx)
         return CommandSpec(
@@ -123,8 +174,7 @@ class CodeQLPlugin(PeerAdapterPlugin):
                 f"--language={lang}",
                 "--source-root", str(ctx.root),
                 "--overwrite",
-                # Test files are left out of a Go database by default; the truth has them.
-                *(["--extractor-option=go.extract_tests=true"] if lang == "go" else []),
+                *self._build_mode_args(ctx, lang),
             ],
             cwd=ctx.root,
         )
@@ -220,10 +270,10 @@ class CodeQLPlugin(PeerAdapterPlugin):
         timeout: float = 120.0,
     ) -> dict[str, Any]:
         lang = codeql_language(ctx)
-        ql_path = query_file_for("callers", lang)
+        ql_path = query_file_for("impact", lang)
         bqrs_dir = ctx.state / "codeql-bqrs"
         bqrs_dir.mkdir(parents=True, exist_ok=True)
-        bqrs_path = bqrs_dir / "callers.bqrs"
+        bqrs_path = bqrs_dir / "impact.bqrs"
         env = self.env_overrides(ctx.state)
 
         t0 = time.perf_counter()
@@ -246,23 +296,21 @@ class CodeQLPlugin(PeerAdapterPlugin):
             }
         try:
             decoded = json.loads(dec_proc.stdout)
-            tuples = _filter_bqrs_tuples(decoded, target_symbol=symbol, kind="callers")
+            tuples = _filter_bqrs_tuples(
+                decoded,
+                target_symbol=symbol,
+                def_file=def_file,
+                root=ctx.root,
+                kind="impact",
+            )
         except (json.JSONDecodeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)[-300:], "files": [], "wall_s": wall}
 
-        wt_resolved = ctx.root.resolve()
+        norm_def_file = _normalize_rel_path(def_file, ctx.root) if def_file else ""
         files: set[str] = set()
         for tup in tuples:
-            raw_f = tup[0].strip()
-            p = Path(raw_f)
-            if p.is_absolute():
-                try:
-                    rel = p.resolve().relative_to(wt_resolved).as_posix()
-                except ValueError:
-                    continue
-            else:
-                rel = raw_f.replace("\\", "/").lstrip("./")
-            if rel and rel != def_file:
+            rel = _normalize_rel_path(tup[0], ctx.root)
+            if rel and rel != norm_def_file:
                 files.add(rel)
         return {"ok": True, "error": None, "files": sorted(files), "wall_s": wall}
 
