@@ -2471,6 +2471,186 @@ impl Store {
         ))
     }
 
+    /// Load the full per-file resolver index bucket dependency map from
+    /// `delta_file_state` (for hydrating an in-memory [`WarmWorkspaceEntry`]
+    /// on a cold-cache daemon miss).
+    pub fn load_delta_file_index_deps(&self) -> Result<BTreeMap<String, Vec<u64>>, String> {
+        let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+        if !Self::relation_is_table(&conn, "delta_file_state").map_err(|e| e.to_string())? {
+            return Err("delta_file_state table absent".to_string());
+        }
+        let base_seam: Vec<u8> = conn
+            .query_row(
+                "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("read base seam_state_blob from SQLite: {e}"))?;
+        let (_, dict) = unpack_seam_and_deps_dict(&base_seam)?;
+        let rows = Self::map_file_deps(&conn, &dict, |deps| Some(deps.to_vec()))?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Load [`ResolutionMetaSnapshot`] (with `file_index_deps` populated),
+    /// invalidated file paths, [`ResolutionEdgesSnapshot`], and `WiredTo`
+    /// edges in a single `delta_file_state` scan and a single Rayon decode pass.
+    #[allow(clippy::type_complexity)]
+    pub fn load_delta_hydration_state(
+        &self,
+        mutated_buckets: &BTreeSet<u64>,
+        changed_or_deleted: &BTreeSet<String>,
+    ) -> Result<
+        (
+            ResolutionMetaSnapshot,
+            Vec<String>,
+            ResolutionEdgesSnapshot,
+            Vec<ResolvedEdge>,
+        ),
+        String,
+    > {
+        type RawRow = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+        let (seam_blob, base_seam_blob, usage_json, wired_to_blob, raw_rows): (
+            Vec<u8>,
+            Option<Vec<u8>>,
+            String,
+            Vec<u8>,
+            Vec<RawRow>,
+        ) = {
+            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+            if !Self::relation_is_table(&conn, "delta_file_state").map_err(|e| e.to_string())? {
+                return Err("delta_file_state table absent".to_string());
+            }
+            let has_patch_meta =
+                Self::relation_is_table(&conn, "delta_patch_meta").map_err(|e| e.to_string())?;
+            let patch_meta: Option<(Vec<u8>, String)> = if has_patch_meta {
+                conn.query_row(
+                    "SELECT seam_state_blob, usage_json FROM delta_patch_meta WHERE singleton = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("read delta_patch_meta from SQLite: {e}"))?
+            } else {
+                None
+            };
+
+            let (seam_blob, base_seam_blob, usage_json) = match patch_meta {
+                Some((p_seam, p_usage)) => {
+                    let base_seam: Vec<u8> = conn
+                        .query_row(
+                            "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| format!("read base seam_state_blob from SQLite: {e}"))?;
+                    (p_seam, Some(base_seam), p_usage)
+                }
+                None => {
+                    let (b_seam, b_usage): (Vec<u8>, String) = conn
+                        .query_row(
+                            "SELECT seam_state_blob, usage_json \
+                             FROM delta_resolution_meta WHERE singleton = 1",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .map_err(|e| format!("read delta resolution meta from SQLite: {e}"))?;
+                    (b_seam, None, b_usage)
+                }
+            };
+
+            let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.path, d.deps_blob, d.edges_blob, d.unresolved_blob
+                       FROM delta_file_state d
+                       JOIN paths p ON p.id = d.file_id
+                      ORDER BY p.path",
+                )
+                .map_err(|e| format!("prepare delta_file_state hydration query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|e| format!("query delta_file_state hydration: {e}"))?;
+            let mut raw = Vec::new();
+            for row in rows {
+                raw.push(row.map_err(|e| e.to_string())?);
+            }
+            (seam_blob, base_seam_blob, usage_json, wired_to_blob, raw)
+        };
+
+        self.delta_file_state_rows_decoded
+            .fetch_add(raw_rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+
+        let (_, dict) = unpack_seam_and_deps_dict(base_seam_blob.as_ref().unwrap_or(&seam_blob))?;
+        let (seam_slice, _) = unpack_seam_and_deps_dict(&seam_blob)?;
+        let seam_state: devmap_resolve::resolver::SeamIndexState = decode_zst_bincode(seam_slice)?;
+        let usage: ResolutionBudgetUsage = serde_json::from_str(&usage_json)
+            .map_err(|e| format!("decode delta usage_json: {e}"))?;
+        let wired_to: Vec<ResolvedEdge> = decode_zst_bincode(&wired_to_blob)?;
+
+        let mutated: HashSet<u64> = mutated_buckets
+            .iter()
+            .map(|&b| dep_fingerprint(b))
+            .collect();
+
+        type DecodedRow = (
+            String,
+            Vec<u64>,
+            bool,
+            Vec<ResolvedEdge>,
+            Vec<UnresolvedReference>,
+        );
+        let decoded: Result<Vec<DecodedRow>, String> = raw_rows
+            .into_par_iter()
+            .map(|(path, deps_blob, edges_blob, unresolved_blob)| {
+                let deps =
+                    decode_deps_blob(&deps_blob, &dict).map_err(|e| format!("{path}: {e}"))?;
+                let is_invalidated = !mutated.is_empty()
+                    && !changed_or_deleted.contains(&path)
+                    && deps
+                        .iter()
+                        .any(|&bucket| mutated.contains(&dep_fingerprint(bucket)));
+                let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&edges_blob)?;
+                let file_unresolved: Vec<UnresolvedReference> =
+                    decode_zst_bincode(&unresolved_blob)?;
+                Ok((path, deps, is_invalidated, file_edges, file_unresolved))
+            })
+            .collect();
+        let decoded = decoded?;
+
+        let total_edges: usize = decoded.iter().map(|(_, _, _, e, _)| e.len()).sum();
+        let total_unresolved: usize = decoded.iter().map(|(_, _, _, _, u)| u.len()).sum();
+        let mut edges = Vec::with_capacity(total_edges);
+        let mut unresolved = Vec::with_capacity(total_unresolved);
+        let mut file_index_deps = BTreeMap::new();
+        let mut invalidated_paths = Vec::new();
+        for (path, deps, is_invalidated, file_edges, file_unresolved) in decoded {
+            if is_invalidated {
+                invalidated_paths.push(path.clone());
+            }
+            file_index_deps.insert(path, deps);
+            edges.extend(file_edges);
+            unresolved.extend(file_unresolved);
+        }
+
+        Ok((
+            ResolutionMetaSnapshot {
+                file_index_deps,
+                seam_state,
+                usage,
+            },
+            invalidated_paths,
+            ResolutionEdgesSnapshot { edges, unresolved },
+            wired_to,
+        ))
+    }
+
     /// Read the latest `wired_to_edges_blob`, preferring `delta_patch_meta`
     /// (populated by narrow patched builds and post-patch unmutated builds)
     /// and falling back to `delta_resolution_meta` when absent or on legacy

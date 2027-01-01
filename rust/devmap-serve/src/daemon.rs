@@ -11,13 +11,23 @@ use devmap_extract::{
 use devmap_resolve::lsp::{
     enrich_with_language_servers_with_reuse, site_is_lsp_eligible, LspEnrichmentConfig, LSP_SERVERS,
 };
-use devmap_resolve::resolver::{DeltaIndexOutcome, ResolutionStateSnapshot};
+use devmap_resolve::resolver::{
+    DeltaIndexOutcome, ResolutionMetaSnapshot, ResolutionStateSnapshot,
+};
 use devmap_resolve::{ResolutionLimits, Resolver};
 use devmap_store::reuse_cache::{
-    apply_reused_lsp_blobs, changed_file_state, load_resolution_reuse_with_path, persist_lsp_reuse,
-    persist_resolution_reuse, reuse_must_fall_back, unbind_reuse_cache,
+    apply_reused_lsp_blobs, changed_file_state, check_delta_state_eligible,
+    load_delta_hydration_state_from_store, load_resolution_edges_for_paths_from_store,
+    load_resolution_meta_from_store, load_resolution_reuse_with_path,
+    load_resolver_snapshot_from_store, persist_lsp_reuse, persist_resolution_reuse,
+    reuse_must_fall_back, unbind_reuse_cache,
 };
-use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
+use devmap_store::{
+    current_git_head, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
+    serialize_delta_limits_json, serialize_delta_usage_json, DeltaGenerationPersist,
+    DeltaResolverPatchPersist, GenerationSidecars, GenerationWriteOpts, Store,
+    DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, GENERATION_RETENTION,
+};
 
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
 #[cfg(unix)]
@@ -413,17 +423,47 @@ fn trim_allocator_heaps() {
     }
 }
 
-/// Output of a successful warm in-place delta resolution + analysis pass.
+/// Metadata captured during a warm or cold-hydrated delta pass so
+/// `save_generation_view_with_policy` can persist incremental SQLite delta
+/// state and preserve/patch/compact `resolver-snapshot.bin.zst`.
+struct DeltaPersistMeta {
+    resolver_mutated: bool,
+    changed_paths: Vec<String>,
+    previous_changed_hashes: std::collections::BTreeMap<String, u64>,
+    delta_affected_set: std::collections::BTreeSet<String>,
+    base_delta_verified: bool,
+}
+
+/// Output of a successful warm in-place or cold-hydrated delta resolution +
+/// analysis pass.
 struct WarmDeltaOutput {
     resolver: Resolver,
     resolution_state: ResolutionStateSnapshot,
     analysis: devmap_analyze::model::AnalysisSummary,
     architecture: devmap_store::architecture::StoredArchitecture,
-    precomputed_intel: devmap_analyze::PrecomputedGraphIntel,
+    precomputed_intel: Option<devmap_analyze::PrecomputedGraphIntel>,
     symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord>,
     files_resolved: usize,
     incremental_analysis: bool,
     analyze_seconds: f64,
+    resolver_mutated: bool,
+    changed_paths: Vec<String>,
+    previous_changed_hashes: std::collections::BTreeMap<String, u64>,
+    delta_affected_set: std::collections::BTreeSet<String>,
+    scoped_resolution_slice: bool,
+    scoped_extractions: Option<Vec<devmap_extract::Extraction>>,
+}
+
+impl WarmDeltaOutput {
+    fn take_delta_meta(&mut self) -> DeltaPersistMeta {
+        DeltaPersistMeta {
+            resolver_mutated: self.resolver_mutated,
+            changed_paths: std::mem::take(&mut self.changed_paths),
+            previous_changed_hashes: std::mem::take(&mut self.previous_changed_hashes),
+            delta_affected_set: std::mem::take(&mut self.delta_affected_set),
+            base_delta_verified: self.scoped_resolution_slice,
+        }
+    }
 }
 
 impl Daemon {
@@ -454,13 +494,28 @@ impl Daemon {
             return Ok(None);
         }
 
+        if entry.resolution_state_scoped {
+            return self.try_scoped_warm_delta_resolve_and_analyze(
+                entry,
+                changed_extractions,
+                live_file_paths,
+                discovery,
+                package_manifests,
+                limits,
+            );
+        }
+
         // Load prior extractions lazily for the changed files only.
         let mut prior_changed = Vec::with_capacity(changed_extractions.len());
         let mut changed_set = std::collections::BTreeSet::new();
+        let mut previous_changed_hashes = std::collections::BTreeMap::new();
         for ext in changed_extractions {
             changed_set.insert(ext.file_path.clone());
             match self.store.latest_extraction_for_path(&ext.file_path)? {
-                Some(prior) => prior_changed.push(prior),
+                Some(prior) => {
+                    previous_changed_hashes.insert(ext.file_path.clone(), prior.content_hash);
+                    prior_changed.push(prior);
+                }
                 None => {
                     // If the file was already tracked in the prior snapshot
                     // but its stored extraction cannot be loaded, fall back
@@ -476,16 +531,19 @@ impl Daemon {
                 }
             }
         }
+        let changed_paths: Vec<String> = changed_set.iter().cloned().collect();
 
         // 1. Patch the warm Resolver's per-file indices in place.
-        let mutated_buckets =
+        let (mutated_buckets, resolver_mutated) =
             match entry
                 .resolver
                 .update_extractions_delta(changed_extractions, &prior_changed, &[])
             {
                 DeltaIndexOutcome::Applied {
-                    mutated_buckets, ..
-                } => mutated_buckets,
+                    mutated_buckets,
+                    resolver_mutated,
+                    ..
+                } => (mutated_buckets, resolver_mutated),
                 DeltaIndexOutcome::FallbackRequired(_) => {
                     drop(entry);
                     return Ok(None);
@@ -672,11 +730,17 @@ impl Daemon {
                     resolution_state: entry.resolution_state,
                     analysis: inc.summary,
                     architecture,
-                    precomputed_intel,
+                    precomputed_intel: Some(precomputed_intel),
                     symbol_sizes,
                     files_resolved,
                     incremental_analysis: true,
                     analyze_seconds: analyze_started.elapsed().as_secs_f64(),
+                    resolver_mutated,
+                    changed_paths,
+                    previous_changed_hashes,
+                    delta_affected_set,
+                    scoped_resolution_slice: false,
+                    scoped_extractions: None,
                 }));
             }
         }
@@ -691,7 +755,7 @@ impl Daemon {
         drop(new_delta_extractions);
         drop(prev_incident_edges);
 
-        let changed_paths: std::collections::BTreeSet<&str> = changed_extractions
+        let changed_path_refs: std::collections::BTreeSet<&str> = changed_extractions
             .iter()
             .map(|e| e.file_path.as_str())
             .collect();
@@ -699,7 +763,7 @@ impl Daemon {
             .store
             .latest_extractions()?
             .into_iter()
-            .filter(|e| !changed_paths.contains(e.file_path.as_str()))
+            .filter(|e| !changed_path_refs.contains(e.file_path.as_str()))
             .collect();
         all_extractions.extend(changed_extractions.iter().cloned());
         all_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
@@ -740,12 +804,776 @@ impl Daemon {
             resolution_state: entry.resolution_state,
             analysis,
             architecture,
-            precomputed_intel,
+            precomputed_intel: Some(precomputed_intel),
             symbol_sizes,
             files_resolved,
             incremental_analysis: false,
             analyze_seconds: analyze_started.elapsed().as_secs_f64(),
+            resolver_mutated,
+            changed_paths,
+            previous_changed_hashes,
+            delta_affected_set,
+            scoped_resolution_slice: false,
+            scoped_extractions: None,
         }))
+    }
+
+    /// Scoped warm delta pass for a [`WarmWorkspaceEntry`] hydrated from SQLite
+    /// delta state (`resolution_state_scoped == true`). Avoids loading full
+    /// workspace edge/unresolved vectors by computing a scoped
+    /// [`DeltaResolutionPatch`] and letting SQLite carry forward unchanged
+    /// edges, unresolved refs, and precomputed intel.
+    fn try_scoped_warm_delta_resolve_and_analyze(
+        &self,
+        mut entry: WarmWorkspaceEntry,
+        changed_extractions: &[devmap_extract::Extraction],
+        live_file_paths: &std::collections::BTreeSet<String>,
+        discovery: &devmap_analyze::DiscoveryCoverage,
+        package_manifests: &devmap_extract::PackageManifestSet,
+        limits: devmap_resolve::ResolutionLimits,
+    ) -> anyhow::Result<Option<WarmDeltaOutput>> {
+        if check_delta_state_eligible(&self.store, &limits).is_err() {
+            drop(entry);
+            return Ok(None);
+        }
+
+        let mut prior_changed = Vec::with_capacity(changed_extractions.len());
+        let mut changed_set = std::collections::BTreeSet::new();
+        let mut previous_changed_hashes = std::collections::BTreeMap::new();
+        for ext in changed_extractions {
+            changed_set.insert(ext.file_path.clone());
+            if let Some(prior) = self.store.latest_extraction_for_path(&ext.file_path)? {
+                previous_changed_hashes.insert(ext.file_path.clone(), prior.content_hash);
+                prior_changed.push(prior);
+            }
+        }
+        let changed_paths: Vec<String> = changed_set.iter().cloned().collect();
+
+        let (mutated_buckets, resolver_mutated) =
+            match entry
+                .resolver
+                .update_extractions_delta(changed_extractions, &prior_changed, &[])
+            {
+                DeltaIndexOutcome::Applied {
+                    mutated_buckets,
+                    resolver_mutated,
+                    ..
+                } => (mutated_buckets, resolver_mutated),
+                DeltaIndexOutcome::FallbackRequired(_) => {
+                    drop(entry);
+                    return Ok(None);
+                }
+            };
+
+        let (mut res_meta, invalidated_paths) = if mutated_buckets.is_empty() {
+            (
+                ResolutionMetaSnapshot {
+                    file_index_deps: std::collections::BTreeMap::new(),
+                    seam_state: std::mem::take(&mut entry.resolution_state.seam_state),
+                    usage: entry.resolution_state.usage,
+                },
+                Vec::new(),
+            )
+        } else {
+            match load_resolution_meta_from_store(&self.store, &mutated_buckets, &changed_set) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    drop(entry);
+                    return Ok(None);
+                }
+            }
+        };
+
+        let mut invalidated_extractions = Vec::with_capacity(invalidated_paths.len());
+        for path in &invalidated_paths {
+            match self.store.latest_extraction_for_path(path)? {
+                Some(ext) => invalidated_extractions.push(ext),
+                None => {
+                    drop(entry);
+                    return Ok(None);
+                }
+            }
+        }
+
+        let files_resolved = changed_extractions.len() + invalidated_extractions.len();
+        let mut delta_affected_set = changed_set;
+        for path in &invalidated_paths {
+            delta_affected_set.insert(path.clone());
+        }
+
+        let patch = match entry.resolver.compute_delta_resolution_patch(
+            changed_extractions,
+            &invalidated_extractions,
+            &[],
+            &mut res_meta,
+            limits,
+        ) {
+            Ok(patch) => patch,
+            Err(_) => {
+                drop(entry);
+                return Ok(None);
+            }
+        };
+
+        self.warm_cache.record_delta_resolution();
+        let analyze_started = std::time::Instant::now();
+        let resolver_degraded_reason = entry.resolver.degraded_reason();
+
+        let (prev_res_edges, prev_wired_to) =
+            match load_resolution_edges_for_paths_from_store(&self.store, &delta_affected_set) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    drop(entry);
+                    return Ok(None);
+                }
+            };
+        let mut prev_edges = prev_res_edges.edges;
+        prev_edges.extend(prev_wired_to);
+        let prev_scoped_resolution = devmap_resolve::ResolutionResult {
+            edges: prev_edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: prev_res_edges.unresolved,
+        };
+        let new_scoped_resolution = devmap_resolve::ResolutionResult {
+            edges: patch.new_edges,
+            receiver_types: patch.receiver_types,
+            reexport_chains: patch.reexport_chains,
+            unresolved: patch.new_unresolved,
+        };
+
+        let mut prev_delta_extractions = prior_changed;
+        prev_delta_extractions.extend(invalidated_extractions.iter().cloned());
+        prev_delta_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let mut new_delta_extractions = changed_extractions.to_vec();
+        new_delta_extractions.extend(invalidated_extractions);
+        new_delta_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let empty_deleted = std::collections::BTreeSet::new();
+        let scope_is_writable = entry
+            .analysis
+            .partial_causes
+            .as_ref()
+            .is_none_or(|causes| causes.parse_failed == 0)
+            && self.store.digests_account_for_live_rows()?;
+        if scope_is_writable {
+            let scoped_outcome = devmap_analyze::try_analyze_incremental_scoped(
+                devmap_analyze::ScopedIncrementalAnalysisInput {
+                    prev_extractions: &prev_delta_extractions,
+                    prev_resolution: &prev_scoped_resolution,
+                    prev_analysis: &entry.analysis,
+                    new_extractions: &new_delta_extractions,
+                    new_resolution: &new_scoped_resolution,
+                    total_files: live_file_paths.len(),
+                    discovery: discovery.clone(),
+                    affected_files: &delta_affected_set,
+                    deleted_files: &empty_deleted,
+                    full: false,
+                    manifest_changed: false,
+                },
+            );
+            if let Ok(mut inc) = scoped_outcome {
+                if let Some(reason) = resolver_degraded_reason.as_deref() {
+                    inc.summary.qualify(reason);
+                }
+                if let Some(architecture) =
+                    devmap_store::architecture::try_derive_generation_architecture_incremental(
+                        0,
+                        &entry.architecture,
+                        &prev_delta_extractions,
+                        &new_delta_extractions,
+                        &prev_scoped_resolution,
+                        &new_scoped_resolution,
+                        live_file_paths.len(),
+                        &delta_affected_set,
+                        &empty_deleted,
+                        inc.communities_changed,
+                    )
+                {
+                    let resolution_state = ResolutionStateSnapshot {
+                        edges: new_scoped_resolution.edges,
+                        unresolved: new_scoped_resolution.unresolved,
+                        file_index_deps: res_meta.file_index_deps,
+                        seam_state: res_meta.seam_state,
+                        usage: patch.usage,
+                    };
+                    self.warm_cache.record_incremental_analysis();
+                    return Ok(Some(WarmDeltaOutput {
+                        resolver: entry.resolver,
+                        resolution_state,
+                        analysis: inc.summary,
+                        architecture,
+                        precomputed_intel: None,
+                        symbol_sizes: Vec::new(),
+                        files_resolved,
+                        incremental_analysis: true,
+                        analyze_seconds: analyze_started.elapsed().as_secs_f64(),
+                        resolver_mutated,
+                        changed_paths,
+                        previous_changed_hashes,
+                        delta_affected_set,
+                        scoped_resolution_slice: true,
+                        scoped_extractions: Some(new_delta_extractions),
+                    }));
+                }
+            }
+        }
+
+        // Lazy full-corpus fallback when scoped incremental analysis or
+        // architecture cannot handle this edit.
+        drop(prev_scoped_resolution);
+        drop(prev_delta_extractions);
+        drop(new_delta_extractions);
+        let (full_meta, _, mut full_edges_snap, _) = match load_delta_hydration_state_from_store(
+            &self.store,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+        ) {
+            Ok(state) => state,
+            Err(_) => {
+                drop(entry);
+                return Ok(None);
+            }
+        };
+        full_edges_snap.restore_contract_nodes(&entry.project_manifests.contracts);
+        let full_patch = devmap_resolve::resolver::DeltaResolutionPatch {
+            removed_or_target: delta_affected_set.clone(),
+            new_edges: new_scoped_resolution.edges,
+            new_unresolved: new_scoped_resolution.unresolved,
+            receiver_types: new_scoped_resolution.receiver_types,
+            reexport_chains: new_scoped_resolution.reexport_chains,
+            usage: patch.usage,
+        };
+        let resolution = full_edges_snap.apply_delta(full_patch);
+        let mut merged_deps = full_meta.file_index_deps;
+        merged_deps.extend(res_meta.file_index_deps);
+
+        let changed_path_refs: std::collections::BTreeSet<&str> = changed_extractions
+            .iter()
+            .map(|e| e.file_path.as_str())
+            .collect();
+        let mut all_extractions: Vec<devmap_extract::Extraction> = self
+            .store
+            .latest_extractions()?
+            .into_iter()
+            .filter(|e| !changed_path_refs.contains(e.file_path.as_str()))
+            .collect();
+        all_extractions.extend(changed_extractions.iter().cloned());
+        all_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let mut analysis = devmap_analyze::analyze_with_packages(
+            &all_extractions,
+            &resolution,
+            discovery.clone(),
+            Some(package_manifests),
+        );
+        if let Some(reason) = resolver_degraded_reason.as_deref() {
+            analysis.qualify(reason);
+        }
+        let architecture = devmap_store::architecture::derive_generation_architecture(
+            0,
+            &all_extractions,
+            &resolution,
+            &analysis,
+        );
+        let live_file_refs: std::collections::BTreeSet<&str> = all_extractions
+            .iter()
+            .map(|e| e.file_path.as_str())
+            .collect();
+        let symbol_sizes = build_symbol_sizes(&all_extractions);
+        let precomputed_intel = devmap_analyze::compute_precomputed_intel(
+            &resolution.edges,
+            &live_file_refs,
+            &symbol_sizes,
+        );
+        let resolution_state = ResolutionStateSnapshot {
+            edges: resolution.edges,
+            unresolved: resolution.unresolved,
+            file_index_deps: merged_deps,
+            seam_state: res_meta.seam_state,
+            usage: patch.usage,
+        };
+
+        self.warm_cache.record_full_fallback();
+        Ok(Some(WarmDeltaOutput {
+            resolver: entry.resolver,
+            resolution_state,
+            analysis,
+            architecture,
+            precomputed_intel: Some(precomputed_intel),
+            symbol_sizes,
+            files_resolved,
+            incremental_analysis: false,
+            analyze_seconds: analyze_started.elapsed().as_secs_f64(),
+            resolver_mutated,
+            changed_paths,
+            previous_changed_hashes,
+            delta_affected_set,
+            scoped_resolution_slice: false,
+            scoped_extractions: None,
+        }))
+    }
+
+    /// Hydrate a cold-cache daemon miss from persisted SQLite delta state
+    /// (`resolver-snapshot.bin.zst`, `delta_resolution_meta`, `delta_file_state`),
+    /// run delta resolution + incremental analysis, and return a
+    /// [`WarmDeltaOutput`] ready to persist and populate [`WarmWorkspaceEntry`].
+    ///
+    /// Returns `Ok(None)` if any persisted artifact is missing, incompatible, or
+    /// requires a full rebuild, dropping all hydrated buffers before returning.
+    #[allow(clippy::too_many_arguments)]
+    fn try_cold_sqlite_delta_resolve_and_analyze(
+        &self,
+        changed_extractions: &[devmap_extract::Extraction],
+        previous_hashes: &std::collections::BTreeMap<String, u64>,
+        live_file_paths: &std::collections::BTreeSet<String>,
+        go_dirs_incomplete: &[String],
+        manifests: &devmap_extract::ProjectManifests,
+        discovery: &devmap_analyze::DiscoveryCoverage,
+        package_manifests: &devmap_extract::PackageManifestSet,
+        limits: devmap_resolve::ResolutionLimits,
+    ) -> anyhow::Result<Option<WarmDeltaOutput>> {
+        if changed_extractions.is_empty() {
+            return Ok(None);
+        }
+
+        let mut resolver = match load_resolver_snapshot_from_store(&self.store, manifests) {
+            Ok(resolver) => resolver,
+            Err(err) => {
+                debug!("daemon cold delta: could not load resolver snapshot ({err})");
+                return Ok(None);
+            }
+        };
+
+        let go_dirs_set: std::collections::BTreeSet<String> =
+            go_dirs_incomplete.iter().cloned().collect();
+        if go_dirs_set != *resolver.go_dirs_incomplete_on_disk() {
+            debug!("daemon cold delta: Go incomplete dir set changed, falling back");
+            return Ok(None);
+        }
+
+        // Load prior extractions lazily for the changed files only.
+        let mut prior_changed = Vec::with_capacity(changed_extractions.len());
+        let mut changed_set = std::collections::BTreeSet::new();
+        let mut previous_changed_hashes = std::collections::BTreeMap::new();
+        for ext in changed_extractions {
+            changed_set.insert(ext.file_path.clone());
+            match self.store.latest_extraction_for_path(&ext.file_path)? {
+                Some(prior) => {
+                    previous_changed_hashes.insert(ext.file_path.clone(), prior.content_hash);
+                    prior_changed.push(prior);
+                }
+                None => {
+                    if previous_hashes.contains_key(&ext.file_path) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let changed_paths: Vec<String> = changed_set.iter().cloned().collect();
+
+        // 1. Patch the hydrated Resolver in place.
+        let (mutated_buckets, resolver_mutated) =
+            match resolver.update_extractions_delta(changed_extractions, &prior_changed, &[]) {
+                DeltaIndexOutcome::Applied {
+                    mutated_buckets,
+                    resolver_mutated,
+                    ..
+                } => (mutated_buckets, resolver_mutated),
+                DeltaIndexOutcome::FallbackRequired(reason) => {
+                    debug!("daemon cold delta: resolver delta fallback ({reason})");
+                    return Ok(None);
+                }
+            };
+
+        // 2. Load lightweight resolution metadata (`seam_state`, `usage`) and
+        //    invalidated paths via `load_resolution_meta_from_store`, avoiding
+        //    decoding unchanged files' edge/unresolved blobs.
+        let (mut res_meta, invalidated_paths) =
+            match load_resolution_meta_from_store(&self.store, &mutated_buckets, &changed_set) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    debug!("daemon cold delta: could not load resolution meta ({err})");
+                    return Ok(None);
+                }
+            };
+
+        let mut invalidated_extractions = Vec::with_capacity(invalidated_paths.len());
+        for path in &invalidated_paths {
+            match self.store.latest_extraction_for_path(path)? {
+                Some(ext) => invalidated_extractions.push(ext),
+                None => return Ok(None),
+            }
+        }
+
+        let files_resolved = changed_extractions.len() + invalidated_extractions.len();
+        let mut delta_affected_set = changed_set;
+        for path in &invalidated_paths {
+            delta_affected_set.insert(path.clone());
+        }
+
+        // 3. Resolve only the changed + invalidated files into a scoped
+        //    `DeltaResolutionPatch`.
+        let patch = match resolver.compute_delta_resolution_patch(
+            changed_extractions,
+            &invalidated_extractions,
+            &[],
+            &mut res_meta,
+            limits,
+        ) {
+            Ok(patch) => patch,
+            Err(_) => return Ok(None),
+        };
+
+        self.warm_cache.record_delta_resolution();
+        let analyze_started = std::time::Instant::now();
+        let resolver_degraded_reason = resolver.degraded_reason();
+
+        // 4. Load prior edges/unresolved ONLY for `delta_affected_set` (plus
+        //    `WiredTo`) and try scoped incremental analysis + architecture.
+        let (prev_res_edges, prev_wired_to) =
+            match load_resolution_edges_for_paths_from_store(&self.store, &delta_affected_set) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    debug!("daemon cold delta: could not load scoped resolution edges ({err})");
+                    return Ok(None);
+                }
+            };
+        let mut prev_edges = prev_res_edges.edges;
+        prev_edges.extend(prev_wired_to);
+        let prev_scoped_resolution = devmap_resolve::ResolutionResult {
+            edges: prev_edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: prev_res_edges.unresolved,
+        };
+        let new_scoped_resolution = devmap_resolve::ResolutionResult {
+            edges: patch.new_edges,
+            receiver_types: patch.receiver_types,
+            reexport_chains: patch.reexport_chains,
+            unresolved: patch.new_unresolved,
+        };
+
+        let mut prev_delta_extractions = prior_changed;
+        prev_delta_extractions.extend(invalidated_extractions.iter().cloned());
+        prev_delta_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let mut new_delta_extractions = changed_extractions.to_vec();
+        new_delta_extractions.extend(invalidated_extractions);
+        new_delta_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let empty_deleted = std::collections::BTreeSet::new();
+        if let (Some(prev_analysis), Some(prev_architecture)) = (
+            self.store.latest_analysis()?,
+            self.store.latest_architecture()?,
+        ) {
+            let scope_is_writable = prev_analysis
+                .partial_causes
+                .as_ref()
+                .is_none_or(|causes| causes.parse_failed == 0)
+                && self.store.digests_account_for_live_rows()?;
+            if scope_is_writable {
+                let scoped_outcome = devmap_analyze::try_analyze_incremental_scoped(
+                    devmap_analyze::ScopedIncrementalAnalysisInput {
+                        prev_extractions: &prev_delta_extractions,
+                        prev_resolution: &prev_scoped_resolution,
+                        prev_analysis: &prev_analysis,
+                        new_extractions: &new_delta_extractions,
+                        new_resolution: &new_scoped_resolution,
+                        total_files: live_file_paths.len(),
+                        discovery: discovery.clone(),
+                        affected_files: &delta_affected_set,
+                        deleted_files: &empty_deleted,
+                        full: false,
+                        manifest_changed: false,
+                    },
+                );
+                if let Ok(mut inc) = scoped_outcome {
+                    if let Some(reason) = resolver_degraded_reason.as_deref() {
+                        inc.summary.qualify(reason);
+                    }
+                    if let Some(architecture) =
+                        devmap_store::architecture::try_derive_generation_architecture_incremental(
+                            0,
+                            &prev_architecture,
+                            &prev_delta_extractions,
+                            &new_delta_extractions,
+                            &prev_scoped_resolution,
+                            &new_scoped_resolution,
+                            live_file_paths.len(),
+                            &delta_affected_set,
+                            &empty_deleted,
+                            inc.communities_changed,
+                        )
+                    {
+                        let resolution_state = ResolutionStateSnapshot {
+                            edges: new_scoped_resolution.edges,
+                            unresolved: new_scoped_resolution.unresolved,
+                            file_index_deps: res_meta.file_index_deps,
+                            seam_state: res_meta.seam_state,
+                            usage: patch.usage,
+                        };
+                        self.warm_cache.record_incremental_analysis();
+                        return Ok(Some(WarmDeltaOutput {
+                            resolver,
+                            resolution_state,
+                            analysis: inc.summary,
+                            architecture,
+                            precomputed_intel: None,
+                            symbol_sizes: Vec::new(),
+                            files_resolved,
+                            incremental_analysis: true,
+                            analyze_seconds: analyze_started.elapsed().as_secs_f64(),
+                            resolver_mutated,
+                            changed_paths,
+                            previous_changed_hashes,
+                            delta_affected_set,
+                            scoped_resolution_slice: true,
+                            scoped_extractions: Some(new_delta_extractions),
+                        }));
+                    }
+                }
+            }
+        }
+
+        // Delta resolution succeeded, but incremental analysis/architecture
+        // needed a full pass. Materialize full edges/unresolved lazily from
+        // SQLite, restore contract nodes, apply the delta patch, and run full
+        // analysis/architecture only.
+        drop(prev_scoped_resolution);
+        drop(prev_delta_extractions);
+        drop(new_delta_extractions);
+
+        let (full_meta, _, mut full_edges_snap, _) = match load_delta_hydration_state_from_store(
+            &self.store,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+        ) {
+            Ok(state) => state,
+            Err(err) => {
+                debug!("daemon cold delta: lazy full hydration failed ({err})");
+                return Ok(None);
+            }
+        };
+        full_edges_snap.restore_contract_nodes(&manifests.contracts);
+        let full_patch = devmap_resolve::resolver::DeltaResolutionPatch {
+            removed_or_target: delta_affected_set.clone(),
+            new_edges: new_scoped_resolution.edges,
+            new_unresolved: new_scoped_resolution.unresolved,
+            receiver_types: new_scoped_resolution.receiver_types,
+            reexport_chains: new_scoped_resolution.reexport_chains,
+            usage: patch.usage,
+        };
+        let resolution = full_edges_snap.apply_delta(full_patch);
+        let mut merged_deps = full_meta.file_index_deps;
+        merged_deps.extend(res_meta.file_index_deps);
+
+        let changed_path_refs: std::collections::BTreeSet<&str> = changed_extractions
+            .iter()
+            .map(|e| e.file_path.as_str())
+            .collect();
+        let mut all_extractions: Vec<devmap_extract::Extraction> = self
+            .store
+            .latest_extractions()?
+            .into_iter()
+            .filter(|e| !changed_path_refs.contains(e.file_path.as_str()))
+            .collect();
+        all_extractions.extend(changed_extractions.iter().cloned());
+        all_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+        let mut analysis = devmap_analyze::analyze_with_packages(
+            &all_extractions,
+            &resolution,
+            discovery.clone(),
+            Some(package_manifests),
+        );
+        if let Some(reason) = resolver_degraded_reason.as_deref() {
+            analysis.qualify(reason);
+        }
+        let architecture = devmap_store::architecture::derive_generation_architecture(
+            0,
+            &all_extractions,
+            &resolution,
+            &analysis,
+        );
+        let live_file_refs: std::collections::BTreeSet<&str> = all_extractions
+            .iter()
+            .map(|e| e.file_path.as_str())
+            .collect();
+        let symbol_sizes = build_symbol_sizes(&all_extractions);
+        let precomputed_intel = devmap_analyze::compute_precomputed_intel(
+            &resolution.edges,
+            &live_file_refs,
+            &symbol_sizes,
+        );
+        let resolution_state = ResolutionStateSnapshot {
+            edges: resolution.edges,
+            unresolved: resolution.unresolved,
+            file_index_deps: merged_deps,
+            seam_state: res_meta.seam_state,
+            usage: patch.usage,
+        };
+
+        self.warm_cache.record_full_fallback();
+        Ok(Some(WarmDeltaOutput {
+            resolver,
+            resolution_state,
+            analysis,
+            architecture,
+            precomputed_intel: Some(precomputed_intel),
+            symbol_sizes,
+            files_resolved,
+            incremental_analysis: false,
+            analyze_seconds: analyze_started.elapsed().as_secs_f64(),
+            resolver_mutated,
+            changed_paths,
+            previous_changed_hashes,
+            delta_affected_set,
+            scoped_resolution_slice: false,
+            scoped_extractions: None,
+        }))
+    }
+
+    /// Build the [`DeltaGenerationPersist`] payload and [`GenerationSidecars`]
+    /// for a daemon generation commit (watcher drain or IPC build).
+    ///
+    /// - LSP-enabled, degraded (`disabled_rung`), budget-capped, non-snapshotable,
+    ///   or in-memory stores return `(None, GenerationSidecars::default())`,
+    ///   safely clearing any stale delta state.
+    /// - On delta hits (`delta_meta: Some(...)`): preserves the existing
+    ///   `resolver-snapshot.bin.zst` sidecar when `!resolver_mutated`, appends
+    ///   a compact `DeltaResolverPatchPersist` when `resolver_mutated` below
+    ///   `DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD` (and all changed paths have
+    ///   prior hashes), and compacts the sidecar when the threshold is reached
+    ///   or base delta metadata is missing.
+    /// - On full/fallback builds (`delta_meta: None`): streams
+    ///   `resolver-snapshot.bin.zst` and sets `full_replace_file_state: true`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_delta_persist(
+        &self,
+        resolver: &Resolver,
+        resolution_state: &ResolutionStateSnapshot,
+        resolution_for_write: &devmap_resolve::ResolutionResult,
+        limits: &ResolutionLimits,
+        delta_meta: Option<DeltaPersistMeta>,
+        disabled_rung: bool,
+        lsp_enabled: bool,
+    ) -> (Option<DeltaGenerationPersist>, GenerationSidecars) {
+        if disabled_rung
+            || lsp_enabled
+            || !resolver.can_snapshot()
+            || !resolution_for_write.budget_gaps().is_empty()
+        {
+            return (None, GenerationSidecars::default());
+        }
+        let Some(sidecar_path) = self.store.resolver_snapshot_sidecar_path() else {
+            return (None, GenerationSidecars::default());
+        };
+        let staging_dir = sidecar_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        let (Ok(seam_state_blob), Ok(limits_json), Ok(usage_json)) = (
+            encode_seam_state_zst(&resolution_state.seam_state),
+            serialize_delta_limits_json(limits),
+            serialize_delta_usage_json(resolution_state.usage),
+        ) else {
+            return (None, GenerationSidecars::default());
+        };
+
+        let (resolver_snapshot_file, resolver_patch, affected_file_deps, full_replace_file_state) =
+            match delta_meta {
+                Some(meta) => {
+                    let base_delta_eligible = meta.base_delta_verified
+                        || check_delta_state_eligible(&self.store, limits).is_ok();
+                    if !base_delta_eligible {
+                        let Ok(snap) =
+                            encode_resolver_snapshot_zst_to_temp_file(resolver, staging_dir)
+                        else {
+                            return (None, GenerationSidecars::default());
+                        };
+                        (
+                            Some(Arc::new(snap)),
+                            None,
+                            resolution_state.file_index_deps.clone(),
+                            true,
+                        )
+                    } else {
+                        let affected_file_deps: std::collections::BTreeMap<String, Vec<u64>> = meta
+                            .delta_affected_set
+                            .iter()
+                            .filter_map(|p| {
+                                resolution_state
+                                    .file_index_deps
+                                    .get(p)
+                                    .map(|deps| (p.clone(), deps.clone()))
+                            })
+                            .collect();
+                        if !meta.resolver_mutated {
+                            (None, None, affected_file_deps, false)
+                        } else {
+                            let pending_patches =
+                                self.store.delta_resolver_patch_count().unwrap_or(0);
+                            let all_have_prior = meta
+                                .changed_paths
+                                .iter()
+                                .all(|p| meta.previous_changed_hashes.contains_key(p));
+                            let should_compact = !all_have_prior
+                                || pending_patches.saturating_add(1)
+                                    >= DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD;
+                            if should_compact {
+                                let Ok(snap) = encode_resolver_snapshot_zst_to_temp_file(
+                                    resolver,
+                                    staging_dir,
+                                ) else {
+                                    return (None, GenerationSidecars::default());
+                                };
+                                (Some(Arc::new(snap)), None, affected_file_deps, false)
+                            } else {
+                                (
+                                    None,
+                                    Some(DeltaResolverPatchPersist {
+                                        changed_paths: meta.changed_paths,
+                                        prior_hashes: meta.previous_changed_hashes,
+                                    }),
+                                    affected_file_deps,
+                                    false,
+                                )
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let Ok(snap) = encode_resolver_snapshot_zst_to_temp_file(resolver, staging_dir)
+                    else {
+                        return (None, GenerationSidecars::default());
+                    };
+                    (
+                        Some(Arc::new(snap)),
+                        None,
+                        resolution_state.file_index_deps.clone(),
+                        true,
+                    )
+                }
+            };
+
+        (
+            Some(DeltaGenerationPersist {
+                resolver_snapshot_blob: None,
+                resolver_patch,
+                seam_state_blob,
+                limits_json,
+                usage_json,
+                affected_file_deps,
+                full_replace_file_state,
+            }),
+            GenerationSidecars {
+                resolver_snapshot_file,
+                ..GenerationSidecars::default()
+            },
+        )
     }
 }
 
@@ -2693,10 +3521,15 @@ impl Daemon {
             ),
         };
 
-        let manifest_changed = project_manifests_changed
-            || warm_entry.as_ref().is_some_and(|w| {
-                w.key.package_manifest_fingerprint != package_manifests.fingerprint
-            });
+        let package_manifests_changed = match warm_entry.as_ref() {
+            Some(w) => w.key.package_manifest_fingerprint != package_manifests.fingerprint,
+            None => {
+                prev_gen_id.is_some()
+                    && self.store.latest_package_manifests()?.fingerprint
+                        != package_manifests.fingerprint
+            }
+        };
+        let manifest_changed = project_manifests_changed || package_manifests_changed;
 
         let live_file_paths: std::collections::BTreeSet<String> =
             match full_extractions_opt.as_ref() {
@@ -2726,8 +3559,16 @@ impl Daemon {
                 && scope_deleted.is_empty()
                 && !scope_affected.is_empty()
         });
+        let cold_delta_eligible = warm_entry.is_none()
+            && !full_resolve_scope
+            && !manifest_changed
+            && !lsp_enabled
+            && scope_deleted.is_empty()
+            && !scope_affected.is_empty()
+            && check_delta_state_eligible(&self.store, &limits).is_ok();
 
-        let delta_fresh: Vec<devmap_extract::Extraction> = if delta_eligible {
+        let delta_fresh: Vec<devmap_extract::Extraction> = if delta_eligible || cold_delta_eligible
+        {
             match full_extractions_opt.as_ref() {
                 Some(whole) => whole
                     .iter()
@@ -2752,6 +3593,17 @@ impl Daemon {
                 &package_manifests,
                 limits,
             )?
+        } else if cold_delta_eligible {
+            self.try_cold_sqlite_delta_resolve_and_analyze(
+                &delta_fresh,
+                &previous_hashes,
+                &live_file_paths,
+                &go_dirs_incomplete,
+                &manifests,
+                &discovery,
+                &package_manifests,
+                limits,
+            )?
         } else {
             // Drop prior warm state immediately BEFORE allocating a replacement
             // Resolver and full ResolutionResult so peak RSS never doubles.
@@ -2769,7 +3621,11 @@ impl Daemon {
             symbol_sizes,
             disabled_rung,
             reuse_persist_data,
-        ) = if let Some(delta) = warm_delta_outcome {
+            delta_persist_meta,
+            scoped_resolution_slice,
+            scoped_extractions,
+        ) = if let Some(mut delta) = warm_delta_outcome {
+            let meta = delta.take_delta_meta();
             (
                 delta.resolver,
                 delta.resolution_state,
@@ -2779,6 +3635,9 @@ impl Daemon {
                 delta.symbol_sizes,
                 false,
                 None,
+                Some(meta),
+                delta.scoped_resolution_slice,
+                delta.scoped_extractions,
             )
         } else {
             let mut extractions = match full_extractions_opt.take() {
@@ -2938,10 +3797,13 @@ impl Daemon {
                 resolution_state,
                 analysis,
                 architecture,
-                precomputed_intel,
+                Some(precomputed_intel),
                 symbol_sizes,
                 disabled_rung,
                 Some((extractions, produced, usage, lsp_file_enrichments)),
+                None,
+                false,
+                None,
             )
         };
 
@@ -2959,41 +3821,71 @@ impl Daemon {
         // rebuild declares nothing affected: an empty affected set *is* the
         // full-rewrite signal, and every row it needs is in the extractions.
         let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
-            match write_scope {
-                DrainWriteScope::Batch => (
-                    &fresh,
-                    affected.into_iter().collect(),
-                    deleted.into_iter().collect(),
-                ),
-                DrainWriteScope::Scanned {
-                    affected: scanned_affected,
-                    deleted: scanned_deleted,
-                } => {
-                    let slice = reuse_persist_data
-                        .as_ref()
-                        .map(|(exts, ..)| exts.as_slice())
-                        .or(full_extractions_opt.as_deref())
-                        .expect("scanned write scope always has whole_tree extractions");
-                    (
-                        slice,
-                        scanned_affected.into_iter().collect(),
-                        scanned_deleted.into_iter().collect(),
-                    )
-                }
-                DrainWriteScope::Full => {
-                    let slice = reuse_persist_data
-                        .as_ref()
-                        .map(|(exts, ..)| exts.as_slice())
-                        .expect("full write scope always has full extractions");
-                    (slice, Vec::new(), Vec::new())
+            if scoped_resolution_slice {
+                let slice = scoped_extractions
+                    .as_deref()
+                    .expect("scoped_resolution_slice always has scoped_extractions");
+                let paths = delta_persist_meta
+                    .as_ref()
+                    .map(|m| m.delta_affected_set.iter().cloned().collect())
+                    .unwrap_or_default();
+                (slice, paths, Vec::new())
+            } else {
+                match write_scope {
+                    DrainWriteScope::Batch => (
+                        &fresh,
+                        affected.into_iter().collect(),
+                        deleted.into_iter().collect(),
+                    ),
+                    DrainWriteScope::Scanned {
+                        affected: scanned_affected,
+                        deleted: scanned_deleted,
+                    } => {
+                        let slice = reuse_persist_data
+                            .as_ref()
+                            .map(|(exts, ..)| exts.as_slice())
+                            .or(full_extractions_opt.as_deref())
+                            .expect("scanned write scope always has whole_tree extractions");
+                        (
+                            slice,
+                            scanned_affected.into_iter().collect(),
+                            scanned_deleted.into_iter().collect(),
+                        )
+                    }
+                    DrainWriteScope::Full => {
+                        let slice = reuse_persist_data
+                            .as_ref()
+                            .map(|(exts, ..)| exts.as_slice())
+                            .expect("full write scope always has full extractions");
+                        (slice, Vec::new(), Vec::new())
+                    }
                 }
             };
         let manifest_fingerprint = package_manifests.fingerprint.clone();
         // Temporarily wrap `resolution_state` edges/unresolved in a
         // `ResolutionResult` without cloning, then restore them right back.
         let resolution_for_write = resolution_state.take_resolution_result();
+        let trust_affected_scope = scoped_resolution_slice
+            || delta_persist_meta.as_ref().is_some_and(|meta| {
+                !affected_paths.is_empty()
+                    && deleted_paths.is_empty()
+                    && meta.delta_affected_set.len() == affected_paths.len()
+            });
+        let (delta_state, sidecars) = self.build_delta_persist(
+            &resolver,
+            &resolution_state,
+            &resolution_for_write,
+            &limits,
+            delta_persist_meta,
+            disabled_rung,
+            lsp_enabled,
+        );
+        self.store
+            .set_trust_affected_resolution_scope(trust_affected_scope);
+        self.store
+            .set_scoped_resolution_slice(scoped_resolution_slice);
         // Writer ownership has been held since before the base snapshot was read.
-        let save_res = self.store.save_generation_timed_with_policy(
+        let save_res = self.store.save_generation_view_with_policy(
             write_input,
             &resolution_for_write,
             &analysis,
@@ -3010,20 +3902,22 @@ impl Daemon {
                 unindexed_manifests: Some(inventory.unindexed_manifests),
                 package_manifests: Some(package_manifests),
                 architecture: Some(architecture.clone()),
-                precomputed_intel: Some(precomputed_intel.clone()),
+                precomputed_intel: precomputed_intel.clone(),
                 // The daemon is the most frequent writer there is, and the
                 // scoping exists for exactly its shape: an edit batch that
                 // changes a handful of files — or a moved HEAD whose scan found
                 // a handful changed. A full rebuild takes the unscoped path
                 // anyway, off the empty affected set above.
                 verify_every_row: false,
-                delta_state: None,
+                delta_state,
             },
+            sidecars,
             &head_sha,
             excluded_by_policy.as_deref(),
             Some(&policy_rule_set),
         );
         resolution_state.restore_from_resolution_result(resolution_for_write);
+        drop(scoped_extractions);
         let (generation_id, _) = save_res?;
 
         // Update the shared resolution-reuse cache so subsequent CLI builds and
@@ -3075,9 +3969,10 @@ impl Daemon {
                 go_dirs_incomplete,
                 resolver,
                 resolution_state,
+                resolution_state_scoped: scoped_resolution_slice,
                 analysis,
                 architecture: stamped_arch,
-                precomputed_intel,
+                precomputed_intel: precomputed_intel.unwrap_or_default(),
                 symbol_sizes,
                 estimated_bytes: 0,
                 last_accessed: std::time::Instant::now(),
@@ -3323,10 +4218,14 @@ impl Daemon {
         let resolve_started = std::time::Instant::now();
         let discovery = inventory.coverage();
         let limits = ResolutionLimits::default();
-        let manifest_changed = project_manifests_changed
-            || warm_entry
-                .as_ref()
-                .is_some_and(|w| w.key.package_manifest_fingerprint != manifest_fingerprint);
+        let package_manifests_changed = match warm_entry.as_ref() {
+            Some(w) => w.key.package_manifest_fingerprint != manifest_fingerprint,
+            None => {
+                prev_gen_id.is_some()
+                    && self.store.latest_package_manifests()?.fingerprint != manifest_fingerprint
+            }
+        };
+        let manifest_changed = project_manifests_changed || package_manifests_changed;
 
         let live_file_paths: std::collections::BTreeSet<String> = scanned_hm
             .hashes
@@ -3349,6 +4248,13 @@ impl Daemon {
                 && deleted_set.is_empty()
                 && !fresh_only.is_empty()
         });
+        let cold_delta_eligible = warm_entry.is_none()
+            && !full_scope
+            && self.lsp_config.is_none()
+            && !manifest_changed
+            && deleted_set.is_empty()
+            && !fresh_only.is_empty()
+            && check_delta_state_eligible(&self.store, &limits).is_ok();
 
         let warm_delta_outcome = if delta_eligible {
             let entry = warm_entry
@@ -3358,6 +4264,17 @@ impl Daemon {
                 entry,
                 &fresh_only,
                 &live_file_paths,
+                &discovery,
+                &package_manifests,
+                limits,
+            )?
+        } else if cold_delta_eligible {
+            self.try_cold_sqlite_delta_resolve_and_analyze(
+                &fresh_only,
+                &previous_hashes,
+                &live_file_paths,
+                &go_dirs_incomplete,
+                &manifests,
                 &discovery,
                 &package_manifests,
                 limits,
@@ -3383,8 +4300,12 @@ impl Daemon {
             resolve_seconds,
             analyze_seconds,
             reuse_persist_data,
-        ) = if let Some(delta) = warm_delta_outcome {
+            delta_persist_meta,
+            scoped_resolution_slice,
+            scoped_extractions,
+        ) = if let Some(mut delta) = warm_delta_outcome {
             let combined_seconds = resolve_started.elapsed().as_secs_f64();
+            let meta = delta.take_delta_meta();
             (
                 delta.resolver,
                 delta.resolution_state,
@@ -3398,6 +4319,9 @@ impl Daemon {
                 (combined_seconds - delta.analyze_seconds).max(0.0),
                 delta.analyze_seconds,
                 None,
+                Some(meta),
+                delta.scoped_resolution_slice,
+                delta.scoped_extractions,
             )
         } else {
             let mut extractions = match full_extractions_opt.take() {
@@ -3514,7 +4438,7 @@ impl Daemon {
                 resolution_state,
                 analysis,
                 architecture,
-                precomputed_intel,
+                Some(precomputed_intel),
                 symbol_sizes,
                 files_resolved,
                 false,
@@ -3522,6 +4446,9 @@ impl Daemon {
                 resolve_seconds,
                 analyze_seconds,
                 Some((extractions, produced, usage)),
+                None,
+                false,
+                None,
             )
         };
 
@@ -3532,7 +4459,16 @@ impl Daemon {
         let persist_started = std::time::Instant::now();
         let write_started = std::time::Instant::now();
         let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
-            if !full_scope {
+            if scoped_resolution_slice {
+                let slice = scoped_extractions
+                    .as_deref()
+                    .expect("scoped_resolution_slice always has scoped_extractions");
+                let paths = delta_persist_meta
+                    .as_ref()
+                    .map(|m| m.delta_affected_set.iter().cloned().collect())
+                    .unwrap_or_default();
+                (slice, paths, Vec::new())
+            } else if !full_scope {
                 (
                     &fresh_only,
                     affected_set.iter().cloned().collect(),
@@ -3546,7 +4482,26 @@ impl Daemon {
                 (slice, Vec::new(), Vec::new())
             };
         let resolution_for_write = resolution_state.take_resolution_result();
-        let save_res = self.store.save_generation_timed_with_policy(
+        let trust_affected_scope = scoped_resolution_slice
+            || delta_persist_meta.as_ref().is_some_and(|meta| {
+                !affected_paths.is_empty()
+                    && deleted_paths.is_empty()
+                    && meta.delta_affected_set.len() == affected_paths.len()
+            });
+        let (delta_state, sidecars) = self.build_delta_persist(
+            &resolver,
+            &resolution_state,
+            &resolution_for_write,
+            &limits,
+            delta_persist_meta,
+            disabled_rung,
+            self.lsp_config.is_some(),
+        );
+        self.store
+            .set_trust_affected_resolution_scope(trust_affected_scope);
+        self.store
+            .set_scoped_resolution_slice(scoped_resolution_slice);
+        let save_res = self.store.save_generation_view_with_policy(
             write_input,
             &resolution_for_write,
             &analysis,
@@ -3560,31 +4515,44 @@ impl Daemon {
                 unindexed_manifests: Some(inventory.unindexed_manifests),
                 package_manifests: Some(package_manifests),
                 architecture: Some(architecture.clone()),
-                precomputed_intel: Some(precomputed_intel.clone()),
+                precomputed_intel: precomputed_intel.clone(),
                 verify_every_row: false,
-                delta_state: None,
+                delta_state,
             },
+            sidecars,
             &head_sha,
             Some(&excluded_by_policy),
             Some(&policy_rule_set),
         );
         resolution_state.restore_from_resolution_result(resolution_for_write);
+        drop(scoped_extractions);
         let (generation_id, _) = save_res?;
         let write_seconds = write_started.elapsed().as_secs_f64();
 
+        let skip_delta_maintenance = delta_resolution_used
+            && !affected_paths.is_empty()
+            && affected_paths.len() * 2 < analysis.total_files
+            && self.store.generation_count()? <= devmap_store::DELTA_PRUNE_HIGH_WATER;
+
         let prune_gen_started = std::time::Instant::now();
-        let pinned_owned = devmap_store::resolve_base_branch_head_shas(&self.root);
-        let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
-        self.store
-            .prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)?;
+        if !skip_delta_maintenance {
+            let pinned_owned = devmap_store::resolve_base_branch_head_shas(&self.root);
+            let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
+            self.store
+                .prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)?;
+        }
         let prune_gen_seconds = prune_gen_started.elapsed().as_secs_f64();
 
         let prune_ext_started = std::time::Instant::now();
-        self.store.prune_extraction_cache()?;
+        if !skip_delta_maintenance {
+            self.store.prune_extraction_cache()?;
+        }
         let prune_ext_seconds = prune_ext_started.elapsed().as_secs_f64();
 
         let vacuum_started = std::time::Instant::now();
-        let _ = vacuum(&self.store, &self.root);
+        if !skip_delta_maintenance {
+            let _ = vacuum(&self.store, &self.root);
+        }
         let vacuum_seconds = vacuum_started.elapsed().as_secs_f64();
 
         // A delta pass has no per-file blobs to write, so the cache on disk now
@@ -3651,9 +4619,10 @@ impl Daemon {
                 go_dirs_incomplete,
                 resolver,
                 resolution_state,
+                resolution_state_scoped: scoped_resolution_slice,
                 analysis,
                 architecture: stamped_arch,
-                precomputed_intel,
+                precomputed_intel: precomputed_intel.unwrap_or_default(),
                 symbol_sizes,
                 estimated_bytes: 0,
                 last_accessed: std::time::Instant::now(),

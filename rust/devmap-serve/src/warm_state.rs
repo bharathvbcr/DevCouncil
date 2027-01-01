@@ -104,7 +104,13 @@ pub struct WarmWorkspaceEntry {
     /// and `key.package_manifest_fingerprint`.
     pub resolver: Resolver,
     /// Delta-patchable resolution snapshot for `key.generation_id`.
+    /// When `resolution_state_scoped` is true, `edges`/`unresolved` hold only
+    /// the last scoped delta slice (full per-file edges remain in SQLite
+    /// `delta_file_state`) and `seam_state`/`usage` are authoritative.
     pub resolution_state: ResolutionStateSnapshot,
+    /// Whether `resolution_state` holds a scoped delta slice hydrated from
+    /// SQLite rather than the full workspace edge/unresolved vectors.
+    pub resolution_state_scoped: bool,
     /// Analysis summary for `key.generation_id`.
     pub analysis: AnalysisSummary,
     /// Derived architectural snapshot for `key.generation_id`.
@@ -135,6 +141,7 @@ impl WarmWorkspaceEntry {
             go_dirs_incomplete,
             resolver,
             resolution_state,
+            resolution_state_scoped: _,
             analysis,
             architecture,
             precomputed_intel,
@@ -508,6 +515,7 @@ mod tests {
             go_dirs_incomplete: Vec::new(),
             resolver,
             resolution_state,
+            resolution_state_scoped: false,
             analysis,
             architecture,
             precomputed_intel,
