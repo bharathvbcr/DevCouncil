@@ -13,6 +13,8 @@
  *     this repository. Cancelled, skipped, timed-out, neutral, startup-failure
  *     and action-required runs are never reverted: they say nothing certain
  *     about the commit.
+ *   - Only when a job of that run failed. GitHub also calls a run failed when a
+ *     job was cancelled because no machine took it, and no test ran there.
  *   - Only when the same workflow's previous completed push run on main (the
  *     baseline) succeeded, at another commit. A red baseline means main was
  *     already red; the same commit passing earlier means the failure is flaky.
@@ -219,6 +221,15 @@ export function autoRevert(opts, { gh, git, log }) {
     const picked = pickBaseline(listed, run);
     if (!picked.ok) throw new Refusal(picked.reason);
     const baseline = picked.baseline;
+    const ran = json(["api", `repos/${opts.repo}/actions/runs/${run.id}/jobs?per_page=100`]);
+    if (!Array.isArray(ran.jobs)) throw new Error("the run's jobs did not list");
+    if (!ran.jobs.some((/** @type {any} */ j) => j.conclusion === "failure")) {
+      if (ran.total_count !== ran.jobs.length) {
+        throw new Error(`listed ${ran.jobs.length} of ${ran.total_count} jobs of run ${run.id}, and none of them failed`);
+      }
+      const ended = ran.jobs.filter((/** @type {any} */ j) => j.conclusion !== "success" && j.conclusion !== "skipped");
+      throw new Refusal(`no job of run ${run.id} failed (${ended.map((/** @type {any} */ j) => `${j.name}: ${j.conclusion}`).join(", ")})`);
+    }
     if (!SHA.test(baseline.head_sha)) throw new Error(`baseline run ${baseline.id} has no commit id`);
 
     git(["fetch", "--no-tags", "--quiet", "origin", `+refs/heads/${base}:refs/remotes/origin/${base}`]);

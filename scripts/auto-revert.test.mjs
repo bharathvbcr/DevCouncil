@@ -37,13 +37,14 @@ function mkRun({ id, n, sha, conclusion = "success", status = "completed", event
 }
 
 /** A gh stand-in: canned answers, every call recorded. */
-function fakeGh({ run, runs, pulls = {}, prs = [], create = () => "https://github.com/o/r/pull/9" }) {
+function fakeGh({ run, runs, jobs = [{ name: "test", conclusion: "failure" }], jobCount = jobs.length, pulls = {}, prs = [], create = () => "https://github.com/o/r/pull/9" }) {
   /** @type {string[][]} */
   const calls = [];
   const gh = (/** @type {string[]} */ args) => {
     calls.push(args);
     const [a, b] = args;
     if (a === "api" && b === `repos/${REPO}/actions/runs/${run.id}`) return JSON.stringify(run);
+    if (a === "api" && b === `repos/${REPO}/actions/runs/${run.id}/jobs?per_page=100`) return JSON.stringify({ total_count: jobCount, jobs });
     if (a === "api" && b.startsWith(`repos/${REPO}/actions/workflows/${run.workflow_id}/runs?`)) return JSON.stringify({ workflow_runs: runs });
     const commit = /^repos\/o\/r\/commits\/([0-9a-f]{40})\/pulls$/.exec(b ?? "");
     if (a === "api" && commit) return JSON.stringify(pulls[commit[1]] ?? []);
@@ -206,6 +207,32 @@ describe("autoRevert against a real repository", () => {
     assert.equal(autoRevert({ repo: REPO, runId: "2", dryRun: false }, { gh: retry.gh, git: f.ci(), log: log3.log }), 0, log3.text());
     assert.equal(f.remote(["rev-parse", branch]), before_);
     assert.equal(retry.created().length, 1);
+  });
+
+  it("does not revert when no job failed: a job that got no machine says nothing about the commit", () => {
+    const f = fixture("no-runner");
+    const a = f.commit({ "f.txt": "one\n" }, "base");
+    f.push();
+    const b = f.commit({ "f.txt": "two\n" }, "feat: fine");
+    f.push();
+    const run = mkRun({ id: 2, n: 2, sha: b, conclusion: "failure" });
+    const runs = [run, mkRun({ id: 1, n: 1, sha: a })];
+    const jobs = [{ name: "linux", conclusion: "success" }, { name: "macos", conclusion: "cancelled" }, { name: "publish", conclusion: "skipped" }];
+    const go = (/** @type {any} */ more) => {
+      const gh = fakeGh({ run, runs, jobs, ...more });
+      const log = lines();
+      const code = autoRevert({ repo: REPO, runId: "2", dryRun: false }, { gh: gh.gh, git: f.ci(), log: log.log });
+      return { code, text: log.text(), created: gh.created().length };
+    };
+    const got = go({});
+    assert.equal(got.code, 0, got.text);
+    assert.match(got.text, /not reverting: no job of run 2 failed \(macos: cancelled\)/);
+    assert.equal(got.created, 0);
+    // A list that is not complete can hide the failed job: that is no answer.
+    const cut = go({ jobCount: 101 });
+    assert.equal(cut.code, 2, cut.text);
+    assert.match(cut.text, /listed 3 of 101 jobs/);
+    assert.equal(f.remote(["ls-remote", "--heads", ".", "refs/heads/revert/*"]), "");
   });
 
   it("dry run prints the culprit and the diff and pushes and opens nothing", () => {
