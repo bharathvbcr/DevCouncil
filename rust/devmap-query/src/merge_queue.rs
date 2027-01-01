@@ -4038,6 +4038,24 @@ pub fn beta() -> i32 {
         }
     }
 
+    /// Two pull requests that each keep the deleted file under a name of their own
+    /// do not repeat the deletion.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn two_moves_of_a_file_the_base_deleted_still_conflict() {
+        let report = plan_after_base_moved_on(
+            "moves-of-deleted",
+            &|repo: &Path| std::fs::remove_file(repo.join("app.go")).unwrap(),
+            &move_app("one.go"),
+            &move_app("two.go"),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {

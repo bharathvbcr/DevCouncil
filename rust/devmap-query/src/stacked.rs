@@ -10500,12 +10500,16 @@ impl BaseChanges {
     }
 }
 
-struct BaseRenames {
+struct Renames {
     /// Old path to new.
     moved: HashMap<String, String>,
     /// `false` when there were too many files for git to compare them all.
     complete: bool,
 }
+
+/// As many files a target can have moved are compared. Past it the answer is not
+/// complete.
+const TARGET_RENAME_LIMIT: usize = 1_000;
 
 /// What the base did since the targets left it, asked of git once for each merge
 /// base. An answer git failed to give is kept as well, so the targets that share
@@ -10518,7 +10522,7 @@ pub(crate) struct BaseHistory<'a> {
     cancel: &'a crate::cancel::Cancel,
     policy: devmap_extract::languages::PathPolicy,
     changes: HashMap<String, std::result::Result<BaseChanges, String>>,
-    renames: HashMap<String, std::result::Result<BaseRenames, String>>,
+    renames: HashMap<String, std::result::Result<Renames, String>>,
 }
 
 impl<'a> BaseHistory<'a> {
@@ -10603,40 +10607,86 @@ impl<'a> BaseHistory<'a> {
         Ok(&self.changes[merge_base])
     }
 
-    fn renames(&mut self, merge_base: &str) -> Result<&std::result::Result<BaseRenames, String>> {
+    /// The renames from one commit to another that deleted and added this many
+    /// files.
+    fn renames_between(
+        &self,
+        from: &str,
+        to: &str,
+        limit: usize,
+        (deletions, additions): (usize, usize),
+    ) -> std::result::Result<Renames, String> {
+        let limit_flag = format!("-l{limit}");
+        let moved = parse_renames(&self.ask(&[
+            "diff",
+            "--no-ext-diff",
+            "--name-status",
+            "--diff-filter=R",
+            "-M",
+            &limit_flag,
+            "-z",
+            from,
+            to,
+            "--",
+        ])?);
+        // Past the limit git pairs only files of equal content, and answers as if
+        // it had compared the rest.
+        let left_old = deletions.saturating_sub(moved.len());
+        let left_new = additions.saturating_sub(moved.len());
+        Ok(Renames {
+            complete: left_old.saturating_mul(left_new) <= limit * limit,
+            moved,
+        })
+    }
+
+    fn renames(&mut self, merge_base: &str) -> Result<&std::result::Result<Renames, String>> {
         if !self.renames.contains_key(merge_base) {
-            let limit = format!("-l{RENAME_LIMIT}");
-            let answer = self.ask(&[
-                "diff",
-                "--no-ext-diff",
-                "--name-status",
-                "--diff-filter=R",
-                "-M",
-                &limit,
-                "-z",
-                merge_base,
-                self.base,
-                "--",
-            ]);
-            self.cancel.check()?;
-            let answer = match (answer, self.changes(merge_base)?) {
-                (Err(cause), _) => Err(cause),
-                (Ok(_), Err(cause)) => Err(cause.clone()),
-                (Ok(out), Ok(changes)) => {
-                    let moved = parse_renames(&out);
-                    // Past the limit git pairs only files of equal content, and
-                    // answers as if it had compared the rest.
-                    let left_old = changes.deletions.saturating_sub(moved.len());
-                    let left_new = changes.additions.saturating_sub(moved.len());
-                    Ok(BaseRenames {
-                        complete: left_old.saturating_mul(left_new) <= RENAME_LIMIT * RENAME_LIMIT,
-                        moved,
-                    })
-                }
+            let counts = match self.changes(merge_base)? {
+                Ok(changes) => Ok((changes.deletions, changes.additions)),
+                Err(cause) => Err(cause.clone()),
             };
+            let answer = counts.and_then(|counts| {
+                self.renames_between(merge_base, self.base, RENAME_LIMIT, counts)
+            });
+            self.cancel.check()?;
             self.renames.insert(merge_base.to_string(), answer);
         }
         Ok(&self.renames[merge_base])
+    }
+
+    /// The files `target` moved to a path of its own, or `None` when that is not
+    /// known. Without a source file that the base does not hold there is none.
+    fn moved_by_target(
+        &mut self,
+        merge_base: &str,
+        git_dir: &Path,
+        target: Option<&str>,
+        deletions: usize,
+        additions: &HashMap<String, ChangedPath>,
+    ) -> Result<Option<HashMap<String, String>>> {
+        let mut has_own_file = false;
+        for (path, added) in additions {
+            if self.is_source(path)
+                && !self.holds(merge_base, git_dir, target.is_none(), path, added)?
+            {
+                has_own_file = true;
+                break;
+            }
+        }
+        if !has_own_file {
+            return Ok(Some(HashMap::new()));
+        }
+        // Git does not list what a worktree has not added to its index.
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let counts = (deletions, additions.len());
+        let answer = self.renames_between(merge_base, target, TARGET_RENAME_LIMIT, counts);
+        self.cancel.check()?;
+        Ok(answer
+            .ok()
+            .filter(|renames| renames.complete)
+            .map(|renames| renames.moved))
     }
 
     /// Whether the base has the file the target added at `path`, with the same
@@ -10997,6 +11047,9 @@ pub(crate) fn collect_target_dirty_nodes(
         }
     }
 
+    let deletions = deltas.iter().filter(|(_, change)| change.removed).count();
+    let mut moved_by_target: Option<Option<HashMap<String, String>>> = None;
+
     for (rel_path, change) in deltas {
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
@@ -11074,9 +11127,27 @@ pub(crate) fn collect_target_dirty_nodes(
                 }
             }
         }
-        // The base holds the same deletion, so the target changes nothing here.
-        if change.removed && in_base == InBase::Deleted {
-            continue;
+        let gone = change.removed && in_base == InBase::Deleted;
+        if gone {
+            let moved = match &moved_by_target {
+                Some(moved) => moved,
+                None => moved_by_target.insert(history.moved_by_target(
+                    &merge_base_sha,
+                    git_dir,
+                    (!is_worktree).then_some(target),
+                    deletions,
+                    &additions,
+                )?),
+            };
+            // The base holds the same deletion, so the target changes nothing
+            // here. A move to another path is no such deletion: its functions are
+            // compared by name.
+            if moved
+                .as_ref()
+                .is_some_and(|moved| !moved.contains_key(&rel_path))
+            {
+                continue;
+            }
         }
         touched_files.insert(graph_path.clone());
 
@@ -11146,7 +11217,9 @@ pub(crate) fn collect_target_dirty_nodes(
             match index_miss(repo_root, &graph_path) {
                 IndexMiss::NotSource => {}
                 IndexMiss::Excluded => {
-                    excluded.insert(rel_path);
+                    if !gone {
+                        excluded.insert(rel_path);
+                    }
                 }
                 IndexMiss::Missing => {
                     #[cfg(feature = "parse")]
@@ -11167,7 +11240,7 @@ pub(crate) fn collect_target_dirty_nodes(
                     #[cfg(not(feature = "parse"))]
                     let names = BTreeSet::from([graph_path.clone()]);
                     compare_by_name(&graph_path, &names, &mut delta);
-                    if !is_unlocated && !names.is_empty() {
+                    if !gone && !is_unlocated && !names.is_empty() {
                         unindexed.insert(rel_path, names);
                     }
                 }
@@ -24223,7 +24296,7 @@ pub fn alpha() -> i32 {
             );
             history.renames.insert(
                 "fork".to_string(),
-                Ok(BaseRenames {
+                Ok(Renames {
                     moved: HashMap::from([("moved.rs".to_string(), "new.rs".to_string())]),
                     complete,
                 }),
