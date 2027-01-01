@@ -465,16 +465,25 @@ pub struct ResolveReuse {
     pub budget: ResolutionBudgetUsage,
 }
 
-const RESOLUTION_STATE_MAGIC: &[u8; 8] = b"DMRSLT01";
+const RESOLUTION_STATE_MAGIC: &[u8; 8] = b"DMRSLT02";
 
 /// Compact, generation-bound snapshot of the post-resolution graph and per-file
-/// dependency index. Persisted as `resolution-state.bin.zst` inside the reuse
-/// cache directory so delta builds never need to read thousands of per-file
-/// `.json.zst` blobs or re-sort unchanged edges.
+/// dependency index, partitioned by source file for O(affected) warm delta
+/// updates. Persisted as `resolution-state.bin.zst` inside the reuse cache
+/// directory so delta builds never need to read thousands of per-file
+/// `.json.zst` blobs or re-sort untouched edges.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolutionStateSnapshot {
-    pub edges: Vec<ResolvedEdge>,
-    pub unresolved: Vec<UnresolvedReference>,
+    /// Non-seam (`edge_kind != EdgeKind::WiredTo`) edges partitioned by
+    /// `source_file`. Each bucket is sorted by `edge_order` and deduplicated
+    /// by `edges_equal`.
+    pub edges_by_file: BTreeMap<String, Vec<ResolvedEdge>>,
+    /// Dedicated bucket for `EdgeKind::WiredTo` cross-language seam edges,
+    /// sorted by `edge_order` and deduplicated by `edges_equal`.
+    pub seam_edges: Vec<ResolvedEdge>,
+    /// Unresolved references partitioned by `source_file`. Each bucket is
+    /// sorted by `unresolved_order`.
+    pub unresolved_by_file: BTreeMap<String, Vec<UnresolvedReference>>,
     /// Per-file sorted resolver index bucket IDs queried while resolving that file.
     pub file_index_deps: BTreeMap<String, Vec<u64>>,
     /// Compact per-file seam facts for incremental cross-language seam resolution.
@@ -482,6 +491,30 @@ pub struct ResolutionStateSnapshot {
     /// What the whole tree has been charged: by the last full resolve and by
     /// every pass that kept some of it since.
     pub usage: ResolutionBudgetUsage,
+    /// Reverse target index: `target_file -> set of source_files` (with
+    /// `source_file != target_file`) whose non-seam edges target `target_file`.
+    /// Enables O(incident) lookup without scanning untouched file buckets.
+    #[serde(skip)]
+    pub incoming_sources_by_target: BTreeMap<String, BTreeSet<String>>,
+    /// Cached per-file byte estimates for `edges_by_file` buckets.
+    #[serde(skip)]
+    pub edge_bucket_bytes: BTreeMap<String, usize>,
+    /// Cached byte estimate for `seam_edges`.
+    #[serde(skip)]
+    pub seam_edges_bytes: usize,
+    /// Cached per-file byte estimates for `unresolved_by_file` buckets.
+    #[serde(skip)]
+    pub unresolved_bucket_bytes: BTreeMap<String, usize>,
+    /// Cached per-file byte estimates for `file_index_deps` buckets.
+    #[serde(skip)]
+    pub index_deps_bucket_bytes: BTreeMap<String, usize>,
+    /// Running totals of cached bucket byte sizes (updated in O(affected files)).
+    #[serde(skip)]
+    pub total_edge_bucket_bytes: usize,
+    #[serde(skip)]
+    pub total_unresolved_bucket_bytes: usize,
+    #[serde(skip)]
+    pub total_index_deps_bucket_bytes: usize,
 }
 
 const RESOLUTION_META_MAGIC: &[u8; 8] = b"DMRMET01";
@@ -687,7 +720,7 @@ impl ResolutionEdgesSnapshot {
 }
 
 impl ResolutionStateSnapshot {
-    /// Construct a snapshot from a completed full/reuse resolution.
+    /// Construct a file-partitioned snapshot from a completed full/reuse resolution.
     pub fn from_full_resolve(
         extractions: &[Extraction],
         edges: Vec<ResolvedEdge>,
@@ -695,13 +728,289 @@ impl ResolutionStateSnapshot {
         file_index_deps: BTreeMap<String, Vec<u64>>,
         usage: ResolutionBudgetUsage,
     ) -> Self {
-        Self {
-            edges,
-            unresolved,
+        let mut edges_by_file: BTreeMap<String, Vec<ResolvedEdge>> = BTreeMap::new();
+        let mut seam_edges: Vec<ResolvedEdge> = Vec::new();
+        for edge in edges {
+            if edge.edge_kind == EdgeKind::WiredTo {
+                seam_edges.push(edge);
+            } else {
+                edges_by_file
+                    .entry(edge.source_file.clone())
+                    .or_default()
+                    .push(edge);
+            }
+        }
+        let mut unresolved_by_file: BTreeMap<String, Vec<UnresolvedReference>> = BTreeMap::new();
+        for row in unresolved {
+            unresolved_by_file
+                .entry(row.source_file.clone())
+                .or_default()
+                .push(row);
+        }
+        let mut snapshot = Self {
+            edges_by_file,
+            seam_edges,
+            unresolved_by_file,
             file_index_deps,
             seam_state: super::seams::SeamIndexState::from_extractions(extractions),
             usage,
+            incoming_sources_by_target: BTreeMap::new(),
+            edge_bucket_bytes: BTreeMap::new(),
+            seam_edges_bytes: 0,
+            unresolved_bucket_bytes: BTreeMap::new(),
+            index_deps_bucket_bytes: BTreeMap::new(),
+            total_edge_bucket_bytes: 0,
+            total_unresolved_bucket_bytes: 0,
+            total_index_deps_bucket_bytes: 0,
+        };
+        snapshot.rebuild_derived_indexes();
+        snapshot
+    }
+
+    /// Rebuild `incoming_sources_by_target` and per-bucket byte caches from the
+    /// partitioned buckets (called after `from_full_resolve`, `from_bytes`, or
+    /// `restore_from_resolution_result`).
+    pub fn rebuild_derived_indexes(&mut self) {
+        self.incoming_sources_by_target.clear();
+        self.edge_bucket_bytes.clear();
+        self.unresolved_bucket_bytes.clear();
+        self.index_deps_bucket_bytes.clear();
+        self.total_edge_bucket_bytes = 0;
+        self.total_unresolved_bucket_bytes = 0;
+        self.total_index_deps_bucket_bytes = 0;
+
+        for (source_file, bucket) in &self.edges_by_file {
+            for edge in bucket {
+                if edge.target_file != *source_file {
+                    self.incoming_sources_by_target
+                        .entry(edge.target_file.clone())
+                        .or_default()
+                        .insert(source_file.clone());
+                }
+            }
+            let bytes = estimate_edge_bucket_bytes(source_file, bucket);
+            self.edge_bucket_bytes.insert(source_file.clone(), bytes);
+            self.total_edge_bucket_bytes = self.total_edge_bucket_bytes.saturating_add(bytes);
         }
+        self.seam_edges_bytes = estimate_edges_slice_bytes(&self.seam_edges);
+
+        for (source_file, bucket) in &self.unresolved_by_file {
+            let bytes = estimate_unresolved_bucket_bytes(source_file, bucket);
+            self.unresolved_bucket_bytes
+                .insert(source_file.clone(), bytes);
+            self.total_unresolved_bucket_bytes =
+                self.total_unresolved_bucket_bytes.saturating_add(bytes);
+        }
+
+        for (source_file, deps) in &self.file_index_deps {
+            let bytes = estimate_index_deps_bucket_bytes(source_file, deps);
+            self.index_deps_bucket_bytes
+                .insert(source_file.clone(), bytes);
+            self.total_index_deps_bucket_bytes =
+                self.total_index_deps_bucket_bytes.saturating_add(bytes);
+        }
+    }
+
+    /// Cached total byte estimate across all file buckets, seam edges, and
+    /// index dependency lists. Maintained in O(affected files) by bucket
+    /// mutation helpers.
+    pub fn cached_bucket_bytes(&self) -> usize {
+        self.total_edge_bucket_bytes
+            .saturating_add(self.seam_edges_bytes)
+            .saturating_add(self.total_unresolved_bucket_bytes)
+            .saturating_add(self.total_index_deps_bucket_bytes)
+    }
+
+    /// Remove all per-file buckets for a deleted path in O(edges in file).
+    pub fn remove_file(&mut self, path: &str) {
+        self.unlink_reverse_targets(path);
+        self.edges_by_file.remove(path);
+        if let Some(old_bytes) = self.edge_bucket_bytes.remove(path) {
+            self.total_edge_bucket_bytes = self.total_edge_bucket_bytes.saturating_sub(old_bytes);
+        }
+        self.unresolved_by_file.remove(path);
+        if let Some(old_bytes) = self.unresolved_bucket_bytes.remove(path) {
+            self.total_unresolved_bucket_bytes =
+                self.total_unresolved_bucket_bytes.saturating_sub(old_bytes);
+        }
+        self.file_index_deps.remove(path);
+        if let Some(old_bytes) = self.index_deps_bucket_bytes.remove(path) {
+            self.total_index_deps_bucket_bytes =
+                self.total_index_deps_bucket_bytes.saturating_sub(old_bytes);
+        }
+    }
+
+    /// Replace the non-seam edge bucket for `file`, updating the reverse target
+    /// index and per-bucket byte cache in O(old + new edges in `file`).
+    pub fn replace_file_edges(&mut self, file: String, edges: Vec<ResolvedEdge>) {
+        self.unlink_reverse_targets(&file);
+        if let Some(old_bytes) = self.edge_bucket_bytes.remove(&file) {
+            self.total_edge_bucket_bytes = self.total_edge_bucket_bytes.saturating_sub(old_bytes);
+        }
+        if edges.is_empty() {
+            self.edges_by_file.remove(&file);
+            return;
+        }
+        for edge in &edges {
+            if edge.target_file != file {
+                self.incoming_sources_by_target
+                    .entry(edge.target_file.clone())
+                    .or_default()
+                    .insert(file.clone());
+            }
+        }
+        let bytes = estimate_edge_bucket_bytes(&file, &edges);
+        self.edge_bucket_bytes.insert(file.clone(), bytes);
+        self.total_edge_bucket_bytes = self.total_edge_bucket_bytes.saturating_add(bytes);
+        self.edges_by_file.insert(file, edges);
+    }
+
+    /// Replace the unresolved reference bucket for `file`, updating the
+    /// per-bucket byte cache in O(new unresolved in `file`).
+    pub fn replace_file_unresolved(&mut self, file: String, rows: Vec<UnresolvedReference>) {
+        if let Some(old_bytes) = self.unresolved_bucket_bytes.remove(&file) {
+            self.total_unresolved_bucket_bytes =
+                self.total_unresolved_bucket_bytes.saturating_sub(old_bytes);
+        }
+        if rows.is_empty() {
+            self.unresolved_by_file.remove(&file);
+            return;
+        }
+        let bytes = estimate_unresolved_bucket_bytes(&file, &rows);
+        self.unresolved_bucket_bytes.insert(file.clone(), bytes);
+        self.total_unresolved_bucket_bytes =
+            self.total_unresolved_bucket_bytes.saturating_add(bytes);
+        self.unresolved_by_file.insert(file, rows);
+    }
+
+    /// Replace the index dependency list for `file`, updating the per-bucket
+    /// byte cache in O(deps in `file`).
+    pub fn replace_file_index_deps(&mut self, file: String, deps: Vec<u64>) {
+        if let Some(old_bytes) = self.index_deps_bucket_bytes.remove(&file) {
+            self.total_index_deps_bucket_bytes =
+                self.total_index_deps_bucket_bytes.saturating_sub(old_bytes);
+        }
+        let bytes = estimate_index_deps_bucket_bytes(&file, &deps);
+        self.index_deps_bucket_bytes.insert(file.clone(), bytes);
+        self.total_index_deps_bucket_bytes =
+            self.total_index_deps_bucket_bytes.saturating_add(bytes);
+        self.file_index_deps.insert(file, deps);
+    }
+
+    /// Replace the dedicated `EdgeKind::WiredTo` seam edge bucket and update
+    /// its cached byte size.
+    pub fn replace_seam_edges(&mut self, seam_edges: Vec<ResolvedEdge>) {
+        self.seam_edges_bytes = estimate_edges_slice_bytes(&seam_edges);
+        self.seam_edges = seam_edges;
+    }
+
+    fn unlink_reverse_targets(&mut self, source_file: &str) {
+        let Some(old_edges) = self.edges_by_file.get(source_file) else {
+            return;
+        };
+        let mut old_targets: BTreeSet<&str> = BTreeSet::new();
+        for edge in old_edges {
+            if edge.target_file != source_file {
+                old_targets.insert(edge.target_file.as_str());
+            }
+        }
+        for target in old_targets {
+            let remove_entry =
+                if let Some(sources) = self.incoming_sources_by_target.get_mut(target) {
+                    sources.remove(source_file);
+                    sources.is_empty()
+                } else {
+                    false
+                };
+            if remove_entry {
+                self.incoming_sources_by_target.remove(target);
+            }
+        }
+    }
+
+    /// Collect the scoped edges (`WiredTo` or `source_file ∈ affected`) in
+    /// canonical `edge_order` directly from the affected file buckets and
+    /// `seam_edges` without scanning untouched files.
+    pub fn scoped_edges_for(&self, affected: &BTreeSet<String>) -> Vec<ResolvedEdge> {
+        let affected_non_seam = affected
+            .iter()
+            .filter_map(|path| self.edges_by_file.get(path))
+            .flat_map(|bucket| bucket.iter().cloned());
+        if self.seam_edges.is_empty() {
+            affected_non_seam.collect()
+        } else {
+            merge_sorted_edges(affected_non_seam, self.seam_edges.iter().cloned())
+        }
+    }
+
+    /// Collect the scoped unresolved references (`source_file ∈ affected`) in
+    /// canonical `unresolved_order` directly from the affected file buckets.
+    pub fn scoped_unresolved_for(&self, affected: &BTreeSet<String>) -> Vec<UnresolvedReference> {
+        affected
+            .iter()
+            .filter_map(|path| self.unresolved_by_file.get(path))
+            .flat_map(|bucket| bucket.iter().cloned())
+            .collect()
+    }
+
+    /// Collect all edges incident to `affected` (`source_file ∈ affected` or
+    /// `target_file ∈ affected`) using `edges_by_file`,
+    /// `incoming_sources_by_target`, and `seam_edges` — O(incident edges), no
+    /// full-corpus scan.
+    pub fn incident_edges_for(&self, affected: &BTreeSet<String>) -> Vec<ResolvedEdge> {
+        let mut out = Vec::new();
+        for path in affected {
+            if let Some(bucket) = self.edges_by_file.get(path) {
+                out.extend(bucket.iter().cloned());
+            }
+        }
+        let mut external_sources: BTreeSet<&str> = BTreeSet::new();
+        for path in affected {
+            if let Some(sources) = self.incoming_sources_by_target.get(path) {
+                for src in sources {
+                    if !affected.contains(src) {
+                        external_sources.insert(src.as_str());
+                    }
+                }
+            }
+        }
+        for src in external_sources {
+            if let Some(bucket) = self.edges_by_file.get(src) {
+                for edge in bucket {
+                    if affected.contains(&edge.target_file) {
+                        out.push(edge.clone());
+                    }
+                }
+            }
+        }
+        for edge in &self.seam_edges {
+            if affected.contains(&edge.source_file) || affected.contains(&edge.target_file) {
+                out.push(edge.clone());
+            }
+        }
+        out
+    }
+
+    /// Collect all edges incident to `affected` plus all non-incident
+    /// cross-file `EdgeKind::Imports` edges so `update_precomputed_intel_incremental`
+    /// can recompute `circular_imports` accurately when imports changed without
+    /// cloning untouched non-import edges.
+    pub fn incident_and_import_edges_for(&self, affected: &BTreeSet<String>) -> Vec<ResolvedEdge> {
+        let mut out = self.incident_edges_for(affected);
+        for (source_file, bucket) in &self.edges_by_file {
+            if affected.contains(source_file) {
+                continue;
+            }
+            for edge in bucket {
+                if edge.edge_kind == EdgeKind::Imports
+                    && edge.source_file != edge.target_file
+                    && !affected.contains(&edge.target_file)
+                {
+                    out.push(edge.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Serialize a snapshot from borrowed slices without cloning `edges` or `unresolved`.
@@ -714,15 +1023,36 @@ impl ResolutionStateSnapshot {
     ) -> Result<Vec<u8>, String> {
         #[derive(Serialize)]
         struct Borrowed<'a> {
-            edges: &'a [ResolvedEdge],
-            unresolved: &'a [UnresolvedReference],
+            edges_by_file: BTreeMap<&'a str, Vec<&'a ResolvedEdge>>,
+            seam_edges: Vec<&'a ResolvedEdge>,
+            unresolved_by_file: BTreeMap<&'a str, Vec<&'a UnresolvedReference>>,
             file_index_deps: &'a BTreeMap<String, Vec<u64>>,
             seam_state: super::seams::SeamIndexState,
             usage: ResolutionBudgetUsage,
         }
+        let mut edges_by_file: BTreeMap<&str, Vec<&ResolvedEdge>> = BTreeMap::new();
+        let mut seam_edges: Vec<&ResolvedEdge> = Vec::new();
+        for edge in edges {
+            if edge.edge_kind == EdgeKind::WiredTo {
+                seam_edges.push(edge);
+            } else {
+                edges_by_file
+                    .entry(edge.source_file.as_str())
+                    .or_default()
+                    .push(edge);
+            }
+        }
+        let mut unresolved_by_file: BTreeMap<&str, Vec<&UnresolvedReference>> = BTreeMap::new();
+        for row in unresolved {
+            unresolved_by_file
+                .entry(row.source_file.as_str())
+                .or_default()
+                .push(row);
+        }
         let borrowed = Borrowed {
-            edges,
-            unresolved,
+            edges_by_file,
+            seam_edges,
+            unresolved_by_file,
             file_index_deps,
             seam_state: super::seams::SeamIndexState::from_extractions(extractions),
             usage,
@@ -746,8 +1076,10 @@ impl ResolutionStateSnapshot {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut cursor = bytes;
         super::bincodec::verify_sidecar_header(&mut cursor, RESOLUTION_STATE_MAGIC)?;
-        super::bincodec::from_reader(cursor)
-            .map_err(|e| format!("resolution state snapshot decode failed: {e}"))
+        let mut snapshot: Self = super::bincodec::from_reader(cursor)
+            .map_err(|e| format!("resolution state snapshot decode failed: {e}"))?;
+        snapshot.rebuild_derived_indexes();
+        Ok(snapshot)
     }
 
     /// Return the sorted list of unchanged files whose recorded index bucket
@@ -772,37 +1104,74 @@ impl ResolutionStateSnapshot {
         out
     }
 
-    /// Move `edges` and `unresolved` out of this snapshot into a [`ResolutionResult`]
-    /// without cloning. Call after persisting the snapshot to disk.
+    /// Flatten `edges_by_file` + `seam_edges` and `unresolved_by_file` into a
+    /// [`ResolutionResult`] in deterministic canonical emission order without
+    /// cloning. Call after persisting the snapshot to disk.
     pub fn into_resolution_result(self, resolver: &Resolver) -> ResolutionResult {
+        let non_seam = self.edges_by_file.into_values().flatten();
+        let edges = if self.seam_edges.is_empty() {
+            non_seam.collect()
+        } else {
+            merge_sorted_edges(non_seam, self.seam_edges.into_iter())
+        };
+        let unresolved = self.unresolved_by_file.into_values().flatten().collect();
         ResolutionResult {
-            edges: self.edges,
+            edges,
             receiver_types: resolver.materialize_receiver_types(),
             reexport_chains: resolver.reexport_chains.as_untracked().clone(),
-            unresolved: self.unresolved,
+            unresolved,
         }
     }
 
-    /// Temporarily move `edges` and `unresolved` out of this snapshot into a
-    /// [`ResolutionResult`] without cloning, to be moved back via
+    /// Temporarily flatten `edges_by_file` + `seam_edges` and
+    /// `unresolved_by_file` out of this snapshot into a [`ResolutionResult`] in
+    /// canonical emission order without cloning, to be moved back via
     /// [`Self::restore_from_resolution_result`].
     ///
     /// Leaves `receiver_types` and `reexport_chains` empty because storage and
     /// analysis passes do not read them.
     pub fn take_resolution_result(&mut self) -> ResolutionResult {
+        let edges_by_file = std::mem::take(&mut self.edges_by_file);
+        let seam_edges = std::mem::take(&mut self.seam_edges);
+        let unresolved_by_file = std::mem::take(&mut self.unresolved_by_file);
+        let non_seam = edges_by_file.into_values().flatten();
+        let edges = if seam_edges.is_empty() {
+            non_seam.collect()
+        } else {
+            merge_sorted_edges(non_seam, seam_edges.into_iter())
+        };
+        let unresolved = unresolved_by_file.into_values().flatten().collect();
         ResolutionResult {
-            edges: std::mem::take(&mut self.edges),
+            edges,
             receiver_types: BTreeMap::new(),
             reexport_chains: BTreeMap::new(),
-            unresolved: std::mem::take(&mut self.unresolved),
+            unresolved,
         }
     }
 
-    /// Move `edges` and `unresolved` back from a [`ResolutionResult`] created
-    /// by [`Self::take_resolution_result`].
+    /// Re-partition `edges` and `unresolved` back from a [`ResolutionResult`]
+    /// created by [`Self::take_resolution_result`].
     pub fn restore_from_resolution_result(&mut self, result: ResolutionResult) {
-        self.edges = result.edges;
-        self.unresolved = result.unresolved;
+        self.edges_by_file.clear();
+        self.seam_edges.clear();
+        for edge in result.edges {
+            if edge.edge_kind == EdgeKind::WiredTo {
+                self.seam_edges.push(edge);
+            } else {
+                self.edges_by_file
+                    .entry(edge.source_file.clone())
+                    .or_default()
+                    .push(edge);
+            }
+        }
+        self.unresolved_by_file.clear();
+        for row in result.unresolved {
+            self.unresolved_by_file
+                .entry(row.source_file.clone())
+                .or_default()
+                .push(row);
+        }
+        self.rebuild_derived_indexes();
     }
 }
 
@@ -1832,27 +2201,37 @@ impl Resolver {
         // limit sends the caller to a full resolve.
         prior_state.usage = prior_state.usage.plus(delta_budget).within(&limits)?;
 
-        let mut removed_or_target: BTreeSet<&str> = BTreeSet::new();
         for path in deleted_paths {
-            removed_or_target.insert(path.as_str());
-            prior_state.file_index_deps.remove(path);
-        }
-        for ext in &targets {
-            removed_or_target.insert(ext.file_path.as_str());
+            prior_state.remove_file(path);
         }
 
-        let mut new_edges: Vec<ResolvedEdge> = Vec::new();
-        let mut new_unresolved: Vec<UnresolvedReference> = Vec::new();
+        let mut new_edges_by_file: BTreeMap<String, Vec<ResolvedEdge>> = BTreeMap::new();
+        let mut new_unresolved_by_file: BTreeMap<String, Vec<UnresolvedReference>> =
+            BTreeMap::new();
         let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (ext, (file_edges, file_unresolved, file_packages, index_deps)) in
             targets.iter().zip(per_file)
         {
-            prior_state.file_index_deps.insert(
+            prior_state.replace_file_index_deps(
                 ext.file_path.clone(),
                 index_deps.into_iter().map(|(b, _)| b).collect(),
             );
-            new_edges.extend(file_edges);
-            new_unresolved.extend(file_unresolved);
+            new_edges_by_file.entry(ext.file_path.clone()).or_default();
+            for edge in file_edges {
+                new_edges_by_file
+                    .entry(edge.source_file.clone())
+                    .or_default()
+                    .push(edge);
+            }
+            new_unresolved_by_file
+                .entry(ext.file_path.clone())
+                .or_default();
+            for row in file_unresolved {
+                new_unresolved_by_file
+                    .entry(row.source_file.clone())
+                    .or_default()
+                    .push(row);
+            }
             for (package, files) in file_packages {
                 package_groups.entry(package).or_default().extend(files);
             }
@@ -1866,69 +2245,82 @@ impl Resolver {
                 "Go package star topology"
             };
             for file in files {
-                new_edges.push(ResolvedEdge::resolved(
-                    file.clone(),
-                    pkg_node.clone(),
-                    file,
-                    pkg_node.clone(),
-                    EdgeKind::MemberOf,
-                    Arc::new(Resolution::Structural {
-                        target_symbol: pkg_node.clone(),
-                        target_file: pkg_node.clone(),
-                    }),
-                    Some(reason.to_string()),
-                ));
+                new_edges_by_file
+                    .entry(file.clone())
+                    .or_default()
+                    .push(ResolvedEdge::resolved(
+                        file.clone(),
+                        pkg_node.clone(),
+                        file,
+                        pkg_node.clone(),
+                        EdgeKind::MemberOf,
+                        Arc::new(Resolution::Structural {
+                            target_symbol: pkg_node.clone(),
+                            target_file: pkg_node.clone(),
+                        }),
+                        Some(reason.to_string()),
+                    ));
             }
         }
 
         // Per-file contract `DependsOn` edges (synthetic `contract:` self-nodes
-        // are already present in `prior_state.edges` because manifests did not change).
-        self.emit_contract_edges_for_files(changed_extractions, &mut new_edges);
-        self.emit_contract_edges_for_files(invalidated_extractions, &mut new_edges);
+        // are already present in `prior_state.edges_by_file` because manifests
+        // did not change).
+        let mut contract_edges: Vec<ResolvedEdge> = Vec::new();
+        self.emit_contract_edges_for_files(changed_extractions, &mut contract_edges);
+        self.emit_contract_edges_for_files(invalidated_extractions, &mut contract_edges);
+        for edge in contract_edges {
+            new_edges_by_file
+                .entry(edge.source_file.clone())
+                .or_default()
+                .push(edge);
+        }
 
         // Inert-value rewrite for newly produced edges (any unchanged file whose
         // target flipped inert <-> callable was invalidated via `InertValues` bucket).
         if !self.inert_values.is_empty() {
-            for edge in new_edges.iter_mut() {
-                if edge.edge_kind == EdgeKind::Calls
-                    && self.inert_values.contains(edge.target_symbol.as_str())
-                {
-                    edge.edge_kind = EdgeKind::References;
+            for bucket in new_edges_by_file.values_mut() {
+                for edge in bucket.iter_mut() {
+                    if edge.edge_kind == EdgeKind::Calls
+                        && self.inert_values.contains(edge.target_symbol.as_str())
+                    {
+                        edge.edge_kind = EdgeKind::References;
+                    }
                 }
             }
+        }
+
+        // Sort, dedup, and replace ONLY the affected file buckets — O(affected),
+        // touching zero untouched file buckets.
+        for (file, mut bucket) in new_edges_by_file {
+            bucket.sort_by(edge_order);
+            bucket.dedup_by(|left, right| edges_equal(left, right));
+            debug_assert!(
+                self.dangling_swift_targets(&bucket).is_empty(),
+                "an edge targets a spelling that is no indexed symbol: {:?}",
+                self.dangling_swift_targets(&bucket)
+            );
+            prior_state.replace_file_edges(file, bucket);
+        }
+        for (file, mut bucket) in new_unresolved_by_file {
+            bucket.sort_by(unresolved_order);
+            prior_state.replace_file_unresolved(file, bucket);
         }
 
         // Update compact seam state and recompute all `EdgeKind::WiredTo` seam edges.
         prior_state
             .seam_state
             .apply_delta(changed_extractions, deleted_paths);
-        new_edges.extend(self.resolve_cross_language_seams_from_state(&prior_state.seam_state));
-
-        // Sort & dedup only the newly produced rows, then O(N + M) linear-merge
-        // with the already-sorted retained rows from `prior_state`.
-        sort_edges(&mut new_edges);
-        new_edges.dedup_by(|left, right| edges_equal(left, right));
-
-        sort_unresolved(&mut new_unresolved);
-
-        let old_edges = std::mem::take(&mut prior_state.edges);
-        let retained_edges = old_edges.into_iter().filter(|e| {
-            !removed_or_target.contains(e.source_file.as_str()) && e.edge_kind != EdgeKind::WiredTo
-        });
-        prior_state.edges = merge_sorted_edges(retained_edges, new_edges.into_iter());
-
-        let old_unresolved = std::mem::take(&mut prior_state.unresolved);
-        let retained_unresolved = old_unresolved
-            .into_iter()
-            .filter(|u| !removed_or_target.contains(u.source_file.as_str()));
-        prior_state.unresolved =
-            merge_sorted_unresolved(retained_unresolved, new_unresolved.into_iter());
-
+        let mut seam_edges = self.resolve_cross_language_seams_from_state(&prior_state.seam_state);
+        seam_edges.sort_by(edge_order);
+        seam_edges.dedup_by(|left, right| edges_equal(left, right));
         debug_assert!(
-            self.dangling_swift_targets(&prior_state.edges).is_empty(),
-            "an edge targets a spelling that is no indexed symbol: {:?}",
-            self.dangling_swift_targets(&prior_state.edges)
+            self.dangling_swift_targets(&seam_edges).is_empty(),
+            "a seam edge targets a spelling that is no indexed symbol: {:?}",
+            self.dangling_swift_targets(&seam_edges)
         );
+        prior_state.replace_seam_edges(seam_edges);
+
         Ok(prior_state.usage)
     }
 
@@ -5674,5 +6066,53 @@ pub(super) fn unresolved_order(
         &right.source_file,
         &right.source_symbol,
         &right.callee_name,
+    ))
+}
+
+/// Allocator block rounding matching `devmap-serve::heap_size::block` (8-byte
+/// header, 16-byte step).
+fn alloc_block(bytes: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    bytes.saturating_add(8).div_ceil(16).saturating_mul(16)
+}
+
+fn estimate_edges_slice_bytes(edges: &Vec<ResolvedEdge>) -> usize {
+    let vec_bytes = alloc_block(
+        edges
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ResolvedEdge>()),
+    );
+    edges.iter().fold(vec_bytes, |sum, edge| {
+        sum.saturating_add(alloc_block(edge.source_file.len()))
+            .saturating_add(alloc_block(edge.target_file.len()))
+            .saturating_add(alloc_block(edge.source_symbol.len()))
+            .saturating_add(alloc_block(edge.target_symbol.len()))
+            .saturating_add(edge.details.as_ref().map_or(0, |d| alloc_block(d.len())))
+    })
+}
+
+fn estimate_edge_bucket_bytes(file: &str, edges: &Vec<ResolvedEdge>) -> usize {
+    alloc_block(file.len()).saturating_add(estimate_edges_slice_bytes(edges))
+}
+
+fn estimate_unresolved_bucket_bytes(file: &str, rows: &Vec<UnresolvedReference>) -> usize {
+    let vec_bytes = alloc_block(
+        rows.capacity()
+            .saturating_mul(std::mem::size_of::<UnresolvedReference>()),
+    );
+    let base = alloc_block(file.len()).saturating_add(vec_bytes);
+    rows.iter().fold(base, |sum, row| {
+        sum.saturating_add(alloc_block(row.source_file.len()))
+            .saturating_add(alloc_block(row.source_symbol.len()))
+            .saturating_add(alloc_block(row.callee_name.len()))
+            .saturating_add(row.receiver.as_ref().map_or(0, |r| alloc_block(r.len())))
+    })
+}
+
+fn estimate_index_deps_bucket_bytes(file: &str, deps: &Vec<u64>) -> usize {
+    alloc_block(file.len()).saturating_add(alloc_block(
+        deps.capacity().saturating_mul(std::mem::size_of::<u64>()),
     ))
 }

@@ -188,6 +188,33 @@ fn symbol_sizes_bytes(sizes: &[SymbolSizeRecord]) -> usize {
     )
 }
 
+/// Heap bytes of [`SymbolSizeRecord`]s belonging to `affected` files.
+pub fn affected_symbol_sizes_bytes(
+    sizes: &[SymbolSizeRecord],
+    affected: &std::collections::BTreeSet<String>,
+) -> usize {
+    sizes
+        .iter()
+        .filter(|r| affected.contains(&r.file_path))
+        .fold(0usize, |total, record| {
+            let SymbolSizeRecord {
+                file_path,
+                symbol_name,
+                qualified_name,
+                kind: _,
+                span_start: _,
+                span_end: _,
+                is_exported: _,
+                body_nodes: _,
+                is_test_scoped: _,
+            } = record;
+            [file_path, symbol_name, qualified_name].into_iter().fold(
+                total.saturating_add(std::mem::size_of::<SymbolSizeRecord>()),
+                |total, text| total.saturating_add(block(text.len())),
+            )
+        })
+}
+
 /// Build [`SymbolSizeRecord`]s from extractions for [`devmap_analyze::compute_precomputed_intel`].
 pub fn build_symbol_sizes(extractions: &[Extraction]) -> Vec<SymbolSizeRecord> {
     let total_symbols: usize = extractions.iter().map(|e| e.symbols.len()).sum();
@@ -259,6 +286,10 @@ pub struct WarmWorkspaceStats {
     pub delta_resolutions: u64,
     pub incremental_analyses: u64,
     pub full_fallbacks: u64,
+    /// Number of full-heap `WarmWorkspaceEntry::measure()` walks performed.
+    pub full_measures: u64,
+    /// Number of O(affected) incremental size updates that bypassed full-heap measurement.
+    pub incremental_size_updates: u64,
     pub entries: usize,
     pub estimated_bytes: usize,
 }
@@ -274,6 +305,8 @@ struct CacheInner {
     delta_resolutions: u64,
     incremental_analyses: u64,
     full_fallbacks: u64,
+    full_measures: u64,
+    incremental_size_updates: u64,
 }
 
 /// Thread-safe, memory-bounded, idle-evicting cache of warm workspace state
@@ -334,11 +367,19 @@ impl WarmWorkspaceCache {
         }
     }
 
-    /// Measure the state of a generation just committed and [`Self::put`] it.
+    /// Measure the state of a generation just committed (if not already
+    /// incrementally sized in O(affected files)) and [`Self::put`] it.
     /// With caching disabled nothing is measured.
     pub fn retain(&self, mut entry: WarmWorkspaceEntry) -> bool {
         if self.config.memory_cap_bytes != 0 {
-            entry.estimated_bytes = entry.measure();
+            if entry.estimated_bytes == 0 {
+                entry.estimated_bytes = entry.measure();
+                let mut inner = crate::lock_recover(&self.inner);
+                inner.full_measures = inner.full_measures.saturating_add(1);
+            } else {
+                let mut inner = crate::lock_recover(&self.inner);
+                inner.incremental_size_updates = inner.incremental_size_updates.saturating_add(1);
+            }
         }
         self.put(entry)
     }
@@ -432,6 +473,8 @@ impl WarmWorkspaceCache {
             delta_resolutions: inner.delta_resolutions,
             incremental_analyses: inner.incremental_analyses,
             full_fallbacks: inner.full_fallbacks,
+            full_measures: inner.full_measures,
+            incremental_size_updates: inner.incremental_size_updates,
             entries: inner.entries.len(),
             estimated_bytes: inner.total_bytes,
         }

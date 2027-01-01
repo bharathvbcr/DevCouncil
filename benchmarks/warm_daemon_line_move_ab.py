@@ -219,6 +219,28 @@ def stop_daemon(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
 
 
+def extract_stage_timings(payload: dict) -> dict[str, float]:
+    """Extract top-level, nested persist sub-stages, and hidden post-stage overhead."""
+    timings = payload.get("timings") or {}
+    total = float(timings.get("total_seconds") or 0.0)
+    stages = timings.get("stages") or []
+    out: dict[str, float] = {"total_seconds": total}
+    top_sum = 0.0
+    for st in stages:
+        name = st.get("stage")
+        secs = float(st.get("seconds") or 0.0)
+        if name:
+            out[name] = secs
+            top_sum += secs
+        for sub in st.get("sub") or []:
+            sub_name = sub.get("stage")
+            sub_secs = float(sub.get("seconds") or 0.0)
+            if sub_name:
+                out[sub_name] = sub_secs
+    out["hidden_post_stage_overhead"] = max(0.0, total - top_sum)
+    return out
+
+
 def summarize(values: list[float]) -> dict:
     lo = min(values)
     hi = max(values)
@@ -305,6 +327,7 @@ def main() -> int:
             resting_rss_kb_samples.append(rss_after_cold)
 
         warm_times: list[float] = []
+        warm_stage_samples: dict[str, list[float]] = {}
         uncached_times: list[float] = []
 
         # 3. Interleaved ABBA rounds on line-moving edits.
@@ -323,6 +346,8 @@ def main() -> int:
                     if not payload.get("delta_resolution"):
                         raise RuntimeError(f"expected delta_resolution=true, got: {payload}")
                     warm_times.append(dt)
+                    for k, v in extract_stage_timings(payload).items():
+                        warm_stage_samples.setdefault(k, []).append(v)
                     round_results["warm"] = payload
                     time.sleep(0.15)
                     rss = read_proc_kb(daemon_proc.pid, "VmRSS")
@@ -380,6 +405,9 @@ def main() -> int:
         noise_floor_pct = (aa_diff_s / aa_mean * 100.0) if aa_mean > 0 else 0.0
 
         warm_summary = summarize(warm_times)
+        warm_stage_summary = {
+            stage: summarize(vals) for stage, vals in sorted(warm_stage_samples.items())
+        }
         uncached_summary = summarize(uncached_times)
         speedup_min = uncached_summary["min"] / warm_summary["min"] if warm_summary["min"] > 0 else 0.0
         speedup_med = uncached_summary["median"] / warm_summary["median"] if warm_summary["median"] > 0 else 0.0
@@ -401,6 +429,7 @@ def main() -> int:
                 "speedup_min": round(speedup_min, 2),
                 "speedup_median": round(speedup_med, 2),
             },
+            "warm_daemon_stage_seconds": warm_stage_summary,
             "noise_floor": {
                 "aa_diff_ms": round(aa_diff_s * 1000.0, 2),
                 "aa_diff_pct": round(noise_floor_pct, 2),

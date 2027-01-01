@@ -34,17 +34,47 @@ impl ResolutionMeter {
     /// counted yet.
     pub fn state_snapshot(&mut self, snapshot: &ResolutionStateSnapshot) -> usize {
         let ResolutionStateSnapshot {
-            edges,
-            unresolved,
+            edges_by_file,
+            seam_edges,
+            unresolved_by_file,
             file_index_deps,
             seam_state,
             usage: _,
+            incoming_sources_by_target,
+            edge_bucket_bytes,
+            seam_edges_bytes: _,
+            unresolved_bucket_bytes,
+            index_deps_bucket_bytes,
+            total_edge_bucket_bytes: _,
+            total_unresolved_bucket_bytes: _,
+            total_index_deps_bucket_bytes: _,
         } = snapshot;
+        let edges_by_file_bytes = edges_by_file.iter().fold(
+            crate::heap_size::grown_block(
+                edges_by_file
+                    .len()
+                    .saturating_mul(size_of::<(String, Vec<ResolvedEdge>)>()),
+            ),
+            |sum, (file, bucket)| total([sum, block(file.len()), self.edges(bucket)]),
+        );
+        let unresolved_by_file_bytes = unresolved_by_file.iter().fold(
+            crate::heap_size::grown_block(unresolved_by_file.len().saturating_mul(size_of::<(
+                String,
+                Vec<UnresolvedReference>,
+            )>(
+            ))),
+            |sum, (file, bucket)| total([sum, block(file.len()), self.unresolved(bucket)]),
+        );
         total([
-            self.edges(edges),
-            self.unresolved(unresolved),
+            edges_by_file_bytes,
+            self.edges(seam_edges),
+            unresolved_by_file_bytes,
             heap_bytes(file_index_deps),
             heap_bytes(seam_state),
+            heap_bytes(incoming_sources_by_target),
+            heap_bytes(edge_bucket_bytes),
+            heap_bytes(unresolved_bucket_bytes),
+            heap_bytes(index_deps_bucket_bytes),
         ])
     }
 
@@ -213,13 +243,13 @@ mod tests {
                 None,
             )
         };
-        ResolutionStateSnapshot {
-            edges: resolutions.iter().map(edge).collect(),
-            unresolved: Vec::new(),
-            file_index_deps: BTreeMap::new(),
-            seam_state: Default::default(),
-            usage: Default::default(),
-        }
+        ResolutionStateSnapshot::from_full_resolve(
+            &[],
+            resolutions.iter().map(edge).collect(),
+            Vec::new(),
+            BTreeMap::new(),
+            Default::default(),
+        )
     }
 
     fn measured(resolutions: &[Arc<Resolution>]) -> usize {
