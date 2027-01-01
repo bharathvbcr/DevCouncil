@@ -40,6 +40,15 @@ pub const UNFINISHED_LINE_GRACE: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const UNFINISHED_LINE_POLL: Duration = Duration::from_millis(1);
 
+/// How long an append waits for the lock of the day file. A writer holds it
+/// while it looks at the end of the file and writes its line, so that another
+/// one never takes a line in progress for one that was left unfinished: on a
+/// busy machine a write can take longer than [`UNFINISHED_LINE_GRACE`]. Without
+/// the lock in this time, or on a file system that has none, the grace alone
+/// decides.
+#[cfg(unix)]
+const DAY_FILE_LOCK_WAIT: Duration = Duration::from_secs(2);
+
 /// Why a store stopped recording, as [`Appended::Dropped`] and
 /// [`StoreStatus::stopped`] spell it.
 pub const STOPPED_STORE_OVER_CAP: &str = "store_over_cap";
@@ -285,6 +294,7 @@ impl Store {
             }
             return Err(error);
         }
+        let locked = lock_within(&file, DAY_FILE_LOCK_WAIT);
         // An earlier short write can have left half a line; ours starts on its own.
         let (len, unfinished) = settled_end(&file, self.line_grace)?;
         let framed_len = framed_len + u64::from(unfinished);
@@ -309,6 +319,11 @@ impl Store {
                 ),
             ));
         }
+        // The line is whole for every reader now; the disk is not worth a wait
+        // to the next writer. Closing the file would release the lock as well.
+        if locked {
+            file.unlock()?;
+        }
         file.sync_all()?;
         state.store_bytes = Some(store_bytes.saturating_add(framed_len));
         Ok(Appended::Written)
@@ -325,6 +340,22 @@ impl Store {
             io::ErrorKind::Unsupported,
             "caller records need Unix file modes, which this platform does not offer",
         ))
+    }
+}
+
+/// Takes the lock of `file`, waiting at most `wait` for it, and says whether it
+/// did. See [`DAY_FILE_LOCK_WAIT`].
+#[cfg(unix)]
+fn lock_within(file: &std::fs::File, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(UNFINISHED_LINE_POLL);
+            }
+            Err(_) => return false,
+        }
     }
 }
 
@@ -452,6 +483,40 @@ mod tests {
             fs::read_to_string(held.day()).expect("read"),
             "AAABBB\nours\n"
         );
+    }
+
+    /// A writer that is slow in the middle of its line, longer than the grace,
+    /// holds the file's lock, so ours waits for it instead of splitting it.
+    #[test]
+    fn a_writer_that_holds_the_lock_is_waited_for() {
+        let held = Held::new("locked");
+        let mut other = held.half_written_line("AAA");
+        other.lock().expect("lock");
+        let store = Store::new(held.dir()).expect("store");
+        let ours = std::thread::spawn(move || store.append(DAY, b"ours").expect("append"));
+        std::thread::sleep(4 * UNFINISHED_LINE_GRACE);
+        other.write_all(b"BBB\n").expect("the rest");
+        other.unlock().expect("unlock");
+        assert_eq!(ours.join().expect("join"), Appended::Written);
+        assert_eq!(
+            fs::read_to_string(held.day()).expect("read"),
+            "AAABBB\nours\n"
+        );
+    }
+
+    /// The lock is a courtesy between writers: one that never lets go delays a
+    /// record and does not stop it.
+    #[test]
+    fn a_lock_that_is_never_released_does_not_stop_recording() {
+        let held = Held::new("stuck");
+        let other = held.half_written_line("AAA\n");
+        other.lock().expect("lock");
+        let store = Store::new(held.dir()).expect("store");
+        assert_eq!(
+            store.append(DAY, b"ours").expect("append"),
+            Appended::Written
+        );
+        assert_eq!(fs::read_to_string(held.day()).expect("read"), "AAA\nours\n");
     }
 
     #[test]

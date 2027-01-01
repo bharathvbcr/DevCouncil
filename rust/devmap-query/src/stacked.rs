@@ -65,7 +65,9 @@ use crate::artifacts::write_atomic;
 use crate::cas::{blake3_hash, CAS_TOMBSTONE};
 use crate::engine::traversal::node_id_of;
 use crate::overlay::CAS_REFUSED_PREFIX;
-use crate::overlay::{ChangedPathEnd, OverlayEdge, PathEnd, RoaringBitmap, WorktreeOverlay};
+use crate::overlay::{
+    ChangedPathEnd, OverlayEdge, PathEnd, RoaringBitmap, UnreadFile, WorktreeOverlay,
+};
 
 /// `(generation, repository root, [(path, language)])`: the file list a scope resolves against.
 pub type ScopeInputs = (u32, Option<String>, Vec<(String, String)>);
@@ -10104,8 +10106,6 @@ fn sha256_str_hex(text: &str) -> String {
 }
 
 const MAX_CONFLICT_DELTA_FILES: usize = 10_000;
-#[cfg(feature = "parse")]
-const MAX_CONFLICT_DELTA_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConflictDeltaKind {
@@ -10123,6 +10123,7 @@ struct ChangedPath {
     kind: ConflictDeltaKind,
     was_submodule: bool,
     is_submodule: bool,
+    is_link: bool,
     /// The new side has nothing at the path. A source file replaced by a
     /// submodule is `Deleted` too, but not removed.
     removed: bool,
@@ -10163,9 +10164,11 @@ fn parse_raw_diff(stdout: &[u8]) -> Vec<(String, ChangedPath)> {
     let mut out = Vec::new();
     let mut fields = stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
     while let (Some(entry), Some(path)) = (fields.next(), fields.next()) {
-        let (Ok(entry), Ok(path)) = (std::str::from_utf8(entry), std::str::from_utf8(path)) else {
+        let Ok(entry) = std::str::from_utf8(entry) else {
             continue;
         };
+        // A name that is not UTF-8 finds no file below, which is better than none.
+        let path = String::from_utf8_lossy(path);
         let columns: Vec<&str> = entry.trim_start_matches(':').split(' ').collect();
         let &[old_mode, new_mode, old_blob, new_blob, status] = columns.as_slice() else {
             continue;
@@ -10186,6 +10189,7 @@ fn parse_raw_diff(stdout: &[u8]) -> Vec<(String, ChangedPath)> {
             kind,
             was_submodule: old_mode == SUBMODULE,
             is_submodule: new_mode == SUBMODULE,
+            is_link: new_mode == "120000",
             removed: status == "D",
             old_blob: blob(old_blob),
             new_blob: blob(new_blob),
@@ -10205,10 +10209,57 @@ thread_local! {
 #[cfg(feature = "parse")]
 enum TargetFile {
     Text(String),
-    /// It holds no source.
-    Binary,
-    /// It is too large, no file, or not UTF-8, or git failed.
+    /// It is no file, not UTF-8 or larger than git may answer, or git failed.
     Unreadable,
+}
+
+/// Whether the name of a file says that it declares functions or types. Prose,
+/// data and pictures do not.
+fn is_code(path: &str) -> bool {
+    use devmap_extract::languages::{
+        capabilities_for_language, detect_language, liveness_unit_for_language, Capability,
+        LivenessUnit,
+    };
+    let language = detect_language(Path::new(path));
+    liveness_unit_for_language(language) != LivenessUnit::Data
+        || capabilities_for_language(language).contains(Capability::Calls)
+}
+
+/// Why `file` can declare more than `parsed` says, or `None` when it cannot. A
+/// readable text is never unknown by this alone: see [`NewNames::add_unread`].
+#[cfg(feature = "parse")]
+fn unread_cause(
+    path: &str,
+    is_link: bool,
+    file: &TargetFile,
+    parsed: Option<&Extraction>,
+) -> Option<&'static str> {
+    use devmap_extract::model::ParseOutcome;
+    if !is_code(path) {
+        return None;
+    }
+    let (TargetFile::Text(_), Some(parsed)) = (file, parsed) else {
+        return Some("it is no text that could be read");
+    };
+    if is_link {
+        return Some("it is a link");
+    }
+    match &parsed.parse_outcome {
+        ParseOutcome::Clean => None,
+        // An error without a name in it hides no declaration.
+        ParseOutcome::Partial {
+            error_ranges,
+            nameless_ranges,
+        } if error_ranges
+            .iter()
+            .all(|range| nameless_ranges.contains(range)) =>
+        {
+            None
+        }
+        // A minified bundle, which is no source that anyone edits.
+        ParseOutcome::Skipped { .. } => None,
+        _ => Some("it could not be parsed in full"),
+    }
 }
 
 #[cfg(feature = "parse")]
@@ -10235,9 +10286,6 @@ fn read_target_file(git_dir: &Path, is_worktree: bool, target: &str, rel_path: &
         return TargetFile::Unreadable;
     };
     if bytes.contains(&0) {
-        return TargetFile::Binary;
-    }
-    if bytes.len() > MAX_CONFLICT_DELTA_FILE_BYTES {
         return TargetFile::Unreadable;
     }
     String::from_utf8(bytes).map_or(TargetFile::Unreadable, TargetFile::Text)
@@ -10456,7 +10504,7 @@ pub(crate) struct Unlocated {
     pub(crate) cause: String,
 }
 
-fn add_unlocated(gaps: &mut Vec<Unlocated>, files: BTreeSet<String>, cause: String) {
+pub(crate) fn add_unlocated(gaps: &mut Vec<Unlocated>, files: BTreeSet<String>, cause: String) {
     match gaps.iter_mut().find(|known| known.cause == cause) {
         Some(known) => known.files.extend(files),
         None => gaps.push(Unlocated { files, cause }),
@@ -10576,9 +10624,8 @@ pub(crate) struct BaseHistory<'a> {
     policy: devmap_extract::languages::PathPolicy,
     changes: HashMap<String, std::result::Result<BaseChanges, String>>,
     renames: HashMap<String, std::result::Result<Renames, String>>,
-    /// The last part of the names a file of a merge base declares, by both.
-    /// `None` for source that could not be read.
-    names_at_fork: HashMap<(String, String), Option<HashSet<String>>>,
+    /// What a file of a merge base declares, by both.
+    names_at_fork: HashMap<(String, String), Arc<HashSet<String>>>,
 }
 
 impl<'a> BaseHistory<'a> {
@@ -10608,28 +10655,33 @@ impl<'a> BaseHistory<'a> {
     }
 
     /// The names `path` declares at `merge_base`, read once for all targets.
-    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> Option<&HashSet<String>> {
+    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> &Arc<HashSet<String>> {
         let key = (merge_base.to_string(), path.to_string());
         if !self.names_at_fork.contains_key(&key) {
             #[cfg(feature = "parse")]
-            let names = match read_target_file(self.repo_root, false, merge_base, path) {
-                TargetFile::Text(text) => {
-                    let parsed = devmap_extract::extract_file(path, &text);
-                    Some(
-                        declared_names(&text, &parsed)
-                            .keys()
-                            .map(|name| crate::overlay::symbol_leaf_name(name).to_string())
-                            .collect(),
-                    )
+            let names = {
+                let file = read_target_file(self.repo_root, false, merge_base, path);
+                let mut names = HashSet::new();
+                if let TargetFile::Text(text) = &file {
+                    let leaf = |name: &str| crate::overlay::symbol_leaf_name(name).to_string();
+                    let parsed = devmap_extract::extract_file(path, text);
+                    names.extend(declared_names(text, &parsed).keys().map(|name| leaf(name)));
+                    if unread_cause(path, false, &file, Some(&parsed)).is_some() {
+                        let more = devmap_extract::fallback::scan_declarations(path, text);
+                        // Many files share the package they belong to.
+                        let own = |symbol: &&devmap_extract::model::ExtractedSymbol| {
+                            symbol.kind != SymbolKind::Module
+                        };
+                        names.extend(more.symbols.iter().filter(own).map(|s| leaf(&s.name)));
+                    }
                 }
-                TargetFile::Binary => Some(HashSet::new()),
-                TargetFile::Unreadable => None,
+                names
             };
             #[cfg(not(feature = "parse"))]
-            let names = None;
-            self.names_at_fork.insert(key.clone(), names);
+            let names = HashSet::new();
+            self.names_at_fork.insert(key.clone(), Arc::new(names));
         }
-        self.names_at_fork[&key].as_ref()
+        &self.names_at_fork[&key]
     }
 
     fn is_source(&self, path: &str) -> bool {
@@ -10884,9 +10936,8 @@ fn parse_renames(stdout: &[u8]) -> HashMap<String, String> {
     let mut fields = stdout.split(|&b| b == 0).filter(|field| !field.is_empty());
     let mut renamed = HashMap::new();
     while let (Some(_score), Some(old), Some(new)) = (fields.next(), fields.next(), fields.next()) {
-        if let (Ok(old), Ok(new)) = (std::str::from_utf8(old), std::str::from_utf8(new)) {
-            renamed.insert(old.to_string(), new.to_string());
-        }
+        let [old, new] = [old, new].map(String::from_utf8_lossy);
+        renamed.insert(old.into_owned(), new.into_owned());
     }
     renamed
 }
@@ -10922,7 +10973,16 @@ fn old_side_hunks(
     rel_path: &str,
     target_path: &str,
 ) -> Option<Vec<crate::overlay::OldSideHunk>> {
-    let mut args = vec!["diff", "--unified=0", "--no-color"];
+    // A repository can have git answer for its source with "Binary files differ" or
+    // with the output of a program, which say nothing about lines.
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--text",
+        "--unified=0",
+        "--no-color",
+    ];
     let old_file = format!("{merge_base}:{rel_path}");
     if is_worktree && target_path != rel_path {
         // Git lists no file that is not in the index, but compares one it is given.
@@ -10968,6 +11028,13 @@ fn symbols_of_text(graph_path: &str, extraction: &Extraction) -> BTreeSet<String
         names.insert(graph_path.to_string());
     }
     names
+}
+
+/// Whether the extractor gave no answer for source: it was too large, say.
+#[cfg(feature = "parse")]
+fn is_unparsed(path: &str, extraction: &Extraction) -> bool {
+    use devmap_extract::model::ParseOutcome;
+    is_code(path) && matches!(extraction.parse_outcome, ParseOutcome::Failed { .. })
 }
 
 /// The names of the symbols `hunks` changed in a file the graph does not have,
@@ -11053,6 +11120,11 @@ fn extension_of(path: &str) -> &str {
     file.rsplit_once('.').map_or("", |(_, extension)| extension)
 }
 
+/// How many different words of files that were not parsed in full are kept for one
+/// target. What is beyond counts as not read.
+#[cfg(feature = "parse")]
+const MAX_WORDS_SEARCHED: usize = 1 << 20;
+
 /// What a target wrote next to a deletion or a move that the base holds as well:
 /// the names its files declare that they did not before. It is filled from the
 /// texts the collection reads and parses anyway.
@@ -11061,8 +11133,8 @@ fn extension_of(path: &str) -> &str {
 struct NewNames {
     /// Whether the target wrote a file the base does not hold.
     has_own_file: bool,
-    /// One of these files could not be read.
-    is_partial: bool,
+    /// Those of them that can declare more than is known.
+    unread: BTreeMap<String, UnreadFile>,
     /// The last part of every name the deleted files declared, by their extension.
     deleted: HashMap<String, HashSet<String>>,
     declared: BTreeSet<String>,
@@ -11073,7 +11145,14 @@ struct NewNames {
 
 impl NewNames {
     #[cfg(feature = "parse")]
-    fn add(&mut self, path: &str, before: Option<(&str, &Extraction)>, now: (&str, &Extraction)) {
+    fn add(
+        &mut self,
+        path: &str,
+        is_link: bool,
+        before: Option<(&str, &Extraction)>,
+        file: &TargetFile,
+        parsed: Option<&Extraction>,
+    ) {
         fn new_in(
             before: Option<(&str, &Extraction)>,
             now: (&str, &Extraction),
@@ -11085,6 +11164,13 @@ impl NewNames {
                 .filter(move |(name, count)| *count > before.get(name).copied().unwrap_or(0))
                 .map(|(name, _)| name)
         }
+        if let Some(cause) = unread_cause(path, is_link, file, parsed) {
+            self.add_unread(path, is_link, file, cause);
+        }
+        let (TargetFile::Text(text), Some(parsed)) = (file, parsed) else {
+            return;
+        };
+        let now = (text.as_str(), parsed);
         self.declared.extend(new_in(before, now));
         if self.deleted.is_empty() {
             return;
@@ -11093,6 +11179,7 @@ impl NewNames {
             .0
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .collect();
+        let mut is_too_large = false;
         for (extension, deleted) in &self.deleted {
             let holds_one = extension_of(path) != extension
                 && deleted.iter().any(|name| {
@@ -11109,6 +11196,9 @@ impl NewNames {
             let before =
                 before.map(|(text, _)| (text, devmap_extract::extract_file(&as_deleted, text)));
             let parsed = devmap_extract::extract_file(&as_deleted, now.0);
+            if is_unparsed(&as_deleted, &parsed) {
+                is_too_large = true;
+            }
             let names = new_in(
                 before.as_ref().map(|(text, parsed)| (*text, parsed)),
                 (now.0, &parsed),
@@ -11118,37 +11208,90 @@ impl NewNames {
                 .or_default()
                 .extend(names.map(|name| crate::overlay::symbol_leaf_name(&name).to_string()));
         }
-    }
-
-    /// Whether the target kept a name that `deleted` declared, in a file of its
-    /// own, or why that is not known.
-    #[cfg(feature = "parse")]
-    fn keep_one_of(
-        &self,
-        deleted: &str,
-        names: Option<&HashSet<String>>,
-    ) -> std::result::Result<bool, String> {
-        let names = names.ok_or("it could not be read at the merge base")?;
-        let read_as = self.read_as.get(extension_of(deleted));
-        let is_kept = self
-            .declared
-            .iter()
-            .any(|name| names.contains(crate::overlay::symbol_leaf_name(name)))
-            || read_as.is_some_and(|read_as| !read_as.is_disjoint(names));
-        match is_kept || !self.is_partial || names.is_empty() {
-            true => Ok(is_kept),
-            false => Err("a file the target wrote could not be read".to_string()),
+        if is_too_large {
+            self.add_unread(path, is_link, file, "it is too large to parse");
         }
     }
 
-    #[cfg(not(feature = "parse"))]
-    fn keep_one_of(
-        &self,
-        _deleted: &str,
-        _names: Option<&HashSet<String>>,
-    ) -> std::result::Result<bool, String> {
-        Ok(true)
+    /// Records a file that was not parsed in full. What is readable in it decides
+    /// later whether it can declare a name two targets disagree about.
+    #[cfg(feature = "parse")]
+    fn add_unread(&mut self, path: &str, is_link: bool, file: &TargetFile, cause: &str) {
+        use crate::overlay::{hash_of, name_parts};
+        let known = self.unread.values().filter_map(|file| file.words.as_ref());
+        let room = MAX_WORDS_SEARCHED.saturating_sub(known.map(HashSet::len).sum());
+        let words = match file {
+            TargetFile::Text(text) if !is_link => {
+                let mut words = HashSet::new();
+                name_parts(text)
+                    .all(|part| {
+                        words.insert(hash_of(part));
+                        words.len() <= room
+                    })
+                    .then_some(words)
+            }
+            _ => None,
+        };
+        let cause = cause.to_string();
+        self.unread
+            .insert(path.to_string(), UnreadFile { cause, words });
     }
+
+    /// Whether the target kept a name that `deleted` declared, in a file of its
+    /// own that was read.
+    #[cfg(feature = "parse")]
+    fn keep_one_of(&self, deleted: &str, names: &HashSet<String>) -> bool {
+        let read_as = self.read_as.get(extension_of(deleted));
+        self.declared
+            .iter()
+            .any(|name| names.contains(crate::overlay::symbol_leaf_name(name)))
+            || read_as.is_some_and(|read_as| !read_as.is_disjoint(names))
+    }
+
+    #[cfg(not(feature = "parse"))]
+    fn keep_one_of(&self, _deleted: &str, _names: &HashSet<String>) -> bool {
+        true
+    }
+}
+
+/// What two targets leave open that share a path, where `ours` only repeats the
+/// base or `theirs` does: a name of that file, or a new one of `theirs`, can be in
+/// a file of `ours` that was not parsed in full. A new name that the parser misses
+/// in both is not found.
+pub(crate) fn unread_next_to_a_repeat(
+    ours: &crate::overlay::TargetConflictDelta,
+    theirs: &crate::overlay::TargetConflictDelta,
+) -> Option<Unlocated> {
+    if ours.unread_files.is_empty() {
+        return None;
+    }
+    let shared: BTreeSet<&String> = ours.shared_repeats(theirs).collect();
+    let first = *shared.first()?;
+    let gone = shared.iter().flat_map(|path| {
+        let names = [&ours.names_of_gone, &theirs.names_of_gone].map(|names| names.get(*path));
+        names.into_iter().flatten().flat_map(|names| names.iter())
+    });
+    let new = theirs.newly_declared.iter();
+    let names: HashSet<&str> = gone
+        .map(String::as_str)
+        .chain(new.map(|name| crate::overlay::symbol_leaf_name(name)))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let may_declare =
+        |file: &UnreadFile| file.words.is_none() || names.iter().any(|name| file.may_declare(name));
+    let found: BTreeMap<&String, &UnreadFile> = ours
+        .unread_files
+        .iter()
+        .filter(|(_, file)| may_declare(file))
+        .collect();
+    let cause = &found.values().next()?.cause;
+    Some(Unlocated {
+        files: BTreeSet::from([first.clone()]),
+        cause: format!(
+            "the target can declare its names in {}: {cause}",
+            name_some_files(found.keys().copied())
+        ),
+    })
 }
 
 /// Whether the graph has a node of `graph_path` or of a symbol in `rows`.
@@ -11248,30 +11391,29 @@ pub(crate) fn collect_target_dirty_nodes(
     if is_worktree {
         let diff_out = run_git_checked(git_dir, &[RAW_DIFF, &[&merge_base_sha, "--"]].concat())?;
         delta_map.extend(parse_raw_diff(&diff_out));
-        if let Ok(untracked) = run_git_checked(
+        let untracked = run_git_checked(
             git_dir,
             &["ls-files", "--others", "--exclude-standard", "-z"],
-        ) {
-            for raw in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-                if let Ok(p) = std::str::from_utf8(raw) {
-                    // Git ends only the path of another repository with a slash,
-                    // and adds that as a submodule.
-                    let repository = p.strip_suffix('/');
-                    let added = ChangedPath {
-                        kind: match repository {
-                            Some(_) => ConflictDeltaKind::Submodule,
-                            None => ConflictDeltaKind::Added,
-                        },
-                        was_submodule: false,
-                        is_submodule: repository.is_some(),
-                        removed: false,
-                        old_blob: None,
-                        new_blob: repository
-                            .and_then(|path| git_head_sha(&git_dir.join(path)).ok()),
-                    };
-                    delta_map.insert(repository.unwrap_or(p).to_string(), added);
-                }
-            }
+        )?;
+        for raw in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let name = String::from_utf8_lossy(raw);
+            // Git ends only the path of another repository with a slash, and adds
+            // that as a submodule.
+            let repository = name.strip_suffix('/');
+            let added = ChangedPath {
+                kind: match repository {
+                    Some(_) => ConflictDeltaKind::Submodule,
+                    None => ConflictDeltaKind::Added,
+                },
+                was_submodule: false,
+                is_submodule: repository.is_some(),
+                is_link: fs::symlink_metadata(git_dir.join(&*name))
+                    .is_ok_and(|meta| meta.is_symlink()),
+                removed: false,
+                old_blob: None,
+                new_blob: repository.and_then(|path| git_head_sha(&git_dir.join(path)).ok()),
+            };
+            delta_map.insert(repository.unwrap_or(&name).to_string(), added);
         }
     } else {
         let diff_out = run_git_checked(
@@ -11371,13 +11513,13 @@ pub(crate) fn collect_target_dirty_nodes(
                 truncated = true;
                 break;
             }
-            if let Some(names) = history.names_at_fork(&merge_base_sha, path) {
-                new_names
-                    .deleted
-                    .entry(extension_of(path).to_string())
-                    .or_default()
-                    .extend(names.iter().cloned());
-            }
+            let at_fork = history.names_at_fork(&merge_base_sha, path);
+            new_names
+                .deleted
+                .entry(extension_of(path).to_string())
+                .or_default()
+                .extend(at_fork.iter().cloned());
+            delta.names_of_gone.insert(path.clone(), at_fork.clone());
         }
     }
     let changed_paths = deltas.iter().map(|(path, _)| path.clone()).collect();
@@ -11439,13 +11581,15 @@ pub(crate) fn collect_target_dirty_nodes(
             delta.added_files.insert(rel_path.clone());
             delta.path_ends.insert(rel_path.clone(), path_end);
             #[cfg(feature = "parse")]
-            match read_target_file(git_dir, is_worktree, target, &rel_path) {
-                TargetFile::Text(text) => {
-                    let parsed = extract_target_delta_for_added(&rel_path, &text, &mut delta);
-                    new_names.add(&rel_path, None, (&text, &parsed));
-                }
-                TargetFile::Binary => {}
-                TargetFile::Unreadable => new_names.is_partial = true,
+            {
+                let file = read_target_file(git_dir, is_worktree, target, &rel_path);
+                let parsed = match &file {
+                    TargetFile::Text(text) => {
+                        Some(extract_target_delta_for_added(&rel_path, text, &mut delta))
+                    }
+                    TargetFile::Unreadable => None,
+                };
+                new_names.add(&rel_path, change.is_link, None, &file, parsed.as_ref());
             }
             continue;
         }
@@ -11496,8 +11640,8 @@ pub(crate) fn collect_target_dirty_nodes(
             }
             let mut is_kept = Ok(false);
             if new_names.has_own_file {
-                let names = history.names_at_fork(&merge_base_sha, &rel_path);
-                is_kept = new_names.keep_one_of(&rel_path, names);
+                let at_fork = history.names_at_fork(&merge_base_sha, &rel_path);
+                is_kept = Ok(new_names.keep_one_of(&rel_path, at_fork));
             }
             if is_kept == Ok(false) && in_base == InBase::Deleted {
                 let moved = match &moved_by_target {
@@ -11559,21 +11703,26 @@ pub(crate) fn collect_target_dirty_nodes(
             .as_deref()
             .map(devmap_extract::source_identity_bytes);
         let base_is_binary = base_blob.as_deref().is_some_and(|bytes| bytes.contains(&0));
+        let is_utf_16 = base_blob
+            .as_deref()
+            .is_some_and(|bytes| matches!(bytes, [0xff, 0xfe, ..] | [0xfe, 0xff, ..]));
         let base_source_opt = base_blob
             .filter(|_| !base_is_binary)
             .and_then(|bytes| String::from_utf8(bytes).ok());
 
         #[cfg(feature = "parse")]
-        let (target_source_opt, is_unreadable) =
-            match read_target_file(git_dir, is_worktree, target, &target_path) {
-                TargetFile::Text(text) => (Some(text), false),
-                TargetFile::Binary => (None, false),
-                TargetFile::Unreadable => (None, true),
-            };
+        let target_file = read_target_file(git_dir, is_worktree, target, &target_path);
+        #[cfg(feature = "parse")]
+        let target_source_opt = match &target_file {
+            TargetFile::Text(text) => Some(text.as_str()),
+            TargetFile::Unreadable => None,
+        };
+        #[cfg(feature = "parse")]
+        let mut parsed_alone: Option<Extraction> = None;
 
         #[cfg(feature = "parse")]
         let parsed_pair: Option<(Extraction, Extraction)> =
-            match (base_source_opt.as_deref(), target_source_opt.as_deref()) {
+            match (base_source_opt.as_deref(), target_source_opt) {
                 (Some(base_source), Some(target_source)) => {
                     let base_ext = devmap_extract::extract_file(&graph_path, base_source);
                     let target_ext = devmap_extract::extract_file(&graph_path, target_source);
@@ -11588,7 +11737,7 @@ pub(crate) fn collect_target_dirty_nodes(
                 (None, Some(target_source)) => {
                     let parsed =
                         extract_target_delta_for_added(&graph_path, target_source, &mut delta);
-                    new_names.add(&target_path, None, (target_source, &parsed));
+                    parsed_alone = Some(parsed);
                     None
                 }
                 _ => None,
@@ -11599,14 +11748,34 @@ pub(crate) fn collect_target_dirty_nodes(
             let is_own = target_path != rel_path
                 || history.base == merge_base_sha
                 || !history.holds(&merge_base_sha, git_dir, is_worktree, &rel_path, &change)?;
-            if let Some((before, now)) = parsed_pair.as_ref().filter(|_| is_own) {
-                let (old, new) = (
-                    base_source_opt.as_deref().unwrap_or_default(),
-                    target_source_opt.as_deref().unwrap_or_default(),
-                );
-                new_names.add(&target_path, Some((old, before)), (new, now));
+            if is_own {
+                let is_link = match target_path == rel_path {
+                    true => change.is_link,
+                    false => additions
+                        .get(&target_path)
+                        .is_some_and(|moved| moved.is_link),
+                };
+                // The pair is read as what the base has, which can be prose by now.
+                let reread = (detect(&graph_path) != detect(&target_path)).then(|| {
+                    let read = |text: &str| devmap_extract::extract_file(&target_path, text);
+                    (
+                        base_source_opt.as_deref().map(read),
+                        target_source_opt.map(read),
+                    )
+                });
+                let (before, now) = match &reread {
+                    Some((before, now)) => (before.as_ref(), now.as_ref()),
+                    None => (
+                        parsed_pair.as_ref().map(|(before, _)| before),
+                        parsed_pair
+                            .as_ref()
+                            .map(|(_, now)| now)
+                            .or(parsed_alone.as_ref()),
+                    ),
+                };
+                let before = base_source_opt.as_deref().zip(before);
+                new_names.add(&target_path, is_link, before, &target_file, now);
             }
-            new_names.is_partial |= is_own && is_unreadable;
         }
 
         #[cfg(feature = "parse")]
@@ -11634,7 +11803,7 @@ pub(crate) fn collect_target_dirty_nodes(
                     &mut declaration_changed,
                     &mut node_symbols,
                 );
-            if is_marked || base_is_binary {
+            if is_marked || (base_is_binary && !(is_utf_16 && is_code(&rel_path))) {
                 continue;
             }
             cancel.check()?;
@@ -11653,7 +11822,7 @@ pub(crate) fn collect_target_dirty_nodes(
                 None => {}
                 Some(named_in) => {
                     #[cfg(feature = "parse")]
-                    let parsed_pair = match (&base_source_opt, &target_source_opt) {
+                    let parsed_pair = match (base_source_opt.as_deref(), target_source_opt) {
                         (Some(old), Some(new)) if named_in != graph_path => Some((
                             devmap_extract::extract_file(&named_in, old),
                             devmap_extract::extract_file(&named_in, new),
@@ -11815,7 +11984,7 @@ pub(crate) fn collect_target_dirty_nodes(
                 devmap_extract::is_indexable_source(&graph_path)
                     && crate::overlay::is_clean_tree_sitter_pair(base_ext, target_ext)
             })
-            .zip(target_source_opt.as_deref());
+            .zip(target_source_opt);
 
         #[cfg(feature = "parse")]
         let (touched, decl_maps) = if let Some(((base_ext, target_ext), target_source)) =
@@ -11920,6 +12089,7 @@ pub(crate) fn collect_target_dirty_nodes(
     delta.repeated_from_base = repeated;
     delta.changed_paths = changed_paths;
     delta.newly_declared = new_names.declared;
+    delta.unread_files = new_names.unread;
 
     Ok(TargetDirtyCollection {
         commit_sha,
@@ -12137,6 +12307,10 @@ fn query_semantic_conflicts_with_git_program(
     let mut history = BaseHistory::new(base_history_git, repo_root, &base_sha, None, cancel);
     let col_a = collect_target_dirty_nodes(store, &lookup, target_a, &mut history)?;
     let col_b = collect_target_dirty_nodes(store, &lookup, target_b, &mut history)?;
+    let unread = [
+        unread_next_to_a_repeat(&col_a.delta, &col_b.delta),
+        unread_next_to_a_repeat(&col_b.delta, &col_a.delta),
+    ];
 
     #[cfg(feature = "parse")]
     let diagnostic_note: Option<String> = None;
@@ -12170,7 +12344,8 @@ fn query_semantic_conflicts_with_git_program(
         missing.entry(path).or_default().extend(names);
     }
     let mut unlocated: Vec<Unlocated> = Vec::new();
-    for gap in [col_a.unlocated, col_b.unlocated].into_iter().flatten() {
+    let gaps = [col_a.unlocated, col_b.unlocated].into_iter().flatten();
+    for gap in gaps.chain(unread.into_iter().flatten()) {
         add_unlocated(&mut unlocated, gap.files, gap.cause);
     }
     if let Some(reason) =
@@ -12186,7 +12361,7 @@ fn query_semantic_conflicts_with_git_program(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(feature = "parse")]
     use std::process::Command;
@@ -12221,7 +12396,7 @@ mod tests {
     }
 
     #[cfg(feature = "parse")]
-    fn hold_git_path_shared() {
+    pub(crate) fn hold_git_path_shared() {
         // Once per thread: a second read while a writer waits would deadlock
         // against the first.
         if GIT_PATH_SHARED.with(|held| !held.borrow().is_empty()) {
@@ -24719,6 +24894,7 @@ pub fn alpha() -> i32 {
                 kind: ConflictDeltaKind::Deleted,
                 was_submodule: false,
                 is_submodule: false,
+                is_link: false,
                 removed: true,
                 old_blob: Some(blob.to_string()),
                 new_blob: None,

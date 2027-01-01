@@ -1,6 +1,7 @@
 package safefile
 
 import (
+	"math/rand/v2"
 	"os"
 	"time"
 )
@@ -28,8 +29,14 @@ func renameWithRetry(rename func(old, new string) error, transient func(error) b
 	return retryWhile(func() error { return rename(old, new) }, transient, budget)
 }
 
+// maxRetryDelay keeps the attempts frequent. A file that others take all the
+// time is free only in short gaps, which a caller that waits long between two
+// attempts does not meet.
+const maxRetryDelay = 8 * time.Millisecond
+
 // retryWhile repeats op while transient says its error passes by itself, for
-// at most budget, and returns the last attempt's error.
+// at most budget, and returns the last attempt's error. The waits differ at
+// random, so that callers that were refused together do not meet again.
 func retryWhile(op func() error, transient func(error) bool, budget time.Duration) error {
 	deadline := time.Now().Add(budget)
 	delay := time.Millisecond
@@ -45,10 +52,8 @@ func retryWhile(op func() error, transient func(error) bool, budget time.Duratio
 		if left <= 0 {
 			return err
 		}
-		time.Sleep(min(delay, left))
-		if delay < 50*time.Millisecond {
-			delay *= 2
-		}
+		time.Sleep(min(delay/2+rand.N(delay), left))
+		delay = min(2*delay, maxRetryDelay)
 	}
 }
 
