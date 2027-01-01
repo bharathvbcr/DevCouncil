@@ -44,7 +44,7 @@ JSON
 		t.Fatalf("mkdir repo: %v", err)
 	}
 
-	req, raw, exitCode, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+	req, raw, _, exitCode, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 		ManviBin:    fakeManvi,
 		DevmapBin:   "/opt/bin/devmap",
 		DCVerifyBin: "/opt/bin/dcverify",
@@ -114,7 +114,7 @@ func TestRunManviReviewActionRejectsOversizedOutput(t *testing.T) {
 		t.Fatalf("write fake manvi: %v", err)
 	}
 
-	_, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+	_, _, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 		ManviBin: fakeManvi,
 		RepoRoot: tmp,
 		BaseSHA:  strings.Repeat("a", 40),
@@ -145,7 +145,7 @@ func TestRunManviReviewActionKeepsAReviewNearTheSizeLimit(t *testing.T) {
 			if err := os.WriteFile(fakeManvi, []byte(oldManviCLI+"cat '"+filepath.Join(tmp, "review.json")+"'\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			_, raw, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+			_, raw, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 				ManviBin: fakeManvi, RepoRoot: tmp, BaseSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40), Timeout: time.Minute,
 			})
 			if err != nil {
@@ -191,7 +191,7 @@ func TestRunManviReviewActionHandlesExitCodesAndScrubs(t *testing.T) {
 			fakeManvi := filepath.Join(tmp, "manvi")
 			writeFakeManviReviewScript(t, fakeManvi, headSHA, secretToken, tc.verdict, "Review summary", tc.exitCode)
 
-			req, raw, gotExit, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+			req, raw, _, gotExit, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 				ManviBin: fakeManvi,
 				Scrubber: scrubber,
 				RepoRoot: tmp,
@@ -246,7 +246,7 @@ func TestRunManviReviewActionHandlesExitCodesAndScrubs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveStrict badDCR: %v", err)
 		}
-		req, raw, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+		req, raw, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 			ManviBin: fakeManvi,
 			Scrubber: badScrubber,
 			RepoRoot: tmp,
@@ -537,7 +537,7 @@ printf '{"summary":"ok","comments":[]}\n'
 		t.Fatalf("write fake manvi: %v", err)
 	}
 
-	_, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+	_, _, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 		ManviBin: fakeManvi,
 		RepoRoot: tmp,
 		BaseSHA:  strings.Repeat("a", 40),
@@ -1374,7 +1374,7 @@ JSON
 	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	req, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+	req, _, _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 		ManviBin: fakeManvi, RepoRoot: repo, BaseSHA: headSHA, HeadSHA: headSHA, Timeout: 15 * time.Second,
 	})
 	if err != nil {
@@ -1426,7 +1426,7 @@ func TestRunManviReviewActionEmitsPRReviewV1Schema(t *testing.T) {
 			fakeManvi := filepath.Join(tmp, "manvi")
 			writeFakeManviReviewScript(t, fakeManvi, headSHA, secretToken, tc.verdict, "Summary text", tc.exitCode)
 
-			req, raw, gotExit, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+			req, raw, _, gotExit, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 				ManviBin: fakeManvi,
 				Scrubber: scrubber,
 				RepoRoot: tmp,
@@ -1478,6 +1478,300 @@ func TestRunManviReviewActionEmitsPRReviewV1Schema(t *testing.T) {
 			}
 			if parsed.Event != tc.wantEvent {
 				t.Fatalf("parsed.Event = %q, want %q", parsed.Event, tc.wantEvent)
+			}
+		})
+	}
+}
+
+func TestRunPRGateActionSameRepoResolvesAddressedThreads(t *testing.T) {
+	testsupport.RequireShellFakes(t)
+
+	fpAddressed := prgate.FindingFingerprint("app.go", "bug", "old quote")
+	fpActive := prgate.FindingFingerprint("app.go", "bug", "still active")
+	fpUnplaced := prgate.FindingFingerprint("unplaced.go", "bug", "unplaced old")
+	fpOther := prgate.FindingFingerprint("other.go", "bug", "other file")
+
+	makeThread := func(id, path, fp string, outdated bool) map[string]any {
+		return map[string]any{
+			"id":         id,
+			"isResolved": false,
+			"isOutdated": outdated,
+			"path":       path,
+			"comments": map[string]any{
+				"totalCount": 1,
+				"nodes": []map[string]any{{
+					"id":     "PRRC_" + id,
+					"body":   "Warning\n\n" + prgate.FindingMarker(fp),
+					"author": map[string]any{"__typename": "Bot", "login": "github-actions"},
+				}},
+			},
+		}
+	}
+
+	type testCase struct {
+		name              string
+		manviJSON         func(baseSHA, headSHA string) string
+		existingComments  []map[string]any
+		threads           []map[string]any
+		resolveErrPayload string
+		wantResolved      []string
+		wantGraphQLCalls  int // -1 means >= 1
+		wantReviewPosts   int
+		wantWarning       bool
+		wantOrder         []string // optional subsequence check on callOrder
+	}
+
+	cases := []testCase{
+		{
+			name: "clean_push_resolves_addressed_before_status",
+			manviJSON: func(_, headSHA string) string {
+				return `{"reviewed_head_sha":"` + headSHA + `","summary":"","comments":[],"review_record":{"reviewers":[{"persona":"security-reviewer","status":"completed"}]}}`
+			},
+			threads: []map[string]any{
+				makeThread("PRRT_addressed", "app.go", fpAddressed, false),
+			},
+			wantResolved:     []string{"PRRT_addressed"},
+			wantGraphQLCalls: -1,
+			wantReviewPosts:  0,
+			wantOrder:        []string{"resolve:PRRT_addressed", "status:success"},
+		},
+		{
+			name: "dedup_and_unplaced_keep_open_while_resolving_addressed",
+			manviJSON: func(_, headSHA string) string {
+				return `{"reviewed_head_sha":"` + headSHA + `","summary":"","comments":[{"path":"app.go","line":2,"body":"Still broken","severity":"warning","category":"bug","quote":"still active"}],"unanchored_findings":["f-unplaced"],"review_record":{"reviewers":[{"persona":"security-reviewer","status":"completed"}],"findings":[{"id":"f-unplaced","severity":"warning","summary":"Unplaced finding","location":"unplaced.go:99"}]}}`
+			},
+			existingComments: []map[string]any{
+				{
+					"id":      501,
+					"node_id": "PRRC_PRRT_active",
+					"path":    "app.go",
+					"line":    2,
+					"body":    "Warning\n\n" + prgate.FindingMarker(fpActive),
+					"user":    map[string]any{"login": prgate.DefaultStickyBotLogin, "type": "Bot"},
+				},
+			},
+			threads: []map[string]any{
+				makeThread("PRRT_active", "app.go", fpActive, false),
+				makeThread("PRRT_unplaced", "unplaced.go", fpUnplaced, false),
+				makeThread("PRRT_addressed", "app.go", fpAddressed, false),
+			},
+			wantResolved:     []string{"PRRT_addressed"},
+			wantGraphQLCalls: -1,
+			wantReviewPosts:  1,
+			wantOrder:        []string{"review", "resolve:PRRT_addressed", "status:success"},
+		},
+		{
+			name: "incremental_scope_only_resolves_outdated_in_reviewed_files",
+			manviJSON: func(baseSHA, headSHA string) string {
+				return `{"reviewed_head_sha":"` + headSHA + `","summary":"","comments":[],"incremental_from_sha":"` + baseSHA + `","files_reviewed":["app.go"],"review_record":{"reviewers":[{"persona":"security-reviewer","status":"completed"}]}}`
+			},
+			threads: []map[string]any{
+				makeThread("PRRT_outdated_reviewed", "app.go", fpAddressed, true),
+				makeThread("PRRT_current_reviewed", "app.go", fpActive, false),
+				makeThread("PRRT_outdated_unreviewed", "other.go", fpOther, true),
+			},
+			wantResolved:     []string{"PRRT_outdated_reviewed"},
+			wantGraphQLCalls: -1,
+			wantReviewPosts:  0,
+		},
+		{
+			name: "incomplete_review_skips_thread_resolution",
+			manviJSON: func(_, headSHA string) string {
+				return `{"reviewed_head_sha":"` + headSHA + `","summary":"","comments":[],"files_omitted":["big.go"],"review_record":{"reviewers":[{"persona":"security-reviewer","status":"completed"}]}}`
+			},
+			threads: []map[string]any{
+				makeThread("PRRT_addressed", "app.go", fpAddressed, false),
+			},
+			wantResolved:     nil,
+			wantGraphQLCalls: 0,
+			wantReviewPosts:  0,
+		},
+		{
+			name: "graphql_error_is_non_fatal_warning",
+			manviJSON: func(_, headSHA string) string {
+				return `{"reviewed_head_sha":"` + headSHA + `","summary":"","comments":[],"review_record":{"reviewers":[{"persona":"security-reviewer","status":"completed"}]}}`
+			},
+			threads: []map[string]any{
+				makeThread("PRRT_addressed", "app.go", fpAddressed, false),
+			},
+			resolveErrPayload: `{"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}`,
+			wantResolved:      nil,
+			wantGraphQLCalls:  -1,
+			wantReviewPosts:   0,
+			wantWarning:       true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				resolvedIDs  []string
+				callOrder    []string
+				graphqlCalls int
+				reviewPosts  int
+				statusStates []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+					graphqlCalls++
+					var req struct {
+						Query     string         `json:"query"`
+						Variables map[string]any `json:"variables"`
+					}
+					_ = json.Unmarshal(body, &req)
+					if strings.Contains(req.Query, "resolveReviewThread") {
+						id, _ := req.Variables["threadId"].(string)
+						if tc.resolveErrPayload != "" {
+							_, _ = w.Write([]byte(tc.resolveErrPayload))
+							return
+						}
+						resolvedIDs = append(resolvedIDs, id)
+						callOrder = append(callOrder, "resolve:"+id)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"data": map[string]any{
+								"resolveReviewThread": map[string]any{
+									"thread": map[string]any{"id": id, "isResolved": true},
+								},
+							},
+						})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"pullRequest": map[string]any{
+									"reviewThreads": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes":    tc.threads,
+									},
+								},
+							},
+						},
+					})
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls/") && strings.HasSuffix(r.URL.Path, "/comments"):
+					if tc.existingComments == nil {
+						_, _ = w.Write([]byte(`[]`))
+					} else {
+						_ = json.NewEncoder(w).Encode(tc.existingComments)
+					}
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments"):
+					_, _ = w.Write([]byte(`[]`))
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
+					_, _ = w.Write([]byte(`{"id":101,"body":"ok"}`))
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reviews"):
+					reviewPosts++
+					callOrder = append(callOrder, "review")
+					_, _ = w.Write([]byte(`{"id":202,"state":"COMMENTED"}`))
+				case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/statuses/"):
+					var p struct {
+						State string `json:"state"`
+					}
+					_ = json.Unmarshal(body, &p)
+					statusStates = append(statusStates, p.State)
+					callOrder = append(callOrder, "status:"+p.State)
+					w.WriteHeader(http.StatusCreated)
+				default:
+					w.WriteHeader(http.StatusOK)
+				}
+			}))
+			defer srv.Close()
+
+			repoDir, git := setupPRGateRepo(t)
+			writeRepoFile(t, repoDir, "app.go", "package app\nfunc Run() int { return 1 }\n")
+			git("add", ".")
+			git("commit", "-m", "base")
+			baseSHA := git("rev-parse", "HEAD")
+
+			writeRepoFile(t, repoDir, "app.go", "package app\nfunc Run() int { return 2 }\n")
+			git("add", ".")
+			git("commit", "-m", "head")
+			headSHA := git("rev-parse", "HEAD")
+
+			binDir := makeFakeBinDirForPRGateAction(t, baseSHA, headSHA, e2eCleanDCVerify)
+			manviScript := oldManviCLI + "cat <<'JSON'\n" + tc.manviJSON(baseSHA, headSHA) + "\nJSON\n"
+			if err := os.WriteFile(filepath.Join(binDir, "manvi"), []byte(manviScript), 0o755); err != nil {
+				t.Fatalf("write fake manvi: %v", err)
+			}
+
+			tmp := t.TempDir()
+			outDir := filepath.Join(tmp, "out")
+			ghOut := filepath.Join(tmp, "gh-output")
+			t.Setenv("GITHUB_TOKEN", "test-token")
+			t.Setenv("GITHUB_OUTPUT", ghOut)
+
+			var stdoutBuf bytes.Buffer
+			origStdout := os.Stdout
+			rPipe, wPipe, pipeErr := os.Pipe()
+			if pipeErr != nil {
+				t.Fatalf("os.Pipe: %v", pipeErr)
+			}
+			os.Stdout = wPipe
+			doneRead := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(&stdoutBuf, rPipe)
+				close(doneRead)
+			}()
+
+			exitCode := runPRGateAction([]string{
+				"--mode", "enforce",
+				"--review-mode", "manvi-review",
+				"--repo", repoDir,
+				"--workspace", repoDir,
+				"--bin-dir", binDir,
+				"--base", baseSHA,
+				"--head", headSHA,
+				"--out-dir", outDir,
+				"--github-repository", "o/r",
+				"--github-repo-id", "100",
+				"--pr-head-repo-id", "100",
+				"--pr-number", "7",
+				"--github-api-base", srv.URL,
+			})
+
+			_ = wPipe.Close()
+			os.Stdout = origStdout
+			<-doneRead
+			_ = rPipe.Close()
+
+			if exitCode != prgate.ExitPass {
+				t.Fatalf("exitCode = %d, want %d (stdout:\n%s)", exitCode, prgate.ExitPass, stdoutBuf.String())
+			}
+			if reviewPosts != tc.wantReviewPosts {
+				t.Fatalf("reviewPosts = %d, want %d", reviewPosts, tc.wantReviewPosts)
+			}
+			if len(statusStates) != 1 || statusStates[0] != "success" {
+				t.Fatalf("statusStates = %v, want [success]", statusStates)
+			}
+			if tc.wantGraphQLCalls == 0 && graphqlCalls != 0 {
+				t.Fatalf("graphqlCalls = %d, want 0", graphqlCalls)
+			}
+			if tc.wantGraphQLCalls < 0 && graphqlCalls == 0 {
+				t.Fatalf("expected GraphQL calls, got 0")
+			}
+			if strings.Join(resolvedIDs, ",") != strings.Join(tc.wantResolved, ",") {
+				t.Fatalf("resolvedIDs = %v, want %v", resolvedIDs, tc.wantResolved)
+			}
+			if tc.wantWarning {
+				if !strings.Contains(stdoutBuf.String(), "::warning::") || !strings.Contains(stdoutBuf.String(), "addressed review threads") {
+					t.Fatalf("expected warning annotation in stdout, got:\n%s", stdoutBuf.String())
+				}
+			}
+			if len(tc.wantOrder) > 0 {
+				idx := 0
+				for _, ev := range callOrder {
+					if ev == tc.wantOrder[idx] {
+						idx++
+						if idx == len(tc.wantOrder) {
+							break
+						}
+					}
+				}
+				if idx != len(tc.wantOrder) {
+					t.Fatalf("callOrder = %v, want subsequence %v", callOrder, tc.wantOrder)
+				}
 			}
 		})
 	}

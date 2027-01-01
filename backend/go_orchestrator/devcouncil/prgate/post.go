@@ -271,6 +271,12 @@ func ParseManviReviewArtifactWithSource(raw []byte, commitID string, sourceLine 
 	return req, headSHA, err
 }
 
+// ParseManviReviewArtifactWithScope is ParseManviReviewArtifactWithSource and
+// also returns the ThreadReconciliationScope derived from the review artifact.
+func ParseManviReviewArtifactWithScope(raw []byte, commitID string, sourceLine func(path string, line int) string) (PullRequestReviewRequest, string, ThreadReconciliationScope, error) {
+	return parseManviReviewArtifactWithScope(raw, commitID, sourceLine)
+}
+
 var (
 	errInvalidReviewSchema  = errors.New("invalid pr-review.json schema")
 	errInvalidReviewHeadSHA = errors.New("invalid pr-review.json head_sha")

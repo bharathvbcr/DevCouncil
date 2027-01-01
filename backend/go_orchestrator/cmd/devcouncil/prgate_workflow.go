@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -586,8 +587,9 @@ func runPRGateAction(args []string) int {
 	// 3b. In manvi-review mode, run `manvi review --json --refresh-devmap-index`
 	// directly (no separate harness) and write bounded `pr-review.json` into outDir.
 	var (
-		reviewOutPath string
-		reviewReq     *prgate.PullRequestReviewRequest
+		reviewOutPath  string
+		reviewReq      *prgate.PullRequestReviewRequest
+		reconcileScope prgate.ThreadReconciliationScope
 	)
 	if mode != "off" && reviewMode == "manvi-review" {
 		reviewOut := filepath.Join(outDir, "pr-review.json")
@@ -626,7 +628,7 @@ func runPRGateAction(args []string) int {
 		}
 		prNumber, _ := parsePositiveInt(prNumberFlag)
 		prTitle, prDescription := pullRequestTextFromEvent(os.Getenv("GITHUB_EVENT_PATH"), prNumber)
-		parsedReq, reviewBytes, manviExitCode, revErr := runManviReviewAction(ctx, manviReviewActionOptions{
+		parsedReq, reviewBytes, parsedScope, manviExitCode, revErr := runManviReviewAction(ctx, manviReviewActionOptions{
 			ManviBin:    manviBin,
 			DevmapBin:   devmapBin,
 			DCVerifyBin: dcverifyBin,
@@ -656,6 +658,7 @@ func runPRGateAction(args []string) int {
 		} else {
 			reviewOutPath = reviewOut
 			reviewReq = parsedReq
+			reconcileScope = parsedScope
 			agentSection = prgate.AgentReviewSection(manviReviewSummary(reviewBytes, manviExitCode))
 			finding := ""
 			switch manviExitCode {
@@ -775,6 +778,13 @@ func runPRGateAction(args []string) int {
 			if hasScrubbedReview {
 				if _, err := client.CreatePullRequestReview(ctx, owner, repoName, prNumber, scrubbedReviewReq); err != nil {
 					return failClosed("devcouncil pr-gate: post pull request review failed")
+				}
+			}
+			if wantPostReview && prNumber > 0 {
+				activeReviewComments := slices.Concat(reviewReq.Comments, reviewReq.Unplaced)
+				resolved, err := prgate.ResolveAddressedThreads(ctx, client, client, owner, repoName, prNumber, activeReviewComments, reconcileScope)
+				if err != nil {
+					fmt.Fprintln(os.Stdout, gitrev.Annotate("warning", fmt.Sprintf("devcouncil pr-gate: some addressed review threads stay open (%d resolved): %v", resolved, err)))
 				}
 			}
 			if rep.ShouldPost && postStatus {
@@ -1306,9 +1316,9 @@ type manviReviewActionOptions struct {
 // accepts Manvi structured review exit codes (0, 10, 11), scrubs the JSON
 // artifact fail-closed via ScrubStructured, and parses the resulting review
 // request.
-func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*prgate.PullRequestReviewRequest, []byte, int, error) {
+func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*prgate.PullRequestReviewRequest, []byte, prgate.ThreadReconciliationScope, int, error) {
 	if strings.TrimSpace(opts.ManviBin) == "" {
-		return nil, nil, 0, errors.New("manvi binary path is empty")
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, errors.New("manvi binary path is empty")
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -1341,7 +1351,7 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 	// does with the oldest Manvi.
 	has, err := probeManviOptions(ctx, opts.ManviBin, opts.RepoRoot, env, manviHelpTimeout)
 	if ctx.Err() != nil {
-		return nil, nil, 0, errors.New("the run was cancelled")
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, errors.New("the run was cancelled")
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devcouncil pr-gate: reviewing without Manvi's optional settings (the review is not affected): %v\n", err)
@@ -1384,12 +1394,12 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 	err, timedOut := proc.RunBoundedWithCleanup(reviewCtx, cmd.Run)
 	if timedOut {
 		if ctx.Err() != nil {
-			return nil, nil, 0, errors.New("the run was cancelled")
+			return nil, nil, prgate.ThreadReconciliationScope{}, 0, errors.New("the run was cancelled")
 		}
-		return nil, nil, 0, fmt.Errorf("timed out after %s", timeout)
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("timed out after %s", timeout)
 	}
 	if stdout.Overflowed() {
-		return nil, nil, 0, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
 	}
 	manviExitCode := manviReviewExitOK
 	if err != nil {
@@ -1403,32 +1413,32 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 				if len(msg) > 400 {
 					msg = msg[:400] + "..."
 				}
-				return nil, nil, 0, fmt.Errorf("exit error: %w (%s)", err, msg)
+				return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("exit error: %w (%s)", err, msg)
 			}
-			return nil, nil, 0, fmt.Errorf("exit error: %w", err)
+			return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("exit error: %w", err)
 		}
 	}
 	if !gitrev.IsSHA40(opts.HeadSHA) {
-		return nil, nil, 0, fmt.Errorf("pr-review.json head_sha %q is not a valid 40-hex SHA", opts.HeadSHA)
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("pr-review.json head_sha %q is not a valid 40-hex SHA", opts.HeadSHA)
 	}
 	raw := stdout.Bytes()
 	rawArt, parseErr := decodeRawManviReviewArtifact(raw)
 	if parseErr != nil {
-		return nil, nil, 0, parseErr
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, parseErr
 	}
 	if reviewedHeadSHA := strings.TrimSpace(rawArt.ReviewedHeadSHA); reviewedHeadSHA != "" && reviewedHeadSHA != opts.HeadSHA {
-		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", reviewedHeadSHA, opts.HeadSHA)
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", reviewedHeadSHA, opts.HeadSHA)
 	}
 	scrubbedRaw, scrubErr := scrubManviReviewArtifact(reviewCtx, opts.Scrubber, raw)
 	if scrubErr != nil {
-		return nil, nil, 0, scrubErr
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, scrubErr
 	}
 	scrubbedArt, parseErr := decodeRawManviReviewArtifact(scrubbedRaw)
 	if parseErr != nil {
-		return nil, nil, 0, parseErr
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, parseErr
 	}
 	if scrubbedHeadSHA := strings.TrimSpace(scrubbedArt.ReviewedHeadSHA); scrubbedHeadSHA != "" && scrubbedHeadSHA != opts.HeadSHA {
-		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", scrubbedHeadSHA, opts.HeadSHA)
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", scrubbedHeadSHA, opts.HeadSHA)
 	}
 	event := "COMMENT"
 	if manviExitCode == manviReviewExitChangesRequired {
@@ -1452,20 +1462,20 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 	}
 	v1Bytes, marshalErr := prgate.MarshalPRReviewArtifact(v1Art)
 	if marshalErr != nil {
-		return nil, nil, 0, fmt.Errorf("encode pr-review.json: %w", marshalErr)
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("encode pr-review.json: %w", marshalErr)
 	}
 	if int64(len(v1Bytes)) > prgate.MaxReviewArtifactBytes {
-		return nil, nil, 0, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
 	}
-	req, v1HeadSHA, parseErr := prgate.ParseManviReviewArtifactWithSource(v1Bytes, opts.HeadSHA,
+	req, v1HeadSHA, scope, parseErr := prgate.ParseManviReviewArtifactWithScope(v1Bytes, opts.HeadSHA,
 		headSourceLine(reviewCtx, opts.RepoRoot, opts.HeadSHA))
 	if parseErr != nil {
-		return nil, nil, 0, parseErr
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, parseErr
 	}
 	if v1HeadSHA != opts.HeadSHA {
-		return nil, nil, 0, fmt.Errorf("pr-review.json head_sha %q does not match head %q", v1HeadSHA, opts.HeadSHA)
+		return nil, nil, prgate.ThreadReconciliationScope{}, 0, fmt.Errorf("pr-review.json head_sha %q does not match head %q", v1HeadSHA, opts.HeadSHA)
 	}
-	return &req, v1Bytes, manviExitCode, nil
+	return &req, v1Bytes, scope, manviExitCode, nil
 }
 
 func decodeRawManviReviewArtifact(raw []byte) (prgate.ManviReviewArtifact, error) {

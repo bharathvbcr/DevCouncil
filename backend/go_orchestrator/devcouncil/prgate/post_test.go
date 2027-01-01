@@ -1420,3 +1420,59 @@ func TestValidateAndPostArtifactsPRReviewV1RejectsInvalidSchemaSHAAndEvent(t *te
 		})
 	}
 }
+
+func TestParseManviReviewArtifactWithScope(t *testing.T) {
+	headSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+
+	cases := []struct {
+		name           string
+		raw            string
+		wantFullPR     bool
+		wantFiles      []string
+		wantIncomplete bool
+	}{
+		{
+			name:           "full_complete_review",
+			raw:            `{"schema":"` + ReviewSchemaVersion + `","head_sha":"` + headSHA + `","event":"COMMENT","files_reviewed":["a.go","b.go"],"review_record":{"reviewers":[{"persona":"security-reviewer","status":"completed"}]}}`,
+			wantFullPR:     true,
+			wantFiles:      []string{"a.go", "b.go"},
+			wantIncomplete: false,
+		},
+		{
+			name:           "incremental_complete_review",
+			raw:            `{"schema":"` + ReviewSchemaVersion + `","head_sha":"` + headSHA + `","event":"COMMENT","incremental_from_sha":"` + baseSHA + `","files_reviewed":["a.go"],"review_record":{"reviewers":[{"persona":"security-reviewer","status":"completed"}]}}`,
+			wantFullPR:     false,
+			wantFiles:      []string{"a.go"},
+			wantIncomplete: false,
+		},
+		{
+			name:           "incomplete_review_files_omitted",
+			raw:            `{"schema":"` + ReviewSchemaVersion + `","head_sha":"` + headSHA + `","event":"COMMENT","files_omitted":["big.go"],"review_record":{"reviewers":[{"persona":"security-reviewer","status":"completed"}]}}`,
+			wantFullPR:     true,
+			wantFiles:      nil,
+			wantIncomplete: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, gotSHA, scope, err := ParseManviReviewArtifactWithScope([]byte(tc.raw), headSHA, nil)
+			if err != nil {
+				t.Fatalf("ParseManviReviewArtifactWithScope: %v", err)
+			}
+			if gotSHA != headSHA {
+				t.Fatalf("headSHA = %q, want %q", gotSHA, headSHA)
+			}
+			if scope.FullPR != tc.wantFullPR {
+				t.Fatalf("scope.FullPR = %v, want %v", scope.FullPR, tc.wantFullPR)
+			}
+			if strings.Join(scope.ReviewedFiles, ",") != strings.Join(tc.wantFiles, ",") {
+				t.Fatalf("scope.ReviewedFiles = %v, want %v", scope.ReviewedFiles, tc.wantFiles)
+			}
+			if scope.Incomplete != tc.wantIncomplete {
+				t.Fatalf("scope.Incomplete = %v, want %v", scope.Incomplete, tc.wantIncomplete)
+			}
+		})
+	}
+}
