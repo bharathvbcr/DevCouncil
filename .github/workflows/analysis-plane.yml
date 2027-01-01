@@ -280,9 +280,12 @@ jobs:
             echo "::error::gusset-check exited $status without an engine, want 2"; exit 1
           fi
 
+      # Packages share a few cargo builds and wait for one another's. On a busy
+      # macOS runner cmd/devcouncil had 6 s left for one under Go's default
+      # limit of 10 minutes per package, with no test failed.
       - name: Test
         working-directory: backend/go_orchestrator
-        run: go test ./... -count=1
+        run: go test ./... -count=1 -timeout 20m
 
       # The golden corpus is the regression record for the Go host's get_diff
       # results, embedded skills and tool list. The driver is a plain program,
