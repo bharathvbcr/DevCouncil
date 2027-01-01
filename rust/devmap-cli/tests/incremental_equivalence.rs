@@ -5274,6 +5274,88 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Old `DMRSLV07` snapshots stored in `delta_resolution_meta.resolver_snapshot_blob`
+/// must trigger a clean fallback to full indexing without errors or corrupt graphs,
+/// write a fresh `DMRSLV08` snapshot, and the subsequent delta build must achieve
+/// exact query parity with a cold `--full` build.
+#[test]
+fn dmrslv07_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
+    let root = scratch("delta-dmrslv07-fallback");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("barrel.ts"), "export { compute } from './math';\n").unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute } from './barrel';\nexport function run(x: number): number { return compute(x); }\n",
+    )
+    .unwrap();
+
+    build_json(&root);
+    let db_path = devmap_extract::paths::store_path(&root);
+
+    // Simulate an older DMRSLV07 resolver snapshot inside SQLite.
+    let old_v7_frame =
+        zstd::stream::encode_all(&b"DMRSLV07\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE delta_resolution_meta SET resolver_snapshot_blob = ?1 WHERE singleton = 1",
+            rusqlite::params![old_v7_frame],
+        )
+        .unwrap();
+    }
+
+    // Edit math.ts: must fall back cleanly from DMRSLV07 and write a fresh DMRSLV08 snapshot.
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 10; }\n",
+    )
+    .unwrap();
+    let fallback = build_json(&root);
+    assert_eq!(
+        fallback["delta_index_used"].as_bool(),
+        Some(false),
+        "DMRSLV07 snapshot must fall back cleanly to full indexing: {fallback}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "dmrslv07-fallback");
+
+    // Verify a fresh DMRSLV08 snapshot was written to the sidecar file.
+    {
+        let sidecar = db_path
+            .parent()
+            .expect("store dir")
+            .join("resolver-snapshot.bin.zst");
+        let blob = std::fs::read(&sidecar).expect("read resolver-snapshot.bin.zst");
+        let decoded = zstd::stream::decode_all(blob.as_slice()).unwrap();
+        assert_eq!(
+            &decoded[..8],
+            b"DMRSLV08",
+            "fallback rebuild must persist a fresh DMRSLV08 snapshot"
+        );
+    }
+
+    // Subsequent edit must take the DMRSLV08 delta fast path and match a cold build on every query.
+    std::fs::write(
+        src.join("math.ts"),
+        "function helper(x: number): number { return x * 2; }\nexport function compute(x: number): number { return helper(x) + 10; }\n",
+    )
+    .unwrap();
+    let delta_build = build_json(&root);
+    assert_eq!(
+        delta_build["delta_index_used"].as_bool(),
+        Some(true),
+        "DMRSLV08 delta fast path should activate after fallback rebuild: {delta_build}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "dmrslv08-delta-parity");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Go compiles every `.go` file of a directory, so one the index does not hold (a
 /// gitignored generated file) makes the package's method set unknown and an
 /// answer that rests on it is withheld. That comes from the disk and not from any

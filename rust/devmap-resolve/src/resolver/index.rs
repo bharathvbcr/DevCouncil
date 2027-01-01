@@ -263,15 +263,11 @@ impl Resolver {
             .collect();
         all_paths.sort();
 
-        let mut files_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut files_by_dir: BTreeMap<SymbolStrId, Vec<PathId>> = BTreeMap::new();
         for path in &all_paths {
-            files_by_dir
-                .entry(Self::parent_dir(path))
-                .or_default()
-                .push(path.clone());
-        }
-        for files in files_by_dir.values_mut() {
-            files.sort();
+            let dir_id = self.interner.intern_str(&Self::parent_dir(path));
+            let path_id = self.interner.intern_path(path);
+            files_by_dir.entry(dir_id).or_default().push(path_id);
         }
         self.files_by_dir.replace(files_by_dir);
         self.synthetic_go_module_prefix = None;
@@ -476,7 +472,18 @@ impl Resolver {
         self.rust_restricted_claims
             .replace(Self::collect_rust_restricted_claims(extractions));
         let (chains, public_cutoff, glob_collisions) = self.compute_reexport_chains(extractions);
-        self.reexport_chains.replace(chains);
+        let interned_chains: BTreeMap<(PathId, SymbolStrId), (PathId, SymbolStrId)> = chains
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let (kf, kn) = k.rsplit_once("::")?;
+                let (vf, vn) = v.rsplit_once("::")?;
+                Some((
+                    (self.interner.intern_path(kf), self.interner.intern_str(kn)),
+                    (self.interner.intern_path(vf), self.interner.intern_str(vn)),
+                ))
+            })
+            .collect();
+        self.reexport_chains.replace(interned_chains);
         self.build_ts_export_graph(extractions);
         self.rust_glob_collisions.replace(glob_collisions);
         self.demote_restricted_rust_chains();
@@ -852,10 +859,8 @@ impl Resolver {
             let qname_id = self.interner.intern_str(&sym.qualified_name);
             if family == LangFamily::Rust {
                 if let Some(signature) = &sym.signature {
-                    self.rust_signatures.insert(
-                        (ext.file_path.clone(), sym.qualified_name.clone()),
-                        signature.clone(),
-                    );
+                    let sig_id = self.interner.intern_str(signature);
+                    self.rust_signatures.insert((file_id, qname_id), sig_id);
                 }
             }
             if !sym.is_exported
@@ -911,10 +916,8 @@ impl Resolver {
                     .push((file_id, qname_id));
             }
             if let Some(written) = &sym.return_type {
-                self.return_types.insert(
-                    (ext.file_path.clone(), sym.qualified_name.clone()),
-                    written.clone(),
-                );
+                let ret_id = self.interner.intern_str(written);
+                self.return_types.insert((file_id, qname_id), ret_id);
             }
             self.symbol_index.entry(qname_id).or_default().push((
                 file_id,
@@ -1123,6 +1126,8 @@ impl Resolver {
                 self.go_constrained_files.insert(ext.file_path.clone());
             }
             let dir = Self::parent_dir(&ext.file_path);
+            let dir_id = self.interner.intern_str(&dir);
+            let pkg_id = self.interner.intern_str(pkg);
             for sym in &ext.symbols {
                 if sym.kind == SymbolKind::File {
                     continue;
@@ -1134,17 +1139,21 @@ impl Resolver {
                 if !file_level {
                     continue;
                 }
+                let name_id = self.interner.intern_str(&sym.name);
+                let qname_id = self.interner.intern_str(&sym.qualified_name);
                 self.go_package_symbols
-                    .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
+                    .entry((dir_id, pkg_id, name_id))
                     .or_default()
-                    .push((ext.file_path.clone(), sym.qualified_name.clone(), sym.kind));
+                    .push((file_id, qname_id, sym.kind));
             }
             for sym in &ext.symbols {
                 if sym.kind == SymbolKind::Method && Self::go_name_is_unexported(&sym.name) {
+                    let name_id = self.interner.intern_str(&sym.name);
+                    let qname_id = self.interner.intern_str(&sym.qualified_name);
                     self.go_package_methods
-                        .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
+                        .entry((dir_id, pkg_id, name_id))
                         .or_default()
-                        .push((ext.file_path.clone(), sym.qualified_name.clone()));
+                        .push((file_id, qname_id));
                 }
             }
             if index_go_model {
@@ -1230,12 +1239,14 @@ impl Resolver {
         if let Some(package) = ext.jvm_package.as_deref() {
             self.jvm_package_by_file
                 .insert(ext.file_path.clone(), package.to_string());
+            let pkg_id = self.interner.intern_str(package);
             for sym in &ext.symbols {
                 if sym.kind != SymbolKind::File {
+                    let name_id = self.interner.intern_str(&sym.name);
                     self.jvm_package_symbols
-                        .entry((package.to_string(), sym.name.clone()))
+                        .entry((pkg_id, name_id))
                         .or_default()
-                        .insert(ext.file_path.clone());
+                        .insert(file_id);
                 }
             }
             if let Some(package) = Package::new(package) {
@@ -1254,6 +1265,7 @@ impl Resolver {
                         .entry(module.clone())
                         .or_default()
                         .insert(ext.file_path.clone());
+                    let mod_id = self.interner.intern_str(module);
                     for sym in &ext.symbols {
                         if sym.kind == SymbolKind::File {
                             continue;
@@ -1265,10 +1277,12 @@ impl Resolver {
                         if !file_level || !sym.is_exported {
                             continue;
                         }
+                        let name_id = self.interner.intern_str(&sym.name);
+                        let qname_id = self.interner.intern_str(&sym.qualified_name);
                         self.swift_module_symbols
-                            .entry((module.clone(), sym.name.clone()))
+                            .entry((mod_id, name_id))
                             .or_default()
-                            .push((ext.file_path.clone(), sym.qualified_name.clone(), sym.kind));
+                            .push((file_id, qname_id, sym.kind));
                     }
                 }
             }
@@ -1590,13 +1604,8 @@ impl Resolver {
                     let via_reexport = (!declares_name)
                         .then(|| {
                             direct.as_deref().and_then(|file| {
-                                self.reexport_chains
-                                    .get(&format!("{file}::{name}"))
-                                    .and_then(|terminal| {
-                                        terminal.rsplit_once("::").map(|(f, declared)| {
-                                            (f.to_string(), declared.to_string())
-                                        })
-                                    })
+                                self.reexport_chains_get(file, name)
+                                    .map(|(f, declared)| (f.to_string(), declared.to_string()))
                                     .or_else(|| {
                                         (LangFamily::from_lang(&ext.language) == LangFamily::JsTs)
                                             .then(|| {
@@ -1923,34 +1932,43 @@ impl Resolver {
                     // the same population `swift_module_symbols` holds —
                     // so a method of some type cannot become a bare callee.
                     if let Some(module) = self.swift_module_named_by(&imp.module_specifier) {
-                        for ((owner, name), decls) in self.swift_module_symbols.iter() {
-                            if owner != module {
-                                continue;
-                            }
-                            let others: Vec<_> = decls
-                                .iter()
-                                .filter(|(path, symbol, _)| {
-                                    path != &ext.file_path
-                                        && self.candidate_is_visible_from(
-                                            LangFamily::Swift,
-                                            &ext.file_path,
-                                            path,
-                                            symbol,
-                                        )
+                        if let Some(mod_id) = self.interner.lookup_str(module) {
+                            let entries: Vec<(&str, &str)> = self
+                                .swift_module_symbols
+                                .as_untracked()
+                                .range((mod_id, SymbolStrId::MIN)..=(mod_id, SymbolStrId::MAX))
+                                .filter_map(|(&(_, name_id), decls)| {
+                                    let name = self.resolve_str(name_id);
+                                    let others: Vec<_> = decls
+                                        .iter()
+                                        .filter(|&&(path_id, sym_id, _)| {
+                                            let path = self.resolve_path(path_id);
+                                            path != ext.file_path
+                                                && self.candidate_is_visible_from(
+                                                    LangFamily::Swift,
+                                                    &ext.file_path,
+                                                    path,
+                                                    self.resolve_str(sym_id),
+                                                )
+                                        })
+                                        .collect();
+                                    if others.len() != 1 {
+                                        return None;
+                                    }
+                                    let &(file_id, _, _) = others[0];
+                                    // The importing file's own module shadows what an
+                                    // import brings in under the same name.
+                                    if self.own_module_declares(&ext.file_path, name) {
+                                        return None;
+                                    }
+                                    Some((name, self.resolve_path(file_id)))
                                 })
                                 .collect();
-                            if others.len() != 1 {
-                                continue;
+                            for (name, file) in entries {
+                                file_bindings
+                                    .entry(name.to_string())
+                                    .or_insert_with(|| (file.to_string(), name.to_string()));
                             }
-                            let (file, _, _) = others[0];
-                            // The importing file's own module shadows what an
-                            // import brings in under the same name.
-                            if self.own_module_declares(&ext.file_path, name) {
-                                continue;
-                            }
-                            file_bindings
-                                .entry(name.clone())
-                                .or_insert_with(|| (file.clone(), name.clone()));
                         }
                     }
                 }
@@ -2077,9 +2095,13 @@ impl Resolver {
                 }
             }
         }
+        let file_id = self.interner.intern_path(&ext.file_path);
         if !file_external.is_empty() {
-            self.external_imports
-                .insert(ext.file_path.clone(), file_external);
+            let interned_external: BTreeMap<SymbolStrId, SymbolStrId> = file_external
+                .into_iter()
+                .map(|(k, v)| (self.interner.intern_str(&k), self.interner.intern_str(&v)))
+                .collect();
+            self.external_imports.insert(file_id, interned_external);
         }
         if !file_external_roots.is_empty() {
             self.external_module_roots
@@ -2094,8 +2116,12 @@ impl Resolver {
                 .insert(ext.file_path.clone(), file_local_roots);
         }
         if !file_local_gap.is_empty() {
+            let interned_local_gap: BTreeMap<SymbolStrId, SymbolStrId> = file_local_gap
+                .into_iter()
+                .map(|(k, v)| (self.interner.intern_str(&k), self.interner.intern_str(&v)))
+                .collect();
             self.unindexed_local_imports
-                .insert(ext.file_path.clone(), file_local_gap);
+                .insert(file_id, interned_local_gap);
         }
         for (local, declared) in file_values {
             // A later whole-module import of the same local name replaces
@@ -2104,12 +2130,14 @@ impl Resolver {
                 .get(&local)
                 .is_some_and(|(target, _): &(String, String)| target == &declared.0);
             if still_value {
+                let local_id = self.interner.intern_str(&local);
+                let decl_file_id = self.interner.intern_path(&declared.0);
+                let decl_sym_id = self.interner.intern_str(&declared.1);
                 self.value_imports
-                    .insert((ext.file_path.clone(), local), declared);
+                    .insert((file_id, local_id), (decl_file_id, decl_sym_id));
             }
         }
         if !file_bindings.is_empty() {
-            let file_id = self.interner.intern_path(&ext.file_path);
             let interned_bindings: BTreeMap<SymbolStrId, (PathId, SymbolStrId)> = file_bindings
                 .into_iter()
                 .map(|(local, (target_file, target_sym))| {
@@ -2151,25 +2179,21 @@ impl Resolver {
             if let Some(facts) = ext.py_facts.as_ref().filter(|f| !f.capped) {
                 self.py_facts_extracted.insert(ext.file_path.clone());
                 for item in &facts.local_rebindings {
-                    self.py_local_rebindings.insert((
-                        ext.file_path.clone(),
-                        item.scope.clone(),
-                        item.name.clone(),
-                    ));
+                    let scope_id = self.interner.intern_str(&item.scope);
+                    let name_id = self.interner.intern_str(&item.name);
+                    self.py_local_rebindings
+                        .insert((file_id, scope_id, name_id));
                 }
                 for item in &facts.multi_bound_locals {
-                    self.py_multi_bound_locals.insert((
-                        ext.file_path.clone(),
-                        item.scope.clone(),
-                        item.name.clone(),
-                    ));
+                    let scope_id = self.interner.intern_str(&item.scope);
+                    let name_id = self.interner.intern_str(&item.name);
+                    self.py_multi_bound_locals
+                        .insert((file_id, scope_id, name_id));
                 }
                 for item in &facts.callable_params {
-                    self.py_callable_params.insert((
-                        ext.file_path.clone(),
-                        item.scope.clone(),
-                        item.name.clone(),
-                    ));
+                    let scope_id = self.interner.intern_str(&item.scope);
+                    let name_id = self.interner.intern_str(&item.name);
+                    self.py_callable_params.insert((file_id, scope_id, name_id));
                 }
                 for item in &facts.attr_assigns {
                     if let Some(scope) = &item.scope {
@@ -2507,12 +2531,10 @@ impl Resolver {
                                     && reference.span.end_byte <= call.span.end_byte
                             })
                     }) {
+                        let scope_id = self.interner.intern_str(scope);
+                        let recv_id = self.interner.intern_str(receiver);
                         self.kotlin_binding_type_args
-                            .entry((
-                                ext.file_path.clone(),
-                                scope.to_string(),
-                                receiver.to_string(),
-                            ))
+                            .entry((file_id, scope_id, recv_id))
                             .or_insert_with(|| cta.clone());
                     }
                 }
@@ -3156,12 +3178,12 @@ impl Resolver {
     /// non-indexed `from numpy import *` is where a bare `zeros` may come from,
     /// so it counts under [`STAR_IMPORT`] exactly as a named import does.
     pub(super) fn names_a_non_local_import(&self, file: &str, name: &str) -> bool {
-        let names = |imports: &deps::TrackedMap<String, BTreeMap<String, String>>| {
-            imports.get(file).is_some_and(|imports| {
-                imports.contains_key(name) || imports.contains_key(STAR_IMPORT)
-            })
-        };
-        names(&self.external_imports) || names(&self.unindexed_local_imports)
+        self.external_imports_get(file, name).is_some()
+            || self.external_imports_get(file, STAR_IMPORT).is_some()
+            || self.unindexed_local_imports_get(file, name).is_some()
+            || self
+                .unindexed_local_imports_get(file, STAR_IMPORT)
+                .is_some()
     }
 
     /// The `(file, declared name)` a default import of `target` binds.
@@ -3173,20 +3195,12 @@ impl Resolver {
     /// and is what this answered before default exports were recorded.
     pub(super) fn default_binding(&self, target: &str, local: &str) -> (String, String) {
         if let Some(declared) = self.default_exports.get(target) {
-            if let Some((file, terminal_name)) = self
-                .reexport_chains
-                .get(&format!("{target}::{declared}"))
-                .and_then(|terminal| terminal.rsplit_once("::"))
-            {
+            if let Some((file, terminal_name)) = self.reexport_chains_get(target, declared) {
                 return (file.to_string(), terminal_name.to_string());
             }
             return (target.to_string(), declared.clone());
         }
-        if let Some((file, declared)) = self
-            .reexport_chains
-            .get(&format!("{target}::default"))
-            .and_then(|terminal| terminal.rsplit_once("::"))
-        {
+        if let Some((file, declared)) = self.reexport_chains_get(target, "default") {
             return (file.to_string(), declared.to_string());
         }
         (target.to_string(), local.to_string())
@@ -3388,21 +3402,18 @@ impl Resolver {
                     }
                 }
             }
-            for (k, terminal) in self
-                .reexport_chains
-                .range::<str, _>((
-                    std::ops::Bound::Included(prefix.as_str()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .take_while(|(k, _)| k.starts_with(&prefix))
-            {
-                let Some(name) = k.strip_prefix(&prefix) else {
-                    continue;
-                };
-                if name.is_empty() || name.contains("::") || name == "*" {
-                    continue;
-                }
-                if let Some((term_file, term_name)) = terminal.rsplit_once("::") {
+            if let Some(holder_pid) = self.interner.lookup_path(holder) {
+                for (&(_, name_id), &(term_file_id, term_name_id)) in self
+                    .reexport_chains
+                    .as_untracked()
+                    .range((holder_pid, SymbolStrId::MIN)..=(holder_pid, SymbolStrId::MAX))
+                {
+                    let name = self.resolve_str(name_id);
+                    if name.is_empty() || name.contains("::") || name == "*" {
+                        continue;
+                    }
+                    let term_file = self.resolve_path(term_file_id);
+                    let term_name = self.resolve_str(term_name_id);
                     if !self.rust_declared_file_level(term_file, term_name) {
                         continue;
                     }

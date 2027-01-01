@@ -327,10 +327,7 @@ impl Resolver {
             Some(member) => member?,
             None => self.resolve_factory_callee(LangFamily::Swift, file, scope, source_shape)?,
         };
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?
-            .trim();
+        let written = self.return_types_get(&callee_file, &callee)?.trim();
         // Extract element type from `[T]` or `Array<T>` (refuse optionals and dictionaries).
         let inner = if let Some(body) = written.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
         {
@@ -728,11 +725,7 @@ impl Resolver {
                         .as_deref()
                         .or(scope)
                         .and_then(|bscope| {
-                            self.kotlin_binding_type_args.get(&(
-                                file.to_string(),
-                                bscope.to_string(),
-                                binding.name.clone(),
-                            ))
+                            self.kotlin_binding_type_args_get(file, bscope, &binding.name)
                         })
                         .map(value_types::CallTypeArgs::Kotlin),
                     LangFamily::CStyle => {
@@ -1167,22 +1160,15 @@ impl Resolver {
         }
 
         // 3. Named import (following re-export chains).
-        if let Some((declaring_file, declared)) = self
-            .value_imports
-            .get(&(file.to_string(), store_name.to_string()))
-        {
+        if let Some((declaring_file, declared)) = self.value_imports_get(file, store_name) {
             if let Some(payload) =
                 self.svelte_store_payload_in_module(declaring_file, declared, depth + 1)
             {
                 return Some(payload);
             }
-            if let Some(terminal) = self
-                .reexport_chains
-                .get(&format!("{declaring_file}::{declared}"))
+            if let Some((orig_file, orig_name)) = self.reexport_chains_get(declaring_file, declared)
             {
-                if let Some((orig_file, orig_name)) = terminal.rsplit_once("::") {
-                    return self.svelte_store_payload_in_module(orig_file, orig_name, depth + 1);
-                }
+                return self.svelte_store_payload_in_module(orig_file, orig_name, depth + 1);
             }
         }
 
@@ -1238,7 +1224,7 @@ impl Resolver {
                     {
                         return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
                     }
-                    if let Some(ret) = self.return_types.get(&(callee_file.clone(), callee_qn)) {
+                    if let Some(ret) = self.return_types_get(&callee_file, &callee_qn) {
                         if let Some(payload) = self.svelte_store_type_payload(&callee_file, ret) {
                             return Some(payload);
                         }
@@ -1268,9 +1254,7 @@ impl Resolver {
                 // Typed object property whose interface declares `prop: Readable<T>`
                 // (e.g., `const diagnosticHealth = diagnostics.health`).
                 let owner_ty = self.receiver_type_for(file, None, obj, None).or_else(|| {
-                    let (decl_file, decl_name) = self
-                        .value_imports
-                        .get(&(file.to_string(), obj.to_string()))?;
+                    let (decl_file, decl_name) = self.value_imports_get(file, obj)?;
                     self.receiver_types_get(decl_file, decl_name)
                         .or_else(|| {
                             self.declared_types_get(decl_file, None, decl_name, DeclaredSlot::Type)
@@ -1834,9 +1818,7 @@ impl Resolver {
         callee: &str,
         unwrapped: bool,
     ) -> Option<String> {
-        let written = self
-            .return_types
-            .get(&(callee_file.to_string(), callee.to_string()))?;
+        let written = self.return_types_get(callee_file, callee)?;
         let value = if unwrapped {
             devmap_extract::rustsig::peel_result_or_option(written)
                 .or_else(|| devmap_extract::rustsig::value_type(written, true))?
@@ -2022,10 +2004,7 @@ impl Resolver {
     /// function `(callee_file, callee)`, with standalone `Self` substituted by
     /// its declaring type. Preserves `Result`, `Option`, and `RUST_PRELUDE_TYPES`.
     fn rust_fn_raw_return_type(&self, callee_file: &str, callee: &str) -> Option<String> {
-        let written = self
-            .return_types
-            .get(&(callee_file.to_string(), callee.to_string()))?
-            .trim();
+        let written = self.return_types_get(callee_file, callee)?.trim();
         if written.is_empty() {
             return None;
         }
@@ -2106,10 +2085,7 @@ impl Resolver {
                 bare_base.to_string(),
             ))
         })?;
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?
-            .trim();
+        let written = self.return_types_get(&callee_file, &callee)?.trim();
         if written.is_empty() {
             return None;
         }
@@ -2639,12 +2615,9 @@ impl Resolver {
             return Some(ty);
         }
         let Some(header) = caller
-            .and_then(|caller| {
-                self.rust_signatures
-                    .get(&(file.to_string(), caller.to_string()))
-            })
+            .and_then(|caller| self.rust_signatures_get(file, caller))
             .filter(|signature| signature.contains('<'))
-            .and_then(|signature| parse_header(signature))
+            .and_then(parse_header)
         else {
             return Some(ty);
         };
@@ -2722,7 +2695,7 @@ impl Resolver {
                         self.declaring_site(target_file, target_symbol);
                     self.lookup_in_package(&target_file, &target_symbol)
                 })?;
-            let header = self.rust_signatures.get(&(callee_file, callee_identity))?;
+            let header = self.rust_signatures_get(&callee_file, &callee_identity)?;
             let header = rustsig::parse_header(header)?;
             return Self::admissible_nominal_type_for(
                 Some(LangFamily::Rust),
@@ -2793,9 +2766,8 @@ impl Resolver {
         };
         let every_hit_returns_it = hits.iter().all(|&hit| {
             let (hit_file, hit_identity) = (self.resolve_path(hit.0), self.resolve_str(hit.1));
-            self.rust_signatures
-                .get(&(hit_file.to_string(), hit_identity.to_string()))
-                .and_then(|header| rustsig::parse_header(header))
+            self.rust_signatures_get(hit_file, hit_identity)
+                .and_then(rustsig::parse_header)
                 .is_some_and(|header| rustsig::returns_type(&header, &type_name, unwrapped))
                 && self
                     .return_type_of_method(hit)
@@ -2917,7 +2889,7 @@ impl Resolver {
                         let factory_ty = self
                             .resolve_factory_callee(family, file, scope, &shape)
                             .and_then(|(callee_file, callee)| {
-                                let written = self.return_types.get(&(callee_file, callee))?.trim();
+                                let written = self.return_types_get(&callee_file, &callee)?.trim();
                                 Self::admissible_nominal_type_for(Some(family), written)
                             });
                         match factory_ty {
@@ -2965,7 +2937,7 @@ impl Resolver {
                         let factory_ty = self
                             .resolve_factory_callee(family, file, scope, &first.name)
                             .and_then(|(callee_file, callee)| {
-                                let written = self.return_types.get(&(callee_file, callee))?.trim();
+                                let written = self.return_types_get(&callee_file, &callee)?.trim();
                                 Self::admissible_nominal_type_for(Some(family), written)
                             });
                         match factory_ty {
@@ -3239,7 +3211,7 @@ impl Resolver {
             if let Some((callee_file, callee)) =
                 self.resolve_factory_callee(family, file, scope, &format!("{prefix}.{member}"))
             {
-                if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                if let Some(written) = self.return_types_get(&callee_file, &callee) {
                     if let Some(ty) =
                         Self::admissible_nominal_type_for(Some(family), written.trim())
                     {
@@ -3354,9 +3326,7 @@ impl Resolver {
             return None;
         };
 
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?;
+        let written = self.return_types_get(&callee_file, &callee)?;
         let written = written.trim();
         // A call on a nullable result is a call on the value in it. Kotlin
         // refuses any other (`x.me()?.end()`, `x.me()!!.end()`). In C# the
@@ -3444,7 +3414,7 @@ impl Resolver {
             } else {
                 return None;
             };
-        let written = self.return_types.get(&(callee_file, callee))?.trim();
+        let written = self.return_types_get(&callee_file, &callee)?.trim();
         self.ts_admissible_nominal_return_type(written, Some(bare_base))
     }
 
@@ -3610,7 +3580,7 @@ impl Resolver {
                     &ns_prefix,
                     factory_name,
                 ) {
-                    if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                    if let Some(written) = self.return_types_get(&callee_file, &callee) {
                         if let Some(ty) =
                             self.ts_admissible_nominal_return_type(written.trim(), None)
                         {
@@ -3627,7 +3597,7 @@ impl Resolver {
             if let Some((callee_file, callee)) =
                 self.resolve_factory_callee(LangFamily::JsTs, file, scope, root_name)
             {
-                if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                if let Some(written) = self.return_types_get(&callee_file, &callee) {
                     if let Some(ty) = self.ts_admissible_nominal_return_type(written.trim(), None) {
                         start = Some((ty, 1));
                     }
@@ -4249,13 +4219,7 @@ impl Resolver {
         }
         let owner_scope = (family == LangFamily::Kotlin).then(|| format!("{file}::{owner}"));
         let cta = (family == LangFamily::Kotlin)
-            .then(|| {
-                self.kotlin_binding_type_args.get(&(
-                    file.to_string(),
-                    format!("{file}::{owner}"),
-                    field.to_string(),
-                ))
-            })
+            .then(|| self.kotlin_binding_type_args_get(file, &format!("{file}::{owner}"), field))
             .flatten()
             .map(value_types::CallTypeArgs::Kotlin);
         self.factory_return_type_with_args(family, file, owner_scope.as_deref(), shape, cta)
@@ -4911,9 +4875,7 @@ impl Resolver {
                 };
                 let callee_file = self.resolve_path(callee_file_id).to_string();
                 let callee = self.resolve_str(callee_id).to_string();
-                let written = self
-                    .return_types
-                    .get(&(callee_file.clone(), callee.clone()))?;
+                let written = self.return_types_get(&callee_file, &callee)?;
                 let mut paths = written
                     .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == ':'))
                     .filter(|path| path.rsplit("::").next() == Some(type_name));

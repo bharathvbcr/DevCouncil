@@ -506,14 +506,8 @@ impl Resolver {
     /// particular name and does not count.
     fn python_name_is_imported(&self, file: &str, name: &str) -> bool {
         self.import_bindings_get(file, name).is_some()
-            || self
-                .external_imports
-                .get(file)
-                .is_some_and(|bound| bound.contains_key(name))
-            || self
-                .unindexed_local_imports
-                .get(file)
-                .is_some_and(|bound| bound.contains_key(name))
+            || self.external_imports_get(file, name).is_some()
+            || self.unindexed_local_imports_get(file, name).is_some()
     }
 
     /// The MRO node a base written in `file` as `written` denotes.
@@ -1392,11 +1386,7 @@ impl Resolver {
                     .get(&(file.to_string(), current.clone()))
                     .and_then(|names| names.get(root))
                 {
-                    if self.py_local_rebindings.contains(&(
-                        file.to_string(),
-                        current.clone(),
-                        root.to_string(),
-                    )) {
+                    if self.py_local_rebindings_contains(file, &current, root) {
                         return Some(ScopeHit::Local);
                     }
                     return Some(ScopeHit::Import(bound.as_ref()));
@@ -1493,12 +1483,7 @@ impl Resolver {
             .get(&(file.to_string(), scope.to_string()))
             .and_then(|names| names.get(name))
             .is_some_and(Option::is_some);
-        has_scoped_import
-            && !self.py_local_rebindings.contains(&(
-                file.to_string(),
-                scope.to_string(),
-                name.to_string(),
-            ))
+        has_scoped_import && !self.py_local_rebindings_contains(file, scope, name)
     }
 
     /// Resolve a Python local variable or parameter's receiver type using
@@ -1523,7 +1508,7 @@ impl Resolver {
             return None;
         }
         let key = (file.to_string(), scope.to_string(), name.to_string());
-        if self.py_multi_bound_locals.contains(&key) {
+        if self.py_multi_bound_locals_contains(file, scope, name) {
             return None;
         }
 
@@ -1570,7 +1555,7 @@ impl Resolver {
         }
 
         // 3. Pytest fixture parameter (`py.Z5`, `py.C23b`).
-        if self.py_callable_params.contains(&key) {
+        if self.py_callable_params_contains(file, scope, name) {
             if let Some(ty) = self.python_pytest_fixture_type(file, scope, name, depth + 1) {
                 return Some(ty);
             }
@@ -1673,11 +1658,7 @@ impl Resolver {
         match expr {
             PyReturnExpr::Opaque => None,
             PyReturnExpr::Local(var) => {
-                if self.py_multi_bound_locals.contains(&(
-                    file.to_string(),
-                    fn_qname.to_string(),
-                    var.clone(),
-                )) {
+                if self.py_multi_bound_locals_contains(file, fn_qname, var) {
                     return None;
                 }
                 let raw = self
@@ -1714,10 +1695,7 @@ impl Resolver {
         if depth >= 8 {
             return None;
         }
-        if let Some(written) = self
-            .return_types
-            .get(&(file.to_string(), fn_qname.to_string()))
-        {
+        if let Some(written) = self.return_types_get(file, fn_qname) {
             let nominal = Self::admissible_nominal_type(written)?;
             return self.python_annotation_class(file, &nominal);
         }

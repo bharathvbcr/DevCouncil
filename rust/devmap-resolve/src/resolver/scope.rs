@@ -475,10 +475,10 @@ impl Resolver {
             if crate::builtins::is_reserved_module_root(LangFamily::Rust, root) {
                 return true;
             }
-            if let Some(imports) = self.external_imports.get(caller_file) {
-                if imports.contains_key(qualifier) || imports.contains_key(root) {
-                    return true;
-                }
+            if self.external_imports_get(caller_file, qualifier).is_some()
+                || self.external_imports_get(caller_file, root).is_some()
+            {
+                return true;
             }
             if self
                 .external_module_roots
@@ -492,11 +492,7 @@ impl Resolver {
                 return true;
             }
         }
-        if self
-            .external_imports
-            .get(caller_file)
-            .is_some_and(|imports| imports.contains_key(type_name))
-        {
+        if self.external_imports_get(caller_file, type_name).is_some() {
             return true;
         }
         if self.import_bindings_get(caller_file, type_name).is_some() {
@@ -535,11 +531,7 @@ impl Resolver {
                     if parent_declares_local {
                         return false;
                     }
-                    if self
-                        .external_imports
-                        .get(&parent)
-                        .is_some_and(|imports| imports.contains_key(type_name))
-                    {
+                    if self.external_imports_get(&parent, type_name).is_some() {
                         return true;
                     }
                     next.push(parent);

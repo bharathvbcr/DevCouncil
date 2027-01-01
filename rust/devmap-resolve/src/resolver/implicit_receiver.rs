@@ -542,19 +542,20 @@ impl Resolver {
     ) -> Option<(String, String, String)> {
         let package = self.go_package_by_file.get(file)?;
         let source_is_test = file.ends_with("_test.go");
-        let hits = self.go_package_symbols.get(&(
-            Self::parent_dir(file),
-            package.clone(),
-            name.to_string(),
-        ))?;
-        let mut visible = hits.iter().filter(|(path, _, kind)| {
-            path != file && accept(*kind) && (source_is_test || !path.ends_with("_test.go"))
+        let dir = Self::parent_dir(file);
+        let hits = self.go_package_symbols_get(&dir, package, name)?;
+        let mut visible = hits.iter().filter(|&&(path_id, _, kind)| {
+            let path = self.resolve_path(path_id);
+            path != file && accept(kind) && (source_is_test || !path.ends_with("_test.go"))
         });
-        let (target_file, target_symbol, _) = visible.next()?;
-        visible
-            .next()
-            .is_none()
-            .then(|| (target_file.clone(), target_symbol.clone(), package.clone()))
+        let &(target_file, target_symbol, _) = visible.next()?;
+        visible.next().is_none().then(|| {
+            (
+                self.resolve_path(target_file).to_string(),
+                self.resolve_str(target_symbol).to_string(),
+                package.clone(),
+            )
+        })
     }
 
     /// Where `x.name()` goes when `name` is an **unexported** Go method and the
@@ -609,15 +610,20 @@ impl Resolver {
         }
         let source_is_test = file.ends_with("_test.go");
         let mut visible = self
-            .go_package_methods
-            .get(&key)?
+            .go_package_methods_get(&key.0, &key.1, &key.2)?
             .iter()
-            .filter(|(path, _)| source_is_test || !path.ends_with("_test.go"));
-        let (target_file, target_symbol) = visible.next()?;
-        visible
-            .next()
-            .is_none()
-            .then(|| (target_file.clone(), target_symbol.clone(), package.clone()))
+            .filter(|&&(path_id, _)| {
+                let path = self.resolve_path(path_id);
+                source_is_test || !path.ends_with("_test.go")
+            });
+        let &(target_file, target_symbol) = visible.next()?;
+        visible.next().is_none().then(|| {
+            (
+                self.resolve_path(target_file).to_string(),
+                self.resolve_str(target_symbol).to_string(),
+                package.clone(),
+            )
+        })
     }
 
     /// JS/TS: the `type_methods` hits a type name reaches from `call_file`,
@@ -864,12 +870,9 @@ impl Resolver {
                     .contains(&(hit.0.to_string(), hit.1.to_string()))
             })
             .collect();
-        let signatures: BTreeSet<Option<&String>> = live
+        let signatures: BTreeSet<Option<&str>> = live
             .iter()
-            .map(|hit| {
-                self.rust_signatures
-                    .get(&(hit.0.to_string(), hit.1.to_string()))
-            })
+            .map(|hit| self.rust_signatures_get(hit.0, hit.1))
             .collect();
         live.len() > 1 && signatures.len() > 1
     }

@@ -433,33 +433,6 @@ fn remove_set_tuple2_by_file<A: Ord + SpelledKey + Clone + Default>(
     removed
 }
 
-/// Remove all entries from a `TrackedSet<(String, A, B)>` whose `.0 == file`,
-/// returning the removed keys and noting in `before` what each held.
-fn remove_set_tuple3_by_file<
-    A: Ord + SpelledKey + Clone + Default,
-    B: Ord + SpelledKey + Clone + Default,
->(
-    set: &mut TrackedSet<(String, A, B)>,
-    file: &str,
-    before: &mut NotedEntries,
-) -> Vec<(String, A, B)> {
-    let mut removed = Vec::new();
-    for k in set
-        .as_untracked()
-        .range((file.to_string(), A::default(), B::default())..)
-    {
-        if k.0 != file {
-            break;
-        }
-        set.note_fingerprint(k, before);
-        removed.push(k.clone());
-    }
-    for k in &removed {
-        set.remove(k);
-    }
-    removed
-}
-
 /// Remove all entries from a `TrackedMap<String, V>` whose key starts with `prefix`,
 /// returning the removed keys and noting in `before` what each held.
 fn remove_map_prefix<V: Fingerprint>(
@@ -586,23 +559,6 @@ fn collect_set_tuple2_by_file<A: Ord + Hash + Clone + Default>(
     out: &mut BTreeSet<(String, A)>,
 ) {
     for k in set.as_untracked().range((file.to_string(), A::default())..) {
-        if k.0 != file {
-            break;
-        }
-        out.insert(k.clone());
-    }
-}
-
-/// Collect all keys in a `TrackedSet<(String, A, B)>` whose `.0 == file`.
-fn collect_set_tuple3_by_file<A: Ord + Hash + Clone + Default, B: Ord + Hash + Clone + Default>(
-    set: &TrackedSet<(String, A, B)>,
-    file: &str,
-    out: &mut BTreeSet<(String, A, B)>,
-) {
-    for k in set
-        .as_untracked()
-        .range((file.to_string(), A::default(), B::default())..)
-    {
         if k.0 != file {
             break;
         }
@@ -1022,10 +978,30 @@ impl Resolver {
                 }
             }
             for k in &keys.go_package_symbol_keys {
-                self.go_package_symbols.note_fingerprint(k, &mut before);
+                if let (Some(d), Some(p), Some(n)) = (
+                    self.interner.lookup_str(&k.0),
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    self.go_package_symbols.note_interned_fingerprint(
+                        &(d, p, n),
+                        &self.interner,
+                        &mut before,
+                    );
+                }
             }
             for k in &keys.go_package_method_keys {
-                self.go_package_methods.note_fingerprint(k, &mut before);
+                if let (Some(d), Some(p), Some(n)) = (
+                    self.interner.lookup_str(&k.0),
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    self.go_package_methods.note_interned_fingerprint(
+                        &(d, p, n),
+                        &self.interner,
+                        &mut before,
+                    );
+                }
             }
             for k in &keys.inert_value_keys {
                 self.inert_values.note_fingerprint(k, &mut before);
@@ -1076,8 +1052,9 @@ impl Resolver {
         let mut t_entry_names: BTreeSet<String> = BTreeSet::new();
         let mut t_type_methods: BTreeSet<(LangFamily, SymbolStrId, SymbolStrId)> = BTreeSet::new();
         let mut t_type_fields: BTreeSet<(LangFamily, SymbolStrId, SymbolStrId)> = BTreeSet::new();
-        let mut t_go_pkg_syms: BTreeSet<(String, String, String)> = BTreeSet::new();
-        let mut t_go_pkg_methods: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut t_go_pkg_syms: BTreeSet<(SymbolStrId, SymbolStrId, SymbolStrId)> = BTreeSet::new();
+        let mut t_go_pkg_methods: BTreeSet<(SymbolStrId, SymbolStrId, SymbolStrId)> =
+            BTreeSet::new();
         let mut t_inert_values: BTreeSet<String> = BTreeSet::new();
         let mut t_receiver_types: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_scoped_receiver_types: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> =
@@ -1090,16 +1067,16 @@ impl Resolver {
             DeclaredSlot,
         )> = BTreeSet::new();
         let mut t_field_initializers: BTreeSet<String> = BTreeSet::new();
-        let mut t_rust_signatures: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut t_rust_signatures: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_unexported_symbols: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_shared_identities: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_return_types: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut t_return_types: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_qualified_names: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_symbol_parents: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_scope_children: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> = BTreeSet::new();
         let mut t_scope_locals: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> = BTreeSet::new();
         let mut t_uppercase_local_names: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_value_imports: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut t_value_imports: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_module_value_types: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_module_value_members: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_module_value_factories: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1116,9 +1093,12 @@ impl Resolver {
         let mut t_python_class_enclosers: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_python_scoped_imports: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_python_ambiguous_scoped: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_py_local_rebindings: BTreeSet<(String, String, String)> = BTreeSet::new();
-        let mut t_py_multi_bound_locals: BTreeSet<(String, String, String)> = BTreeSet::new();
-        let mut t_py_callable_params: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut t_py_local_rebindings: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> =
+            BTreeSet::new();
+        let mut t_py_multi_bound_locals: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> =
+            BTreeSet::new();
+        let mut t_py_callable_params: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> =
+            BTreeSet::new();
         let mut t_py_attr_assigns: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut t_py_tuple_unpacks: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut t_py_return_shapes: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1192,20 +1172,36 @@ impl Resolver {
                 }
             }
             for k in &old_keys.go_package_symbol_keys {
-                t_go_pkg_syms.insert(k.clone());
-                if let Some(entries) = self.go_package_symbols.as_mut_untracked().get_mut(k) {
-                    entries.retain(|e| e.0 != file);
-                    if entries.is_empty() {
-                        self.go_package_symbols.remove(k);
+                if let (Some(d), Some(p), Some(n)) = (
+                    self.interner.lookup_str(&k.0),
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    let key = (d, p, n);
+                    t_go_pkg_syms.insert(key);
+                    if let Some(entries) = self.go_package_symbols.as_mut_untracked().get_mut(&key)
+                    {
+                        entries.retain(|e| e.0 != pid);
+                        if entries.is_empty() {
+                            self.go_package_symbols.remove(&key);
+                        }
                     }
                 }
             }
             for k in &old_keys.go_package_method_keys {
-                t_go_pkg_methods.insert(k.clone());
-                if let Some(entries) = self.go_package_methods.as_mut_untracked().get_mut(k) {
-                    entries.retain(|e| e.0 != file);
-                    if entries.is_empty() {
-                        self.go_package_methods.remove(k);
+                if let (Some(d), Some(p), Some(n)) = (
+                    self.interner.lookup_str(&k.0),
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    let key = (d, p, n);
+                    t_go_pkg_methods.insert(key);
+                    if let Some(entries) = self.go_package_methods.as_mut_untracked().get_mut(&key)
+                    {
+                        entries.retain(|e| e.0 != pid);
+                        if entries.is_empty() {
+                            self.go_package_methods.remove(&key);
+                        }
                     }
                 }
             }
@@ -1232,11 +1228,15 @@ impl Resolver {
             self.import_bindings
                 .note_interned_fingerprint(&pid, &self.interner, &mut before);
             self.import_bindings.remove(&pid);
-            self.external_imports.note_fingerprint(file, &mut before);
-            self.external_imports.remove(file);
-            self.unindexed_local_imports
-                .note_fingerprint(file, &mut before);
-            self.unindexed_local_imports.remove(file);
+            self.external_imports
+                .note_interned_fingerprint(&pid, &self.interner, &mut before);
+            self.external_imports.remove(&pid);
+            self.unindexed_local_imports.note_interned_fingerprint(
+                &pid,
+                &self.interner,
+                &mut before,
+            );
+            self.unindexed_local_imports.remove(&pid);
             self.external_module_roots
                 .note_fingerprint(file, &mut before);
             self.external_module_roots.remove(file);
@@ -1292,9 +1292,10 @@ impl Resolver {
             ));
 
             // `(file, ...)` composite-keyed maps/sets.
-            t_rust_signatures.extend(remove_tuple2_by_file(
+            t_rust_signatures.extend(remove_interned_map_range(
                 &mut self.rust_signatures,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_unexported_symbols.extend(remove_interned_set_range(
@@ -1308,9 +1309,10 @@ impl Resolver {
                 file,
                 &mut before,
             ));
-            t_return_types.extend(remove_tuple2_by_file(
+            t_return_types.extend(remove_interned_map_range(
                 &mut self.return_types,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_qualified_names.extend(remove_interned_map_range(
@@ -1344,9 +1346,10 @@ impl Resolver {
                 file,
                 &mut before,
             ));
-            t_value_imports.extend(remove_tuple2_by_file(
+            t_value_imports.extend(remove_interned_map_range(
                 &mut self.value_imports,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_module_value_types.extend(remove_tuple2_by_file(
@@ -1421,19 +1424,25 @@ impl Resolver {
                 file,
                 &mut before,
             ));
-            t_py_local_rebindings.extend(remove_set_tuple3_by_file(
+            t_py_local_rebindings.extend(remove_interned_set_range(
                 &mut self.py_local_rebindings,
-                file,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
-            t_py_multi_bound_locals.extend(remove_set_tuple3_by_file(
+            t_py_multi_bound_locals.extend(remove_interned_set_range(
                 &mut self.py_multi_bound_locals,
-                file,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
-            t_py_callable_params.extend(remove_set_tuple3_by_file(
+            t_py_callable_params.extend(remove_interned_set_range(
                 &mut self.py_callable_params,
-                file,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_py_attr_assigns.extend(remove_tuple3_by_file(
@@ -1493,14 +1502,21 @@ impl Resolver {
             self.apply_rust_macro_facts_for_file(ext);
         }
         // Pass 2 reads the chains.
-        let mut t_reexport_chains: BTreeSet<String> = BTreeSet::new();
+        let mut t_reexport_chains: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         for (key, end) in new_chains {
-            self.reexport_chains.note_fingerprint(&key, &mut before);
-            match end {
-                Some(end) => self.reexport_chains.insert(key.clone(), end),
-                None => self.reexport_chains.remove(&key),
-            };
-            t_reexport_chains.insert(key);
+            if let Some((kf, kn)) = key.rsplit_once("::") {
+                let k_id = (self.interner.intern_path(kf), self.interner.intern_str(kn));
+                self.reexport_chains
+                    .note_interned_fingerprint(&k_id, &self.interner, &mut before);
+                match end.and_then(|e| {
+                    let (vf, vn) = e.rsplit_once("::")?;
+                    Some((self.interner.intern_path(vf), self.interner.intern_str(vn)))
+                }) {
+                    Some(end_id) => self.reexport_chains.insert(k_id, end_id),
+                    None => self.reexport_chains.remove(&k_id),
+                };
+                t_reexport_chains.insert(k_id);
+            }
         }
         let asked_before = self.imported_names.len();
         for ext in changed {
@@ -1544,10 +1560,22 @@ impl Resolver {
                 }
             }
             for k in &new_keys.go_package_symbol_keys {
-                t_go_pkg_syms.insert(k.clone());
+                if let (Some(d), Some(p), Some(n)) = (
+                    self.interner.lookup_str(&k.0),
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    t_go_pkg_syms.insert((d, p, n));
+                }
             }
             for k in &new_keys.go_package_method_keys {
-                t_go_pkg_methods.insert(k.clone());
+                if let (Some(d), Some(p), Some(n)) = (
+                    self.interner.lookup_str(&k.0),
+                    self.interner.lookup_str(&k.1),
+                    self.interner.lookup_str(&k.2),
+                ) {
+                    t_go_pkg_methods.insert((d, p, n));
+                }
             }
             for k in &new_keys.inert_value_keys {
                 t_inert_values.insert(k.clone());
@@ -1587,14 +1615,22 @@ impl Resolver {
                 &mut t_field_initializers,
             );
 
-            collect_tuple2_by_file(&self.rust_signatures, file, &mut t_rust_signatures);
+            collect_interned_map_range(
+                &self.rust_signatures,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_rust_signatures,
+            );
             collect_interned_set_range(
                 &self.unexported_symbols,
                 (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
                 &mut t_unexported_symbols,
             );
             collect_set_tuple2_by_file(&self.shared_identities, file, &mut t_shared_identities);
-            collect_tuple2_by_file(&self.return_types, file, &mut t_return_types);
+            collect_interned_map_range(
+                &self.return_types,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_return_types,
+            );
             collect_interned_map_range(
                 &self.qualified_names,
                 (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
@@ -1622,7 +1658,11 @@ impl Resolver {
                 file,
                 &mut t_uppercase_local_names,
             );
-            collect_tuple2_by_file(&self.value_imports, file, &mut t_value_imports);
+            collect_interned_map_range(
+                &self.value_imports,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_value_imports,
+            );
             collect_tuple2_by_file(&self.module_value_types, file, &mut t_module_value_types);
             collect_tuple2_by_file(
                 &self.module_value_members,
@@ -1670,13 +1710,24 @@ impl Resolver {
                 file,
                 &mut t_python_ambiguous_scoped,
             );
-            collect_set_tuple3_by_file(&self.py_local_rebindings, file, &mut t_py_local_rebindings);
-            collect_set_tuple3_by_file(
+            collect_interned_set_range(
+                &self.py_local_rebindings,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &mut t_py_local_rebindings,
+            );
+            collect_interned_set_range(
                 &self.py_multi_bound_locals,
-                file,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
                 &mut t_py_multi_bound_locals,
             );
-            collect_set_tuple3_by_file(&self.py_callable_params, file, &mut t_py_callable_params);
+            collect_interned_set_range(
+                &self.py_callable_params,
+                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                &mut t_py_callable_params,
+            );
             collect_tuple3_by_file(&self.py_attr_assigns, file, &mut t_py_attr_assigns);
             collect_tuple3_by_file(&self.py_tuple_unpacks, file, &mut t_py_tuple_unpacks);
             collect_tuple2_by_file(&self.py_return_shapes, file, &mut t_py_return_shapes);
@@ -1739,12 +1790,18 @@ impl Resolver {
         }
         for k in &t_go_pkg_syms {
             if let Some(v) = self.go_package_symbols.as_mut_untracked().get_mut(k) {
-                stabilize_by_file(v, |e| e.0.as_str());
+                if v.len() > 1 {
+                    let interner = &self.interner;
+                    v.sort_by(|a, b| interner.resolve_path(a.0).cmp(interner.resolve_path(b.0)));
+                }
             }
         }
         for k in &t_go_pkg_methods {
             if let Some(v) = self.go_package_methods.as_mut_untracked().get_mut(k) {
-                stabilize_by_file(v, |e| e.0.as_str());
+                if v.len() > 1 {
+                    let interner = &self.interner;
+                    v.sort_by(|a, b| interner.resolve_path(a.0).cmp(interner.resolve_path(b.0)));
+                }
             }
         }
 
@@ -1799,16 +1856,18 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.go_package_symbols,
             &t_go_pkg_syms,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.go_package_methods,
             &t_go_pkg_methods,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1888,16 +1947,18 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.external_imports,
-            &t_file_symbols,
+            &t_file_ids,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.unindexed_local_imports,
-            &t_file_symbols,
+            &t_file_ids,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1987,9 +2048,10 @@ impl Resolver {
         );
 
         // Composite `(file, ...)`-keyed tables.
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.rust_signatures,
             &t_rust_signatures,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -2009,9 +2071,10 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.return_types,
             &t_return_types,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -2055,9 +2118,10 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.value_imports,
             &t_value_imports,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -2154,9 +2218,10 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.reexport_chains,
             &t_reexport_chains,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -2175,23 +2240,26 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_set_keys(
+        refresh_interned_set_keys(
             &self.py_local_rebindings,
             &t_py_local_rebindings,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_set_keys(
+        refresh_interned_set_keys(
             &self.py_multi_bound_locals,
             &t_py_multi_bound_locals,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_set_keys(
+        refresh_interned_set_keys(
             &self.py_callable_params,
             &t_py_callable_params,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -3140,17 +3208,17 @@ mod tests {
         assert!(!ts_graph.contains_key("leaf1.ts"));
         assert!(!ts_graph.contains_key("leaf2.ts"));
 
-        // Verify old DMRSLV06 header is cleanly rejected on load.
+        // Verify old DMRSLV07 header is cleanly rejected on load.
         let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
-        assert_eq!(&snap[..8], b"DMRSLV07");
-        snap[..8].copy_from_slice(b"DMRSLV06");
+        assert_eq!(&snap[..8], b"DMRSLV08");
+        snap[..8].copy_from_slice(b"DMRSLV07");
         let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
-            Ok(_) => panic!("DMRSLV06 snapshot must be rejected cleanly"),
+            Ok(_) => panic!("DMRSLV07 snapshot must be rejected cleanly"),
             Err(err) => err,
         };
         assert!(
             !err.is_empty(),
-            "rejected DMRSLV06 snapshot should return a diagnostic error"
+            "rejected DMRSLV07 snapshot should return a diagnostic error"
         );
     }
 

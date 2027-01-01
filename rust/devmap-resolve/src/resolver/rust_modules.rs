@@ -850,11 +850,7 @@ impl Resolver {
             self.symbol_kind_in(file, name).is_some()
         };
         if !declared_here {
-            if let Some((terminal_file, terminal_name)) = self
-                .reexport_chains
-                .get(&format!("{file}::{name}"))
-                .and_then(|terminal| terminal.rsplit_once("::"))
-            {
+            if let Some((terminal_file, terminal_name)) = self.reexport_chains_get(file, name) {
                 return (terminal_file.to_string(), terminal_name.to_string());
             }
             if family == LangFamily::Rust {

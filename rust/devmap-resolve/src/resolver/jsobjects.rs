@@ -193,11 +193,7 @@ impl Resolver {
     }
 
     fn reexported_object(&self, module_file: &str, name: &str) -> ObjectRef {
-        if let Some((file, declared)) = self
-            .reexport_chains
-            .get(&format!("{module_file}::{name}"))
-            .and_then(|terminal| terminal.rsplit_once("::"))
-        {
+        if let Some((file, declared)) = self.reexport_chains_get(module_file, name) {
             if declared == "*" {
                 return ObjectRef::Namespace(file.to_string());
             }
@@ -223,10 +219,7 @@ impl Resolver {
         if self.declared_object(file, reference) {
             return ObjectRef::Object(file.to_string(), reference.to_string());
         }
-        if let Some((declaring_file, declared)) = self
-            .value_imports
-            .get(&(file.to_string(), reference.to_string()))
-        {
+        if let Some((declaring_file, declared)) = self.value_imports_get(file, reference) {
             return self.object_in_module(declaring_file, declared);
         }
         let Some((module_file, imported)) = self.import_bindings_get(file, reference) else {
@@ -505,10 +498,7 @@ impl Resolver {
     }
 
     fn factory_has_readable_shape(&self, factory_file: &str, factory_qname: &str) -> bool {
-        if let Some(written) = self
-            .return_types
-            .get(&(factory_file.to_string(), factory_qname.to_string()))
-        {
+        if let Some(written) = self.return_types_get(factory_file, factory_qname) {
             if let Some(nominal) = Self::admissible_nominal_type(written) {
                 let names_indexed_nominal = self.symbol_index_get(&nominal).is_some_and(|hits| {
                     hits.iter().any(|(_, kind, family, _)| {
