@@ -1077,169 +1077,79 @@ func redactBlast(q BlastQualification) BlastQualification {
 }
 
 var (
-	jsonStringInText = lazyRegexp(`"(?:[^"\\]|\\.)*"`)
-	// separatorInText ends a path that has no quotes, when anything does.
-	separatorInText = lazyRegexp(`[,;:](?:\s|$)`)
+	quotedInText = lazyRegexp(`"(?:[^"\\]|\\.)*"`)
+	// afterListedPath is what the planner writes after a path: the next one, how
+	// many more there are, or the end of the clause.
+	afterListedPath = lazyRegexp(`^(?:$|, "|[;:] | and [0-9]+ more)`)
 )
 
 const (
-	// maxRedactedText is as much of a message as is looked at. What comes after
-	// it is withheld.
-	maxRedactedText = 16 << 10
-	// A path has no more places than this where another path can start, and no
-	// more bytes. What has is withheld as it is.
-	maxStartsInPath = 16
-	maxPathBytes    = 4096
+	// withheldText stands for a whole message.
+	withheldText = "the cause names a " + policy.WithheldSecretPath + " and is withheld"
+	// A message of more bytes is withheld unread.
+	maxRedactedText = 64 << 10
+	// A word of more bytes is no path to judge, and counts as a secret one.
+	maxPathBytes = 4096
 )
 
-// endOfText cuts a message that is too long before the last name in it, which
-// can be the start of a secret path only.
-func endOfText(text string) string {
-	text = text[:maxRedactedText]
-	if strings.Count(text, `"`)%2 == 1 {
-		return text[:strings.LastIndexByte(text, '"')]
-	}
-	return text[:strings.LastIndexAny(text, " \t\r\n")+1]
-}
-
 // redactPathsInText withholds the secret-spelled paths a message names. The
-// planner writes each path as a JSON string, so one that holds spaces, commas,
-// semicolons or quotes is judged, and withheld, as a whole. An older planner and
-// git's own messages name paths in any form; see withholdFreePaths.
+// planner writes a path as a JSON string, which is replaced by itself. Nothing
+// says where a path in any other text starts or ends, over a line break too, so
+// a message that names one there is withheld as a whole. So is one whose quotes
+// do not pair up.
 func redactPathsInText(text string) string {
 	if len(text) > maxRedactedText {
-		return redactPathsInText(endOfText(text)) + policy.WithheldSecretPath
-	}
-	spans := jsonStringInText().FindAllStringIndex(text, -1)
-	if !areJSONStrings(text, spans) {
-		return withholdFreePaths(text, true)
+		return withheldText
 	}
 	var b strings.Builder
 	at := 0
-	for _, span := range spans {
-		b.WriteString(withholdFreePaths(text[at:span[0]], false))
-		name := text[span[0]:span[1]]
-		path, err := strconv.Unquote(name)
-		if err != nil {
-			path = name[1 : len(name)-1]
+	for _, span := range quotedInText().FindAllStringIndex(text, -1) {
+		between, quoted := text[at:span[0]], text[span[0]:span[1]]
+		name, err := strconv.Unquote(quoted)
+		if err != nil || namesSecretPath(between) {
+			return withheldText
 		}
-		if path != "" && policy.SecretPathSpelling(path) {
-			name = strconv.Quote(policy.WithheldSecretPath)
+		switch {
+		case name != "" && policy.SecretPathSpelling(name):
+			if !strings.HasSuffix(between, " ") || !afterListedPath().MatchString(text[span[1]:]) {
+				return withheldText
+			}
+			quoted = strconv.Quote(policy.WithheldSecretPath)
+		case namesSecretPath(name):
+			return withheldText
 		}
-		b.WriteString(name)
+		b.WriteString(between + quoted)
 		at = span[1]
 	}
-	b.WriteString(withholdFreePaths(text[at:], false))
-	return b.String()
-}
-
-// areJSONStrings reports whether every quote of text opens or closes one of the
-// spans, and each span stands by itself: a quote inside a word pairs with the
-// wrong one.
-func areJSONStrings(text string, spans [][]int) bool {
-	at := 0
-	for _, span := range spans {
-		before, _ := utf8.DecodeLastRuneInString(text[:span[0]])
-		after, _ := utf8.DecodeRuneInString(text[span[1]:])
-		if strings.Contains(text[at:span[0]], `"`) || isPathRune(before) || isPathRune(after) {
-			return false
-		}
-		at = span[1]
+	rest := text[at:]
+	if strings.Contains(rest, `"`) || namesSecretPath(rest) {
+		return withheldText
 	}
-	return !strings.Contains(text[at:], `"`)
+	return b.String() + rest
 }
 
-// isPathRune reports whether a path goes on over r. The rest can stand around
-// one, and utf8.RuneError is what the ends of a text decode to.
-func isPathRune(r rune) bool {
-	return r != utf8.RuneError && (strings.ContainsRune(`/\._-`, r) || unicode.IsLetter(r) || unicode.IsDigit(r))
-}
-
-// withholdFreePaths withholds the secret-spelled paths of a text that does not
-// quote them as JSON. Nothing says for sure where such a path ends, so more goes
-// with it than it may hold: up to the last quote or bracket that closes the one
-// before it, or else up to a separator, and up to the end of the line when a
-// quote stands in between or when wholeLine is set.
-func withholdFreePaths(text string, wholeLine bool) string {
-	closing := map[byte]string{'\'': "'", '"': `"`, '`': "`", '(': ")", '[': "]", '{': "}", '<': ">"}
-	var b strings.Builder
-	for {
-		start := secretPathStart(text)
-		if start < 0 {
-			return b.String() + text
+// namesSecretPath reports whether a word of text is spelled like a secret path,
+// or like the end or the start of one. Every pattern of such a path is made of
+// the characters of a word, so no other one can hide it.
+func namesSecretPath(text string) bool {
+	isSecret := func(word string) bool {
+		if strings.HasSuffix(word, "/") || strings.HasSuffix(word, `\`) {
+			word += "x"
 		}
-		b.WriteString(text[:start] + policy.WithheldSecretPath)
-		closer := ""
-		if start > 0 {
-			closer = closing[text[start-1]]
-		}
-		text = text[start:]
-		line := text
-		if end := strings.IndexAny(line, "\r\n"); end >= 0 {
-			line = line[:end]
-		}
-		end := len(line)
-		if !wholeLine {
-			closed := -1
-			if closer != "" {
-				closed = strings.LastIndex(line, closer)
-			}
-			if closed >= 0 {
-				end = closed
-			} else if sep := separatorInText().FindStringIndex(line); sep != nil && !strings.ContainsAny(line[:sep[0]], "'\"`") {
-				end = sep[0]
-			}
-		}
-		text = text[end:]
+		word = strings.TrimRight(word, ".")
+		return word != "" && (len(word) > maxPathBytes || policy.SecretPathSpelling(word))
 	}
+	return slices.ContainsFunc(strings.FieldsFunc(text, func(r rune) bool {
+		return !isASCIIPathRune(r) && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}), func(word string) bool {
+		return isSecret(word) ||
+			// A script without spaces can stand right before a path.
+			slices.ContainsFunc(strings.FieldsFunc(word, func(r rune) bool { return !isASCIIPathRune(r) }), isSecret)
+	})
 }
 
-// secretPathStart returns where the first secret-spelled path of text starts, or
-// -1. A path can follow any character that it does not hold itself, as in
-// a.go:secrets/x or (secrets/x).
-func secretPathStart(text string) int {
-	const ends = " \t\r\n,;'\"`()[]{}<>|"
-	for from := 0; from < len(text); {
-		at := strings.IndexAny(text[from:], ends)
-		if at == 0 {
-			from++
-			continue
-		}
-		run := text[from:]
-		if at > 0 {
-			run = run[:at]
-		}
-		if start := secretStartInRun(run); start >= 0 {
-			return from + start
-		}
-		from += len(run)
-	}
-	return -1
-}
-
-// secretStartInRun is [secretPathStart] for a text without spaces, quotes and
-// brackets. Each start has the rest of the run judged, so their number and its
-// length are bounded.
-func secretStartInRun(run string) int {
-	previous, starts := utf8.RuneError, 0
-	for i, r := range run {
-		isStart := !isPathRune(previous) && isPathRune(r)
-		previous = r
-		if !isStart {
-			continue
-		}
-		if starts++; starts > maxStartsInPath || len(run) > maxPathBytes {
-			return i
-		}
-		name := run[i:]
-		upToColon, _, _ := strings.Cut(name, ":")
-		for n, path := range []string{name, strings.TrimRight(name, ".:!?"), upToColon} {
-			if path != "" && (n == 0 || path != name) && policy.SecretPathSpelling(path) {
-				return i
-			}
-		}
-	}
-	return -1
+func isASCIIPathRune(r rune) bool {
+	return r < utf8.RuneSelf && (strings.ContainsRune(`/\._-`, r) || unicode.IsLetter(r) || unicode.IsDigit(r))
 }
 
 // RedactMergeQueuePlan is redactMergeTree for the merge-queue plan, whose

@@ -168,8 +168,9 @@ func TestMergeResultsWithholdSecretPathsAndNameSiblings(t *testing.T) {
 		Targets:       []devmap.MergeQueueTargetRisk{{Target: "feature-x", ConflictsWithBase: true, BaseConflictPaths: []string{secret, "b.go"}}},
 		BaseConflicts: []devmap.MergeQueueBaseConflict{{Target: "feature-x", Paths: []string{secret, "b.go"}}},
 		// The planner names files in these texts too.
-		DegradedReason: "'feature-x': 2 changed symbol(s) are not in the index of the base commit, in " + secret + ", c.go",
-		DiagnosticNote: "1 changed file(s) are left out of the index and were not compared by symbol: " + secret,
+		DegradedReason:    "'feature-x': 2 changed symbol(s) are not in the index of the base commit, in \"" + secret + "\", \"c.go\"",
+		DiagnosticNote:    "pathspec '" + secret + "' did not match",
+		UnverifiedTargets: []devmap.MergeQueueUnverifiedTarget{{Target: "feature-x"}},
 	}
 	in.MergeQueueLabels = map[string]string{testHead: "topic/a-1"}
 	// The blast names the same file as one it could not attribute.
@@ -197,8 +198,13 @@ func TestMergeResultsWithholdSecretPathsAndNameSiblings(t *testing.T) {
 	if !strings.Contains(string(raw), "a.go::F") {
 		t.Error("an ordinary symbol was withheld too")
 	}
-	if want := "in the index of the base commit, in " + policy.WithheldSecretPath + ", c.go"; !strings.Contains(string(raw), want) {
-		t.Errorf("the report does not say %q:\n%s", want, raw)
+	plan := rep.MergeQueuePlan
+	if want := "in the index of the base commit, in \"" + policy.WithheldSecretPath + "\", \"c.go\""; !strings.HasSuffix(plan.DegradedReason, want) {
+		t.Errorf("the reason is %q and does not end in %q", plan.DegradedReason, want)
+	}
+	// What is not known about a text costs its cause, not the target.
+	if plan.DiagnosticNote != withheldText || len(plan.UnverifiedTargets) != 1 {
+		t.Errorf("note %q, unverified targets %v", plan.DiagnosticNote, plan.UnverifiedTargets)
 	}
 	for _, ref := range []string{"`origin/feature-x`", "`topic/a-1` <-> `feature-x`", "| `feature-x` | `" + policy.WithheldSecretPath + "`, `b.go` |"} {
 		if !strings.Contains(md, ref) {
@@ -248,109 +254,92 @@ func TestMergeQueuePlanWithholdsAWholeSecretPath(t *testing.T) {
 	}
 }
 
-// In doubt about where a path starts or ends, more is withheld than needed.
-func TestSecretPathsInFreeTextAreWithheldInDoubt(t *testing.T) {
-	for _, text := range []string{
-		`can't read "secrets/acme's prod key.go"`,
+// Nothing says where a path that the planner did not list starts or ends, so the
+// whole text goes.
+func TestATextThatNamesASecretPathIsWithheldAsAWhole(t *testing.T) {
+	texts := []string{
 		"can't read secrets/acme's prod key.go",
 		"can't read 'secrets/acme's prod key.go'",
 		"can't read `secrets/acme's prod key.go` now",
-		`say " and read "secrets/acme, prod key.go"`,
 		"a.go:secrets/acme prod key.go",
-		"(secrets/acme prod key.go)",
 		"[secrets/acme (prod) key.go]",
 		"path=secrets/acme prod key.go",
-		"path='secrets/acme' prod key.go'",
 		"read <secrets/acme;prod,key.go>: denied",
 		"error: |secrets/acme prod key.go",
-		"x secrets/acme prod key.go and deploy/.env prod",
-		`can't "a b.go", "secrets/acme's, prod key.go" or can't`,
-	} {
-		got := redactPathsInText(text)
-		if !strings.Contains(got, policy.WithheldSecretPath) {
-			t.Errorf("redactPathsInText(%q) = %q does not say that a path was withheld", text, got)
-		}
-		for _, part := range []string{"acme", "prod", "key", "s prod"} {
-			if strings.Contains(got, part) {
-				t.Errorf("redactPathsInText(%q) = %q names %q", text, got, part)
-			}
+		"in secrets/acme, prod.go",
+		"in our deploy, prod.pem",
+		"in packages/@acme+x%20y~/prod.key",
+		"in secrets/@acme/prod.go",
+		"in secrets/(prod).go",
+		"in 本番secrets/acme.go",
+		"error: deploy/.env: denied",
+		"see id_rsa.",
+		// The quotes are part of the name, or of a sentence that holds it.
+		`pathspec 'secrets/acme "prod" key.go' did not match`,
+		`pathspec 'secrets/"prod" key.go' did not match`,
+		`error: "cannot read secrets/acme.go"`,
+		`error: "cannot read secrets/acme.go now", "b.go"`,
+		`error: our "b/secrets/c" prod.go`,
+		`error: our"b/secrets/c", prod.go`,
+		`the file "secrets/a b.go" isn't there`,
+		`secrets/acme: also in "docs/a.md", "b.go"`,
+		// A name can hold a line break, on either side of what is secret in it.
+		"cannot read secrets/acme\nprod.go",
+		"cannot read our deploy\nprod.pem",
+		"cannot read secrets/acme\r\nprod.go",
+		// The quotes do not pair up.
+		`say " and read "docs/acme, prod key.go"`,
+		"in \"docs/acme\nprod.go\"",
+		`in "docs/acme \q prod.go"`,
+		`in "docs/acme`,
+	}
+	for _, text := range texts {
+		if got := redactPathsInText(text); got != withheldText {
+			t.Errorf("redactPathsInText(%q) = %q", text, got)
 		}
 	}
-	for text, want := range map[string]string{
-		"(secrets/a b.go): denied": "(secret_path): denied",
-		"path=secrets/a b.go":      "path=secret_path",
-		"a.go:secrets/x y.go":      "a.go:secret_path",
+	for _, text := range []string{
+		"",
+		"git exceeded 10s and was killed",
+		"git diff failed: fatal: bad revision 'a...b' (exit status: 128)",
+		"x=1 a=b:c?d=e https://example.com/a?b=c&d=e",
+		"native git merge-tree timed out: wall-clock budget exhausted before merge-tree check",
+		`git did not say whether the base moved or deleted "a b.go", "c.go" and 3 more: no time was left to ask git`,
+		`"" '' "src/env file.go", "docs/of it.md"`,
 	} {
-		if got := redactPathsInText(text); got != want {
-			t.Errorf("redactPathsInText(%q) = %q, want %q", text, got, want)
+		if got := redactPathsInText(text); got != text {
+			t.Errorf("redactPathsInText(%q) = %q", text, got)
 		}
+	}
+	// A name the planner listed is one JSON string, whatever it holds.
+	got := redactPathsInText(`'x': in "secrets/a\nb.go", "c.go", "d.pem" and 2 more; 'y': moved or deleted "a\"b/.env": late`)
+	if want := `'x': in "secret_path", "c.go", "secret_path" and 2 more; 'y': moved or deleted "secret_path": late`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
 
 // A message is as long as what a pull request can name, so what it costs to read
 // it must not grow faster than its length.
 func TestRedactingALongTextIsBounded(t *testing.T) {
-	const secret = "deploy/.env.production"
-	// Words that are short enough to be judged, with 2,000 starts each.
-	word := strings.Repeat("=a", 2000) + " "
-	start := time.Now()
-	redactPathsInText(strings.Repeat(word, 4))
-	if took := time.Since(start); took > 5*time.Second {
-		t.Errorf("4 words of %d bytes took %v", len(word), took)
-	}
 	for name, text := range map[string]string{
-		"starts":   strings.Repeat("=a", 1<<20),
-		"names":    strings.Repeat("a.go, ", 1<<17),
-		"secrets":  strings.Repeat(secret+", ", 1<<16),
-		"quoted":   strings.Repeat(`"`+secret+`", `, 1<<16),
-		"one path": strings.Repeat("a", 1<<20),
-		"quotes":   strings.Repeat(`"'`, 1<<19),
-		"brackets": strings.Repeat("(secrets/a", 1<<17),
+		"starts":   strings.Repeat("=a", maxRedactedText/2),
+		"names":    strings.Repeat("a.go, ", maxRedactedText/6),
+		"listed":   strings.Repeat(`, "secrets/a"`, maxRedactedText/13),
+		"one word": strings.Repeat("a", maxRedactedText),
+		"dots":     strings.Repeat("a.", maxRedactedText/2),
+		"quotes":   strings.Repeat(`"'`, maxRedactedText/2),
+		"slashes":  strings.Repeat("a/ ", maxRedactedText/3),
 	} {
 		start := time.Now()
 		got := redactPathsInText(text)
 		if took := time.Since(start); took > 5*time.Second {
 			t.Errorf("%s: %d bytes took %v", name, len(text), took)
 		}
-		if strings.Contains(got, ".env") || strings.Contains(got, "secrets/") {
+		if strings.Contains(got, "secrets/") {
 			t.Errorf("%s: a secret path is left", name)
 		}
-		if !strings.HasSuffix(got, policy.WithheldSecretPath) {
-			t.Errorf("%s: the text that was not looked at is not withheld", name)
-		}
 	}
-
-	// The cut can fall inside a path, and what is left of it must not show.
-	for cut := range len(secret) + 4 {
-		for _, quote := range []string{"", `"`} {
-			filler := strings.Repeat(strings.Repeat("x", 63)+" ", maxRedactedText/64)[:maxRedactedText-cut]
-			got := redactPathsInText(filler + " " + quote + "my-private.key" + quote + strings.Repeat(" tail", 100))
-			if strings.Contains(got, "my") || strings.Contains(got, ".key") {
-				t.Errorf("cut %d, quote %q: %q is left", cut, quote, got[len(filler)-4:])
-			}
-		}
-	}
-	if got := redactPathsInText("x=1 a=b:c?d=e " + secret + " z"); !strings.HasPrefix(got, "x=1 a=b:c?d=e secret_path") {
-		t.Errorf("an ordinary text was changed: %q", got)
-	}
-}
-
-// Text the planner did not write, such as git's, names a path in any form.
-func TestSecretPathsInFreeTextLeaveNoPart(t *testing.T) {
-	for text, want := range map[string]string{
-		"in secrets/acme prod.go":                          "in secret_path",
-		"in secrets/acme prod.go, c.go":                    "in secret_path, c.go",
-		"in deploy/.env.production, c.go":                  "in secret_path, c.go",
-		"error: secrets/acme prod.go: denied":              "error: secret_path: denied",
-		"error: deploy/.env: denied":                       "error: secret_path: denied",
-		"pathspec 'secrets/acme prod.go' did not match":    "pathspec 'secret_path' did not match",
-		`the worktree's file "secrets/a b.go" isn't there`: `the worktree's file "secret_path" isn't there`,
-		"git exceeded 10s and was killed":                  "git exceeded 10s and was killed",
-		`"" '' "src/env file.go", "docs/secrets of it.md"`: `"" '' "src/env file.go", "docs/secrets of it.md"`,
-		"": "",
-	} {
-		if got := redactPathsInText(text); got != want {
-			t.Errorf("redactPathsInText(%q) = %q, want %q", text, got, want)
-		}
+	if got := redactPathsInText(strings.Repeat("a ", maxRedactedText)); got != withheldText {
+		t.Errorf("a text that is too long was read: %d bytes", len(got))
 	}
 }
