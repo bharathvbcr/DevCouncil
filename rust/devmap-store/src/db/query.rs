@@ -1538,6 +1538,68 @@ impl Store {
         Ok(by_path)
     }
 
+    /// Non-`File` symbol `name` and `qualified_name` values declared in the
+    /// latest generation for each path in `paths`, read directly from
+    /// `file_rows` and `payload_nodes` without decompressing `extraction_json`.
+    pub fn latest_symbol_names_for_paths(
+        &self,
+        paths: &[String],
+    ) -> Result<HashMap<String, Vec<(String, String)>>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let unique: Vec<&str> = {
+            let mut seen = BTreeSet::new();
+            paths
+                .iter()
+                .map(String::as_str)
+                .filter(|path| seen.insert(*path))
+                .collect()
+        };
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(HashMap::new());
+        };
+        let mut by_path: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT p.path, n.name, n.qualified_name
+                 FROM paths p
+                 JOIN file_rows r
+                   ON r.file_id = p.id
+                  AND ?1 >= r.valid_from
+                  AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                 JOIN payload_nodes n ON n.payload_id = r.payload_id
+                 WHERE p.path IN ({placeholders})
+                   AND n.kind != 'File'"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(&gen);
+            for path in chunk {
+                bound.push(path);
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(bound), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (path, name, qualified_name) = row?;
+                by_path
+                    .entry(path)
+                    .or_default()
+                    .push((name, qualified_name));
+            }
+        }
+        Ok(by_path)
+    }
+
     pub fn latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>> {
         self.latest_extraction_for_path_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1974,6 +2036,103 @@ impl Store {
             min_confidence,
             None,
         )?))
+    }
+
+    /// Unmodified/base source file paths that have a live `Imports` edge
+    /// targeting any path in `target_paths` in `generation` (`source != target`),
+    /// queried via `idx_edge_rows_target` without decoding
+    /// `generation_edge_snapshots`.
+    pub fn importer_paths_for_targets_in_generation(
+        &self,
+        generation: u32,
+        target_paths: &[&str],
+    ) -> Result<BTreeSet<String>> {
+        if target_paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(BTreeSet::new());
+        };
+        if !Self::relation_is_table(&snapshot, "edge_facts")? {
+            return Ok(BTreeSet::new());
+        }
+        let is_latest = snapshot
+            .query_row("SELECT MAX(id) FROM generations", [], |r| {
+                r.get::<_, Option<u32>>(0)
+            })?
+            .is_some_and(|latest| latest == generation);
+        let mut target_ids: Vec<i64> = Vec::with_capacity(target_paths.len());
+        const CHUNK: usize = 400;
+        for chunk in target_paths.chunks(CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT id FROM paths WHERE path IN ({placeholders})");
+            let mut stmt = snapshot.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|p| rusqlite::types::Value::Text((*p).to_string()))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+                row.get::<_, i64>(0)
+            })?;
+            for row in rows {
+                target_ids.push(row?);
+            }
+        }
+        if target_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        target_ids.sort_unstable();
+        target_ids.dedup();
+
+        let mut importers = BTreeSet::new();
+        for chunk in target_ids.chunks(CHUNK) {
+            let first_id_param = if is_latest { 1 } else { 2 };
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", first_id_param + i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = if is_latest {
+                format!(
+                    "SELECT DISTINCT sp.path
+                       FROM edge_facts e
+                       JOIN paths sp ON sp.id = e.source_file_id
+                      WHERE e.target_file_id IN ({placeholders})
+                        AND e.valid_to IS NULL
+                        AND e.edge_kind = 'Imports'
+                        AND e.source_file_id != e.target_file_id"
+                )
+            } else {
+                format!(
+                    "SELECT DISTINCT sp.path
+                       FROM edge_facts e
+                       JOIN paths sp ON sp.id = e.source_file_id
+                      WHERE e.target_file_id IN ({placeholders})
+                        AND e.valid_from <= ?1
+                        AND (e.valid_to IS NULL OR ?1 < e.valid_to)
+                        AND e.edge_kind = 'Imports'
+                        AND e.source_file_id != e.target_file_id"
+                )
+            };
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            if !is_latest {
+                params_vec.push(rusqlite::types::Value::Integer(i64::from(generation)));
+            }
+            for &id in chunk {
+                params_vec.push(rusqlite::types::Value::Integer(id));
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                importers.insert(row?);
+            }
+        }
+        Ok(importers)
     }
 
     /// All `(id, path)` entries in `paths`, for fast path/module start

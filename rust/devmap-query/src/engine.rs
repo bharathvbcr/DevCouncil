@@ -7645,15 +7645,45 @@ path, or `file::symbol` for both `from` and `to`"
                 }
                 devmap_store::ColdEdgeReadiness::Indexed {
                     generation: edge_gen,
-                    ..
-                } => crate::ask::call_neighborhood_weighted_adjacency_from_store(
-                    self.store,
-                    edge_gen,
-                    &seed_names,
-                    scope,
-                    min_confidence,
-                    &self.cancel,
-                )?,
+                    analysis,
+                } => {
+                    if self.stacked.is_some_and(|s| s.has_delta_changes()) {
+                        if let Some(sub) = self.build_cold_call_subgraph_for_ask(
+                            edge_gen,
+                            analysis,
+                            &seed_names,
+                            min_confidence,
+                        )? {
+                            crate::ask::call_neighborhood_weighted_adjacency(
+                                &sub,
+                                &seed_names,
+                                scope,
+                                min_confidence,
+                                &self.cancel,
+                            )?
+                        } else {
+                            let Some(edges) = self.generation_edges()? else {
+                                return Ok((symbols, scored, total_matches, coverage_note));
+                            };
+                            crate::ask::call_neighborhood_weighted_adjacency(
+                                &edges,
+                                &seed_names,
+                                scope,
+                                min_confidence,
+                                &self.cancel,
+                            )?
+                        }
+                    } else {
+                        crate::ask::call_neighborhood_weighted_adjacency_from_store(
+                            self.store,
+                            edge_gen,
+                            &seed_names,
+                            scope,
+                            min_confidence,
+                            &self.cancel,
+                        )?
+                    }
+                }
                 devmap_store::ColdEdgeReadiness::Fallback => {
                     let Some(edges) = self.generation_edges()? else {
                         return Ok((symbols, scored, total_matches, coverage_note));

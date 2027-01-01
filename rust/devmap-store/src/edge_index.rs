@@ -232,7 +232,7 @@ pub(crate) fn admits(confidence: f32, min_confidence: f32) -> bool {
 /// strings, and after this those four keys are `u32` compares whose result is
 /// the same as comparing the text, because the ranks were assigned in the text's
 /// own order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EdgeText {
     /// Distinct symbol text in ascending byte order; a rank indexes this.
     ///
@@ -995,6 +995,138 @@ impl GenerationEdges {
             .with_generation(generation);
         index.is_subgraph = true;
         Ok(index)
+    }
+
+    /// Merge surviving base edges from `self` with `delta_edges` directly over
+    /// interned `u32` ranks, avoiding per-edge `StoredEdge` and `String`
+    /// materialization.
+    ///
+    /// Every base edge `id` for which `keep_base_edge(id)?` returns `true` is
+    /// copied by integer rank. Each edge in `delta_edges` is deduplicated
+    /// against both surviving base edges (via `self.by_source_file`) and
+    /// earlier delta edges on `(source_file, target_file, source_symbol,
+    /// target_symbol, edge_kind)` before being appended, and the resulting
+    /// index is finalized in canonical `EdgeOrder::ReadOrder`.
+    pub fn merge_filtered_with_delta<F>(
+        &self,
+        generation: u32,
+        mut keep_base_edge: F,
+        delta_edges: &[StoredEdge],
+    ) -> anyhow::Result<Self>
+    where
+        F: FnMut(u32) -> anyhow::Result<bool>,
+    {
+        let base_file_count = self.text.files.len() as u32;
+        let capacity = self.len().saturating_add(delta_edges.len());
+
+        let file_rank: HashMap<Arc<str>, u32> = self
+            .text
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (Arc::clone(s), i as u32))
+            .collect();
+        let kind_rank: HashMap<Arc<str>, u32> = self
+            .text
+            .kind_labels
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (Arc::clone(s), i as u32))
+            .collect();
+        let resolution_rank: HashMap<Arc<str>, u32> = self
+            .text
+            .resolution_labels
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (Arc::clone(s), i as u32))
+            .collect();
+
+        let mut builder = GenerationEdgesBuilder {
+            text: self.text.clone(),
+            file_rank,
+            kind_rank,
+            resolution_rank,
+            source_symbol: Vec::with_capacity(capacity),
+            target_symbol: Vec::with_capacity(capacity),
+            source_file: Vec::with_capacity(capacity),
+            target_file: Vec::with_capacity(capacity),
+            kind: Vec::with_capacity(capacity),
+            resolution: Vec::with_capacity(capacity),
+            confidence: Vec::with_capacity(capacity),
+        };
+
+        let mut kept = vec![false; self.len()];
+        let mut kept_source_file = vec![false; self.text.files.len()];
+        for id in 0..self.len() as u32 {
+            if keep_base_edge(id)? {
+                let idx = id as usize;
+                kept[idx] = true;
+                let sf = self.source_file[idx];
+                kept_source_file[sf as usize] = true;
+                builder.source_file.push(sf);
+                builder.target_file.push(self.target_file[idx]);
+                builder.source_symbol.push(self.source_symbol[idx]);
+                builder.target_symbol.push(self.target_symbol[idx]);
+                builder.kind.push(self.kind[idx]);
+                builder.resolution.push(self.resolution[idx]);
+                builder.confidence.push(f64::from(self.confidence[idx]));
+            }
+        }
+
+        let mut seen_delta: std::collections::HashSet<(u32, u32, u32, u32, u32)> =
+            std::collections::HashSet::with_capacity(delta_edges.len());
+        for edge in delta_edges {
+            let sf = builder.intern_file(&edge.source_file);
+            let tf = builder.intern_file(&edge.target_file);
+            let ss = intern(
+                &mut builder.text.symbol_rank,
+                &mut builder.text.symbols,
+                &edge.source_symbol,
+            );
+            let ts = intern(
+                &mut builder.text.symbol_rank,
+                &mut builder.text.symbols,
+                &edge.target_symbol,
+            );
+            let kind = builder.intern_kind(&edge.edge_kind)?;
+            let key = (sf, tf, ss, ts, kind);
+            if !seen_delta.insert(key) {
+                continue;
+            }
+            // Check whether a surviving base edge already has this exact 5-tuple.
+            if sf < base_file_count && kept_source_file[sf as usize] {
+                let dup_in_base = self.by_source_file.run(sf).iter().any(|&base_id| {
+                    let b = base_id as usize;
+                    kept[b]
+                        && self.target_file[b] == tf
+                        && self.source_symbol[b] == ss
+                        && self.target_symbol[b] == ts
+                        && self.kind[b] == kind
+                });
+                if dup_in_base {
+                    continue;
+                }
+            }
+            let resolution = match edge.resolution.as_deref() {
+                Some(label) => intern(
+                    &mut builder.resolution_rank,
+                    &mut builder.text.resolution_labels,
+                    label,
+                ),
+                None => NO_RESOLUTION,
+            };
+            builder.source_file.push(sf);
+            builder.target_file.push(tf);
+            builder.source_symbol.push(ss);
+            builder.target_symbol.push(ts);
+            builder.kind.push(kind);
+            builder.resolution.push(resolution);
+            builder.confidence.push(f64::from(edge.confidence));
+        }
+
+        Ok(builder
+            .finish_with_stored_evidence(self.analysis.clone(), EdgeOrder::ReadOrder)?
+            .with_generation(generation))
     }
 
     /// Whether this holds a neighborhood ([`Self::from_stored_subgraph`]) and
