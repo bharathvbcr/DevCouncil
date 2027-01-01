@@ -50,6 +50,17 @@ func TestRenameGivesUpAtTheBudgetWithTheLastRefusal(t *testing.T) {
 	}
 }
 
+// A destination that others keep taking is free only in short gaps. A wait that
+// grew to 50 ms left about 12 attempts in this budget, and a writer beside a
+// busy reader found no gap in two seconds.
+func TestRenameKeepsTryingOftenUntilTheBudgetEnds(t *testing.T) {
+	calls := 0
+	_ = renameWithRetry(func(string, string) error { calls++; return errBusy }, func(error) bool { return true }, "a", "b", 400*time.Millisecond)
+	if calls < 20 {
+		t.Fatalf("%d attempts in 400ms, want at least 20", calls)
+	}
+}
+
 func TestRenameWithZeroBudgetTriesOnce(t *testing.T) {
 	calls := 0
 	_ = renameWithRetry(func(string, string) error { calls++; return errBusy }, func(error) bool { return true }, "a", "b", 0)
