@@ -59,16 +59,17 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
 }
 
-/// The end of the line that `at` is on, past each line that a backslash continues.
+/// The end of the line that `at` is on, past each line that a backslash continues. A
+/// compiler also ends a line at a carriage return of its own.
 fn end_of_line(bytes: &[u8], at: usize) -> usize {
+    let is_end = |byte: &u8| matches!(byte, b'\n' | b'\r');
     let mut from = at;
-    while let Some(length) = bytes[from..].iter().position(|&byte| byte == b'\n') {
-        let line = &bytes[from..from + length];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if !line.ends_with(b"\\") {
-            return from + length;
+    while let Some(length) = bytes[from..].iter().position(is_end) {
+        let end = from + length;
+        if !bytes[from..end].ends_with(b"\\") {
+            return end;
         }
-        from += length + 1;
+        from = end + 1 + usize::from(bytes[end..].starts_with(b"\r\n"));
     }
     bytes.len()
 }
@@ -140,7 +141,9 @@ mod tests {
         for (text, left) in [
             ("int a; // b\nint c;", "int a;  \nint c;"),
             ("int a; // b \\\n c\nint d;", "int a;  \nint d;"),
-            ("int a; // b \\\r\n c\r\nint d;", "int a;  \nint d;"),
+            ("int a; // b \\\r\n c\r\nint d;", "int a;  \r\nint d;"),
+            ("int a; // b\rint c;", "int a;  \rint c;"),
+            ("int a; // b \\\r c\rint d;", "int a;  \rint d;"),
             ("int /* b\n * c */ a;", "int   a;"),
             ("/**/a/***/b", " a b"),
             ("a / b /= c * /d", "a / b /= c * /d"),

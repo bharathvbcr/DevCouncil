@@ -5384,6 +5384,51 @@ pub fn beta() -> i32 {
                 plan_next_to_a_deletion(("old.c", &old), &[], (head, &new), ("s.c", &other), true);
             assert_ne!(report.status, "clean", "{what}: {report:?}");
         }
+        // Git pairs a small file with almost any other, and the plan then sees a rename.
+        let filler: String = (0..200)
+            .map(|n| format!("int part_{n}(int a) {{ return a * {n}; }}\n"))
+            .collect();
+        let other_c = b"int beta(int a)\n{\n\treturn a;\n}\n";
+        let old = format!("{filler}{}", c(1));
+        for (what, new) in [
+            ("unmarked", unmarked(&kept)),
+            ("other end", big_end(&kept)[2..].to_vec()),
+        ] {
+            let plan = |sibling: &[u8]| {
+                plan_next_to_a_deletion(
+                    ("old.c", old.as_bytes()),
+                    &[],
+                    ("x.inc", &new),
+                    ("s.c", sibling),
+                    true,
+                )
+            };
+            let report = plan(twin.as_bytes());
+            assert_ne!(report.status, "clean", "{what}: {report:?}");
+            let report = plan(other_c);
+            assert_eq!(report.status, "clean", "{what}: {report:?}");
+        }
+        // Nobody can read the deleted file, so the new one can hold what it declared.
+        let report = plan_next_to_a_deletion(
+            ("old.c", &utf_32(&old)),
+            &[],
+            ("x.inc", kept.as_bytes()),
+            ("s.c", twin.as_bytes()),
+            true,
+        );
+        assert_ne!(report.status, "clean", "{report:?}");
+        // The function was there before the edit, in either encoding.
+        for encode in [latin_1, |text: &str| utf_16(text)] {
+            let (before, after) = (encode(&kept), encode(&format!("{kept}int beta;\n")));
+            let report = plan_next_to_a_deletion(
+                ("old.c", old.as_bytes()),
+                &[("x.inc", &before)],
+                ("x.inc", &after),
+                ("s.c", twin.as_bytes()),
+                true,
+            );
+            assert_eq!(report.status, "clean", "{report:?}");
+        }
         // A deleted file too large to parse says nothing about prose that only shares a
         // word with the other target.
         let report = plan_next_to_a_deletion(

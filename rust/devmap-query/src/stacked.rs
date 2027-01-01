@@ -11360,7 +11360,12 @@ impl NewNames {
             let is_word = |name: &str| name.chars().all(crate::overlay::is_word_char);
             let holds = |name: &String| match is_word(name) {
                 true => words.contains(name.as_str()),
-                false => text.contains(name.as_str()),
+                // There can be many such names, and each costs a search of the text.
+                false => {
+                    name.split(|c| !crate::overlay::is_word_char(c))
+                        .all(|word| words.contains(word) || word.is_empty())
+                        && text.contains(name.as_str())
+                }
             };
             let mut mentioned = deleted.iter().flat_map(|names| names.mentioned.iter());
             if !declared().any(holds) && !mentioned.any(holds) {
