@@ -65,7 +65,7 @@ use crate::artifacts::write_atomic;
 use crate::cas::{blake3_hash, CAS_TOMBSTONE};
 use crate::engine::traversal::node_id_of;
 use crate::overlay::CAS_REFUSED_PREFIX;
-use crate::overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
+use crate::overlay::{ChangedPathEnd, OverlayEdge, PathEnd, RoaringBitmap, WorktreeOverlay};
 
 /// `(generation, repository root, [(path, language)])`: the file list a scope resolves against.
 pub type ScopeInputs = (u32, Option<String>, Vec<(String, String)>);
@@ -10112,8 +10112,8 @@ enum ConflictDeltaKind {
     Added,
     Modified,
     Deleted,
-    /// A submodule points at another commit, or is gone. It holds no source,
-    /// whatever its name.
+    /// A submodule is new, points at another commit, or is gone. It holds no
+    /// source, whatever its name.
     Submodule,
 }
 
@@ -10121,12 +10121,26 @@ enum ConflictDeltaKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangedPath {
     kind: ConflictDeltaKind,
+    was_submodule: bool,
+    is_submodule: bool,
     /// The new side has nothing at the path. A source file replaced by a
     /// submodule is `Deleted` too, but not removed.
     removed: bool,
     old_blob: Option<String>,
     /// `None` also for a changed file of a worktree, which has no blob yet.
     new_blob: Option<String>,
+}
+
+impl ChangedPath {
+    fn end(&self) -> PathEnd {
+        if self.removed {
+            PathEnd::Nothing
+        } else if self.is_submodule {
+            PathEnd::Submodule(self.new_blob.clone())
+        } else {
+            PathEnd::File
+        }
+    }
 }
 
 /// The arguments [`parse_raw_diff`] reads the answer of. A rename is listed as a
@@ -10137,6 +10151,9 @@ const RAW_DIFF: &[&str] = &[
     "--raw",
     "--no-renames",
     "--no-abbrev",
+    // The repository can tell git not to show its submodules. Only their commits
+    // count, not the edits in them that nobody committed.
+    "--ignore-submodules=dirty",
     "-z",
 ];
 
@@ -10154,6 +10171,7 @@ fn parse_raw_diff(stdout: &[u8]) -> Vec<(String, ChangedPath)> {
             continue;
         };
         let kind = match (old_mode == SUBMODULE, new_mode == SUBMODULE, status) {
+            (_, true, "A") => ConflictDeltaKind::Submodule,
             (_, _, "A") | (true, false, "T") => ConflictDeltaKind::Added,
             (false, _, "D") | (false, true, _) => ConflictDeltaKind::Deleted,
             (true, _, _) => ConflictDeltaKind::Submodule,
@@ -10166,6 +10184,8 @@ fn parse_raw_diff(stdout: &[u8]) -> Vec<(String, ChangedPath)> {
         };
         let change = ChangedPath {
             kind,
+            was_submodule: old_mode == SUBMODULE,
+            is_submodule: new_mode == SUBMODULE,
             removed: status == "D",
             old_blob: blob(old_blob),
             new_blob: blob(new_blob),
@@ -10734,6 +10754,30 @@ impl<'a> BaseHistory<'a> {
         Ok(lines(&here).eq(lines(&there)))
     }
 
+    /// Whether the base changed `path` to what the target changed it to.
+    fn ends_alike(
+        &mut self,
+        merge_base: &str,
+        git_dir: &Path,
+        is_worktree: bool,
+        path: &str,
+        change: &ChangedPath,
+    ) -> Result<bool> {
+        if self.base == merge_base {
+            return Ok(false);
+        }
+        let in_base = match self.changes(merge_base)? {
+            Ok(changes) => changes.paths.get(path).map(ChangedPath::end),
+            Err(_) => None,
+        };
+        Ok(match change.end() {
+            PathEnd::Submodule(None) => false,
+            end if in_base.as_ref() != Some(&end) => false,
+            PathEnd::File => self.holds(merge_base, git_dir, is_worktree, path, change)?,
+            _ => true,
+        })
+    }
+
     /// Where the base has `path` of `merge_base`. The renames, which git finds by
     /// comparing whole files, are asked for only when the base deleted a file
     /// that is source or can have become it.
@@ -10777,6 +10821,27 @@ fn parse_renames(stdout: &[u8]) -> HashMap<String, String> {
         }
     }
     renamed
+}
+
+/// The commit a submodule of a worktree is checked out at, which git lists as no
+/// blob while the index has another.
+fn checked_out_submodule(worktree: &Path, merge_base: &str, path: &str) -> Option<String> {
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--submodule=short",
+        "--ignore-submodules=dirty",
+        merge_base,
+        "--",
+        path,
+    ];
+    let diff = run_git_checked(worktree, &args).ok()?;
+    let commit = std::str::from_utf8(&diff)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("+Subproject commit "))?;
+    is_commit_sha(commit).then(|| commit.to_string())
 }
 
 /// The merge-base lines `target` changed in `rel_path`, which it has at
@@ -10976,13 +11041,22 @@ pub(crate) fn collect_target_dirty_nodes(
         ) {
             for raw in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
                 if let Ok(p) = std::str::from_utf8(raw) {
+                    // Git ends only the path of another repository with a slash,
+                    // and adds that as a submodule.
+                    let repository = p.strip_suffix('/');
                     let added = ChangedPath {
-                        kind: ConflictDeltaKind::Added,
+                        kind: match repository {
+                            Some(_) => ConflictDeltaKind::Submodule,
+                            None => ConflictDeltaKind::Added,
+                        },
+                        was_submodule: false,
+                        is_submodule: repository.is_some(),
                         removed: false,
                         old_blob: None,
-                        new_blob: None,
+                        new_blob: repository
+                            .and_then(|path| git_head_sha(&git_dir.join(path)).ok()),
                     };
-                    delta_map.insert(p.to_string(), added);
+                    delta_map.insert(repository.unwrap_or(p).to_string(), added);
                 }
             }
         }
@@ -11050,12 +11124,25 @@ pub(crate) fn collect_target_dirty_nodes(
     let deletions = deltas.iter().filter(|(_, change)| change.removed).count();
     let mut moved_by_target: Option<Option<HashMap<String, String>>> = None;
 
-    for (rel_path, change) in deltas {
+    for (rel_path, mut change) in deltas {
         // Several git processes per file: a caller that stopped waiting stops
         // the loop before the next one starts.
         cancel.check()?;
         let mut kind = change.kind;
+        if change.is_submodule || change.was_submodule {
+            if is_worktree && change.is_submodule && change.new_blob.is_none() {
+                change.new_blob = checked_out_submodule(git_dir, &merge_base_sha, &rel_path);
+            }
+            if history.ends_alike(&merge_base_sha, git_dir, is_worktree, &rel_path, &change)? {
+                continue;
+            }
+        }
+        let path_end = ChangedPathEnd {
+            end: change.end(),
+            was_submodule: change.was_submodule,
+        };
         if kind == ConflictDeltaKind::Submodule {
+            delta.path_ends.insert(rel_path.clone(), path_end);
             touched_files.insert(rel_path);
             continue;
         }
@@ -11063,6 +11150,7 @@ pub(crate) fn collect_target_dirty_nodes(
             if moved_like_base.contains_key(&rel_path) {
                 continue;
             }
+            delta.path_ends.insert(rel_path.clone(), path_end);
             touched_files.insert(rel_path.clone());
             delta.added_files.insert(rel_path.clone());
             // The base added this file as well. Unless it is the same one, the
@@ -11148,6 +11236,15 @@ pub(crate) fn collect_target_dirty_nodes(
             {
                 continue;
             }
+        }
+        if kind != ConflictDeltaKind::Deleted {
+            let end = ChangedPathEnd {
+                end: PathEnd::File,
+                ..path_end
+            };
+            delta.path_ends.insert(target_path.clone(), end);
+        } else if !gone {
+            delta.path_ends.insert(rel_path.clone(), path_end);
         }
         touched_files.insert(graph_path.clone());
 
@@ -24277,6 +24374,8 @@ pub fn alpha() -> i32 {
             let mut history = BaseHistory::new(git, Path::new("."), "base", None, &cancel);
             let deleted = |blob: &str| ChangedPath {
                 kind: ConflictDeltaKind::Deleted,
+                was_submodule: false,
+                is_submodule: false,
                 removed: true,
                 old_blob: Some(blob.to_string()),
                 new_blob: None,

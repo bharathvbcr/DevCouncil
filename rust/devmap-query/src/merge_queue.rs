@@ -156,7 +156,8 @@ impl Default for MergeQueuePlanOptions {
 pub struct MergeQueueConflictEdge {
     pub target_a: String,
     pub target_b: String,
-    /// Primary relation: `"same_csr_node"`, `"path_add_add_collision"`,
+    /// Primary relation: `"same_csr_node"`, `"path_add_add_collision"` (two
+    /// targets put different things at one path, submodules included),
     /// `"caller_callee_1hop"`, or `"git_merge_tree"`.
     pub relation: String,
     pub direct_symbol_overlap: usize,
@@ -1479,12 +1480,14 @@ pub fn plan_merge_queue_from_targets(
                 None,
             );
 
-            let added_collisions: Vec<String> = a
-                .delta
-                .added_files
-                .intersection(&b.delta.added_files)
-                .cloned()
-                .collect();
+            let mut added_collisions = a.delta.submodule_collisions(&b.delta);
+            added_collisions.extend(
+                a.delta
+                    .added_files
+                    .intersection(&b.delta.added_files)
+                    .cloned(),
+            );
+            let added_collisions: Vec<String> = added_collisions.into_iter().collect();
             let path_add_add_count = added_collisions.len();
             let direct_symbol_count = pair_report
                 .direct_dirty_node_overlap
@@ -3736,8 +3739,7 @@ pub fn beta() -> i32 {
             }
         }
 
-        // Two pull requests that point it at different commits do conflict, and
-        // git merge-tree says so.
+        // Two pull requests that point it at different commits do conflict.
         let both = plan_from_fork_point(
             "submodule-both",
             &submodule_at("three.js", 'a'),
@@ -3750,7 +3752,200 @@ pub fn beta() -> i32 {
         );
         assert_eq!(both.status, "conflicts", "report={both:?}");
         assert!(both.verified, "report={both:?}");
-        assert_eq!(both.conflict_matrix[0].relation, "git_merge_tree");
+        assert_eq!(both.conflict_matrix[0].relation, "path_add_add_collision");
+        assert!(both.conflict_matrix[0].git_merge_tree_conflict);
+    }
+
+    /// Two targets that leave different things at the path of a submodule conflict
+    /// in every mode, whatever the submodule is called, and also when the
+    /// repository tells git not to show its changes.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn targets_that_disagree_about_a_submodule_conflict_in_every_mode() {
+        for path in ["three.js", "vendor/lib"] {
+            let repo = scratch_path("submodule-pairs");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::write(repo.join("app.go"), two_functions(1, 6, 1)).unwrap();
+            std::fs::write(
+                repo.join(".gitmodules"),
+                format!("[submodule \"lib\"]\n\tpath = {path}\n\turl = ./lib\n\tignore = all\n"),
+            )
+            .unwrap();
+            run_git_ok(&repo, &["init", "-b", "main"]);
+            std::fs::write(repo.join(".git/info/exclude"), ".devmap/\n").unwrap();
+            run_git_ok(&repo, &["add", "-A"]);
+            run_git_ok(&repo, &["commit", "-m", "before"]);
+            let before = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+            let point = |commit: char| {
+                let entry = format!("160000,{},{path}", String::from(commit).repeat(40));
+                run_git_ok(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
+            };
+            let put = |name: &str| {
+                std::fs::write(repo.join("blob"), name).unwrap();
+                let blob = run_git_ok(&repo, &["hash-object", "-w", "blob"]);
+                std::fs::remove_file(repo.join("blob")).unwrap();
+                let entry = format!("100644,{blob},{name}");
+                run_git_ok(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
+            };
+            let remove = || run_git_ok(&repo, &["rm", "-q", "--cached", path]);
+            // Only the index is used, so no checkout has to hold the submodule.
+            let branch = |name: &str, from: &str, change: &dyn Fn()| {
+                run_git_ok(
+                    &repo,
+                    &["symbolic-ref", "HEAD", &format!("refs/heads/{name}")],
+                );
+                run_git_ok(&repo, &["update-ref", "HEAD", from]);
+                run_git_ok(&repo, &["read-tree", "HEAD"]);
+                change();
+                run_git_ok(&repo, &["commit", "--allow-empty", "-m", name]);
+            };
+            let inside = format!("{path}/index.txt");
+            branch("new-b", &before, &|| point('b'));
+            branch("new-b-too", &before, &|| point('b'));
+            branch("new-c", &before, &|| point('c'));
+            branch("new-file", &before, &|| put(path));
+            branch("new-inside", &before, &|| put(&inside));
+            branch("main", &before, &|| point('a'));
+            let fork = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+            branch("b", &fork, &|| point('b'));
+            branch("b-too", &fork, &|| point('b'));
+            branch("c", &fork, &|| point('c'));
+            branch("in-base", &fork, &|| point('d'));
+            branch("gone", &fork, &|| {
+                remove();
+            });
+            branch("gone-too", &fork, &|| {
+                remove();
+            });
+            branch("file", &fork, &|| {
+                remove();
+                put(path);
+            });
+            branch("inside", &fork, &|| {
+                remove();
+                put(&inside);
+            });
+            run_git_ok(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+            run_git_ok(&repo, &["read-tree", "HEAD"]);
+
+            let plan = |db: &Path, base: &str, a: &str, b: &str, include_merge_tree: bool| {
+                plan_merge_queue(
+                    &repo,
+                    &Store::open(db).expect("open store"),
+                    &[a.to_string(), b.to_string()],
+                    &MergeQueuePlanOptions {
+                        base_ref: Some(base.to_string()),
+                        include_merge_tree,
+                        ..Default::default()
+                    },
+                )
+                .expect("plan_merge_queue")
+            };
+            let semantic = |db: &Path, base: &str, a: &str, b: &str| {
+                let store = Store::open(db).expect("open store");
+                crate::stacked::query_semantic_conflicts(&repo, &store, a, b, Some(base), 16)
+                    .expect("semantic conflicts")
+            };
+            let (db, base) = index_git_tree_at_head(&repo, &["app.go"]);
+            for (a, b, conflict) in [
+                ("b", "c", true),
+                ("b", "gone", true),
+                ("b", "file", true),
+                ("b", "inside", true),
+                ("gone", "file", true),
+                ("b", "b-too", false),
+                ("gone", "gone-too", false),
+                ("new-b", "new-c", true),
+                ("new-b", "new-file", true),
+                ("new-b", "new-inside", true),
+                ("new-b", "new-b-too", false),
+            ] {
+                for (a, b) in [(a, b), (b, a)] {
+                    let report = plan(&db, &base, a, b, false);
+                    let note = format!("{path}: {a} and {b}: {report:?}");
+                    assert!(report.verified, "{note}");
+                    assert_eq!(report.has_conflicts, Some(conflict), "{note}");
+                    let report = semantic(&db, &base, a, b);
+                    let note = format!("{path}: {a} and {b}: {report:?}");
+                    assert!(report.verified, "{note}");
+                    assert_eq!(report.has_conflicts, Some(conflict), "{note}");
+                }
+            }
+            let report = plan(&db, &base, "b", "c", true);
+            let edge = &report.conflict_matrix[0];
+            assert_eq!(edge.relation, "path_add_add_collision", "{report:?}");
+            assert_eq!(edge.path_add_add_collisions, 1, "{report:?}");
+            assert_eq!(edge.added_path_collisions, [path], "{report:?}");
+            assert!(edge.git_merge_tree_conflict, "{report:?}");
+
+            // The base has moved on to the commit that one target points at.
+            point('d');
+            run_git_ok(&repo, &["commit", "--allow-empty", "-m", "base moves on"]);
+            let (db, base) = index_git_tree_at_head(&repo, &["app.go"]);
+            for (a, b, conflict) in [("in-base", "b", false), ("b", "c", true)] {
+                let report = plan(&db, &base, a, b, false);
+                assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
+                let report = semantic(&db, &base, a, b);
+                assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
+            }
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    /// Worktrees hold submodules that are checked out, with commits that are in no
+    /// index yet and edits that are in no commit.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn uncommitted_submodule_commits_of_two_worktrees_are_compared() {
+        let repo = scratch_path("submodule-worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("app.go"), two_functions(1, 6, 1)).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join(".git/info/exclude"), ".devmap/\nlane-*/\nseed/\n").unwrap();
+        // One submodule repository that every lane copies, with three commits.
+        let seed = repo.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git_ok(&seed, &["init", "-b", "main"]);
+        let commits: Vec<String> = ["1", "2", "3"]
+            .iter()
+            .map(|n| {
+                run_git_ok(&seed, &["commit", "--allow-empty", "-m", n]);
+                run_git_ok(&seed, &["rev-parse", "HEAD"])
+            })
+            .collect();
+        run_git_ok(&repo, &["add", "app.go"]);
+        let entry = format!("160000,{},lib", commits[0]);
+        run_git_ok(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        run_git_ok(&repo, &["commit", "-m", "fork point"]);
+        let lane = |name: &str, commit: &str, dirty: bool| {
+            let lane = repo.join(format!("lane-{name}"));
+            let path = lane.to_str().unwrap().to_string();
+            run_git_ok(&repo, &["worktree", "add", "--detach", &path]);
+            let lib = lane.join("lib");
+            let seed = seed.to_str().unwrap();
+            run_git_ok(&repo, &["clone", "-q", seed, lib.to_str().unwrap()]);
+            run_git_ok(&lib, &["checkout", "-q", commit]);
+            if dirty {
+                std::fs::write(lib.join("note.txt"), "note\n").unwrap();
+            }
+            path
+        };
+        let second = lane("second", &commits[1], false);
+        let second_dirty = lane("second-dirty", &commits[1], true);
+        let third = lane("third", &commits[2], false);
+        let only_dirty = lane("only-dirty", &commits[0], true);
+        let (db, base) = index_git_tree_at_head(&repo, &["app.go"]);
+        let store = Store::open(&db).expect("open store");
+        let conflicts = |a: &str, b: &str| {
+            crate::stacked::query_semantic_conflicts(&repo, &store, a, b, Some(&base), 16)
+                .expect("semantic conflicts")
+                .has_conflicts
+        };
+        assert_eq!(conflicts(&second, &third), Some(true));
+        assert_eq!(conflicts(&second_dirty, &third), Some(true));
+        assert_eq!(conflicts(&second, &second_dirty), Some(false));
+        assert_eq!(conflicts(&only_dirty, &third), Some(false));
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     /// A source file that becomes a submodule is deleted as source.

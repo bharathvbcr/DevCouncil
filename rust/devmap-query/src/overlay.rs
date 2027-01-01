@@ -8,7 +8,7 @@ use crate::model::{IndexState, RecoveryAction, SourceFreshness};
 use devmap_extract::model::Extraction;
 use devmap_store::{CsrGraphReader, IncrementalDigestEngine, StoredSymbol};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const CAS_TOMBSTONE: &str = "CAS_TOMBSTONE";
@@ -123,13 +123,61 @@ pub struct ConflictDeltaCallEdge {
     pub callee_target: String,
 }
 
+/// What a target leaves at a path it changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathEnd {
+    /// A submodule at this commit, or at one git could not name.
+    Submodule(Option<String>),
+    File,
+    Nothing,
+}
+
+/// A changed path, and whether the target found a submodule there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedPathEnd {
+    pub end: PathEnd,
+    pub was_submodule: bool,
+}
+
 /// Target-side overlay delta collected from added and modified files absent from (or
 /// updated relative to) the base CSR graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetConflictDelta {
+    /// Every path the target changed and the base has not changed alike.
+    pub path_ends: BTreeMap<String, ChangedPathEnd>,
     pub added_files: BTreeSet<String>,
     pub delta_symbols: BTreeSet<SemanticSymbolRef>,
     pub delta_call_edges: Vec<ConflictDeltaCallEdge>,
+}
+
+impl TargetConflictDelta {
+    /// The paths with a submodule, before or after, where the two targets leave
+    /// different things: another commit, a file, files below it, or nothing.
+    pub(crate) fn submodule_collisions(&self, other: &Self) -> BTreeSet<String> {
+        let mut collisions = BTreeSet::new();
+        for (ours, theirs) in [(self, other), (other, self)] {
+            for (path, our) in &ours.path_ends {
+                let is_submodule = matches!(our.end, PathEnd::Submodule(_));
+                if !is_submodule && !our.was_submodule {
+                    continue;
+                }
+                let differs = theirs.path_ends.get(path).is_some_and(|their| {
+                    their.end != our.end || our.end == PathEnd::Submodule(None)
+                });
+                let below = format!("{path}/");
+                let has_file_below = is_submodule
+                    && theirs
+                        .path_ends
+                        .range(below.clone()..)
+                        .take_while(|(path, _)| path.starts_with(&below))
+                        .any(|(_, their)| their.end == PathEnd::File);
+                if differs || has_file_below {
+                    collisions.insert(path.clone());
+                }
+            }
+        }
+        collisions
+    }
 }
 
 /// Inclusive 1-based line range on the old (base) side of a `--unified=0` diff.
@@ -920,8 +968,14 @@ pub fn compare_dirty_bitmaps_with_csr_and_deltas(
         }
     }
 
-    // Path-level add/add collisions between targets.
-    for path in delta_a.added_files.intersection(&delta_b.added_files) {
+    // Path-level add/add collisions between targets, and different commits of one
+    // submodule.
+    let submodules = delta_a.submodule_collisions(delta_b);
+    for path in delta_a
+        .added_files
+        .intersection(&delta_b.added_files)
+        .chain(&submodules)
+    {
         if direct_set.insert(SemanticSymbolRef {
             file_path: path.clone(),
             qualified_name: path.clone(),
