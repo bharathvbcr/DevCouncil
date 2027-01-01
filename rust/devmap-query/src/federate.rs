@@ -4670,6 +4670,7 @@ fn federate_dead_in_with_limits(
             scc_summary: Box<devmap_analyze::RepoSccSummary>,
             unwired_files: Vec<devmap_analyze::UnwiredFileSummary>,
             unwired_edges: Vec<(String, String)>,
+            unwired_coverage_loss: usize,
         },
         SkippedAborted,
         Refused(String),
@@ -5079,10 +5080,46 @@ fn federate_dead_in_with_limits(
                                 });
                                 DeadSupergraphPart::Refused(reason)
                             } else {
+                                let repo_unwired_coverage_loss = {
+                                    let refused = opened
+                                        .store
+                                        .coverage_gap_rows_in(
+                                            opened.latest_generation,
+                                            &[devmap_store::GAP_DISCOVERY_REFUSED],
+                                            0,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map(|(_, total)| total)
+                                        .unwrap_or(0);
+                                    let over_limit: Vec<devmap_analyze::OverLimitFile> = opened
+                                        .store
+                                        .coverage_gap_rows_in(
+                                            opened.latest_generation,
+                                            &[devmap_store::GAP_OVER_LIMIT],
+                                            usize::MAX,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map(|(rows, _)| {
+                                            rows.into_iter()
+                                                .map(|(_, path, _)| devmap_analyze::OverLimitFile {
+                                                    path,
+                                                    bytes: 0,
+                                                    limit: 0,
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    devmap_analyze::DiscoveryCoverage::refused(refused)
+                                        .with_over_limit(over_limit)
+                                        .unwired_coverage_loss()
+                                };
                                 DeadSupergraphPart::Ready {
                                     scc_summary: Box::new(summary),
                                     unwired_files: repo_unwired_files,
                                     unwired_edges: repo_unwired_edges,
+                                    unwired_coverage_loss: repo_unwired_coverage_loss,
                                 }
                             }
                         }
@@ -5150,6 +5187,7 @@ fn federate_dead_in_with_limits(
     let mut repo_scc_summaries: Vec<devmap_analyze::RepoSccSummary> = Vec::new();
     let mut unwired_files: Vec<devmap_analyze::UnwiredFileSummary> = Vec::new();
     let mut unwired_edges: Vec<(String, String)> = Vec::new();
+    let mut unwired_extra_coverage_loss: usize = 0;
     let mut supergraph_refused_reason: Option<String> = None;
     let mut supergraph_budget_reason: Option<String> = None;
 
@@ -5166,6 +5204,7 @@ fn federate_dead_in_with_limits(
                 repo_scc_summaries.clear();
                 unwired_files.clear();
                 unwired_edges.clear();
+                unwired_extra_coverage_loss = 0;
                 repos_unexamined.push(repo.clone());
                 repos_degraded.push(FederatedDegradedRepo {
                     repo,
@@ -5189,6 +5228,7 @@ fn federate_dead_in_with_limits(
                     repo_scc_summaries.clear();
                     unwired_files.clear();
                     unwired_edges.clear();
+                    unwired_extra_coverage_loss = 0;
                 }
                 repos_unexamined.push(refused.repo.clone());
                 repos_degraded.push(refused);
@@ -5222,6 +5262,7 @@ fn federate_dead_in_with_limits(
                     repo_scc_summaries.clear();
                     unwired_files.clear();
                     unwired_edges.clear();
+                    unwired_extra_coverage_loss = 0;
                 }
                 repos_unexamined.push(repo);
                 repos_degraded.push(degraded);
@@ -5278,10 +5319,13 @@ fn federate_dead_in_with_limits(
                             scc_summary,
                             unwired_files: repo_unwired_files,
                             unwired_edges: repo_unwired_edges,
+                            unwired_coverage_loss: repo_unwired_coverage_loss,
                         } => {
                             repo_scc_summaries.push(*scc_summary);
                             unwired_files.extend(repo_unwired_files);
                             unwired_edges.extend(repo_unwired_edges);
+                            unwired_extra_coverage_loss = unwired_extra_coverage_loss
+                                .saturating_add(repo_unwired_coverage_loss);
                         }
                         DeadSupergraphPart::SkippedAborted => {
                             // Another repository already tripped refusal or budget;
@@ -5289,6 +5333,7 @@ fn federate_dead_in_with_limits(
                             repo_scc_summaries.clear();
                             unwired_files.clear();
                             unwired_edges.clear();
+                            unwired_extra_coverage_loss = 0;
                         }
                         DeadSupergraphPart::Refused(reason)
                         | DeadSupergraphPart::EdgeReadFailed(reason)
@@ -5297,12 +5342,14 @@ fn federate_dead_in_with_limits(
                             repo_scc_summaries.clear();
                             unwired_files.clear();
                             unwired_edges.clear();
+                            unwired_extra_coverage_loss = 0;
                         }
                         DeadSupergraphPart::BudgetStopped(reason) => {
                             supergraph_budget_reason = Some(reason);
                             repo_scc_summaries.clear();
                             unwired_files.clear();
                             unwired_edges.clear();
+                            unwired_extra_coverage_loss = 0;
                         }
                     }
                 }
@@ -5638,6 +5685,7 @@ fn federate_dead_in_with_limits(
             repo_scc_summaries.clear();
             unwired_files.clear();
             unwired_edges.clear();
+            unwired_extra_coverage_loss = 0;
             synthesized_edges.clear();
         }
     }
@@ -5718,8 +5766,11 @@ fn federate_dead_in_with_limits(
         let cross_unwired_edges =
             devmap_analyze::extract_wiring_file_edges(&synthesized_edges, &non_authoring);
         unwired_edges.extend(cross_unwired_edges);
-        let unwired_scan =
-            devmap_analyze::unwired_candidates_from_summaries(&unwired_files, &unwired_edges);
+        let unwired_scan = devmap_analyze::unwired_candidates_from_summaries_with_coverage_loss(
+            &unwired_files,
+            &unwired_edges,
+            unwired_extra_coverage_loss,
+        );
 
         let (clusters, truncated_clusters, clusters_incomplete, unreachable) =
             if cluster_scan.refused_oversized_graph {
@@ -7818,6 +7869,101 @@ def assert_invoice_totals(rows, expected, tolerance):
         assert_eq!(timed_out.repos_unexamined.len(), 2);
         assert!(timed_out.walk_incomplete.is_some());
         assert!(!timed_out.walk_incomplete_reasons.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn federated_unwired_folds_per_repo_over_limit_and_refused_coverage_loss() {
+        let root = scratch("federated-unwired-discovery-loss");
+        let svc = root.join("svc");
+        std::fs::create_dir_all(svc.join("src/mcp")).unwrap();
+        std::fs::write(
+            svc.join("Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(svc.join("src/lib.rs"), "pub mod mcp;\n").unwrap();
+        std::fs::write(
+            svc.join("src/mcp/threads.rs"),
+            "pub fn tool_definitions() -> usize { 5 }\n",
+        )
+        .unwrap();
+
+        let db = devmap_extract::paths::store_path(&svc);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        let exts = devmap_extract::extract_tree(&svc).unwrap();
+        let res = devmap_resolve::Resolver::new().resolve_all(&exts).unwrap();
+        let over_limit_file = devmap_analyze::OverLimitFile {
+            path: "src/mcp/mod.rs".to_string(),
+            bytes: 1_173_993,
+            limit: 1_048_576,
+        };
+        let discovery = devmap_analyze::DiscoveryCoverage::refused(0)
+            .with_over_limit(vec![over_limit_file.clone()]);
+        let analysis = devmap_analyze::analyze_with_discovery(&exts, &res, discovery);
+        let over_limit_row = devmap_store::DiscoveryRefusal {
+            path: over_limit_file.path.clone(),
+            reason: format!(
+                "exceeds size limit ({} bytes > {} bytes)",
+                over_limit_file.bytes, over_limit_file.limit
+            ),
+        };
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(svc.display().to_string()),
+                    discovery_refusals: Some(Vec::new()),
+                    over_limit: Some(vec![over_limit_row]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let ws_path = root.join("workspace.json");
+        std::fs::write(
+            &ws_path,
+            serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {
+                        "name": "svc",
+                        "root": svc.display().to_string(),
+                        "db": db.display().to_string()
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = federate_dead_filtered(&ws_path, None, 200, None).unwrap();
+        let excl = report
+            .unwired_excluded
+            .as_ref()
+            .expect("unwired_excluded should be present");
+        assert!(
+            excl.excluded_coverage_loss >= 1,
+            "federated unwired must count per-repo import-capable over-limit file: {excl:?}"
+        );
+        let detailed = report
+            .unwired_candidates_detailed
+            .as_ref()
+            .expect("unwired_candidates_detailed should be present");
+        let threads = detailed
+            .iter()
+            .find(|c| c.path == "svc::src/mcp/threads.rs")
+            .unwrap_or_else(|| panic!("expected svc::src/mcp/threads.rs in {detailed:?}"));
+        assert!(
+            threads.confidence <= 0.75 + 1e-6,
+            "federated unwired confidence must degrade to <= 0.75, got {}",
+            threads.confidence
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -458,6 +458,19 @@ impl AnalysisSummary {
             .get_or_insert_with(PartialCauses::default)
             .corpus_wide = true;
     }
+
+    /// Discovery-level coverage loss relevant to unwired-file scanning,
+    /// derived from persisted `discovery_refused_files` and `over_limit_files`.
+    pub fn discovery_unwired_coverage_loss(&self) -> usize {
+        let mut coverage = match self.discovery_refused_files {
+            Some(refused) => crate::liveness::DiscoveryCoverage::refused(refused),
+            None => crate::liveness::DiscoveryCoverage::none(),
+        };
+        if let Some(over_limit) = &self.over_limit_files {
+            coverage = coverage.with_over_limit(over_limit.clone());
+        }
+        coverage.unwired_coverage_loss()
+    }
 }
 
 impl Default for AnalysisStatus {

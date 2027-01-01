@@ -664,14 +664,34 @@ pub fn extract_wiring_file_edges(
 /// Scan `extractions` and `edges` for production code files with no inbound
 /// production wiring evidence.
 pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) -> UnwiredScan {
+    unwired_candidates_with_coverage_loss(extractions, edges, 0)
+}
+
+/// [`unwired_candidates`] with additional discovery-level coverage loss (such
+/// as refused or import-capable over-limit files that produced no `Extraction`).
+pub fn unwired_candidates_with_coverage_loss(
+    extractions: &[Extraction],
+    edges: &[ResolvedEdge],
+    extra_coverage_loss: usize,
+) -> UnwiredScan {
     let (files, wiring_edges) = extract_unwired_repo_summary(extractions, edges);
-    unwired_candidates_from_summaries(&files, &wiring_edges)
+    unwired_candidates_from_summaries_with_coverage_loss(&files, &wiring_edges, extra_coverage_loss)
 }
 
 /// [`unwired_candidates`] generalized over any [`devmap_resolve::interned::ResolutionView`].
 pub fn unwired_candidates_view<R: devmap_resolve::interned::ResolutionView>(
     extractions: &[Extraction],
     resolution: &R,
+) -> UnwiredScan {
+    unwired_candidates_view_with_discovery(extractions, resolution, 0)
+}
+
+/// [`unwired_candidates_view`] with additional discovery-level coverage loss
+/// (from [`crate::liveness::DiscoveryCoverage::unwired_coverage_loss`]).
+pub fn unwired_candidates_view_with_discovery<R: devmap_resolve::interned::ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+    extra_coverage_loss: usize,
 ) -> UnwiredScan {
     let files: Vec<UnwiredFileSummary> = extractions
         .iter()
@@ -707,7 +727,7 @@ pub fn unwired_candidates_view<R: devmap_resolve::interned::ResolutionView>(
             wiring_edges.push((edge.source_file.to_string(), edge.target_file.to_string()));
         }
     }
-    unwired_candidates_from_summaries(&files, &wiring_edges)
+    unwired_candidates_from_summaries_with_coverage_loss(&files, &wiring_edges, extra_coverage_loss)
 }
 
 /// Scan compact [`UnwiredFileSummary`] records and deduplicated file-to-file
@@ -718,6 +738,17 @@ pub fn unwired_candidates_view<R: devmap_resolve::interned::ResolutionView>(
 pub fn unwired_candidates_from_summaries(
     files: &[UnwiredFileSummary],
     wiring_edges: &[(String, String)],
+) -> UnwiredScan {
+    unwired_candidates_from_summaries_with_coverage_loss(files, wiring_edges, 0)
+}
+
+/// [`unwired_candidates_from_summaries`] with additional discovery-level
+/// coverage loss folded into `excluded_coverage_loss` before calibrating
+/// candidate confidence.
+pub fn unwired_candidates_from_summaries_with_coverage_loss(
+    files: &[UnwiredFileSummary],
+    wiring_edges: &[(String, String)],
+    extra_coverage_loss: usize,
 ) -> UnwiredScan {
     let non_authoring_importers: BTreeSet<&str> = files
         .iter()
@@ -935,7 +966,7 @@ pub fn unwired_candidates_from_summaries(
         }
     }
 
-    let mut excluded_coverage_loss = 0usize;
+    let mut excluded_coverage_loss = extra_coverage_loss;
     let mut excluded_import_blind = 0usize;
     let mut excluded_import_blind_paths: Vec<String> = Vec::new();
     let mut excluded_not_code = 0usize;
@@ -984,7 +1015,7 @@ pub fn unwired_candidates_from_summaries(
             }
         }
         if file.is_parse_failure_or_fallback {
-            excluded_coverage_loss += 1;
+            excluded_coverage_loss = excluded_coverage_loss.saturating_add(1);
             continue;
         }
         if !file.has_imports_capability {
@@ -2061,5 +2092,109 @@ mod tests {
                 scan.paths
             );
         }
+    }
+
+    #[test]
+    fn discovery_over_limit_and_refused_files_degrade_unwired_confidence() {
+        use crate::liveness::DiscoveryCoverage;
+        use crate::model::OverLimitFile;
+
+        // Unmeasured discovery contributes zero coverage loss.
+        assert_eq!(DiscoveryCoverage::none().unwired_coverage_loss(), 0);
+
+        // Non-code and vendored over-limit files cannot hold production imports.
+        let non_import_only = DiscoveryCoverage::refused(0).with_over_limit(vec![
+            OverLimitFile {
+                path: "fixtures/giant.json".to_string(),
+                bytes: 2_000_000,
+                limit: 1_048_576,
+            },
+            OverLimitFile {
+                path: "vendor/bundle.js".to_string(),
+                bytes: 2_000_000,
+                limit: 1_048_576,
+            },
+        ]);
+        assert_eq!(non_import_only.charged_over_limit_imports().count(), 0);
+        assert_eq!(non_import_only.unwired_coverage_loss(), 0);
+
+        // Import-capable non-vendored over-limit Rust file (GitPulse mcp/mod.rs shape).
+        let over_limit_mod = DiscoveryCoverage::refused(0).with_over_limit(vec![OverLimitFile {
+            path: "src-tauri/src/mcp/mod.rs".to_string(),
+            bytes: 1_173_993,
+            limit: 1_048_576,
+        }]);
+        assert_eq!(over_limit_mod.charged_over_limit_imports().count(), 1);
+        assert_eq!(over_limit_mod.unwired_coverage_loss(), 1);
+
+        // Refused + import-capable over-limit combine additively.
+        let combined = DiscoveryCoverage::refused(2).with_over_limit(vec![
+            OverLimitFile {
+                path: "src-tauri/src/mcp/mod.rs".to_string(),
+                bytes: 1_173_993,
+                limit: 1_048_576,
+            },
+            OverLimitFile {
+                path: "fixtures/giant.json".to_string(),
+                bytes: 2_000_000,
+                limit: 1_048_576,
+            },
+        ]);
+        assert_eq!(combined.unwired_coverage_loss(), 3);
+
+        // End-to-end through `analyze_with_discovery`: `threads.rs` has no
+        // extracted inbound import because `mod.rs` was over-limit.
+        let extractions = vec![synthetic_extraction(
+            "src-tauri/src/mcp/threads.rs",
+            "rust",
+            vec![],
+        )];
+        let resolution = devmap_resolve::model::ResolutionResult {
+            edges: Vec::new(),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+
+        let clean_summary =
+            crate::analyze_with_discovery(&extractions, &resolution, non_import_only);
+        let clean_unwired = clean_summary
+            .unwired
+            .expect("unwired scan must be recorded");
+        assert_eq!(clean_unwired.excluded_coverage_loss, 0);
+        assert_eq!(clean_unwired.candidates.len(), 1);
+        assert_eq!(
+            clean_unwired.candidates[0].confidence,
+            UNWIRED_DIRECT_CONFIDENCE
+        );
+
+        let degraded_summary =
+            crate::analyze_with_discovery(&extractions, &resolution, over_limit_mod);
+        let degraded_unwired = degraded_summary
+            .unwired
+            .expect("unwired scan must be recorded");
+        assert_eq!(degraded_unwired.excluded_coverage_loss, 1);
+        assert_eq!(degraded_unwired.candidates.len(), 1);
+        assert_eq!(
+            degraded_unwired.candidates[0].path,
+            "src-tauri/src/mcp/threads.rs"
+        );
+        assert!(
+            degraded_unwired.candidates[0].confidence <= 0.75 + 1e-6,
+            "over-limit parent must degrade child unwired confidence to <= 0.75, got {}",
+            degraded_unwired.candidates[0].confidence
+        );
+
+        let refused_summary =
+            crate::analyze_with_discovery(&extractions, &resolution, DiscoveryCoverage::refused(1));
+        let refused_unwired = refused_summary
+            .unwired
+            .expect("unwired scan must be recorded");
+        assert_eq!(refused_unwired.excluded_coverage_loss, 1);
+        assert!(
+            refused_unwired.candidates[0].confidence <= 0.75 + 1e-6,
+            "discovery-refused file must degrade unwired confidence to <= 0.75, got {}",
+            refused_unwired.candidates[0].confidence
+        );
     }
 }
