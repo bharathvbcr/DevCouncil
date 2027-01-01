@@ -783,3 +783,370 @@ fn a_handle_that_answers_many_questions_decodes_the_edges_once() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Cold `ask_evidence_scoped` must skip `generation_edge_snapshots` decoding
+/// (`edge_snapshot_decode_calls() == 0`), use path-scoped test entry symbols
+/// (including inline `#[test]` symbols and files whose path contains `::`),
+/// and produce byte-identical JSON to a warm snapshot handle across confidence
+/// floors, scopes, missing symbol index fallback, and `TRAVERSAL_MAX_NODES`
+/// hub fallback.
+#[test]
+fn cold_ask_evidence_skips_snapshot_decode_and_matches_warm_json() {
+    let mut corpus = build_corpus();
+    corpus.push(extract_file(
+        "tests/test_core.py",
+        "from src.api import api_entry\n\n\
+         def test_api_pipeline():\n    assert api_entry(1) is not None\n",
+    ));
+    corpus.push(extract_file(
+        "src/core.rs",
+        "pub fn kernel_core() -> u32 {\n    let frobnicate_evidence = 1;\n    frobnicate_evidence\n}\n",
+    ));
+    corpus.push(extract_file(
+        "src/Inline::Test.rs",
+        "pub fn call_kernel_core() -> u32 {\n    crate::core::kernel_core()\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_kernel_core() {\n        crate::core::kernel_core();\n    }\n}\n",
+    ));
+    let (dir, db_path) = build_store("ask-evidence", &[corpus.clone(), corpus]);
+
+    let warm = warm_store(&db_path);
+    let scope_src = SymbolScope::new(&["src".to_string()], &[]).unwrap();
+
+    for (question, scope) in [
+        ("core kernel pipeline service request", None),
+        ("core kernel pipeline service request", scope_src.as_ref()),
+        ("frobnicate_evidence kernel_core", None),
+        ("handle_request api_entry", None),
+    ] {
+        for min_confidence in [0.0f32, 0.5, 1.0] {
+            let cold = one_question_store(&db_path);
+            let cold_pack = StoreQueryEngine::new(&cold)
+                .ask_evidence_scoped(question, 6_000, min_confidence, scope)
+                .unwrap();
+            assert_eq!(
+                cold.edge_snapshot_decode_calls(),
+                0,
+                "cold ask_evidence_scoped({question:?}, {min_confidence}) must not decode generation_edge_snapshots"
+            );
+
+            let warm_pack = StoreQueryEngine::new(&warm)
+                .ask_evidence_scoped(question, 6_000, min_confidence, scope)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&cold_pack).unwrap(),
+                serde_json::to_string(&warm_pack).unwrap(),
+                "ask_evidence_scoped JSON parity mismatch for question={question:?} min_confidence={min_confidence}"
+            );
+        }
+    }
+
+    // Verify inline Rust test in a file with `::` in its path is surfaced under
+    // `related_tests` on the cold path.
+    {
+        let cold = one_question_store(&db_path);
+        let pack = StoreQueryEngine::new(&cold)
+            .ask_evidence_scoped("frobnicate_evidence kernel_core", 6_000, 0.0, None)
+            .unwrap();
+        assert_eq!(cold.edge_snapshot_decode_calls(), 0);
+        let has_inline_test = pack
+            .related_tests
+            .items
+            .iter()
+            .any(|t| t.path == "src/Inline::Test.rs")
+            || pack
+                .files
+                .iter()
+                .any(|f| f.file_path == "src/Inline::Test.rs");
+        assert!(
+            has_inline_test,
+            "inline test file should be classified on cold path: {pack:?}"
+        );
+    }
+
+    // Dropping one optional symbol index forces fallback to generation_edges()
+    // and must keep byte-identical JSON.
+    let baseline = {
+        let cold = one_question_store(&db_path);
+        let pack = StoreQueryEngine::new(&cold)
+            .ask_evidence_scoped("core kernel pipeline service request", 6_000, 0.0, None)
+            .unwrap();
+        assert_eq!(cold.edge_snapshot_decode_calls(), 0);
+        serde_json::to_string(&pack).unwrap()
+    };
+    drop(warm);
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute_batch(&format!(
+        "DROP INDEX {};",
+        devmap_store::EDGE_FACTS_SOURCE_SYMBOL_INDEX
+    ))
+    .unwrap();
+    drop(raw);
+
+    let fallback_store = one_question_store(&db_path);
+    let fallback_pack = StoreQueryEngine::new(&fallback_store)
+        .ask_evidence_scoped("core kernel pipeline service request", 6_000, 0.0, None)
+        .unwrap();
+    assert_eq!(
+        fallback_store.edge_snapshot_decode_calls(),
+        1,
+        "missing symbol index must fall back to generation_edge_snapshots"
+    );
+    assert_eq!(baseline, serde_json::to_string(&fallback_pack).unwrap());
+    drop(fallback_store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// When `ask --evidence` hits `TRAVERSAL_MAX_NODES` on its inbound frontier,
+/// `build_cold_subgraph_for_evidence` returns `Ok(None)` and falls back cleanly
+/// to `generation_edges()` and `latest_test_entry_symbols()` without altering
+/// `coverage_gap` or `related_tests`.
+#[test]
+fn cold_ask_evidence_falls_back_at_traversal_max_nodes_with_identical_json() {
+    let callers = |file: usize| {
+        let mut source = String::from("from big.hub import central_hub\n\n");
+        for n in 0..1_300 {
+            let name = (n * 7_919) % 100_003;
+            source.push_str(&format!(
+                "def caller_{name:06}_{file}():\n    return central_hub()\n\n"
+            ));
+        }
+        extract_file(&format!("big/callers_{file}.py"), &source)
+    };
+    let mut corpus = vec![
+        extract_file(
+            "big/hub.py",
+            "def central_hub():\n    \"\"\"Central hub dispatch.\"\"\"\n    return inner_hub()\n\n\
+             def inner_hub():\n    return 1\n",
+        ),
+        extract_file(
+            "tests/test_hub.py",
+            "from big.hub import central_hub\n\ndef test_central_hub():\n    assert central_hub() == 1\n",
+        ),
+    ];
+    corpus.extend([0, 1, 2, 3].map(callers));
+    let (dir, db_path) = build_store("ask-evidence-cap", &[corpus]);
+
+    let cold = one_question_store(&db_path);
+    let cold_pack = StoreQueryEngine::new(&cold)
+        .ask_evidence_scoped("central hub dispatch", 6_000, 0.0, None)
+        .unwrap();
+    assert_eq!(
+        cold.edge_snapshot_decode_calls(),
+        1,
+        "frontier reaching TRAVERSAL_MAX_NODES must fall back to generation_edge_snapshots"
+    );
+
+    let warm = warm_store(&db_path);
+    let warm_pack = StoreQueryEngine::new(&warm)
+        .ask_evidence_scoped("central hub dispatch", 6_000, 0.0, None)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_string(&cold_pack).unwrap(),
+        serde_json::to_string(&warm_pack).unwrap(),
+        "ask_evidence_scoped JSON must match warm run when frontier hits TRAVERSAL_MAX_NODES"
+    );
+
+    drop(warm);
+    drop(cold);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Verify the optional partial indexes on `dead_reports` (`WHERE is_exempt = 0`):
+/// 1. `EXPLAIN QUERY PLAN` uses `idx_dead_reports_non_exempt_rank` for
+///    `dead_symbols_page_in` and `count_dead_non_exempt_in`, and
+///    `idx_dead_reports_non_exempt_file` (with no temp B-tree) for
+///    `dead_symbols_for_file`.
+/// 2. `dead_excluded_in` joins `generation_files` by integer `file_id` without
+///    re-joining `paths` by text.
+/// 3. Dropping both optional partial indexes still admits read-only opens via
+///    `OPTIONAL_READ_INDEXES` and produces byte-identical JSON for `dead`,
+///    `dead_symbols_for_file`, and `diagnostics --no-churn`.
+/// 4. Re-opening read-write heals both dropped partial indexes automatically.
+#[test]
+fn dead_reports_partial_indexes_query_plans_and_json_parity() {
+    let (dir, db_path) = build_store("dead-indexes", &[mixed_corpus()]);
+
+    // 1. Inspect EXPLAIN QUERY PLAN on the direct `dead_lists`/`dead_reports` queries.
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let explain = |sql: &str| -> Vec<String> {
+            raw.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let page_plan = explain(
+            "SELECT d.symbol_name, sub.file_path, d.confidence, d.is_exempt,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.exemption_reason_id),
+                    d.evidence_sites,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.evidence_path_id),
+                    d.evidence_byte,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.test_reachability_id),
+                    d.test_caller_count
+             FROM (
+                 SELECT d.list_id, d.ordinal, p.path AS file_path
+                 FROM dead_lists l
+                 JOIN dead_reports d ON d.list_id = l.list_id
+                 LEFT JOIN paths p ON p.id = d.file_id
+                 WHERE l.generation_id = 1 AND d.is_exempt = 0
+                 ORDER BY d.confidence DESC, p.path, d.symbol_name, d.ordinal
+                 LIMIT 50
+             ) sub
+             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal",
+        );
+        let uses_non_exempt_partial_covering = |plan: &[String]| {
+            plan.iter().any(|step| {
+                step.contains("COVERING INDEX")
+                    && (step.contains(devmap_store::DEAD_REPORTS_NON_EXEMPT_RANK_INDEX)
+                        || step.contains(devmap_store::DEAD_REPORTS_NON_EXEMPT_FILE_INDEX))
+            })
+        };
+        assert!(
+            uses_non_exempt_partial_covering(&page_plan),
+            "dead_symbols_page_in must use a non-exempt partial covering index: {page_plan:#?}"
+        );
+
+        let count_plan = explain(
+            "SELECT COUNT(*)
+             FROM dead_lists l
+             JOIN dead_reports d ON d.list_id = l.list_id
+             WHERE l.generation_id = 1 AND d.is_exempt = 0",
+        );
+        assert!(
+            uses_non_exempt_partial_covering(&count_plan),
+            "count_dead_non_exempt_in must use a non-exempt partial covering index: {count_plan:#?}"
+        );
+
+        let file_plan = explain(
+            "SELECT d.symbol_name, sub.file_path, d.confidence, d.is_exempt,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.exemption_reason_id),
+                    d.evidence_sites,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.evidence_path_id),
+                    d.evidence_byte,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.test_reachability_id),
+                    d.test_caller_count
+             FROM (
+                 SELECT d.list_id, d.ordinal, p.path AS file_path
+                 FROM dead_lists l
+                 JOIN paths p ON p.path = 'jobs/run.py'
+                 JOIN dead_reports d ON d.list_id = l.list_id AND d.file_id = p.id
+                 WHERE l.generation_id = 1 AND d.is_exempt = 0
+                 ORDER BY d.confidence DESC, d.symbol_name, d.ordinal
+                 LIMIT 20
+             ) sub
+             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal",
+        );
+        assert!(
+            file_plan
+                .iter()
+                .any(|step| step.contains(devmap_store::DEAD_REPORTS_NON_EXEMPT_FILE_INDEX)),
+            "dead_symbols_for_file must use idx_dead_reports_non_exempt_file: {file_plan:#?}"
+        );
+        assert!(
+            !file_plan
+                .iter()
+                .any(|step| step.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "dead_symbols_for_file must not require a temp B-tree for ORDER BY: {file_plan:#?}"
+        );
+
+        let excluded_plan = explain(
+            "SELECT sub.language,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = sub.exemption_reason_id),
+                    sub.cnt
+             FROM (
+                 SELECT COALESCE(f.language, '') AS language,
+                        d.exemption_reason_id    AS exemption_reason_id,
+                        COUNT(*)                 AS cnt
+                 FROM dead_lists l
+                 JOIN dead_reports d ON d.list_id = l.list_id
+                 LEFT JOIN generation_files f
+                        ON f.generation_id = l.generation_id AND f.file_id = d.file_id
+                 WHERE l.generation_id = 1 AND d.is_exempt = 1
+                 GROUP BY 1, 2
+             ) sub",
+        );
+        assert!(
+            !excluded_plan.iter().any(|step| step.contains("paths")),
+            "unfiltered dead_excluded_in must not join paths: {excluded_plan:#?}"
+        );
+    }
+
+    // 2. Capture indexed JSON baselines for dead, dead_symbols_for_file, and diagnostics.
+    let diag_opts = devmap_query::engine::DiagnosticsOptions {
+        include_churn: false,
+        ..Default::default()
+    };
+    let capture = |store: &Store| {
+        let engine = StoreQueryEngine::new(store);
+        let dead = serde_json::to_string(&engine.dead_symbols(devmap_query::Budget::DEAD).unwrap())
+            .unwrap();
+        let filter =
+            devmap_query::NameQueryFilter::new(&["jobs".to_string()], &["python".to_string()], &[])
+                .unwrap();
+        let dead_filtered = serde_json::to_string(
+            &engine
+                .dead_symbols_filtered(devmap_query::Budget::DEAD, filter.as_ref(), 0.0)
+                .unwrap(),
+        )
+        .unwrap();
+        let dead_for_file =
+            serde_json::to_string(&store.dead_symbols_for_file("jobs/run.py", 20).unwrap())
+                .unwrap();
+        let diagnostics = serde_json::to_string(
+            &engine
+                .diagnostics_with_options(devmap_query::Budget::DIAGNOSTICS, &diag_opts)
+                .unwrap(),
+        )
+        .unwrap();
+        (dead, dead_filtered, dead_for_file, diagnostics)
+    };
+
+    let indexed_store = Store::open_read_only(&db_path).unwrap();
+    let indexed = capture(&indexed_store);
+    drop(indexed_store);
+
+    // 3. Drop both optional partial indexes to simulate an existing Schema 48/49 store.
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute_batch(&format!(
+        "DROP INDEX {}; DROP INDEX {};",
+        devmap_store::DEAD_REPORTS_NON_EXEMPT_RANK_INDEX,
+        devmap_store::DEAD_REPORTS_NON_EXEMPT_FILE_INDEX,
+    ))
+    .unwrap();
+    drop(raw);
+
+    let unindexed_store = Store::open_read_only(&db_path).unwrap();
+    let unindexed = capture(&unindexed_store);
+    assert_eq!(indexed.0, unindexed.0, "dead JSON mismatch");
+    assert_eq!(indexed.1, unindexed.1, "dead filtered JSON mismatch");
+    assert_eq!(
+        indexed.2, unindexed.2,
+        "dead_symbols_for_file JSON mismatch"
+    );
+    assert_eq!(indexed.3, unindexed.3, "diagnostics JSON mismatch");
+    drop(unindexed_store);
+
+    // 4. Writer open heals both dropped partial indexes without bumping schema version.
+    let healed = Store::open(&db_path).unwrap();
+    drop(healed);
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    for idx in [
+        devmap_store::DEAD_REPORTS_NON_EXEMPT_RANK_INDEX,
+        devmap_store::DEAD_REPORTS_NON_EXEMPT_FILE_INDEX,
+    ] {
+        let count: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [idx],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "writer open must heal optional index {idx}");
+    }
+    drop(raw);
+    std::fs::remove_dir_all(dir).unwrap();
+}

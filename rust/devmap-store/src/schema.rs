@@ -2656,6 +2656,14 @@ CREATE TABLE IF NOT EXISTS dead_reports (
     test_caller_count    INTEGER,
     PRIMARY KEY (list_id, ordinal)
 ) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_dead_reports_non_exempt_rank
+    ON dead_reports(list_id, confidence DESC, file_id, symbol_name, ordinal)
+ WHERE is_exempt = 0;
+
+CREATE INDEX IF NOT EXISTS idx_dead_reports_non_exempt_file
+    ON dead_reports(list_id, file_id, confidence DESC, symbol_name, ordinal)
+ WHERE is_exempt = 0;
 "#;
 
 /// Copy the v47 dead rows into [`V48_TABLES`].
@@ -2818,12 +2826,20 @@ pub const RELATIONS_MOVED_BY_V47: &[&str] = &["unresolved_rows", "payload_litera
 pub const EDGE_FACTS_SOURCE_SYMBOL_INDEX: &str = "idx_edge_facts_source_symbol";
 pub const EDGE_FACTS_TARGET_SYMBOL_INDEX: &str = "idx_edge_facts_target_symbol";
 
-/// Additive indexes introduced within schema 48. Writer opens recreate them
+/// Additive partial indexes on `dead_reports` (`WHERE is_exempt = 0`) so
+/// `dead`, `diagnostics`, and `dead_symbols_for_file` avoid scanning exempt
+/// rows without bumping `CURRENT_SCHEMA_VERSION` or `MIN_READER_SCHEMA_VERSION`.
+pub const DEAD_REPORTS_NON_EXEMPT_RANK_INDEX: &str = "idx_dead_reports_non_exempt_rank";
+pub const DEAD_REPORTS_NON_EXEMPT_FILE_INDEX: &str = "idx_dead_reports_non_exempt_file";
+
+/// Additive indexes introduced within schema 48/49. Writer opens recreate them
 /// via `heal_declared_indexes`, while read-only opens still admit older schema
-/// 48 stores that predate them and fall back cleanly at query time.
+/// 48/49 stores that predate them and fall back cleanly at query time.
 pub const OPTIONAL_READ_INDEXES: &[&str] = &[
     EDGE_FACTS_SOURCE_SYMBOL_INDEX,
     EDGE_FACTS_TARGET_SYMBOL_INDEX,
+    DEAD_REPORTS_NON_EXEMPT_RANK_INDEX,
+    DEAD_REPORTS_NON_EXEMPT_FILE_INDEX,
 ];
 
 /// Add `is_test_scoped` on `payload_nodes` so clone and bloat queries can

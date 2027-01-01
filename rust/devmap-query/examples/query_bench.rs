@@ -156,6 +156,7 @@ fn main() -> anyhow::Result<()> {
     trace_between(&corpus, &targets)?;
     neighbors(&corpus, &targets)?;
     dead_symbols(&corpus)?;
+    cold_evidence_and_dead_bench(&corpus, &targets)?;
     graph_views(&corpus)?;
     artifacts(&corpus)?;
 
@@ -374,6 +375,142 @@ fn dead_symbols(corpus: &Corpus) -> anyhow::Result<()> {
         format!("shown={} total={}", answer.shown, answer.total),
     );
     Ok(())
+}
+
+/// Committed cold-query benchmark for `ask --evidence`, `diagnostics --no-churn`,
+/// and `dead`, reporting cold wall time (with `read_edges_by_index()` enabled,
+/// matching the CLI), process peak RSS, and SQLite index byte sizes.
+fn cold_evidence_and_dead_bench(corpus: &Corpus, targets: &Targets) -> anyhow::Result<()> {
+    let query = targets.symbol_name.clone();
+    let open_cold_cli = || -> anyhow::Result<Store> {
+        let store = corpus.open()?;
+        store.read_edges_by_index();
+        Ok(store)
+    };
+
+    let (cold_ev, warm_ev, ev_pack, ev_decodes) = {
+        let cold_store = open_cold_cli()?;
+        let started = Instant::now();
+        let engine = StoreQueryEngine::new(&cold_store);
+        let first = engine.ask_evidence(&query, devmap_query::Budget::SEARCH, 0.0)?;
+        let cold = started.elapsed();
+        let decodes = cold_store.edge_snapshot_decode_calls();
+        std::hint::black_box(&first);
+
+        let store = corpus.open()?;
+        let engine = StoreQueryEngine::new(&store);
+        std::hint::black_box(engine.ask_evidence(&query, devmap_query::Budget::SEARCH, 0.0)?);
+        let mut warm = Vec::with_capacity(WARM_SLOW);
+        let mut last = None;
+        for _ in 0..WARM_SLOW {
+            let started = Instant::now();
+            let ans = engine.ask_evidence(&query, devmap_query::Budget::SEARCH, 0.0)?;
+            warm.push(started.elapsed());
+            last = Some(ans);
+        }
+        (cold, warm, last.expect("WARM_SLOW >= 1"), decodes)
+    };
+    report(
+        "ask --evidence (cold indexed)",
+        cold_ev,
+        &warm_ev,
+        format!(
+            "files={} related_tests={} decodes={ev_decodes} peak_rss={:.1}MiB",
+            ev_pack.files.len(),
+            ev_pack.related_tests.shown,
+            peak_rss_mib()
+        ),
+    );
+
+    let diag_opts = devmap_query::engine::DiagnosticsOptions {
+        include_churn: false,
+        ..Default::default()
+    };
+    let (cold_diag, warm_diag, diag_report) = measure(corpus, WARM_SLOW, |engine| {
+        engine.diagnostics_with_options(devmap_query::Budget::DIAGNOSTICS, &diag_opts)
+    })?;
+    report(
+        "diagnostics --no-churn",
+        cold_diag,
+        &warm_diag,
+        format!(
+            "dead_shown={} dead_total={} peak_rss={:.1}MiB",
+            diag_report.dead.shown,
+            diag_report.dead.total,
+            peak_rss_mib()
+        ),
+    );
+
+    let (cold_dead, warm_dead, dead_resp) = measure(corpus, WARM_FAST, |engine| {
+        engine.dead_symbols(devmap_query::Budget::DEAD)
+    })?;
+    report(
+        "dead (indexed)",
+        cold_dead,
+        &warm_dead,
+        format!(
+            "shown={} total={} peak_rss={:.1}MiB",
+            dead_resp.shown,
+            dead_resp.total,
+            peak_rss_mib()
+        ),
+    );
+
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &corpus.db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        let mut idx_bytes: Vec<(String, i64)> = Vec::new();
+        for name in [
+            devmap_store::DEAD_REPORTS_NON_EXEMPT_RANK_INDEX,
+            devmap_store::DEAD_REPORTS_NON_EXEMPT_FILE_INDEX,
+            devmap_store::EDGE_FACTS_SOURCE_SYMBOL_INDEX,
+            devmap_store::EDGE_FACTS_TARGET_SYMBOL_INDEX,
+        ] {
+            let bytes: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            idx_bytes.push((name.to_string(), bytes));
+        }
+        let dead_idx_total: i64 = idx_bytes[0].1 + idx_bytes[1].1;
+        println!(
+            "sqlite index bytes: dead_reports_partial={} B ({:.2} MiB) [rank={} B, file={} B] | edge_facts_sym=[src={} B, tgt={} B]",
+            dead_idx_total,
+            dead_idx_total as f64 / (1024.0 * 1024.0),
+            idx_bytes[0].1,
+            idx_bytes[1].1,
+            idx_bytes[2].1,
+            idx_bytes[3].1,
+        );
+    }
+    Ok(())
+}
+
+/// Process Peak RSS in MiB via `getrusage(RUSAGE_SELF)` on Unix.
+#[cfg(unix)]
+fn peak_rss_mib() -> f64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        return 0.0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        usage.ru_maxrss as f64 / (1024.0 * 1024.0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        usage.ru_maxrss as f64 / 1024.0
+    }
+}
+
+#[cfg(not(unix))]
+fn peak_rss_mib() -> f64 {
+    0.0
 }
 
 /// One cold sample (fresh `Store`) plus `repeats` warm samples on one store,

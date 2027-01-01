@@ -4011,14 +4011,26 @@ impl Store {
         filter: Option<&DeadFilter>,
     ) -> Result<Vec<DeadSymbolReport>> {
         let mut sql = String::from(
-            "SELECT d.symbol_name, d.file_path, d.confidence, d.is_exempt, d.exemption_reason,
-                    d.evidence_sites, d.evidence_path, d.evidence_byte,
-                    d.test_reachability, d.test_caller_count
-             FROM generation_dead_symbols d",
+            "SELECT d.symbol_name, sub.file_path, d.confidence, d.is_exempt,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.exemption_reason_id),
+                    d.evidence_sites,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.evidence_path_id),
+                    d.evidence_byte,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.test_reachability_id),
+                    d.test_caller_count
+             FROM (
+                 SELECT d.list_id, d.ordinal, p.path AS file_path
+                 FROM dead_lists l
+                 JOIN dead_reports d ON d.list_id = l.list_id
+                 LEFT JOIN paths p ON p.id = d.file_id",
         );
         let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
-        append_dead_filter_clauses(&mut sql, &mut params, filter, false);
-        sql.push_str(" ORDER BY d.confidence DESC, d.file_path, d.symbol_name, d.ordinal LIMIT ?");
+        append_dead_filter_clauses(&mut sql, &mut params, filter, false, false);
+        sql.push_str(
+            " ORDER BY d.confidence DESC, p.path, d.symbol_name, d.ordinal LIMIT ?
+             ) sub
+             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal",
+        );
         params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let mut stmt = snapshot.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
@@ -4045,28 +4057,39 @@ impl Store {
     ///
     /// Counted beside [`Self::count_dead_non_exempt_in`] and over the same
     /// rows: every exempt row of the generation, joined to its file's language.
-    /// Grouped by the stored reason in SQL — the reasons are a small set of
-    /// sentences per generation — and folded to tokens by
-    /// [`devmap_analyze::exemption_token`], the one owner of that mapping.
+    /// Grouped by the stored reason ID in SQL — the reasons are a small set of
+    /// sentences per generation — resolving `dead_labels` once per group and
+    /// folding to tokens by [`devmap_analyze::exemption_token`].
     fn dead_excluded_in(
         snapshot: &Connection,
         gen: u32,
         filter: Option<&DeadFilter>,
     ) -> Result<ExcludedPopulation> {
         let mut sql = String::from(
-            "SELECT COALESCE(f.language, ''), d.exemption_reason, COUNT(*)
-             FROM generation_dead_symbols d
-             LEFT JOIN paths p ON p.path = d.file_path
-             LEFT JOIN generation_files f
-                    ON f.generation_id = d.generation_id AND f.file_id = p.id
-             WHERE d.generation_id = ? AND d.is_exempt = 1",
+            "SELECT sub.language,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = sub.exemption_reason_id),
+                    sub.cnt
+             FROM (
+                 SELECT COALESCE(f.language, '') AS language,
+                        d.exemption_reason_id    AS exemption_reason_id,
+                        COUNT(*)                 AS cnt
+                 FROM dead_lists l
+                 JOIN dead_reports d ON d.list_id = l.list_id",
+        );
+        if filter.is_some_and(|f| !f.paths.is_empty()) {
+            sql.push_str(" LEFT JOIN paths p ON p.id = d.file_id");
+        }
+        sql.push_str(
+            " LEFT JOIN generation_files f
+                     ON f.generation_id = l.generation_id AND f.file_id = d.file_id
+              WHERE l.generation_id = ? AND d.is_exempt = 1",
         );
         let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
         if let Some(f) = filter {
             append_dead_paths(&mut sql, &mut params, &f.paths);
             append_languages(&mut sql, &mut params, &f.languages);
         }
-        sql.push_str(" GROUP BY 1, 2");
+        sql.push_str(" GROUP BY 1, 2) sub");
         let mut stmt = snapshot.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             Ok((
@@ -4088,9 +4111,13 @@ impl Store {
         gen: u32,
         filter: Option<&DeadFilter>,
     ) -> Result<usize> {
-        let mut sql = String::from("SELECT COUNT(*) FROM generation_dead_symbols d");
+        let mut sql = String::from(
+            "SELECT COUNT(*)
+             FROM dead_lists l
+             JOIN dead_reports d ON d.list_id = l.list_id",
+        );
         let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
-        append_dead_filter_clauses(&mut sql, &mut params, filter, false);
+        append_dead_filter_clauses(&mut sql, &mut params, filter, false, true);
         snapshot.query_row(&sql, params_from_iter(params.iter()), |row| {
             row.get::<_, i64>(0).map(|count| count as usize)
         })
@@ -4118,15 +4145,24 @@ impl Store {
             return Ok(Vec::new());
         };
         let mut stmt = snapshot.prepare(
-            "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
-                    evidence_sites, evidence_path, evidence_byte,
-                    test_reachability, test_caller_count
-             FROM generation_dead_symbols
-             WHERE generation_id = ?1
-               AND file_path = ?2
-               AND is_exempt = 0
-             ORDER BY confidence DESC, symbol_name, ordinal
-             LIMIT ?3",
+            "SELECT d.symbol_name, sub.file_path, d.confidence, d.is_exempt,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.exemption_reason_id),
+                    d.evidence_sites,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.evidence_path_id),
+                    d.evidence_byte,
+                    (SELECT t.text FROM dead_labels t WHERE t.id = d.test_reachability_id),
+                    d.test_caller_count
+             FROM (
+                 SELECT d.list_id, d.ordinal, p.path AS file_path
+                 FROM dead_lists l
+                 JOIN paths p ON p.path = ?2
+                 JOIN dead_reports d ON d.list_id = l.list_id AND d.file_id = p.id
+                 WHERE l.generation_id = ?1
+                   AND d.is_exempt = 0
+                 ORDER BY d.confidence DESC, d.symbol_name, d.ordinal
+                 LIMIT ?3
+             ) sub
+             JOIN dead_reports d ON d.list_id = sub.list_id AND d.ordinal = sub.ordinal",
         )?;
         let rows = stmt.query_map(params![gen, path, limit as i64], |row| {
             let reach: Option<String> = row.get(8)?;
@@ -7742,7 +7778,7 @@ fn append_dead_paths(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, paths: 
         if index > 0 {
             sql.push_str(" OR ");
         }
-        sql.push_str("(d.file_path = ? OR substr(d.file_path, 1, length(?) + 1) = (? || '/'))");
+        sql.push_str("(p.path = ? OR substr(p.path, 1, length(?) + 1) = (? || '/'))");
         params.push(Box::new(path.clone()));
         params.push(Box::new(path.clone()));
         params.push(Box::new(path.clone()));
@@ -7755,22 +7791,24 @@ fn append_dead_filter_clauses(
     params: &mut Vec<Box<dyn ToSql>>,
     filter: Option<&DeadFilter>,
     is_exempt: bool,
+    join_paths_if_needed: bool,
 ) {
-    let need_paths_join = filter.is_some_and(|f| !f.languages.is_empty() || !f.kinds.is_empty());
+    let need_paths_join =
+        join_paths_if_needed && filter.is_some_and(|f| !f.paths.is_empty() || !f.kinds.is_empty());
     let need_files_join = filter.is_some_and(|f| !f.languages.is_empty());
     if need_paths_join {
-        sql.push_str(" JOIN paths p ON p.path = d.file_path");
+        sql.push_str(" LEFT JOIN paths p ON p.id = d.file_id");
     }
     if need_files_join {
         sql.push_str(
             " JOIN generation_files f
-               ON f.generation_id = d.generation_id AND f.file_id = p.id",
+               ON f.generation_id = l.generation_id AND f.file_id = d.file_id",
         );
     }
     sql.push_str(if is_exempt {
-        " WHERE d.generation_id = ? AND d.is_exempt = 1"
+        " WHERE l.generation_id = ? AND d.is_exempt = 1"
     } else {
-        " WHERE d.generation_id = ? AND d.is_exempt = 0"
+        " WHERE l.generation_id = ? AND d.is_exempt = 0"
     });
     let Some(f) = filter else {
         return;
@@ -7782,9 +7820,9 @@ fn append_dead_filter_clauses(
             " AND EXISTS (
                   SELECT 1
                     FROM generation_nodes n
-                   WHERE n.generation_id = d.generation_id
-                     AND n.file_id = p.id
-                     AND (n.qualified_name = (d.file_path || '::' || d.symbol_name)
+                   WHERE n.generation_id = l.generation_id
+                     AND n.file_id = d.file_id
+                     AND (n.qualified_name = (p.path || '::' || d.symbol_name)
                           OR n.qualified_name = d.symbol_name
                           OR n.name = d.symbol_name)
                      AND n.kind IN (",
