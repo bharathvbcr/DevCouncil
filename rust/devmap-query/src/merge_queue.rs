@@ -549,7 +549,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     let lookup = CsrDigestLookup::from_reader(&csr_reader);
     let mut precollected: Vec<PrecollectedMergeTarget> = Vec::with_capacity(unique_targets.len());
     let mut resolved_commits: Vec<Option<String>> = Vec::with_capacity(unique_targets.len());
-    type Gaps = (BTreeMap<String, BTreeSet<String>>, Option<Unlocated>);
+    type Gaps = (BTreeMap<String, BTreeSet<String>>, Vec<Unlocated>);
     let mut gaps_by_target: Vec<(String, Gaps)> = Vec::new();
     let mut history = BaseHistory::new(
         merge_tree_git_program,
@@ -685,7 +685,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
                 unindexed.retain(|path, _| !conflict.paths.contains(path));
             }
         }
-        if let Some(reason) = unverified_reason(&unindexed, unlocated.as_slice()) {
+        if let Some(reason) = unverified_reason(&unindexed, &unlocated) {
             merged_opts
                 .unverified_targets
                 .push(UnverifiedMergeTarget { target, reason });
@@ -4597,6 +4597,216 @@ pub fn beta() -> i32 {
                 let report = plan(&drops_it);
                 assert_eq!(report.has_conflicts, Some(true), "{name}: {report:?}");
             }
+        }
+    }
+
+    /// A file that the base and both targets added alike is in the base. Nobody
+    /// changes it, whatever it declares or calls.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_file_the_base_added_alike_conflicts_with_nobody() {
+        let source = "package app\n\nfunc gamma() int {\n\treturn alpha()\n}\n";
+        let add = write_go("new.go", source.to_string());
+        let add_and_edit = |repo: &Path| {
+            add(repo);
+            write_go("app.go", two_functions(10, 6, 1))(repo);
+        };
+        for merge_tree in [true, false] {
+            let plan = |sibling: Change<'_>| {
+                plan_after_base_moved_on("held-file", &add, &add, sibling, false, &[], merge_tree)
+            };
+            assert_clean(&plan(&add));
+            assert_clean(&plan(&add_and_edit));
+            let other = write_go("new.go", source.replace("alpha", "beta"));
+            let report = plan_after_base_moved_on(
+                "changed-held-file",
+                &add,
+                &other,
+                &write_go("new.go", source.replace("alpha", "alpha() + beta")),
+                false,
+                &[],
+                merge_tree,
+            );
+            assert_eq!(report.has_conflicts, Some(true), "{report:?}");
+        }
+    }
+
+    /// The base renamed `app.go` to a name that is no source, so the index has no
+    /// symbols of it. Its functions are compared all the same.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_source_file_the_base_moved_out_of_the_index_is_still_compared() {
+        fn write(path: &'static str, source: String) -> impl Fn(&Path) {
+            move |repo: &Path| {
+                std::fs::remove_file(repo.join("app.go")).unwrap();
+                std::fs::write(repo.join(path), &source).unwrap();
+            }
+        }
+        for path in ["app.txt", "app.go.orig", "app.md", "vendor.min.js"] {
+            let base = write(path, two_functions(1, 6, 1));
+            let plan = |head: Change<'_>, sibling: Change<'_>| {
+                plan_after_base_moved_on("moved-out", &base, head, sibling, false, &[], false)
+            };
+            let moved = write(path, two_functions(10, 6, 1));
+            for sibling in [
+                &write(path, two_functions(20, 6, 1)) as Change<'_>,
+                &write_go("app.go", two_functions(20, 6, 1)),
+            ] {
+                let report = plan(&moved, sibling);
+                assert_eq!(report.has_conflicts, Some(true), "{path}: {report:?}");
+            }
+            assert_clean(&plan(&moved, &write(path, two_functions(1, 6, 9))));
+            assert_clean(&plan(&base, &moved));
+            // One of them took a function out of it again.
+            let taken = |repo: &Path| {
+                base(repo);
+                std::fs::write(repo.join("own.go"), two_functions(30, 6, 1)).unwrap();
+            };
+            let report = plan(&taken, &write_go("app.go", two_functions(20, 6, 1)));
+            assert_eq!(report.has_conflicts, Some(true), "{path}: {report:?}");
+        }
+    }
+
+    /// Two deleted files with one content, of which the base renamed one to source.
+    /// That the other has the exact copy does not say which is which.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_twin_of_a_renamed_file_can_have_become_source() {
+        const TOOLS: [&str; 2] = ["tool_a", "tool_b"];
+        let before = |repo: &Path| {
+            for tool in TOOLS {
+                std::fs::write(repo.join(tool), two_functions(1, 6, 1)).unwrap();
+            }
+        };
+        let base = |repo: &Path| {
+            for tool in TOOLS {
+                std::fs::remove_file(repo.join(tool)).unwrap();
+            }
+            std::fs::write(repo.join("tool_a.txt"), two_functions(1, 6, 1)).unwrap();
+            std::fs::write(repo.join("tool_b.go"), two_functions(1, 6, 9)).unwrap();
+        };
+        let edit = |alpha: u32| {
+            move |repo: &Path| {
+                for tool in TOOLS {
+                    std::fs::write(repo.join(tool), two_functions(alpha, 6, 1)).unwrap();
+                }
+            }
+        };
+        let report = plan_from_fork_point(
+            "twin-blobs",
+            &before,
+            &base,
+            &edit(10),
+            &edit(20),
+            false,
+            &[],
+            false,
+        );
+        assert_ne!(
+            (report.status.as_str(), report.verified),
+            ("clean", true),
+            "{report:?}"
+        );
+    }
+
+    /// One commit of a submodule in both targets does not hide that both declare the
+    /// same new function.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn one_new_name_next_to_one_submodule_commit_conflicts() {
+        let bump_and_add = |path: &'static str, name: &'static str, value: u32| {
+            move |repo: &Path| {
+                submodule_at("three.js", 'b')(repo);
+                std::fs::write(repo.join(path), go_functions(&[(name, value)])).unwrap();
+            }
+        };
+        let plan = |sibling: Change<'_>| {
+            plan_from_fork_point(
+                "submodule-new-name",
+                &submodule_at("three.js", 'a'),
+                &|_: &Path| {},
+                &bump_and_add("o.go", "twin", 1),
+                sibling,
+                false,
+                &[],
+                true,
+            )
+        };
+        let report = plan(&bump_and_add("p.go", "twin", 2));
+        assert_eq!(report.has_conflicts, Some(true), "{report:?}");
+        assert_clean(&plan(&bump_and_add("p.go", "other", 2)));
+    }
+
+    /// The base moved a submodule, and a target put a file where it went.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_moved_submodule_is_no_moved_file() {
+        let remove = |repo: &Path| {
+            std::fs::remove_dir_all(repo.join("old.js")).unwrap();
+            run_git_ok(repo, &["rm", "-q", "--cached", "old.js"]);
+        };
+        let base = |repo: &Path| {
+            remove(repo);
+            submodule_at("new.js", 'a')(repo);
+        };
+        let file = |repo: &Path| {
+            remove(repo);
+            std::fs::write(repo.join("new.js"), "export const a = 1;\n").unwrap();
+        };
+        let bump = |repo: &Path| {
+            remove(repo);
+            submodule_at("new.js", 'b')(repo);
+        };
+        let report = plan_from_fork_point(
+            "moved-submodule",
+            &submodule_at("old.js", 'a'),
+            &base,
+            &file,
+            &bump,
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.has_conflicts, Some(true), "{report:?}");
+    }
+
+    /// A function can go to a file of any name, so one that is too large to read
+    /// leaves open whether a repeated deletion is all there is. A picture does not.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_file_that_cannot_be_read_leaves_a_repeated_deletion_open() {
+        let delete = instead_of_app(&[]);
+        let into = |path: &'static str, filler: &'static str, size: usize| {
+            move |repo: &Path| {
+                instead_of_app(&[])(repo);
+                let kept = go_functions(&[("alpha", size as u32)]);
+                std::fs::write(repo.join(path), kept + &filler.repeat(size)).unwrap();
+            }
+        };
+        for merge_tree in [true, false] {
+            let plan = |head: Change<'_>, sibling: Change<'_>| {
+                plan_from_fork_point(
+                    "unreadable",
+                    &three_go_files,
+                    &delete,
+                    head,
+                    sibling,
+                    false,
+                    &[],
+                    merge_tree,
+                )
+            };
+            let report = plan(
+                &into("o.txt", "// filler\n", 300_000),
+                &into("p.txt", "// filler\n", 300_001),
+            );
+            assert!(!report.verified, "{report:?}");
+            assert_eq!(report.unverified_targets.len(), 2, "{report:?}");
+            assert!(
+                report.unverified_targets[0].reason.contains("app.go"),
+                "{report:?}"
+            );
+            assert_clean(&plan(&into("o.png", "\0", 9), &into("p.png", "\0", 8)));
         }
     }
 

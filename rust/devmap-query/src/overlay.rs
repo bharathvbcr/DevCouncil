@@ -143,8 +143,9 @@ pub struct ChangedPathEnd {
 /// updated relative to) the base CSR graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetConflictDelta {
-    /// The files the target deletes, moves or adds as the base does. Such a change
-    /// is no conflict by itself.
+    /// The files the target deletes, moves or adds as the base does, and its
+    /// submodules that are named like source. Such a change is no conflict by
+    /// itself.
     pub repeated_from_base: BTreeSet<String>,
     /// Every path the target changed since its merge base.
     pub changed_paths: BTreeSet<String>,
@@ -159,26 +160,29 @@ pub struct TargetConflictDelta {
 
 impl TargetConflictDelta {
     /// The paths with a submodule, before or after, where the two targets leave
-    /// different things: another commit, a file, files below it, or nothing.
+    /// different things: another commit, a file, or nothing. Also those where one
+    /// has a submodule or a file, and the other something below it, of which one is
+    /// a submodule.
     pub(crate) fn submodule_collisions(&self, other: &Self) -> BTreeSet<String> {
+        let is_submodule = |end: &ChangedPathEnd| matches!(end.end, PathEnd::Submodule(_));
         let mut collisions = BTreeSet::new();
         for (ours, theirs) in [(self, other), (other, self)] {
             for (path, our) in &ours.path_ends {
-                let is_submodule = matches!(our.end, PathEnd::Submodule(_));
-                if !is_submodule && !our.was_submodule {
-                    continue;
-                }
-                let differs = theirs.path_ends.get(path).is_some_and(|their| {
-                    their.end != our.end || our.end == PathEnd::Submodule(None)
-                });
+                let differs = (is_submodule(our) || our.was_submodule)
+                    && theirs.path_ends.get(path).is_some_and(|their| {
+                        their.end != our.end || our.end == PathEnd::Submodule(None)
+                    });
                 let below = format!("{path}/");
-                let has_file_below = is_submodule
+                let has_more_below = our.end != PathEnd::Nothing
                     && theirs
                         .path_ends
                         .range(below.clone()..)
                         .take_while(|(path, _)| path.starts_with(&below))
-                        .any(|(_, their)| their.end == PathEnd::File);
-                if differs || has_file_below {
+                        .any(|(_, their)| {
+                            their.end != PathEnd::Nothing
+                                && (is_submodule(our) || is_submodule(their))
+                        });
+                if differs || has_more_below {
                     collisions.insert(path.clone());
                 }
             }
@@ -1623,6 +1627,81 @@ impl WorktreeOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submodule_collides_with_what_is_above_and_below_it() {
+        let sub = |commit: &str| PathEnd::Submodule(Some(commit.to_string()));
+        let delta = |ends: &[(&str, PathEnd, bool)]| TargetConflictDelta {
+            path_ends: ends
+                .iter()
+                .map(|(path, end, was_submodule)| {
+                    let end = ChangedPathEnd {
+                        end: end.clone(),
+                        was_submodule: *was_submodule,
+                    };
+                    (path.to_string(), end)
+                })
+                .collect(),
+            ..TargetConflictDelta::default()
+        };
+        use PathEnd::{File, Nothing};
+        let gone = ("vendor", Nothing, true);
+        for (a, b, collides) in [
+            (
+                vec![("vendor", sub("a"), false)],
+                vec![("vendor/lib", sub("a"), false)],
+                true,
+            ),
+            (
+                vec![("vendor", File, false)],
+                vec![("vendor/lib", sub("a"), false)],
+                true,
+            ),
+            (
+                vec![("vendor", sub("a"), false)],
+                vec![("vendor/x.go", File, false)],
+                true,
+            ),
+            (
+                vec![("vendor", File, true)],
+                vec![gone.clone(), ("vendor/x.go", File, false)],
+                true,
+            ),
+            (
+                vec![("vendor", sub("b"), true)],
+                vec![gone.clone(), ("vendor/lib", sub("a"), false)],
+                true,
+            ),
+            (vec![gone.clone()], vec![("vendor", sub("b"), true)], true),
+            // Git merges these: both took the submodule away.
+            (
+                vec![gone.clone()],
+                vec![gone.clone(), ("vendor/x.go", File, false)],
+                false,
+            ),
+            (
+                vec![gone.clone()],
+                vec![gone.clone(), ("vendor/lib", sub("a"), false)],
+                false,
+            ),
+            (
+                vec![("vendor", sub("a"), false)],
+                vec![("vendor-lib", File, false)],
+                false,
+            ),
+            (
+                vec![("vendor", sub("a"), false)],
+                vec![("vendor/x.go", Nothing, false)],
+                false,
+            ),
+        ] {
+            let (left, right) = (delta(&a), delta(&b));
+            for (left, right) in [(&left, &right), (&right, &left)] {
+                let collisions = left.submodule_collisions(right);
+                assert_eq!(!collisions.is_empty(), collides, "{a:?} and {b:?}");
+            }
+        }
+    }
 
     /// The previous `CsrDigestLookup`, which hashed every node into three maps,
     /// kept as the oracle the table-backed lookup must agree with.
