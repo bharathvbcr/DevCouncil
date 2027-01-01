@@ -492,3 +492,88 @@ pub fn drive(w: Weak<Target>, m: Mutex<Target>) -> Option<()> {
         "m.lock().unwrap().buzz() must still resolve"
     );
 }
+
+#[test]
+fn local_expect_rebinding_and_method_returned_mutex_unwrap_or_else_resolve() {
+    let res = resolve(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "mod display;\nmod driver;\n"),
+        (
+            "src/display.rs",
+            r#"
+pub struct BuildDisplay;
+impl BuildDisplay {
+    pub fn diagnostic(&self) {}
+}
+
+pub struct BuildProgress {
+    pub display: BuildDisplay,
+}
+
+pub struct PoolInner;
+impl PoolInner {
+    pub fn query_method(&self) -> u32 { 1 }
+    pub fn query_field(&self) -> u32 { 2 }
+}
+
+pub struct Decoy;
+impl Decoy {
+    pub fn diagnostic(&self) {}
+    pub fn query_method(&self) -> u32 { 0 }
+    pub fn query_field(&self) -> u32 { 0 }
+}
+"#,
+        ),
+        (
+            "src/driver.rs",
+            r#"
+use std::sync::Mutex;
+use crate::display::{BuildProgress, PoolInner};
+
+pub struct App {
+    pub pool_field: Mutex<PoolInner>,
+}
+
+impl App {
+    pub fn pool(&self) -> &Mutex<PoolInner> {
+        &self.pool_field
+    }
+
+    pub fn run(&self, progress: Option<&BuildProgress>, fallback: &BuildProgress) {
+        let progress = progress.expect("main supplies a build reporter");
+        progress.display.diagnostic();
+        let recovered = Some(fallback).unwrap_or_else(|| fallback);
+        let _ = recovered;
+        let _a = self.pool().lock().unwrap_or_else(|e| e.into_inner()).query_method();
+        let _b = self.pool_field.lock().unwrap_or_else(|e| e.into_inner()).query_field();
+    }
+}
+"#,
+        ),
+    ]);
+
+    let call_edges: Vec<&str> = res
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == devmap_extract::model::EdgeKind::Calls
+                && e.source_file == "src/driver.rs"
+        })
+        .map(|e| e.target_symbol.as_str())
+        .collect();
+    assert!(
+        call_edges.iter().any(|s| s.ends_with("BuildDisplay.diagnostic")),
+        "rebound `let progress = progress.expect(..); progress.display.diagnostic()` should resolve, got {call_edges:?}"
+    );
+    assert!(
+        call_edges.iter().any(|s| s.ends_with("PoolInner.query_method")),
+        "method-returned Mutex unwrap_or_else chain should resolve to PoolInner.query_method, got {call_edges:?}"
+    );
+    assert!(
+        call_edges.iter().any(|s| s.ends_with("PoolInner.query_field")),
+        "field-rooted Mutex unwrap_or_else chain should resolve to PoolInner.query_field, got {call_edges:?}"
+    );
+}

@@ -775,3 +775,107 @@ fn a_rust_impl_of_a_type_from_elsewhere_adds_no_parent() {
     );
     assert_eq!(dangling_contains_sources(&resolver, &result.edges), []);
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn structured_receiver_chain_peels_rust_wrappers_and_fails_closed_when_absent_or_shadowed() {
+    use super::receiver_types::ChainReceiverOutcome;
+    use devmap_extract::model::{ReceiverChain, ReceiverChainStep, ReceiverChainStepKind};
+
+    let step = |kind, name: &str| ReceiverChainStep {
+        kind,
+        name: name.to_string(),
+    };
+
+    // 1. Method-returned Mutex<Store> + lock + unwrap_or_else, and field-rooted RwLock<Store> + read + expect.
+    let extractions = [extract_file(
+        "src/lib.rs",
+        "\
+use std::sync::{Arc, Mutex, RwLock};\n\
+pub struct Store;\n\
+impl Store { pub fn query(&self) {} }\n\
+pub struct App {\n\
+    pub store: Mutex<Store>,\n\
+    pub shared: Arc<RwLock<Store>>,\n\
+    pub bare_mutex: Mutex,\n\
+}\n\
+impl App {\n\
+    pub fn pool(&self) -> &Mutex<Store> { &self.store }\n\
+    pub fn run(&self) {}\n\
+}\n",
+    )];
+    let (resolver, _) = index_and_resolve(&extractions);
+    let scope = Some("src/lib.rs::App.run");
+
+    // self.pool().lock().unwrap_or_else(..) -> Store
+    let chain = ReceiverChain::value_chain(vec![
+        step(ReceiverChainStepKind::Root, "self"),
+        step(ReceiverChainStepKind::MethodCall, "pool"),
+        step(ReceiverChainStepKind::MethodCall, "lock"),
+        step(ReceiverChainStepKind::MethodCall, "unwrap_or_else"),
+    ]);
+    assert_eq!(
+        resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None),
+        Some(ChainReceiverOutcome::Resolved("Store".to_string()))
+    );
+
+    // self.shared.read().expect(..) -> Store
+    let chain = ReceiverChain::value_chain(vec![
+        step(ReceiverChainStepKind::Root, "self"),
+        step(ReceiverChainStepKind::Field, "shared"),
+        step(ReceiverChainStepKind::MethodCall, "read"),
+        step(ReceiverChainStepKind::MethodCall, "expect"),
+    ]);
+    assert_eq!(
+        resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None),
+        Some(ChainReceiverOutcome::Resolved("Store".to_string()))
+    );
+
+    // Absent inner generic (bare `Mutex` without `<T>`) -> UninferredHop
+    let chain = ReceiverChain::value_chain(vec![
+        step(ReceiverChainStepKind::Root, "self"),
+        step(ReceiverChainStepKind::Field, "bare_mutex"),
+        step(ReceiverChainStepKind::MethodCall, "lock"),
+        step(ReceiverChainStepKind::MethodCall, "unwrap"),
+    ]);
+    assert!(
+        matches!(
+            resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None),
+            Some(ChainReceiverOutcome::UninferredHop {
+                last_type: Some(ref ty),
+                ref failed_step,
+            }) if ty == "Mutex" && failed_step == "lock"
+        ),
+        "bare Mutex without inner generic must return UninferredHop"
+    );
+
+    // 2. Shadowed user-defined `struct Mutex<T>` -> UninferredHop
+    let shadowed_extractions = [extract_file(
+        "src/lib.rs",
+        "\
+pub struct Mutex<T>(T);\n\
+pub struct Store;\n\
+pub struct App { pub store: Mutex<Store> }\n\
+impl App {\n\
+    pub fn pool(&self) -> &Mutex<Store> { &self.store }\n\
+    pub fn run(&self) {}\n\
+}\n",
+    )];
+    let (shadowed_resolver, _) = index_and_resolve(&shadowed_extractions);
+    let chain = ReceiverChain::value_chain(vec![
+        step(ReceiverChainStepKind::Root, "self"),
+        step(ReceiverChainStepKind::MethodCall, "pool"),
+        step(ReceiverChainStepKind::MethodCall, "lock"),
+        step(ReceiverChainStepKind::MethodCall, "unwrap"),
+    ]);
+    assert!(
+        matches!(
+            shadowed_resolver.resolve_structured_receiver_chain("src/lib.rs", scope, &chain, None),
+            Some(ChainReceiverOutcome::UninferredHop {
+                last_type: Some(ref ty),
+                ref failed_step,
+            }) if ty == "Mutex" && failed_step == "lock"
+        ),
+        "shadowed user-defined Mutex must return UninferredHop"
+    );
+}

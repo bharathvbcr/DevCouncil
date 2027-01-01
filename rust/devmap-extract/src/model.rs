@@ -1684,6 +1684,7 @@ pub fn rust_container_accesses(
     let opened = receiver
         .strip_suffix(".unwrap")
         .or_else(|| receiver.strip_suffix(".expect"))
+        .or_else(|| receiver.strip_suffix(".unwrap_or_else"))
         .or_else(|| receiver.strip_suffix('?'));
     let access = Some(opened.unwrap_or(receiver)).filter(|access| is_chain(access));
     let called = access

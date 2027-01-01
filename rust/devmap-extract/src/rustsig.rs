@@ -235,6 +235,38 @@ pub fn peel_result_or_option(returns: &str) -> Option<&str> {
     None
 }
 
+/// Peel a single outer `Mutex<T>` or `RwLock<T>` wrapper (seeing through
+/// leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers like
+/// `Box`/`Arc`/`Rc`) to its guarded inner type `T`.
+///
+/// Only peels the container matching `expected_outer` (`"Mutex"` for `lock`,
+/// `"RwLock"` for `read`/`write`) so a `Mutex` never peels on `read`/`write`
+/// and an `RwLock` never peels on `lock`. Returns `None` when the inner type
+/// argument is absent or arity is not 1.
+pub fn peel_lock_container<'a>(ty: &'a str, expected_outer: &str) -> Option<&'a str> {
+    let mut current = strip_ref_prefixes(ty);
+    for _ in 0..8 {
+        let (outer, args) = generic_parts(current)?;
+        let type_args: Vec<&str> = split_top(args, ',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|arg| !arg.is_empty() && !arg.starts_with('\''))
+            .collect();
+        let [only] = type_args.as_slice() else {
+            return None;
+        };
+        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+            current = strip_ref_prefixes(only);
+            continue;
+        }
+        if outer == expected_outer {
+            return Some(*only);
+        }
+        return None;
+    }
+    None
+}
+
 /// Peel a single outer Rust collection wrapper (`Vec<T>`, `VecDeque<T>`,
 /// `HashSet<T>`, `BTreeSet<T>`, slice `[T]`, or array `[T; N]`), seeing
 /// through leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers

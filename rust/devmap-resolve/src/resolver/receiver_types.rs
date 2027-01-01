@@ -2000,9 +2000,13 @@ impl Resolver {
     fn rust_mark_foreign_return(&self, callee_file: &str, callee: &str, written: &str) -> String {
         let mut value = written;
         for _ in 0..8 {
-            match devmap_extract::rustsig::peel_result_or_option(value) {
-                Some(inner) => value = inner,
-                None => break,
+            if let Some(inner) = devmap_extract::rustsig::peel_result_or_option(value)
+                .or_else(|| devmap_extract::rustsig::peel_lock_container(value, "Mutex"))
+                .or_else(|| devmap_extract::rustsig::peel_lock_container(value, "RwLock"))
+            {
+                value = inner;
+            } else {
+                break;
             }
         }
         let foreign = devmap_extract::rustsig::is_raw_pointer(value)
@@ -2852,6 +2856,106 @@ impl Resolver {
         visible.then(|| type_name.to_string())
     }
 
+    /// Enrich a bare Rust container type (`"Mutex"`, `"RwLock"`, `"Option"`) on
+    /// a root binding with its inner type from `LocalBinding::holds` or the
+    /// parameter's declared container slot (`RUST_CONTAINER_SLOTS`).
+    pub(super) fn rust_enrich_bare_container_binding(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        name: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+        raw: String,
+    ) -> String {
+        if !matches!(raw.as_str(), "Option" | "Mutex" | "RwLock") {
+            return raw;
+        }
+        let Some((_, slot)) = devmap_extract::model::RUST_CONTAINER_SLOTS
+            .iter()
+            .find(|(container, _)| *container == raw)
+        else {
+            return raw;
+        };
+        let held = if let Some(b) = binding {
+            b.holds
+                .as_ref()
+                .filter(|(filed, _)| filed == slot)
+                .map(|(_, held)| held.clone())
+        } else {
+            self.lookup_declared_type_name(file, scope, &format!("{name}{slot}"))
+        };
+        held.map_or(raw.clone(), |held| format!("{raw}<{held}>"))
+    }
+
+    /// Enrich a bare Rust container field type (`"Mutex"`, `"RwLock"`, `"Option"`)
+    /// with its inner type from the field's container slot (`RUST_CONTAINER_SLOTS`).
+    fn rust_enrich_bare_container_field(
+        &self,
+        file: &str,
+        owner: &str,
+        field: &str,
+        raw: String,
+    ) -> String {
+        if !matches!(raw.as_str(), "Option" | "Mutex" | "RwLock") {
+            return raw;
+        }
+        let Some((_, slot)) = devmap_extract::model::RUST_CONTAINER_SLOTS
+            .iter()
+            .find(|(container, _)| *container == raw)
+        else {
+            return raw;
+        };
+        let held = self.rust_field_raw_type_through(file, owner, &format!("{field}{slot}"));
+        held.map_or(raw.clone(), |held| format!("{raw}<{held}>"))
+    }
+
+    /// Peel one standard Rust wrapper layer (`Mutex`, `RwLock`, `Option`,
+    /// `Result`) on a `MethodCall` hop inside [`Self::resolve_structured_receiver_chain`].
+    ///
+    /// Returns `Some((next_nominal, next_raw))` on a valid unshadowed peel, or
+    /// `None` if the wrapper is shadowed by a user-defined type or lacks an
+    /// inner generic type argument.
+    fn rust_peel_structured_wrapper_hop(
+        &self,
+        current: &str,
+        current_raw: Option<&str>,
+        method: &str,
+    ) -> Option<(String, Option<String>)> {
+        let raw = current_raw?;
+        match (current, method) {
+            ("Mutex", "lock") => {
+                if self.rust_prelude_type_is_shadowed("Mutex") {
+                    return None;
+                }
+                let inner = devmap_extract::rustsig::peel_lock_container(raw, "Mutex")?;
+                Some(("Result".to_string(), Some(format!("Result<{inner}>"))))
+            }
+            ("RwLock", "read" | "write") => {
+                if self.rust_prelude_type_is_shadowed("RwLock") {
+                    return None;
+                }
+                let inner = devmap_extract::rustsig::peel_lock_container(raw, "RwLock")?;
+                Some(("Result".to_string(), Some(format!("Result<{inner}>"))))
+            }
+            ("Option" | "Result", "unwrap" | "expect" | "unwrap_or_else") => {
+                if self.rust_prelude_type_is_shadowed(current) {
+                    return None;
+                }
+                let inner = devmap_extract::rustsig::peel_result_or_option(raw)?;
+                let next_nominal = Self::admissible_nominal_type_for(Some(LangFamily::Rust), inner)
+                    .or_else(|| {
+                        devmap_extract::rustsig::outer_type_name(inner)
+                            .filter(|outer| {
+                                matches!(*outer, "Mutex" | "RwLock" | "Option" | "Result")
+                            })
+                            .map(str::to_string)
+                    })?;
+                Some((next_nominal, Some(inner.to_string())))
+            }
+            _ => None,
+        }
+    }
+
     /// Walks a structured `ReceiverChainKind::ValueChain` (`ctx.engine`,
     /// `this.engine.clock`, `new ServiceBuilder().client.getStore()`) through
     /// typed steps: [`Self::field_type_through`] for fields,
@@ -2874,12 +2978,13 @@ impl Resolver {
         }
         if !chain.steps.is_empty() {
             let family = self.family_of_file(file)?;
+            let is_rust = family == LangFamily::Rust;
             let (first, rest) = chain.steps.split_first()?;
             let mut remaining = rest;
-            let mut current = match first.kind {
+            let (mut current, mut current_raw): (String, Option<String>) = match first.kind {
                 ReceiverChainStepKind::Constructor => {
                     match Self::admissible_nominal_type_for(Some(family), &first.name) {
-                        Some(ty) => ty,
+                        Some(ty) => (ty, None),
                         None => {
                             return Some(ChainReceiverOutcome::UninferredHop {
                                 last_type: None,
@@ -2893,7 +2998,11 @@ impl Resolver {
                         || (family == LangFamily::Php && first.name == "static")
                     {
                         match scope.and_then(|s| self.declaring_type_of(file, s)) {
-                            Some(ty) => ty.to_string(),
+                            Some(ty) => {
+                                let ty = ty.to_string();
+                                let raw = is_rust.then(|| ty.clone());
+                                (ty, raw)
+                            }
                             None => {
                                 return Some(ChainReceiverOutcome::UninferredHop {
                                     last_type: None,
@@ -2907,7 +3016,83 @@ impl Resolver {
                         &first.name,
                         binding.filter(|b| b.name == first.name),
                     ) {
-                        ty
+                        let raw = if is_rust {
+                            let root_binding = binding.filter(|b| b.name == first.name);
+                            self.rust_base_ident_raw_type(
+                                file,
+                                scope,
+                                &first.name,
+                                root_binding,
+                                root_binding.map(|b| b.start_byte),
+                                0,
+                            )
+                            .or_else(|| Some(ty.clone()))
+                            .map(|raw| {
+                                self.rust_enrich_bare_container_binding(
+                                    file,
+                                    scope,
+                                    &first.name,
+                                    root_binding,
+                                    raw,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        (ty, raw)
+                    } else if is_rust {
+                        let root_binding = binding.filter(|b| b.name == first.name);
+                        let raw = self
+                            .rust_base_ident_raw_type(
+                                file,
+                                scope,
+                                &first.name,
+                                root_binding,
+                                root_binding.map(|b| b.start_byte),
+                                0,
+                            )
+                            .map(|raw| {
+                                self.rust_enrich_bare_container_binding(
+                                    file,
+                                    scope,
+                                    &first.name,
+                                    root_binding,
+                                    raw,
+                                )
+                            });
+                        let outer = raw.as_deref().and_then(|r| {
+                            Self::admissible_nominal_type_for(Some(LangFamily::Rust), r).or_else(
+                                || {
+                                    devmap_extract::rustsig::outer_type_name(r)
+                                        .filter(|o| {
+                                            matches!(*o, "Mutex" | "RwLock" | "Option" | "Result")
+                                        })
+                                        .map(str::to_string)
+                                },
+                            )
+                        });
+                        match (outer, raw) {
+                            (Some(ty), raw) => (ty, raw),
+                            _ if !rest.is_empty()
+                                && first.name.starts_with(|c: char| c.is_ascii_uppercase()) =>
+                            {
+                                match Self::admissible_nominal_type_for(Some(family), &first.name) {
+                                    Some(ty) => (ty, None),
+                                    None => {
+                                        return Some(ChainReceiverOutcome::UninferredHop {
+                                            last_type: None,
+                                            failed_step: first.name.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Some(ChainReceiverOutcome::UninferredHop {
+                                    last_type: None,
+                                    failed_step: first.name.clone(),
+                                });
+                            }
+                        }
                     } else if family == LangFamily::JsTs
                         && rest
                             .first()
@@ -2923,7 +3108,7 @@ impl Resolver {
                         match factory_ty {
                             Some(ty) => {
                                 remaining = &rest[1..];
-                                ty
+                                (ty, None)
                             }
                             None => {
                                 return Some(ChainReceiverOutcome::UninferredHop {
@@ -2938,7 +3123,7 @@ impl Resolver {
                         // Static type root for chains like `ServiceBuilder.create().save()`
                         // or `ServiceBuilder::create()->save()`.
                         match Self::admissible_nominal_type_for(Some(family), &first.name) {
-                            Some(ty) => ty,
+                            Some(ty) => (ty, None),
                             None => {
                                 return Some(ChainReceiverOutcome::UninferredHop {
                                     last_type: None,
@@ -2957,19 +3142,54 @@ impl Resolver {
                     let from_owner = scope
                         .and_then(|s| self.declaring_type_of(file, s))
                         .and_then(|owner| {
-                            self.method_return_nominal_type(family, file, scope, owner, &first.name)
+                            let raw = is_rust
+                                .then(|| {
+                                    self.rust_method_raw_return_type(
+                                        file,
+                                        scope,
+                                        owner,
+                                        &first.name,
+                                    )
+                                })
+                                .flatten();
+                            let nom = self
+                                .method_return_nominal_type(family, file, scope, owner, &first.name)
+                                .or_else(|| {
+                                    raw.as_deref()
+                                        .and_then(devmap_extract::rustsig::outer_type_name)
+                                        .filter(|o| {
+                                            matches!(*o, "Mutex" | "RwLock" | "Option" | "Result")
+                                        })
+                                        .map(str::to_string)
+                                });
+                            nom.map(|ty| (ty, raw))
                         });
-                    if let Some(ty) = from_owner {
-                        ty
+                    if let Some(pair) = from_owner {
+                        pair
                     } else {
                         let factory_ty = self
                             .resolve_factory_callee(family, file, scope, &first.name)
                             .and_then(|(callee_file, callee)| {
+                                let raw = is_rust
+                                    .then(|| self.rust_fn_raw_return_type(&callee_file, &callee))
+                                    .flatten();
                                 let written = self.return_types.get(&(callee_file, callee))?.trim();
-                                Self::admissible_nominal_type_for(Some(family), written)
+                                let nom = Self::admissible_nominal_type_for(Some(family), written)
+                                    .or_else(|| {
+                                        raw.as_deref()
+                                            .and_then(devmap_extract::rustsig::outer_type_name)
+                                            .filter(|o| {
+                                                matches!(
+                                                    *o,
+                                                    "Mutex" | "RwLock" | "Option" | "Result"
+                                                )
+                                            })
+                                            .map(str::to_string)
+                                    });
+                                nom.map(|ty| (ty, raw))
                             });
                         match factory_ty {
-                            Some(ty) => ty,
+                            Some(pair) => pair,
                             None => {
                                 return Some(ChainReceiverOutcome::UninferredHop {
                                     last_type: None,
@@ -2988,12 +3208,23 @@ impl Resolver {
             };
 
             for step in remaining {
-                current = match step.kind {
+                (current, current_raw) = match step.kind {
                     ReceiverChainStepKind::Field => {
                         if let Some(field_ty) =
                             self.field_type_through(file, scope, &current, &step.name)
                         {
-                            field_ty
+                            let raw = if is_rust {
+                                self.rust_field_raw_type_through(file, &current, &step.name)
+                                    .or_else(|| Some(field_ty.clone()))
+                                    .map(|r| {
+                                        self.rust_enrich_bare_container_field(
+                                            file, &current, &step.name, r,
+                                        )
+                                    })
+                            } else {
+                                None
+                            };
+                            (field_ty, raw)
                         } else if family == LangFamily::Ruby {
                             // Ruby zero-arg method calls share syntax with property
                             // accesses (`obj.get_store.save`). When both a field and a
@@ -3002,7 +3233,7 @@ impl Resolver {
                             match self.method_return_nominal_type(
                                 family, file, scope, &current, &step.name,
                             ) {
-                                Some(ty) => ty,
+                                Some(ty) => (ty, None),
                                 None => {
                                     return Some(ChainReceiverOutcome::UninferredHop {
                                         last_type: Some(current),
@@ -3018,21 +3249,61 @@ impl Resolver {
                         }
                     }
                     ReceiverChainStepKind::MethodCall => {
-                        match self
-                            .method_return_nominal_type(family, file, scope, &current, &step.name)
-                        {
-                            Some(ty) => ty,
-                            None => {
-                                return Some(ChainReceiverOutcome::UninferredHop {
-                                    last_type: Some(current),
-                                    failed_step: step.name.clone(),
+                        let is_rust_wrapper_step = is_rust
+                            && matches!(
+                                (current.as_str(), step.name.as_str()),
+                                ("Mutex", "lock")
+                                    | ("RwLock", "read" | "write")
+                                    | ("Option" | "Result", "unwrap" | "expect" | "unwrap_or_else")
+                            );
+                        if is_rust_wrapper_step {
+                            match self.rust_peel_structured_wrapper_hop(
+                                &current,
+                                current_raw.as_deref(),
+                                &step.name,
+                            ) {
+                                Some(next) => next,
+                                None => {
+                                    return Some(ChainReceiverOutcome::UninferredHop {
+                                        last_type: Some(current),
+                                        failed_step: step.name.clone(),
+                                    });
+                                }
+                            }
+                        } else {
+                            let raw = is_rust
+                                .then(|| {
+                                    self.rust_method_raw_return_type(
+                                        file, scope, &current, &step.name,
+                                    )
+                                })
+                                .flatten();
+                            let nom = self
+                                .method_return_nominal_type(
+                                    family, file, scope, &current, &step.name,
+                                )
+                                .or_else(|| {
+                                    raw.as_deref()
+                                        .and_then(devmap_extract::rustsig::outer_type_name)
+                                        .filter(|o| {
+                                            matches!(*o, "Mutex" | "RwLock" | "Option" | "Result")
+                                        })
+                                        .map(str::to_string)
                                 });
+                            match nom {
+                                Some(ty) => (ty, raw),
+                                None => {
+                                    return Some(ChainReceiverOutcome::UninferredHop {
+                                        last_type: Some(current),
+                                        failed_step: step.name.clone(),
+                                    });
+                                }
                             }
                         }
                     }
                     ReceiverChainStepKind::Constructor => {
                         match Self::admissible_nominal_type_for(Some(family), &step.name) {
-                            Some(ty) => ty,
+                            Some(ty) => (ty, None),
                             None => {
                                 return Some(ChainReceiverOutcome::UninferredHop {
                                     last_type: Some(current),
