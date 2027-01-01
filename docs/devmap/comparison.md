@@ -38,11 +38,11 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-25) · **Coverage:** 88/99 total cells verified · 79/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 2 `accuracy_harness`, 9 `not_applicable` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2027-01-01) · **Coverage:** 88/99 total cells verified · 79/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 2 `accuracy_harness`, 9 `not_applicable` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
 | Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
 | --- | --- | ---: | ---: | --- | --- |
-| **DevMap** | `internal` | 9/9 | 0 | `0.2.5`, `fd3b27d139840fd33878d870a54e24cf9e1f2368`, `v0.2.3` | `reproduced_run`, `public_doc` |
+| **DevMap** | `internal` | 9/9 | 0 | `0.2.5`, `v0.2.3` | `reproduced_run`, `public_doc` |
 | Sourcegraph/SCIP | `code_intelligence` | 6/9 | 0 | `8.1`, `0.6.8`, `v0.10.0` | `public_doc`, `reproduced_run` |
 | GitHub CodeQL | `code_intelligence` | 8/9 | 0 | `v2.27.7`, `2.27.7`, `4810584fb4e8cbac9a162cda0bdcad0b35de0dea` | `public_doc`, `reproduced_run` |
 | Semgrep | `code_intelligence` | 6/9 | 0 | `v1.190.0`, `1.190.0` | `public_doc`, `reproduced_run` |

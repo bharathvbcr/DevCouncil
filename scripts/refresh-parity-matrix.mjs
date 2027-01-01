@@ -18,7 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { countMcpTools, readSchemaVersions } from "./check-docs-drift.mjs";
+import { countCoreMcpTools, countMcpTools, readSchemaVersions } from "./check-docs-drift.mjs";
 import {
   DATA_PATH,
   REPO_ROOT,
@@ -334,6 +334,7 @@ function refreshMayWrite(cell, { allChecksPassed, currentSchema }) {
  *   competitionRunDirRel: string,
  *   schemas: { devmapStoreCurrent: number, devmapStoreMinReader: number },
  *   mcpToolCount: number,
+ *   mcpCoreToolCount: number,
  *   updatedDate: string,
  *   onKept?: (cell: Record<string, any>) => void,
  * }} inputs
@@ -341,7 +342,7 @@ function refreshMayWrite(cell, { allChecksPassed, currentSchema }) {
  */
 export function refreshParityMatrixData(currentData, inputs) {
   const doc = structuredClone(currentData);
-  const { competitionManifest, competitionRunDirRel, schemas, mcpToolCount, updatedDate, onKept } = inputs;
+  const { competitionManifest, competitionRunDirRel, schemas, mcpToolCount, mcpCoreToolCount, updatedDate, onKept } = inputs;
 
   if (!isValidIsoDate(updatedDate)) {
     throw new Error(`Invalid updatedDate: ${updatedDate}`);
@@ -476,16 +477,19 @@ export function refreshParityMatrixData(currentData, inputs) {
     }
   }
 
-  // The tool count is read from the server's own list, not from the run.
+  // Both counts are read from the server's own list, not from the run. A reader who
+  // sees only the total expects to be served all of them.
   const devmapMcp = findCell("devmap", "mcp_tool_coverage");
   if (devmapMcp) {
     const devmapTool = competitionManifest.tools.devmap;
     Object.assign(devmapMcp, {
       status: "verified",
-      summary: `${mcpToolCount} native MCP tools served via devmap mcp over stdio`,
+      summary:
+        `${mcpToolCount} native MCP tools in the read-only catalog, ${mcpCoreToolCount} of them in the core set; ` +
+        `\`devmap mcp\` serves the core set by default and all ${mcpToolCount} with \`--tools all\``,
       verified_date: updatedDate,
       source_type: "public_doc",
-      source_ref: "docs/STACK.md",
+      source_ref: "docs/cli-reference.md",
     });
     if (devmapTool) devmapMcp.pinned_version = normalizeVersion(devmapTool.version);
     delete devmapMcp.manifest_ref;
@@ -1130,6 +1134,7 @@ export function applyParityRefresh({
 
   const schemas = readSchemaVersions(repoRoot);
   const mcpToolCount = countMcpTools(repoRoot);
+  const mcpCoreToolCount = countCoreMcpTools(repoRoot);
 
   const dataPath = path.join(repoRoot, "docs", "parity", "devmap.json");
   const currentData = JSON.parse(fs.readFileSync(dataPath, "utf8"));
@@ -1142,6 +1147,7 @@ export function applyParityRefresh({
     competitionRunDirRel: runDirRel,
     schemas,
     mcpToolCount,
+    mcpCoreToolCount,
     updatedDate: effectiveDate,
     onKept: (cell) => kept.push(cell),
   });

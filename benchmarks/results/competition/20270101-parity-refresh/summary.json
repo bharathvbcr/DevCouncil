@@ -1,0 +1,315 @@
+{
+  "schema_version": 1,
+  "run_id": "20270101-parity-refresh",
+  "run_date": "2027-01-01",
+  "session_id": "20270101-parity-refresh",
+  "title": "DevMap 0.2.5 (schema 49) vs pinned local_graph peers",
+  "report_path": "REPORT.md",
+  "raw_paths": [
+    "summary.json",
+    "provenance.json",
+    "binaries.json",
+    "binaries-after.json",
+    "measurements.jsonl"
+  ],
+  "host": "Linux x64 (4 cores, 16 GB RAM)",
+  "repeat_count": 2,
+  "interleaved": true,
+  "primary_statistic": "min",
+  "tools": {
+    "devmap": {
+      "label": "DevMap 0.2.5 (schema 49)",
+      "version": "devmap 0.2.5 (store schema 49, code graph schema 2, extract schema 161, stack lease format 3, resolution reuse epoch 53, build 06bfae238919)",
+      "sha256": "5551033354cb85f854a793c6683b1a4495c20e854607df0540360cd1059f202f",
+      "interface": "CLI"
+    },
+    "codegraph": {
+      "label": "CodeGraph",
+      "version": "1.6.0",
+      "sha256": "3184bbf582b5db7cffd07373017631fdc4392842860c2e3991be3f23b6fb3559",
+      "interface": "CLI"
+    },
+    "cbm": {
+      "label": "codebase-memory-mcp",
+      "version": "codebase-memory-mcp 0.10.8",
+      "sha256": "1175645cb30560e7e47d78611cd1bcb509478eaf6d4e51f72fe18327ee9c1351",
+      "interface": "CLI (--persistence true)"
+    },
+    "graphify": {
+      "label": "Graphify",
+      "version": "graphify 0.9.59",
+      "sha256": "e92c2d7d14a5bba2c0c90b2e10be6d4dcb95528eafad755b95ff623cc96f9f48",
+      "interface": "CLI (AST-only, --no-cluster)"
+    },
+    "gitnexus": {
+      "label": "GitNexus",
+      "version": "1.6.9",
+      "sha256": "56ee48adfcf1da2bc9c6a3f26301ebc6bbc9a2dab97c2f6d47cbb9476dc3bd72",
+      "interface": "CLI"
+    },
+    "gortex": {
+      "label": "Gortex",
+      "version": "gortex v0.64.3+56a1c29d",
+      "sha256": "e4a9faa95cfa5f8a925cbfcdfa9fd386541837c0d1d1699f9d3019adb183289d",
+      "interface": "CLI/daemon"
+    }
+  },
+  "corpora": [
+    {
+      "name": "DevCouncil",
+      "commit": "06bfae23",
+      "files": 5264
+    }
+  ],
+  "metrics": [
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 5,
+      "min": 34.38403607700013,
+      "median": 36.04222780600002,
+      "max": 37.67943326400018,
+      "peak_rss_mib": 1108.5,
+      "store_mib": 453.3
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 10,
+      "min": 5.04780081399997,
+      "median": 5.20877938000001,
+      "max": 5.856669503000148
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 10,
+      "min": 4.934413742000061,
+      "median": 5.225295640500008,
+      "max": 5.88925985700007
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 20,
+      "min": 48.6294380000345,
+      "median": 52.134065500013094,
+      "max": 80.69319099990935
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 1,
+      "min": 43.49603180100007,
+      "median": 43.49603180100007,
+      "max": 43.49603180100007,
+      "peak_rss_mib": 3942.3,
+      "store_mib": 358.6
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 2,
+      "min": 0.8448567320000393,
+      "median": 0.8530347695000273,
+      "max": 0.8612128070000153
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 2,
+      "min": 0.8572586380000757,
+      "median": 0.8646149410000135,
+      "max": 0.8719712439999512
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 4,
+      "min": 159.80429499995807,
+      "median": 191.5921199999957,
+      "max": 228.81020299996635
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 1,
+      "min": 55.31580452900005,
+      "median": 55.31580452900005,
+      "max": 55.31580452900005,
+      "peak_rss_mib": null,
+      "store_mib": 488.6
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 2,
+      "min": 22.382671661000018,
+      "median": 22.384063681500038,
+      "max": 22.38545570200006
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 2,
+      "min": 52.26330998000004,
+      "median": 53.31981444050001,
+      "max": 54.37631890099999
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 4,
+      "min": 3114.6092589999625,
+      "median": 3141.1983674999533,
+      "max": 3185.310862000051
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "cold",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 1,
+      "min": 44.827031888999954,
+      "median": 44.827031888999954,
+      "max": 44.827031888999954,
+      "peak_rss_mib": 671.2,
+      "store_mib": 236.7
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "refresh",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 2,
+      "min": 23.36018074699996,
+      "median": 23.37154315700002,
+      "max": 23.382905567000083
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "edit",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 2,
+      "min": 23.178862350000145,
+      "median": 23.507848983500025,
+      "max": 23.836835616999906
+    },
+    {
+      "corpus": "DevCouncil",
+      "stage": "query_search",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 4,
+      "min": 3391.7821290001484,
+      "median": 3411.8640305000554,
+      "max": 3454.004763000057
+    }
+  ],
+  "accuracy": {
+    "devmap": {
+      "defs_passed": 10,
+      "defs_total": 20,
+      "edit_passed": 10,
+      "edit_total": 10,
+      "languages": [
+        "Rust",
+        "Go",
+        "TypeScript",
+        "Python"
+      ]
+    },
+    "codegraph": {
+      "defs_passed": 4,
+      "defs_total": 4,
+      "edit_passed": 2,
+      "edit_total": 2,
+      "languages": [
+        "Rust",
+        "Go",
+        "TypeScript",
+        "Python"
+      ]
+    },
+    "cbm": {
+      "defs_passed": 4,
+      "defs_total": 4,
+      "edit_passed": 2,
+      "edit_total": 2,
+      "languages": [
+        "Rust",
+        "Go",
+        "TypeScript",
+        "Python"
+      ]
+    },
+    "graphify": {
+      "defs_passed": 2,
+      "defs_total": 4,
+      "edit_passed": 2,
+      "edit_total": 2,
+      "languages": [
+        "Rust",
+        "Go",
+        "TypeScript",
+        "Python"
+      ]
+    },
+    "gitnexus": {
+      "defs_passed": 0,
+      "defs_total": 0,
+      "edit_passed": 0,
+      "edit_total": 0,
+      "languages": [
+        "Rust",
+        "Go",
+        "TypeScript",
+        "Python"
+      ]
+    },
+    "gortex": {
+      "defs_passed": 0,
+      "defs_total": 0,
+      "edit_passed": 0,
+      "edit_total": 0,
+      "languages": [
+        "Rust",
+        "Go",
+        "TypeScript",
+        "Python"
+      ]
+    }
+  },
+  "load_gate": {
+    "max_load": 6,
+    "passed": true,
+    "min_load": 1.3056640625,
+    "max_observed_load": 3.58544921875,
+    "sessions": 5
+  }
+}
