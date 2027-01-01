@@ -4723,19 +4723,15 @@ impl StackedStore {
         };
         // The per-file runs hold exactly this file's edge ids, ascending, so a
         // dirty lane answers without visiting every edge in the generation.
-        let run = |reverse: bool| -> &[u32] {
-            index
-                .files(reverse)
-                .find(|(candidate, _)| *candidate == file.path)
-                .map_or(&[], |(_, ids)| ids)
-        };
-        let mut edges: Vec<_> = run(false)
+        let outbound_run = index.edges_from_file(&file.path);
+        let mut edges: Vec<_> = outbound_run
             .iter()
             .filter(|&&id| index.admits(id, min_confidence))
             .map(|&id| index.stored_edge(id))
             .collect();
         // An intra-file edge sits in both runs; it is already in `edges`.
-        let inbound_edges = run(true)
+        let inbound_run = index.edges_into_file(&file.path);
+        let inbound_edges = inbound_run
             .iter()
             .filter(|&&id| index.admits(id, min_confidence) && index.source_file(id) != file.path)
             .count();
@@ -5666,15 +5662,15 @@ impl StackedStore {
         let mut total_unfiltered = 0usize;
         let target_set: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
         for target in target_set {
-            for id in index.into_target_symbol(target) {
-                if index.kind(*id) != devmap_extract::model::EdgeKind::Calls
-                    || index.source_file(*id) == exclude_file
+            for &id in index.into_target_symbol(target).iter() {
+                if index.kind(id) != devmap_extract::model::EdgeKind::Calls
+                    || index.source_file(id) == exclude_file
                 {
                     continue;
                 }
                 total_unfiltered += 1;
-                if index.admits(*id, min_confidence) {
-                    callers.push(index.stored_edge(*id));
+                if index.admits(id, min_confidence) {
+                    callers.push(index.stored_edge(id));
                 }
             }
         }
@@ -9304,7 +9300,7 @@ fn resolve_full_merged_edges(
 /// with the base. `StackedStore::generation_edges_with_id` caches the result.
 fn merge_generation_edges(
     root: &Path,
-    base_index: &GenerationEdges,
+    base_index: &Arc<GenerationEdges>,
     overlay: &WorktreeOverlay,
     base: &Store,
     generation: u32,
@@ -9324,7 +9320,7 @@ fn merge_generation_edges(
 /// [`merge_generation_edges`] with an explicit per-file neighbour cap.
 fn merge_generation_edges_with_cap(
     root: &Path,
-    base_index: &GenerationEdges,
+    base_index: &Arc<GenerationEdges>,
     overlay: &WorktreeOverlay,
     base: &Store,
     generation: u32,
@@ -9360,20 +9356,21 @@ fn merge_generation_edges_with_cap(
             && (overlay.added_extractions.len() + affected_base_count) * 2 >= corpus_file_count
     };
 
-    // Build reverse `Imports` adjacency from `base_index` so we can find
-    // unmodified base files that import dirty/tombstoned files (and follow
-    // transitive re-export chains).
-    let mut importers_of: HashMap<&str, Vec<&str>> = HashMap::new();
-    for id in 0..base_index.len() as u32 {
-        cancel.check_every(id as usize)?;
-        if base_index.kind(id) == EdgeKind::Imports {
-            let src = base_index.source_file(id);
-            let dst = base_index.target_file(id);
-            if src != dst {
-                importers_of.entry(dst).or_default().push(src);
+    // Look up unmodified base files that directly import `target_file` via
+    // indexed `edges_into_file` (`O(log F + in_degree)` instead of scanning
+    // every edge in `base_index`).
+    let base_importers_of = |target_file: &str| -> Vec<&str> {
+        let mut importers = Vec::new();
+        for &id in base_index.edges_into_file(target_file).iter() {
+            if base_index.kind(id) == EdgeKind::Imports {
+                let src = base_index.source_file(id);
+                if src != target_file {
+                    importers.push(src);
+                }
             }
         }
-    }
+        importers
+    };
 
     let is_unmodified_base = |path: &str| -> bool {
         let p = Path::new(path);
@@ -9401,12 +9398,9 @@ fn merge_generation_edges_with_cap(
         dirty_or_tombstoned_seeds.insert(p.clone());
     }
     for seed in &dirty_or_tombstoned_seeds {
-        if let Some(importers) = importers_of.get(seed.as_str()) {
-            for &importer in importers {
-                if is_unmodified_base(importer) && affected_base_files.insert(importer.to_string())
-                {
-                    pending_decode.push(importer.to_string());
-                }
+        for importer in base_importers_of(seed.as_str()) {
+            if is_unmodified_base(importer) && affected_base_files.insert(importer.to_string()) {
+                pending_decode.push(importer.to_string());
             }
         }
     }
@@ -9524,13 +9518,11 @@ fn merge_generation_edges_with_cap(
                 continue;
             };
             if extraction_has_reexports(&ext) {
-                if let Some(importers) = importers_of.get(path.as_str()) {
-                    for &importer in importers {
-                        if is_unmodified_base(importer)
-                            && affected_base_files.insert(importer.to_string())
-                        {
-                            pending_decode.push(importer.to_string());
-                        }
+                for importer in base_importers_of(path.as_str()) {
+                    if is_unmodified_base(importer)
+                        && affected_base_files.insert(importer.to_string())
+                    {
+                        pending_decode.push(importer.to_string());
                     }
                 }
             }
@@ -9538,21 +9530,8 @@ fn merge_generation_edges_with_cap(
         }
     }
 
-    let mut merged: Vec<StoredEdge> = Vec::with_capacity(base_index.len() + 64);
-    let mut seen: HashSet<(String, String, String, String, String)> = HashSet::new();
-    let key_of = |edge: &StoredEdge| {
-        (
-            edge.source_file.clone(),
-            edge.target_file.clone(),
-            edge.source_symbol.clone(),
-            edge.target_symbol.clone(),
-            edge.edge_kind.clone(),
-        )
-    };
-
-    // Precompute delta declaration tables once in O(delta_symbols) so the base
-    // edge pass below can suppress base edges shadowed by delta collisions in
-    // O(1) per edge (zero allocations on the common `SameFile`/`Contains` path).
+    // Precompute delta declaration tables once in O(delta_symbols) so we can
+    // mark base edges shadowed by delta collisions via targeted lookups.
     let mut delta_bare_names_by_family: HashMap<LangFamily, HashSet<&str>> = HashMap::new();
     let mut delta_go_dir_any_methods: HashSet<(&str, &str)> = HashSet::new();
     let mut delta_go_dir_non_test_methods: HashSet<(&str, &str)> = HashSet::new();
@@ -9591,78 +9570,180 @@ fn merge_generation_edges_with_cap(
         }
     }
 
-    for id in 0..base_index.len() as u32 {
-        cancel.check_every(id as usize)?;
-        let src_file = base_index.source_file(id);
-        let dst_file = base_index.target_file(id);
-        let src_p = Path::new(src_file);
-        let dst_p = Path::new(dst_file);
-        if overlay.is_file_tombstoned(src_p)
-            || overlay.modified_files.contains_key(src_p)
-            || affected_base_files.contains(src_file)
-            || overlay.is_file_tombstoned(dst_p)
-            || overlay.is_symbol_tombstoned(base_index.source_symbol(id))
-            || overlay.is_symbol_tombstoned(base_index.target_symbol(id))
-        {
-            continue;
+    // Build compact tombstone bitset over `base_index` in O(delta) without
+    // copying or materializing surviving base edges.
+    let mut tombstoned_base: Vec<u64> = vec![0u64; base_index.len().div_ceil(64)];
+    let mark_tombstoned = |bitset: &mut [u64], id: u32| {
+        bitset[(id >> 6) as usize] |= 1u64 << (id & 63);
+    };
+    let is_tombstoned = |bitset: &[u64], id: u32| -> bool {
+        (bitset[(id >> 6) as usize] & (1u64 << (id & 63))) != 0
+    };
+
+    // 1. Mark base edges touching tombstoned_files (source & target),
+    //    modified_files (source, plus target if CAS_TOMBSTONE), and
+    //    affected_base_files (source).
+    for p in &overlay.tombstoned_files {
+        cancel.check()?;
+        if let Some(s) = p.to_str() {
+            for &id in base_index.edges_from_file(s).iter() {
+                mark_tombstoned(&mut tombstoned_base, id);
+            }
+            for &id in base_index.edges_into_file(s).iter() {
+                mark_tombstoned(&mut tombstoned_base, id);
+            }
         }
-        // Every surviving base edge has `dst_file` outside `overlay.modified_files`,
-        // so every file in `overlay.added_extractions` is strictly another file.
-        match base_index.resolution_label(id) {
-            Some("UniqueGlobal") if !delta_bare_names_by_family.is_empty() => {
-                let dst_fam =
-                    LangFamily::from_lang(devmap_extract::languages::detect_language(dst_p));
-                if let Some(names) = delta_bare_names_by_family.get(&dst_fam) {
-                    if bare_tail(base_index.target_symbol(id))
-                        .is_some_and(|bare| names.contains(bare))
-                    {
-                        continue;
-                    }
-                }
-            }
-            Some("ReceiverType")
-                if !delta_go_dir_any_methods.is_empty()
-                    && src_file.ends_with(".go")
-                    && dst_file.ends_with(".go") =>
-            {
-                let dir = parent_dir_str(dst_file);
-                if parent_dir_str(src_file) == dir {
-                    let target_qtail = qual_tail(base_index.target_symbol(id));
-                    let shadowed = if src_file.ends_with("_test.go") {
-                        delta_go_dir_any_methods.contains(&(dir, target_qtail))
-                    } else {
-                        delta_go_dir_non_test_methods.contains(&(dir, target_qtail))
-                    };
-                    if shadowed {
-                        continue;
-                    }
-                }
-            }
-            Some("SamePackage")
-                if !delta_go_dir_any_pkg_syms.is_empty()
-                    && src_file.ends_with(".go")
-                    && dst_file.ends_with(".go") =>
-            {
-                let dir = parent_dir_str(dst_file);
-                if parent_dir_str(src_file) == dir {
-                    if let Some(target_bare) = bare_tail(base_index.target_symbol(id)) {
-                        let shadowed = if src_file.ends_with("_test.go") {
-                            delta_go_dir_any_pkg_syms.contains(&(dir, target_bare))
-                        } else {
-                            delta_go_dir_non_test_pkg_syms.contains(&(dir, target_bare))
-                        };
-                        if shadowed {
-                            continue;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let edge = base_index.stored_edge(id);
-        seen.insert(key_of(&edge));
-        merged.push(edge);
     }
+    for p in overlay.modified_files.keys() {
+        cancel.check()?;
+        if let Some(s) = p.to_str() {
+            for &id in base_index.edges_from_file(s).iter() {
+                mark_tombstoned(&mut tombstoned_base, id);
+            }
+            if overlay.is_file_tombstoned(p) {
+                for &id in base_index.edges_into_file(s).iter() {
+                    mark_tombstoned(&mut tombstoned_base, id);
+                }
+            }
+        }
+    }
+    for path in &affected_base_files {
+        cancel.check()?;
+        for &id in base_index.edges_from_file(path).iter() {
+            mark_tombstoned(&mut tombstoned_base, id);
+        }
+    }
+
+    // 2. Mark base edges touching tombstoned_symbols (source & target).
+    for sym in &overlay.tombstoned_symbols {
+        cancel.check()?;
+        for &id in base_index.from_source_symbol(sym).iter() {
+            mark_tombstoned(&mut tombstoned_base, id);
+        }
+        for &id in base_index.into_target_symbol(sym).iter() {
+            mark_tombstoned(&mut tombstoned_base, id);
+        }
+    }
+
+    // 3. Mark shadowed `UniqueGlobal` base edges via targeted symbol lookups.
+    if !delta_bare_names_by_family.is_empty() {
+        let all_delta_bare_names: HashSet<&str> = delta_bare_names_by_family
+            .values()
+            .flat_map(|set| set.iter().copied())
+            .collect();
+        for rank in 0..base_index.symbol_count() as u32 {
+            cancel.check_every(rank as usize)?;
+            let Some(sym) = base_index.symbol_at_rank(rank) else {
+                continue;
+            };
+            let Some(bare) = bare_tail(sym) else {
+                continue;
+            };
+            if !all_delta_bare_names.contains(bare) {
+                continue;
+            }
+            for &id in base_index.into_target_symbol(sym).iter() {
+                if is_tombstoned(&tombstoned_base, id) {
+                    continue;
+                }
+                if base_index.resolution_label(id) != Some("UniqueGlobal") {
+                    continue;
+                }
+                let dst_fam = LangFamily::from_lang(devmap_extract::languages::detect_language(
+                    Path::new(base_index.target_file(id)),
+                ));
+                if delta_bare_names_by_family
+                    .get(&dst_fam)
+                    .is_some_and(|names| names.contains(bare))
+                {
+                    mark_tombstoned(&mut tombstoned_base, id);
+                }
+            }
+        }
+    }
+
+    // 4. Mark shadowed Go `ReceiverType` and `SamePackage` base edges via
+    //    targeted same-directory file lookups.
+    if !delta_go_dir_any_methods.is_empty() || !delta_go_dir_any_pkg_syms.is_empty() {
+        let mut go_dirs: HashSet<&str> = HashSet::new();
+        for &(dir, _) in &delta_go_dir_any_methods {
+            go_dirs.insert(dir);
+        }
+        for &(dir, _) in &delta_go_dir_any_pkg_syms {
+            go_dirs.insert(dir);
+        }
+        for dir in go_dirs {
+            cancel.check()?;
+            for src_file in base_index.files_in_dir(dir) {
+                if !src_file.ends_with(".go") {
+                    continue;
+                }
+                let is_test = src_file.ends_with("_test.go");
+                for &id in base_index.edges_from_file(src_file).iter() {
+                    if is_tombstoned(&tombstoned_base, id) {
+                        continue;
+                    }
+                    let dst_file = base_index.target_file(id);
+                    if !dst_file.ends_with(".go") || parent_dir_str(dst_file) != dir {
+                        continue;
+                    }
+                    match base_index.resolution_label(id) {
+                        Some("ReceiverType") if !delta_go_dir_any_methods.is_empty() => {
+                            let target_qtail = qual_tail(base_index.target_symbol(id));
+                            let shadowed = if is_test {
+                                delta_go_dir_any_methods.contains(&(dir, target_qtail))
+                            } else {
+                                delta_go_dir_non_test_methods.contains(&(dir, target_qtail))
+                            };
+                            if shadowed {
+                                mark_tombstoned(&mut tombstoned_base, id);
+                            }
+                        }
+                        Some("SamePackage") if !delta_go_dir_any_pkg_syms.is_empty() => {
+                            if let Some(target_bare) = bare_tail(base_index.target_symbol(id)) {
+                                let shadowed = if is_test {
+                                    delta_go_dir_any_pkg_syms.contains(&(dir, target_bare))
+                                } else {
+                                    delta_go_dir_non_test_pkg_syms.contains(&(dir, target_bare))
+                                };
+                                if shadowed {
+                                    mark_tombstoned(&mut tombstoned_base, id);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut delta_edges: Vec<StoredEdge> = Vec::with_capacity(64);
+    let mut seen_delta: HashSet<(String, String, String, String, String)> = HashSet::new();
+    let key_of = |edge: &StoredEdge| {
+        (
+            edge.source_file.clone(),
+            edge.target_file.clone(),
+            edge.source_symbol.clone(),
+            edge.target_symbol.clone(),
+            edge.edge_kind.clone(),
+        )
+    };
+    let exists_in_surviving_base = |edge: &StoredEdge| -> bool {
+        for &id in base_index.from_source_symbol(&edge.source_symbol).iter() {
+            if is_tombstoned(&tombstoned_base, id) {
+                continue;
+            }
+            if base_index.source_file(id) == edge.source_file
+                && base_index.target_file(id) == edge.target_file
+                && base_index.target_symbol(id) == edge.target_symbol
+                && base_index.kind_label(id) == edge.edge_kind
+            {
+                return true;
+            }
+        }
+        false
+    };
 
     let mut lookups = BTreeMap::new();
     let mut neighborhood_targets: Vec<(&str, &Extraction)> =
@@ -9713,8 +9794,8 @@ fn merge_generation_edges_with_cap(
             &neighborhood,
             cancel,
         )? {
-            if seen.insert(key_of(&edge)) {
-                merged.push(edge);
+            if !exists_in_surviving_base(&edge) && seen_delta.insert(key_of(&edge)) {
+                delta_edges.push(edge);
             }
         }
     }
@@ -9733,20 +9814,26 @@ fn merge_generation_edges_with_cap(
             &neighborhood,
             cancel,
         )? {
-            if seen.insert(key_of(&edge)) {
-                merged.push(edge);
+            if !exists_in_surviving_base(&edge) && seen_delta.insert(key_of(&edge)) {
+                delta_edges.push(edge);
             }
         }
     }
 
-    // Base edges carry the label the store recorded and lane edges the tier
-    // the resolver just gave them, so the merged index reads those back rather
-    // than reconstructing every tier from file equality: a lane must not report
-    // an import-scoped edge as a guessed `UniqueGlobal`.
-    Ok(GenerationEdges::build_with_stored_evidence(
-        Arc::new(merged),
+    // Build only the compact delta index and layer it over the shared immutable
+    // base `Arc<GenerationEdges>` with the tombstone bitset. Base edges carry
+    // the label the store recorded and lane edges the tier the resolver just
+    // gave them.
+    let delta_index = GenerationEdges::build_with_stored_evidence(
+        Arc::new(delta_edges),
         base_index.analysis().cloned(),
-    )?
+    )?;
+    Ok(GenerationEdges::from_layered(
+        Arc::clone(base_index),
+        tombstoned_base,
+        delta_index,
+        base_index.analysis().cloned(),
+    )
     .with_generation(generation))
 }
 
@@ -19188,8 +19275,11 @@ pub(crate) mod tests {
                     .file_edges(path, min_confidence, &cancel)
                     .unwrap()
                     .unwrap();
-                let admitted =
-                    || (0..index.len() as u32).filter(|&id| index.admits(id, min_confidence));
+                let admitted = || {
+                    index
+                        .edge_ids()
+                        .filter(|&id| index.admits(id, min_confidence))
+                };
                 let outbound = admitted().filter(|&id| index.source_file(id) == path);
                 let inbound = admitted()
                     .filter(|&id| index.source_file(id) != path && index.target_file(id) == path);
@@ -20990,7 +21080,8 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         go_package_edges(
-            (0..edges.len() as u32)
+            edges
+                .edge_ids()
                 .filter(|&i| edges.kind(i) == EdgeKind::Imports)
                 .map(|i| (edges.source_file(i), edges.target_file(i))),
         )
@@ -21654,7 +21745,8 @@ pub(crate) mod tests {
                 .generation_edges_with_id(&crate::cancel::Cancel::new())
                 .unwrap()
                 .unwrap();
-            let mut out: Vec<String> = (0..edges.len() as u32)
+            let mut out: Vec<String> = edges
+                .edge_ids()
                 .filter(|&i| {
                     edges.source_file(i) == "cmd/run.go" && edges.target_file(i) != "cmd/run.go"
                 })
@@ -21987,7 +22079,7 @@ pub(crate) mod tests {
             .generation_edges_with_id(&crate::cancel::Cancel::new())
             .unwrap()
             .unwrap();
-        all_edges((0..edges.len() as u32).map(|i| {
+        all_edges(edges.edge_ids().map(|i| {
             (
                 format!("{:?}", edges.kind(i)),
                 edges.source_file(i),
@@ -25292,5 +25384,381 @@ pub fn third() -> i32 {
         );
 
         let _ = remove_readonly_tree(&root);
+    }
+
+    /// Parity + Arc::ptr_eq test for layered overlay `GenerationEdges`:
+    /// exercises edited files, deleted files, symbol tombstones, re-export
+    /// barrels, and shadowed `UniqueGlobal` / `ReceiverType` / `SamePackage`
+    /// edges across all seven query surfaces (`impact`, `deps`, `explore`,
+    /// `affected`, `trace`, `neighbors`, `ask`), verifying exact parity with
+    /// full merged resolution while sharing `base_index` via `Arc::ptr_eq`.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn layered_overlay_matches_full_merged_resolution_across_all_seven_query_surfaces_and_shares_base_arc(
+    ) {
+        let mut files: Vec<(String, String)> = vec![
+            (
+                "Cargo.toml".into(),
+                "[package]\nname = \"layered_parity\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                    .into(),
+            ),
+            (
+                "go.mod".into(),
+                "module example.com/layeredparity\n\ngo 1.22\n".into(),
+            ),
+            (
+                "src/service.rs".into(),
+                "pub fn compute() -> i32 { 1 }\npub fn legacy_helper() -> i32 { 2 }\n".into(),
+            ),
+            (
+                "src/obsolete.rs".into(),
+                "pub fn vanished() -> i32 { 99 }\n".into(),
+            ),
+            (
+                "core/unique_a.rs".into(),
+                "pub fn unique_global_fn() -> i32 { 7 }\n".into(),
+            ),
+            (
+                "core/caller_unique.rs".into(),
+                "pub fn call_unique() -> i32 { unique_global_fn() }\n".into(),
+            ),
+            (
+                "src/lib.rs".into(),
+                "pub mod service;\npub mod obsolete;\npub fn entry() -> i32 { service::compute() + service::legacy_helper() + obsolete::vanished() }\n".into(),
+            ),
+            (
+                "tests/service_test.rs".into(),
+                "#[test]\nfn test_entry() {\n    let _ = entry();\n}\n".into(),
+            ),
+            (
+                "web/leaf.ts".into(),
+                "export function leafOp(): number { return 1; }\n".into(),
+            ),
+            (
+                "web/barrel.ts".into(),
+                "export { leafOp } from './leaf';\n".into(),
+            ),
+            (
+                "web/app.ts".into(),
+                "import { leafOp } from './barrel';\nexport function runApp(): number { return leafOp(); }\n".into(),
+            ),
+            (
+                "pkg/base.go".into(),
+                "package pkg\n\ntype Worker struct{}\n\nfunc (w *Worker) Run() int { return 1 }\n\nfunc PkgHelper() int { return 2 }\n".into(),
+            ),
+            (
+                "pkg/use.go".into(),
+                "package pkg\n\nfunc UseAll(w *Worker) int { return w.Run() + PkgHelper() }\n".into(),
+            ),
+            (
+                "pkg/worker.go".into(),
+                "package pkg\n\nfunc WorkerInit() int { return 0 }\n".into(),
+            ),
+        ];
+        // Add unmodified filler files so `(dirty + affected) * 2 < corpus_file_count`
+        // and the merge takes the layered overlay path rather than the 50% fallback.
+        for i in 0..24 {
+            files.push((
+                format!("src/filler_{i}.rs"),
+                format!("pub fn filler_{i}() -> i32 {{ {i} }}\n"),
+            ));
+        }
+        let file_refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (root, _anchor, lane) = lane_over("layered-parity-7-surfaces", &file_refs);
+
+        // Apply dirty edits:
+        // 1. Edit `src/service.rs`: remove `legacy_helper` (symbol tombstone),
+        //    update `compute`, and introduce `unique_global_fn` to shadow `UniqueGlobal`.
+        fs::write(
+            lane.join("src/service.rs"),
+            "pub fn compute() -> i32 { 42 }\npub fn unique_global_fn() -> i32 { 100 }\n",
+        )
+        .unwrap();
+        // 2. Delete `src/obsolete.rs` (file tombstone).
+        fs::remove_file(lane.join("src/obsolete.rs")).unwrap();
+        // 3. Edit `web/leaf.ts` behind re-export barrel `web/barrel.ts`.
+        fs::write(
+            lane.join("web/leaf.ts"),
+            "export function leafOp(): number { return 2; }\nexport function extraLeaf(): number { return 3; }\n",
+        )
+        .unwrap();
+        // 4. Edit `pkg/worker.go` to shadow Go `ReceiverType` (`Worker.Run`)
+        //    and `SamePackage` (`PkgHelper`).
+        fs::write(
+            lane.join("pkg/worker.go"),
+            "package pkg\n\nfunc (w *Worker) Run() int { return 99 }\n\nfunc PkgHelper() int { return 88 }\n",
+        )
+        .unwrap();
+
+        a3_sync(&lane);
+
+        let cancel = crate::cancel::Cancel::new();
+        let stacked_layered = StackedStore::open(&lane).unwrap();
+        let (base_gen, base_index) = stacked_layered
+            .base_store()
+            .generation_edges_with_id()
+            .unwrap()
+            .expect("base edges");
+        let (layered_gen, layered_edges) = stacked_layered
+            .generation_edges_with_id(&cancel)
+            .unwrap()
+            .expect("layered edges");
+        assert_eq!(layered_gen, base_gen);
+
+        // Must share the immutable base `Arc<GenerationEdges>` without cloning base arrays.
+        let shared_base = layered_edges
+            .layered_base()
+            .expect("dirty 1-file/small-delta stacked index must use layered storage");
+        assert!(
+            Arc::ptr_eq(shared_base, &base_index),
+            "layered overlay must share base_index via Arc::ptr_eq"
+        );
+
+        // Build a flat reference `StackedStore` populated via `resolve_full_merged_edges`.
+        let stacked_flat = StackedStore::open(&lane).unwrap();
+        let full_flat = resolve_full_merged_edges(
+            &stacked_flat.worktree_root,
+            &base_index,
+            stacked_flat.overlay(),
+            stacked_flat.base_store(),
+            base_gen,
+            &cancel,
+        )
+        .unwrap();
+        assert!(
+            full_flat.layered_base().is_none(),
+            "full merged resolution must produce a flat GenerationEdges"
+        );
+        let full_flat = Arc::new(full_flat);
+        *stacked_flat.merged_edges.lock().unwrap() = Some((base_gen, Arc::clone(&full_flat)));
+
+        // Verify shadowed call edges existed in base and are tombstoned in layered
+        // (while non-call structural edges like `Contains` match `full_flat`).
+        let calls_into = |idx: &GenerationEdges, sym: &str| -> Vec<(String, Option<String>)> {
+            idx.into_target_symbol(sym)
+                .iter()
+                .filter(|&&id| idx.kind_label(id) == "Calls")
+                .map(|&id| {
+                    (
+                        idx.source_symbol(id).to_string(),
+                        idx.resolution_label(id).map(str::to_string),
+                    )
+                })
+                .collect()
+        };
+        assert!(
+            !calls_into(&base_index, "core/unique_a.rs::unique_global_fn").is_empty(),
+            "base index must have the UniqueGlobal call edge before shadowing"
+        );
+        assert!(
+            calls_into(&layered_edges, "core/unique_a.rs::unique_global_fn").is_empty(),
+            "shadowed UniqueGlobal call edge must be tombstoned"
+        );
+        assert!(
+            layered_edges
+                .into_target_symbol("src/service.rs::legacy_helper")
+                .is_empty(),
+            "tombstoned symbol must have no incoming edges"
+        );
+        assert!(
+            layered_edges.edges_from_file("src/obsolete.rs").is_empty()
+                && layered_edges.edges_into_file("src/obsolete.rs").is_empty(),
+            "tombstoned file must have no surviving edges"
+        );
+        assert!(
+            !calls_into(&base_index, "pkg/base.go::Worker.Run").is_empty(),
+            "base index must have the Go ReceiverType call edge before shadowing"
+        );
+        assert!(
+            calls_into(&layered_edges, "pkg/base.go::Worker.Run").is_empty(),
+            "shadowed Go ReceiverType call edge must be tombstoned"
+        );
+        assert!(
+            !calls_into(&base_index, "pkg/base.go::PkgHelper").is_empty(),
+            "base index must have the Go SamePackage call edge before shadowing"
+        );
+        assert!(
+            calls_into(&layered_edges, "pkg/base.go::PkgHelper").is_empty(),
+            "shadowed Go SamePackage call edge must be tombstoned"
+        );
+
+        let eng_layered = crate::StoreQueryEngine::new(stacked_layered.base_store())
+            .with_stacked(Some(&stacked_layered));
+        let eng_flat = crate::StoreQueryEngine::new(stacked_flat.base_store())
+            .with_stacked(Some(&stacked_flat));
+
+        // Compare all 7 query surfaces: impact, deps, explore, affected, trace, neighbors, ask.
+        let targets = [
+            "src/service.rs::compute",
+            "src/lib.rs::entry",
+            "web/leaf.ts::leafOp",
+            "web/app.ts::runApp",
+            "core/caller_unique.rs::call_unique",
+            "pkg/use.go::UseAll",
+        ];
+        for target in targets {
+            let req = |q: &str| crate::Request {
+                query: q.to_string(),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 5,
+            };
+            let imp_l = serde_json::to_value(eng_layered.impact(req(target)).unwrap()).unwrap();
+            let imp_f = serde_json::to_value(eng_flat.impact(req(target)).unwrap()).unwrap();
+            assert_eq!(imp_l, imp_f, "impact mismatch for {target}");
+
+            let dep_l =
+                serde_json::to_value(eng_layered.dependencies(req(target)).unwrap()).unwrap();
+            let dep_f = serde_json::to_value(eng_flat.dependencies(req(target)).unwrap()).unwrap();
+            assert_eq!(dep_l, dep_f, "dependencies mismatch for {target}");
+
+            let exp_l =
+                serde_json::to_value(eng_layered.explore(target, 20, 20_000, 0.0, 5).unwrap())
+                    .unwrap();
+            let exp_f = serde_json::to_value(eng_flat.explore(target, 20, 20_000, 0.0, 5).unwrap())
+                .unwrap();
+            assert_eq!(exp_l, exp_f, "explore mismatch for {target}");
+
+            let aff_l = serde_json::to_value(
+                eng_layered
+                    .affected_tests(&[target.to_string()], 20_000, 0.0, 5)
+                    .unwrap(),
+            )
+            .unwrap();
+            let aff_f = serde_json::to_value(
+                eng_flat
+                    .affected_tests(&[target.to_string()], 20_000, 0.0, 5)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(aff_l, aff_f, "affected_tests mismatch for {target}");
+
+            let tr_l = serde_json::to_value(eng_layered.trace(req(target)).unwrap()).unwrap();
+            let tr_f = serde_json::to_value(eng_flat.trace(req(target)).unwrap()).unwrap();
+            assert_eq!(tr_l, tr_f, "trace mismatch for {target}");
+
+            let nb_l = serde_json::to_value(
+                eng_layered
+                    .neighbors(&[target.to_string()], 20_000, 0.0, 2)
+                    .unwrap(),
+            )
+            .unwrap();
+            let nb_f = serde_json::to_value(
+                eng_flat
+                    .neighbors(&[target.to_string()], 20_000, 0.0, 2)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(nb_l, nb_f, "neighbors mismatch for {target}");
+        }
+
+        // Also check `ask` surface.
+        let ask_l = serde_json::to_value(
+            eng_layered
+                .ask("compute entry leafOp", 20_000, 0.0)
+                .unwrap(),
+        )
+        .unwrap();
+        let ask_f =
+            serde_json::to_value(eng_flat.ask("compute entry leafOp", 20_000, 0.0).unwrap())
+                .unwrap();
+        assert_eq!(ask_l, ask_f, "ask mismatch");
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Synthetic 500K-edge scaling verification: layering a 1-file delta over a
+    /// 500,000-edge base must share the base via `Arc::ptr_eq`, allocate only a
+    /// ~62.5 KiB tombstone bitset + tiny delta index, and complete in O(delta).
+    #[test]
+    fn layered_overlay_scales_in_o_delta_on_500k_edge_graph() {
+        use devmap_store::edge_index::{EdgeOrder, GenerationEdgesBuilder};
+
+        const FILES: usize = 500;
+        const EDGES_PER_FILE: usize = 1_000;
+        const TOTAL_BASE_EDGES: usize = FILES * EDGES_PER_FILE;
+
+        let mut builder = GenerationEdgesBuilder::with_capacity(TOTAL_BASE_EDGES);
+        let file_ranks: Vec<u32> = (0..FILES)
+            .map(|f| builder.intern_file(&format!("src/mod_{f:04}.rs")))
+            .collect();
+        for f in 0..FILES {
+            let src_file = file_ranks[f];
+            let dst_file = file_ranks[(f + 1) % FILES];
+            for e in 0..EDGES_PER_FILE {
+                let src_sym = format!("src/mod_{f:04}.rs::fn_{e}");
+                let dst_sym = format!("src/mod_{:04}.rs::fn_{e}", (f + 1) % FILES);
+                builder
+                    .push_ranked(
+                        src_file,
+                        dst_file,
+                        &src_sym,
+                        &dst_sym,
+                        "Calls",
+                        0.9,
+                        Some("ImportScoped"),
+                    )
+                    .unwrap();
+            }
+        }
+        let base = Arc::new(
+            builder
+                .finish_with_stored_evidence(None, EdgeOrder::AsPushed)
+                .unwrap()
+                .with_generation(1),
+        );
+        assert_eq!(base.len(), TOTAL_BASE_EDGES);
+
+        let started = std::time::Instant::now();
+        let mut tombstoned = vec![0u64; base.len().div_ceil(64)];
+        for &id in base.edges_from_file("src/mod_0000.rs").iter() {
+            tombstoned[(id >> 6) as usize] |= 1u64 << (id & 63);
+        }
+        let mut delta_builder = GenerationEdgesBuilder::with_capacity(10);
+        let df0 = delta_builder.intern_file("src/mod_0000.rs");
+        let df1 = delta_builder.intern_file("src/mod_0001.rs");
+        for e in 0..10 {
+            delta_builder
+                .push_ranked(
+                    df0,
+                    df1,
+                    &format!("src/mod_0000.rs::new_fn_{e}"),
+                    &format!("src/mod_0001.rs::fn_{e}"),
+                    "Calls",
+                    0.9,
+                    Some("ImportScoped"),
+                )
+                .unwrap();
+        }
+        let delta = delta_builder
+            .finish_with_stored_evidence(None, EdgeOrder::AsPushed)
+            .unwrap();
+        let layered = GenerationEdges::from_layered(Arc::clone(&base), tombstoned, delta, None)
+            .with_generation(1);
+        let elapsed = started.elapsed();
+
+        assert!(Arc::ptr_eq(layered.layered_base().expect("layered"), &base));
+        assert_eq!(layered.len(), TOTAL_BASE_EDGES - EDGES_PER_FILE + 10);
+        assert_eq!(layered.edges_from_file("src/mod_0000.rs").len(), 10);
+        assert_eq!(layered.from_source_symbol("src/mod_0000.rs::fn_0").len(), 0);
+        assert_eq!(
+            layered
+                .from_source_symbol("src/mod_0000.rs::new_fn_0")
+                .len(),
+            1
+        );
+        eprintln!(
+            "500K-edge layered overlay constructed in {:?} (base={}, layered={})",
+            elapsed,
+            base.len(),
+            layered.len()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "500K-edge layered overlay construction took too long: {elapsed:?}"
+        );
     }
 }

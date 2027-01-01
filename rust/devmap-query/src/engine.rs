@@ -464,7 +464,7 @@ impl<'a> StoreQueryEngine<'a> {
                 index.from_source_symbol(target)
             };
             if !exact_ids.is_empty() {
-                for &id in exact_ids {
+                for &id in exact_ids.iter() {
                     self.cancel.check_every(edges.len())?;
                     if index.kind(id) == EdgeKind::References && index.admits(id, min_confidence) {
                         edges.push(index.stored_edge(id));
@@ -475,7 +475,7 @@ impl<'a> StoreQueryEngine<'a> {
                     if !crate::access::symbol_matches_target(sym, target) {
                         continue;
                     }
-                    for &id in ids {
+                    for &id in ids.iter() {
                         self.cancel.check_every(edges.len())?;
                         if index.kind(id) == EdgeKind::References
                             && index.admits(id, min_confidence)
@@ -1107,12 +1107,12 @@ impl<'a> StoreQueryEngine<'a> {
         let mut ids: Vec<u32> = Vec::new();
         let sources: BTreeSet<&(String, String)> = outbound_starts.iter().collect();
         for (symbol, file) in sources {
-            for id in index.from_source_symbol(symbol) {
-                if index.source_file(*id) == file
-                    && index.admits(*id, min_confidence)
-                    && index.confidence(*id) >= min_confidence
+            for &id in index.from_source_symbol(symbol).iter() {
+                if index.source_file(id) == file
+                    && index.admits(id, min_confidence)
+                    && index.confidence(id) >= min_confidence
                 {
-                    ids.push(*id);
+                    ids.push(id);
                 }
             }
         }
@@ -1152,17 +1152,17 @@ impl<'a> StoreQueryEngine<'a> {
         let mut inbound_ids: BTreeSet<u32> = BTreeSet::new();
         if edges.is_empty() {
             for (symbol, _) in &inbound_nodes {
-                for id in index.into_target_symbol(symbol) {
-                    if index.admits(*id, min_confidence)
-                        && index.confidence(*id) >= min_confidence
+                for &id in index.into_target_symbol(symbol).iter() {
+                    if index.admits(id, min_confidence)
+                        && index.confidence(id) >= min_confidence
                         && inbound_target.admits(
-                            index.source_file(*id),
-                            index.source_symbol(*id),
-                            index.target_file(*id),
-                            index.target_symbol(*id),
+                            index.source_file(id),
+                            index.source_symbol(id),
+                            index.target_file(id),
+                            index.target_symbol(id),
                         )
                     {
-                        inbound_ids.insert(*id);
+                        inbound_ids.insert(id);
                     }
                 }
             }
@@ -2375,8 +2375,8 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<Vec<ResolvedEdge>> {
         let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
         let mut edges = Vec::new();
-        for id in 0..index.len() as u32 {
-            self.cancel.check_every(id as usize)?;
+        for (checked, id) in index.edge_ids().enumerate() {
+            self.cancel.check_every(checked)?;
             if !index.admits(id, min_confidence) {
                 continue;
             }
@@ -5522,8 +5522,8 @@ path, or `file::symbol` for both `from` and `to`"
 
             let mut edges = Vec::new();
             let corpus_gap = if let Some((_, index)) = self.generation_edges_with_id()? {
-                for id in 0..index.len() as u32 {
-                    if id & 4095 == 0 {
+                for (checked, id) in index.edge_ids().enumerate() {
+                    if checked & 4095 == 0 {
                         self.cancel.check()?;
                     }
                     // Matches `METRIC_FLOOR_MILLIS` (400) in `devmap_analyze::graph_intel`.
@@ -5822,8 +5822,8 @@ path, or `file::symbol` for both `from` and `to`"
 
             let mut edges = Vec::new();
             let corpus_gap = if let Some((_, index)) = self.generation_edges_with_id()? {
-                for id in 0..index.len() as u32 {
-                    if id & 4095 == 0 {
+                for (checked, id) in index.edge_ids().enumerate() {
+                    if checked & 4095 == 0 {
                         self.cancel.check()?;
                     }
                     // Matches `METRIC_FLOOR_MILLIS` (400) in `devmap_analyze::graph_intel`.
@@ -6219,8 +6219,8 @@ path, or `file::symbol` for both `from` and `to`"
                 let mut edges = Vec::new();
                 if let Some((_, index)) = view.generation_edges_with_id(&self.cancel)? {
                     edges.reserve(index.len());
-                    for id in 0..index.len() as u32 {
-                        self.cancel.check_every(id as usize + 1)?;
+                    for (checked, id) in index.edge_ids().enumerate() {
+                        self.cancel.check_every(checked + 1)?;
                         if !index.admits(id, 0.0) {
                             continue;
                         }
@@ -9139,7 +9139,8 @@ pub fn graph_core_for_stacked_cancellable(
         .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
     cancel.check()?;
     let edges = match stacked.generation_edges_with_id(cancel)? {
-        Some((_, index)) => (0..index.len() as u32)
+        Some((_, index)) => index
+            .edge_ids()
             .enumerate()
             .map(|(i, id)| {
                 cancel.check_every(i + 1)?;

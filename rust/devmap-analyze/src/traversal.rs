@@ -6,6 +6,7 @@
 //! - CodeGraph #536/#774: Impact semantics (no upward contains, instantiates is caller, children fold at same depth).
 
 use devmap_resolve::model::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -163,7 +164,7 @@ pub trait GraphIndex {
     fn reverse(&self) -> bool;
     /// Edge ids incident to `node` in this index's direction, in graph order.
     /// Empty for a node the index does not know.
-    fn neighbors(&self, node: &str) -> &[u32];
+    fn neighbors(&self, node: &str) -> Cow<'_, [u32]>;
     /// The edge behind an id from [`Self::neighbors`].
     ///
     /// Called inside the neighbour sort, so it must stay cheap: field borrows,
@@ -264,8 +265,8 @@ impl GraphIndex for AdjacencyIndex<'_> {
         self.reverse
     }
 
-    fn neighbors(&self, node: &str) -> &[u32] {
-        self.adjacency.get(node).unwrap_or(&self.empty)
+    fn neighbors(&self, node: &str) -> Cow<'_, [u32]> {
+        Cow::Borrowed(self.adjacency.get(node).unwrap_or(&self.empty))
     }
 
     fn edge(&self, id: u32) -> EdgeView<'_> {

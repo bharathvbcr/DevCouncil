@@ -143,7 +143,7 @@ pub fn call_adjacency(
     let mut any_call_touched_seed = false;
     let mut admitted_call_touched_seed = false;
 
-    for id in 0..index.len() as u32 {
+    for id in index.edge_ids() {
         if index.kind(id) != EdgeKind::Calls {
             continue;
         }
@@ -246,7 +246,7 @@ pub fn call_neighborhood_adjacency(
         let cur_name = nodes[cur_idx].clone();
 
         // Outbound deterministic Calls edges (`cur_name -> target`).
-        for &id in index.from_source_symbol(&cur_name) {
+        for &id in index.from_source_symbol(&cur_name).iter() {
             if index.kind(id) != EdgeKind::Calls
                 || !index.admits(id, min_confidence)
                 || !edge_in_scope(id)
@@ -273,7 +273,7 @@ pub fn call_neighborhood_adjacency(
         }
 
         // Inbound deterministic Calls edges (`source -> cur_name`).
-        for &id in index.into_target_symbol(&cur_name) {
+        for &id in index.into_target_symbol(&cur_name).iter() {
             if index.kind(id) != EdgeKind::Calls
                 || !index.admits(id, min_confidence)
                 || !edge_in_scope(id)
@@ -380,7 +380,7 @@ pub fn call_neighborhood_weighted_adjacency(
 
         // Outbound deterministic Calls edges (`cur_name -> target`): weight 1.0 forward,
         // `ASK_INBOUND_EDGE_WEIGHT` reverse.
-        for &id in index.from_source_symbol(&cur_name) {
+        for &id in index.from_source_symbol(&cur_name).iter() {
             if index.kind(id) != EdgeKind::Calls
                 || !index.admits(id, min_confidence)
                 || !edge_in_scope(id)
@@ -408,7 +408,7 @@ pub fn call_neighborhood_weighted_adjacency(
 
         // Inbound deterministic Calls edges (`source -> cur_name`): weight 1.0 forward,
         // `ASK_INBOUND_EDGE_WEIGHT` reverse.
-        for &id in index.into_target_symbol(&cur_name) {
+        for &id in index.into_target_symbol(&cur_name).iter() {
             if index.kind(id) != EdgeKind::Calls
                 || !index.admits(id, min_confidence)
                 || !edge_in_scope(id)

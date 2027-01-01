@@ -30,6 +30,7 @@
 //! build that commits a new generation invalidates it by existing; there is no
 //! separate invalidation path for a long-lived `devmap mcp` to forget to call.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -814,24 +815,25 @@ impl GenerationEdgesBuilder {
         let symbol_ranks = self.text.symbols.len();
         let file_ranks = self.text.files.len();
         GenerationEdges {
-            by_source_symbol: Adjacency::build(&self.source_symbol, symbol_ranks),
-            by_target_symbol: Adjacency::build(&self.target_symbol, symbol_ranks),
-            by_source_file: Adjacency::build(&self.source_file, file_ranks),
-            by_target_file: Adjacency::build(&self.target_file, file_ranks),
-            source_symbol: self.source_symbol,
-            target_symbol: self.target_symbol,
-            source_file: self.source_file,
-            target_file: self.target_file,
-            kind: self.kind,
-            resolution: self.resolution,
-            confidence,
-            resolutions,
-            confidence_mismatches,
-            text: self.text,
+            storage: EdgeStorage::Flat(FlatGenerationEdges {
+                by_source_symbol: Adjacency::build(&self.source_symbol, symbol_ranks),
+                by_target_symbol: Adjacency::build(&self.target_symbol, symbol_ranks),
+                by_source_file: Adjacency::build(&self.source_file, file_ranks),
+                by_target_file: Adjacency::build(&self.target_file, file_ranks),
+                source_symbol: self.source_symbol,
+                target_symbol: self.target_symbol,
+                source_file: self.source_file,
+                target_file: self.target_file,
+                kind: self.kind,
+                resolution: self.resolution,
+                confidence,
+                resolutions,
+                confidence_mismatches,
+                text: self.text,
+            }),
             analysis,
             generation: None,
             is_subgraph: false,
-            empty: Vec::new(),
         }
     }
 }
@@ -884,7 +886,7 @@ fn permute(column: &mut Vec<u32>, permutation: &[u32]) {
 ///
 /// What a caller needs a *row* for — [`Self::stored_edge`] — it still gets, one
 /// row at a time, for the edges its answer actually contains.
-pub struct GenerationEdges {
+struct FlatGenerationEdges {
     text: EdgeText,
     /// Per edge, in id order: the ranks of its two symbols, its two files, its
     /// kind, and its stored resolution label ([`NO_RESOLUTION`] for SQL NULL).
@@ -896,16 +898,148 @@ pub struct GenerationEdges {
     resolution: Vec<u32>,
     confidence: Vec<f32>,
     /// The evidence tier behind each edge, decoded once, in edge-id order.
-    ///
-    /// Travels with the adjacency for the same reason `analysis` does: a
-    /// consumer holding an edge has to be able to ask what it was resolved by
-    /// *and* whether that answer was read or reconstructed, and taking the two
-    /// from separate reads lets them describe different generations.
     resolutions: Vec<EdgeResolution>,
     /// How many edges with a *stored* kind carry a confidence that kind does
-    /// not entitle. Zero on every generation a correct writer produced; the
-    /// number is reported, never repaired, because the row is the evidence.
+    /// not entitle.
     confidence_mismatches: usize,
+    by_source_symbol: Adjacency,
+    by_target_symbol: Adjacency,
+    by_source_file: Adjacency,
+    by_target_file: Adjacency,
+}
+
+impl FlatGenerationEdges {
+    #[inline]
+    fn len(&self) -> usize {
+        self.kind.len()
+    }
+
+    #[inline]
+    fn has_confidence_mismatch(&self, id: u32) -> bool {
+        let idx = id as usize;
+        let res = self.resolutions[idx];
+        res.source == ResolutionSource::Stored
+            && confidence_millis(self.confidence[idx]) != res.kind.confidence().to_millis()
+    }
+
+    #[inline]
+    fn file_rank(&self, path: &str) -> Option<u32> {
+        self.text
+            .files
+            .binary_search_by(|s| (**s).cmp(path))
+            .ok()
+            .map(|idx| idx as u32)
+    }
+
+    #[inline]
+    #[allow(clippy::wrong_self_convention)]
+    fn from_source_symbol(&self, symbol: &str) -> &[u32] {
+        match self.text.symbol_rank.get(symbol) {
+            Some(rank) => self.by_source_symbol.run(*rank),
+            None => &[],
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::wrong_self_convention)]
+    fn into_target_symbol(&self, symbol: &str) -> &[u32] {
+        match self.text.symbol_rank.get(symbol) {
+            Some(rank) => self.by_target_symbol.run(*rank),
+            None => &[],
+        }
+    }
+
+    #[inline]
+    fn edges_from_file(&self, path: &str) -> &[u32] {
+        match self.file_rank(path) {
+            Some(rank) => self.by_source_file.run(rank),
+            None => &[],
+        }
+    }
+
+    #[inline]
+    fn edges_into_file(&self, path: &str) -> &[u32] {
+        match self.file_rank(path) {
+            Some(rank) => self.by_target_file.run(rank),
+            None => &[],
+        }
+    }
+}
+
+struct LayeredGenerationEdges {
+    /// Immutable shared base edge index (always flat).
+    base: Arc<GenerationEdges>,
+    /// Bitset of masked base edges: bit `id` (`word = id >> 6`, `bit = id & 63`)
+    /// is set iff base edge `id` is tombstoned.
+    tombstoned_base: Vec<u64>,
+    /// Count of set bits in `tombstoned_base`.
+    tombstoned_count: usize,
+    /// Count of tombstoned base edges that carried a confidence mismatch.
+    tombstoned_confidence_mismatches: usize,
+    /// Compact flat delta index for dirty and affected files.
+    delta: Box<GenerationEdges>,
+    /// Virtual ID boundary: `0..base_len` addresses `base`, `base_len..` addresses `delta`.
+    base_len: u32,
+    /// Sorted ranks into `delta.text.symbols` for symbols absent from `base`.
+    delta_only_symbols: Vec<u32>,
+}
+
+impl LayeredGenerationEdges {
+    #[inline]
+    fn base_flat(&self) -> &FlatGenerationEdges {
+        match &self.base.storage {
+            EdgeStorage::Flat(flat) => flat,
+            EdgeStorage::Layered(_) => {
+                unreachable!("LayeredGenerationEdges always holds a flat base")
+            }
+        }
+    }
+
+    #[inline]
+    fn delta_flat(&self) -> &FlatGenerationEdges {
+        match &self.delta.storage {
+            EdgeStorage::Flat(flat) => flat,
+            EdgeStorage::Layered(_) => {
+                unreachable!("LayeredGenerationEdges always holds a flat delta")
+            }
+        }
+    }
+
+    #[inline]
+    fn is_tombstoned(&self, base_id: u32) -> bool {
+        let word = (base_id >> 6) as usize;
+        let bit = 1u64 << (base_id & 63);
+        (self.tombstoned_base[word] & bit) != 0
+    }
+
+    #[inline]
+    fn merge_runs<'a>(&'a self, base_run: &'a [u32], delta_run: &[u32]) -> Cow<'a, [u32]> {
+        if delta_run.is_empty() && !base_run.iter().any(|&id| self.is_tombstoned(id)) {
+            return Cow::Borrowed(base_run);
+        }
+        let mut out = Vec::with_capacity(base_run.len() + delta_run.len());
+        for &id in base_run {
+            if !self.is_tombstoned(id) {
+                out.push(id);
+            }
+        }
+        for &id in delta_run {
+            out.push(id + self.base_len);
+        }
+        Cow::Owned(out)
+    }
+}
+
+// `GenerationEdges` lives behind `Arc` (one per generation); keeping `Flat`
+// inline avoids an extra pointer indirection on every hot-path edge lookup.
+#[allow(clippy::large_enum_variant)]
+enum EdgeStorage {
+    Flat(FlatGenerationEdges),
+    Layered(LayeredGenerationEdges),
+}
+
+pub struct GenerationEdges {
+    storage: EdgeStorage,
     /// How much of the corpus the generation that produced these edges
     /// actually read, travelling with the adjacency rather than beside it.
     ///
@@ -925,11 +1059,6 @@ pub struct GenerationEdges {
     /// Whether these are only the edges around one question's targets, so that
     /// a symbol missing here can still be in the generation.
     is_subgraph: bool,
-    by_source_symbol: Adjacency,
-    by_target_symbol: Adjacency,
-    by_source_file: Adjacency,
-    by_target_file: Adjacency,
-    empty: Vec<u32>,
 }
 
 impl std::fmt::Debug for GenerationEdges {
@@ -937,9 +1066,179 @@ impl std::fmt::Debug for GenerationEdges {
         formatter
             .debug_struct("GenerationEdges")
             .field("edges", &self.len())
-            .field("symbols", &self.text.symbols.len())
-            .field("files", &self.text.files.len())
+            .field("symbols", &self.symbol_count())
+            .field("layered", &self.layered_base().is_some())
             .finish()
+    }
+}
+
+/// Iterator over all live edge IDs in a [`GenerationEdges`] in ascending order.
+pub struct EdgeIdIter<'a> {
+    inner: EdgeIdIterInner<'a>,
+}
+
+enum EdgeIdIterInner<'a> {
+    Flat {
+        next: u32,
+        end: u32,
+    },
+    Layered {
+        layered: &'a LayeredGenerationEdges,
+        base_next: u32,
+        delta_next: u32,
+        delta_end: u32,
+    },
+}
+
+impl Iterator for EdgeIdIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            EdgeIdIterInner::Flat { next, end } => {
+                if *next < *end {
+                    let id = *next;
+                    *next += 1;
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+            EdgeIdIterInner::Layered {
+                layered,
+                base_next,
+                delta_next,
+                delta_end,
+            } => {
+                while *base_next < layered.base_len {
+                    let id = *base_next;
+                    *base_next += 1;
+                    if !layered.is_tombstoned(id) {
+                        return Some(id);
+                    }
+                }
+                if *delta_next < *delta_end {
+                    let id = layered.base_len + *delta_next;
+                    *delta_next += 1;
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+struct AdjacencyRunsIter<'a> {
+    inner: AdjacencyRunsIterInner<'a>,
+}
+
+enum AdjacencyRunsIterInner<'a> {
+    Flat {
+        names: &'a [Arc<str>],
+        adj: &'a Adjacency,
+        rank: u32,
+        ranks: u32,
+    },
+    Layered {
+        layered: &'a LayeredGenerationEdges,
+        base_names: &'a [Arc<str>],
+        base_adj: &'a Adjacency,
+        base_rank: u32,
+        base_ranks: u32,
+        delta_names: &'a [Arc<str>],
+        delta_adj: &'a Adjacency,
+        delta_rank: u32,
+        delta_ranks: u32,
+    },
+}
+
+impl<'a> Iterator for AdjacencyRunsIter<'a> {
+    type Item = (&'a str, Cow<'a, [u32]>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            AdjacencyRunsIterInner::Flat {
+                names,
+                adj,
+                rank,
+                ranks,
+            } => {
+                while *rank < *ranks {
+                    let r = *rank;
+                    *rank += 1;
+                    let ids = adj.run(r);
+                    if !ids.is_empty() {
+                        return Some((&*names[r as usize], Cow::Borrowed(ids)));
+                    }
+                }
+                None
+            }
+            AdjacencyRunsIterInner::Layered {
+                layered,
+                base_names,
+                base_adj,
+                base_rank,
+                base_ranks,
+                delta_names,
+                delta_adj,
+                delta_rank,
+                delta_ranks,
+            } => loop {
+                while *base_rank < *base_ranks && base_adj.run(*base_rank).is_empty() {
+                    *base_rank += 1;
+                }
+                while *delta_rank < *delta_ranks && delta_adj.run(*delta_rank).is_empty() {
+                    *delta_rank += 1;
+                }
+                match (*base_rank < *base_ranks, *delta_rank < *delta_ranks) {
+                    (false, false) => return None,
+                    (true, false) => {
+                        let br = *base_rank;
+                        *base_rank += 1;
+                        let run = layered.merge_runs(base_adj.run(br), &[]);
+                        if !run.is_empty() {
+                            return Some((&*base_names[br as usize], run));
+                        }
+                    }
+                    (false, true) => {
+                        let dr = *delta_rank;
+                        *delta_rank += 1;
+                        let run = layered.merge_runs(&[], delta_adj.run(dr));
+                        return Some((&*delta_names[dr as usize], run));
+                    }
+                    (true, true) => {
+                        let b_name: &str = &base_names[*base_rank as usize];
+                        let d_name: &str = &delta_names[*delta_rank as usize];
+                        match b_name.cmp(d_name) {
+                            std::cmp::Ordering::Less => {
+                                let br = *base_rank;
+                                *base_rank += 1;
+                                let run = layered.merge_runs(base_adj.run(br), &[]);
+                                if !run.is_empty() {
+                                    return Some((&*base_names[br as usize], run));
+                                }
+                            }
+                            std::cmp::Ordering::Greater => {
+                                let dr = *delta_rank;
+                                *delta_rank += 1;
+                                let run = layered.merge_runs(&[], delta_adj.run(dr));
+                                return Some((&*delta_names[dr as usize], run));
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let br = *base_rank;
+                                let dr = *delta_rank;
+                                *base_rank += 1;
+                                *delta_rank += 1;
+                                let run = layered.merge_runs(base_adj.run(br), delta_adj.run(dr));
+                                return Some((&*base_names[br as usize], run));
+                            }
+                        }
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -1041,12 +1340,171 @@ impl GenerationEdges {
         self
     }
 
+    /// Construct a layered overlay [`GenerationEdges`] sharing `base` via `Arc`
+    /// without copying base edge columns or CSR tables.
+    ///
+    /// `tombstoned_base` must have length `base.len().div_ceil(64)` where bit
+    /// `id` (`word = id >> 6`, `bit = id & 63`) is set for each masked base
+    /// edge. Virtual IDs `0..base.len()` address non-tombstoned base edges and
+    /// `base.len()..(base.len() + delta.len())` address `delta` edges.
+    pub fn from_layered(
+        base: Arc<GenerationEdges>,
+        mut tombstoned_base: Vec<u64>,
+        delta: GenerationEdges,
+        analysis: Option<AnalysisDisclosure>,
+    ) -> Self {
+        let base = if base.layered_base().is_some() {
+            Arc::new(base.materialize_flat())
+        } else {
+            base
+        };
+        let delta = if delta.layered_base().is_some() {
+            delta.materialize_flat()
+        } else {
+            delta
+        };
+        let base_flat = match &base.storage {
+            EdgeStorage::Flat(flat) => flat,
+            EdgeStorage::Layered(_) => unreachable!(),
+        };
+        let delta_flat = match &delta.storage {
+            EdgeStorage::Flat(flat) => flat,
+            EdgeStorage::Layered(_) => unreachable!(),
+        };
+        let base_len_usize = base_flat.len();
+        let expected_words = base_len_usize.div_ceil(64);
+        assert_eq!(
+            tombstoned_base.len(),
+            expected_words,
+            "tombstoned_base bitset length must match ceil(base.len() / 64)"
+        );
+        assert!(
+            base_len_usize.saturating_add(delta_flat.len()) <= u32::MAX as usize,
+            "layered generation edge id space exceeds u32::MAX"
+        );
+        // Mask off any trailing bits beyond base_len_usize in the final word.
+        let rem = base_len_usize & 63;
+        if rem != 0 {
+            if let Some(last) = tombstoned_base.last_mut() {
+                *last &= (1u64 << rem) - 1;
+            }
+        }
+        let mut tombstoned_count = 0usize;
+        let mut tombstoned_confidence_mismatches = 0usize;
+        for (word_idx, &word) in tombstoned_base.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            tombstoned_count += word.count_ones() as usize;
+            let mut bits = word;
+            let base_id_offset = (word_idx << 6) as u32;
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                let id = base_id_offset + tz;
+                if base_flat.has_confidence_mismatch(id) {
+                    tombstoned_confidence_mismatches += 1;
+                }
+                bits &= bits - 1;
+            }
+        }
+        let mut delta_only_symbols = Vec::new();
+        for (rank, sym) in delta_flat.text.symbols.iter().enumerate() {
+            if !base_flat.text.symbol_rank.contains_key(sym.as_ref()) {
+                delta_only_symbols.push(rank as u32);
+            }
+        }
+        let is_subgraph = base.is_subgraph;
+        GenerationEdges {
+            storage: EdgeStorage::Layered(LayeredGenerationEdges {
+                base,
+                tombstoned_base,
+                tombstoned_count,
+                tombstoned_confidence_mismatches,
+                delta: Box::new(delta),
+                base_len: base_len_usize as u32,
+                delta_only_symbols,
+            }),
+            analysis,
+            generation: None,
+            is_subgraph,
+        }
+    }
+
+    /// If this index is a layered overlay over a shared base [`GenerationEdges`],
+    /// returns that shared base `Arc`. Returns `None` for flat indexes.
+    pub fn layered_base(&self) -> Option<&Arc<GenerationEdges>> {
+        match &self.storage {
+            EdgeStorage::Flat(_) => None,
+            EdgeStorage::Layered(layered) => Some(&layered.base),
+        }
+    }
+
+    /// Materialize a layered index into a flat [`GenerationEdges`]. For a flat
+    /// index, builds an equivalent flat copy.
+    fn materialize_flat(&self) -> GenerationEdges {
+        let mut builder = GenerationEdgesBuilder::with_capacity(self.len());
+        for id in self.edge_ids() {
+            let source_file = builder.intern_file(self.source_file(id));
+            let target_file = builder.intern_file(self.target_file(id));
+            builder
+                .push_ranked(
+                    source_file,
+                    target_file,
+                    self.source_symbol(id),
+                    self.target_symbol(id),
+                    self.kind_label(id),
+                    f64::from(self.confidence(id)),
+                    self.resolution_label(id),
+                )
+                .expect("existing GenerationEdges has valid edge kinds");
+        }
+        let mut flat = builder
+            .finish_with_stored_evidence(self.analysis.clone(), EdgeOrder::AsPushed)
+            .expect("existing GenerationEdges has valid resolution labels");
+        flat.generation = self.generation;
+        flat.is_subgraph = self.is_subgraph;
+        flat
+    }
+
     pub fn len(&self) -> usize {
-        self.kind.len()
+        match &self.storage {
+            EdgeStorage::Flat(flat) => flat.len(),
+            EdgeStorage::Layered(layered) => {
+                layered
+                    .base_flat()
+                    .len()
+                    .saturating_sub(layered.tombstoned_count)
+                    + layered.delta_flat().len()
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kind.is_empty()
+        self.len() == 0
+    }
+
+    /// Iterator over all live edge IDs in canonical ascending order.
+    ///
+    /// For flat indexes this is `0..self.len() as u32`. For layered indexes
+    /// this yields non-tombstoned base IDs in `0..base.len()` followed by
+    /// delta IDs in `base.len()..(base.len() + delta.len())`.
+    pub fn edge_ids(&self) -> EdgeIdIter<'_> {
+        match &self.storage {
+            EdgeStorage::Flat(flat) => EdgeIdIter {
+                inner: EdgeIdIterInner::Flat {
+                    next: 0,
+                    end: flat.len() as u32,
+                },
+            },
+            EdgeStorage::Layered(layered) => EdgeIdIter {
+                inner: EdgeIdIterInner::Layered {
+                    layered,
+                    base_next: 0,
+                    delta_next: 0,
+                    delta_end: layered.delta_flat().len() as u32,
+                },
+            },
+        }
     }
 
     /// The row behind an id, materialised.
@@ -1075,76 +1533,120 @@ impl GenerationEdges {
     /// conversion behind `trace_between` — and named so that adding a third is
     /// a decision rather than an accident.
     pub fn stored_edges(&self) -> Vec<StoredEdge> {
-        (0..self.len() as u32)
-            .map(|id| self.stored_edge(id))
-            .collect()
+        self.edge_ids().map(|id| self.stored_edge(id)).collect()
+    }
+
+    #[inline]
+    fn resolve_flat_id(&self, id: u32) -> (&FlatGenerationEdges, usize) {
+        match &self.storage {
+            EdgeStorage::Flat(flat) => (flat, id as usize),
+            EdgeStorage::Layered(layered) => {
+                if id < layered.base_len {
+                    (layered.base_flat(), id as usize)
+                } else {
+                    (layered.delta_flat(), (id - layered.base_len) as usize)
+                }
+            }
+        }
     }
 
     pub fn source_symbol(&self, id: u32) -> &str {
-        &self.text.symbols[self.source_symbol[id as usize] as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        &flat.text.symbols[flat.source_symbol[idx] as usize]
     }
 
     pub fn target_symbol(&self, id: u32) -> &str {
-        &self.text.symbols[self.target_symbol[id as usize] as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        &flat.text.symbols[flat.target_symbol[idx] as usize]
     }
 
     pub fn source_file(&self, id: u32) -> &str {
-        &self.text.files[self.source_file[id as usize] as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        &flat.text.files[flat.source_file[idx] as usize]
     }
 
     pub fn target_file(&self, id: u32) -> &str {
-        &self.text.files[self.target_file[id as usize] as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        &flat.text.files[flat.target_file[idx] as usize]
     }
 
     pub fn confidence(&self, id: u32) -> f32 {
-        self.confidence[id as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        flat.confidence[idx]
     }
 
     pub fn kind(&self, id: u32) -> EdgeKind {
-        self.text.kind_values[self.kind[id as usize] as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        flat.text.kind_values[flat.kind[idx] as usize]
     }
 
     /// The edge kind as the store spells it.
     pub fn kind_label(&self, id: u32) -> &str {
-        &self.text.kind_labels[self.kind[id as usize] as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        &flat.text.kind_labels[flat.kind[idx] as usize]
     }
 
     pub(crate) fn source_symbol_rank(&self, id: u32) -> u32 {
-        self.source_symbol[id as usize]
+        match &self.storage {
+            EdgeStorage::Flat(flat) => flat.source_symbol[id as usize],
+            EdgeStorage::Layered(_) => self
+                .symbol_rank(self.source_symbol(id))
+                .expect("layered edge source_symbol has a rank"),
+        }
     }
 
     pub(crate) fn target_symbol_rank(&self, id: u32) -> u32 {
-        self.target_symbol[id as usize]
+        match &self.storage {
+            EdgeStorage::Flat(flat) => flat.target_symbol[id as usize],
+            EdgeStorage::Layered(_) => self
+                .symbol_rank(self.target_symbol(id))
+                .expect("layered edge target_symbol has a rank"),
+        }
     }
 
     pub(crate) fn kind_id(&self, id: u32) -> u32 {
-        self.kind[id as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        flat.kind[idx]
     }
 
     pub(crate) fn kind_labels(&self) -> &[Arc<str>] {
-        &self.text.kind_labels
+        match &self.storage {
+            EdgeStorage::Flat(flat) => &flat.text.kind_labels,
+            EdgeStorage::Layered(layered) => &layered.base_flat().text.kind_labels,
+        }
     }
 
     /// `generation_edges.resolution` as stored, or `None` on a row written
     /// before the column existed.
     pub fn resolution_label(&self, id: u32) -> Option<&str> {
-        let label = self.resolution[id as usize];
+        let (flat, idx) = self.resolve_flat_id(id);
+        let label = flat.resolution[idx];
         if label == NO_RESOLUTION {
             None
         } else {
-            Some(&self.text.resolution_labels[label as usize])
+            Some(&flat.text.resolution_labels[label as usize])
         }
     }
 
     /// The evidence tier behind an edge, and whether it was read or guessed.
     pub fn resolution(&self, id: u32) -> EdgeResolution {
-        self.resolutions[id as usize]
+        let (flat, idx) = self.resolve_flat_id(id);
+        flat.resolutions[idx]
     }
 
     /// Stored edges whose confidence contradicts the resolution kind the store
     /// recorded for them. See the field.
     pub fn confidence_mismatches(&self) -> usize {
-        self.confidence_mismatches
+        match &self.storage {
+            EdgeStorage::Flat(flat) => flat.confidence_mismatches,
+            EdgeStorage::Layered(layered) => {
+                layered
+                    .base_flat()
+                    .confidence_mismatches
+                    .saturating_sub(layered.tombstoned_confidence_mismatches)
+                    + layered.delta_flat().confidence_mismatches
+            }
+        }
     }
 
     /// Whether the confidence floor admits this edge.
@@ -1158,82 +1660,257 @@ impl GenerationEdges {
     /// per *distinct symbol* rather than per edge: the corpus this exists for
     /// has 41,276 symbols and 271,543 edges. Symbols with no edge on the asked
     /// side are skipped, as the per-side maps this replaced never held them.
-    pub fn symbols(&self, reverse: bool) -> impl Iterator<Item = (&str, &[u32])> {
-        let adjacency = if reverse {
-            &self.by_target_symbol
-        } else {
-            &self.by_source_symbol
-        };
-        (0..adjacency.ranks() as u32).filter_map(move |rank| {
-            let ids = adjacency.run(rank);
-            if ids.is_empty() {
-                None
-            } else {
-                Some((&*self.text.symbols[rank as usize], ids))
+    pub fn symbols(&self, reverse: bool) -> impl Iterator<Item = (&str, Cow<'_, [u32]>)> {
+        match &self.storage {
+            EdgeStorage::Flat(flat) => {
+                let adj = if reverse {
+                    &flat.by_target_symbol
+                } else {
+                    &flat.by_source_symbol
+                };
+                AdjacencyRunsIter {
+                    inner: AdjacencyRunsIterInner::Flat {
+                        names: &flat.text.symbols,
+                        adj,
+                        rank: 0,
+                        ranks: adj.ranks() as u32,
+                    },
+                }
             }
-        })
+            EdgeStorage::Layered(layered) => {
+                let base_flat = layered.base_flat();
+                let delta_flat = layered.delta_flat();
+                let base_adj = if reverse {
+                    &base_flat.by_target_symbol
+                } else {
+                    &base_flat.by_source_symbol
+                };
+                let delta_adj = if reverse {
+                    &delta_flat.by_target_symbol
+                } else {
+                    &delta_flat.by_source_symbol
+                };
+                AdjacencyRunsIter {
+                    inner: AdjacencyRunsIterInner::Layered {
+                        layered,
+                        base_names: &base_flat.text.symbols,
+                        base_adj,
+                        base_rank: 0,
+                        base_ranks: base_adj.ranks() as u32,
+                        delta_names: &delta_flat.text.symbols,
+                        delta_adj,
+                        delta_rank: 0,
+                        delta_ranks: delta_adj.ranks() as u32,
+                    },
+                }
+            }
+        }
     }
 
     /// Distinct file paths on one side, each with the ids of its edges.
-    pub fn files(&self, reverse: bool) -> impl Iterator<Item = (&str, &[u32])> {
-        let adjacency = if reverse {
-            &self.by_target_file
-        } else {
-            &self.by_source_file
-        };
-        (0..adjacency.ranks() as u32).filter_map(move |rank| {
-            let ids = adjacency.run(rank);
-            if ids.is_empty() {
-                None
-            } else {
-                Some((&*self.text.files[rank as usize], ids))
+    pub fn files(&self, reverse: bool) -> impl Iterator<Item = (&str, Cow<'_, [u32]>)> {
+        match &self.storage {
+            EdgeStorage::Flat(flat) => {
+                let adj = if reverse {
+                    &flat.by_target_file
+                } else {
+                    &flat.by_source_file
+                };
+                AdjacencyRunsIter {
+                    inner: AdjacencyRunsIterInner::Flat {
+                        names: &flat.text.files,
+                        adj,
+                        rank: 0,
+                        ranks: adj.ranks() as u32,
+                    },
+                }
             }
-        })
+            EdgeStorage::Layered(layered) => {
+                let base_flat = layered.base_flat();
+                let delta_flat = layered.delta_flat();
+                let base_adj = if reverse {
+                    &base_flat.by_target_file
+                } else {
+                    &base_flat.by_source_file
+                };
+                let delta_adj = if reverse {
+                    &delta_flat.by_target_file
+                } else {
+                    &delta_flat.by_source_file
+                };
+                AdjacencyRunsIter {
+                    inner: AdjacencyRunsIterInner::Layered {
+                        layered,
+                        base_names: &base_flat.text.files,
+                        base_adj,
+                        base_rank: 0,
+                        base_ranks: base_adj.ranks() as u32,
+                        delta_names: &delta_flat.text.files,
+                        delta_adj,
+                        delta_rank: 0,
+                        delta_ranks: delta_adj.ranks() as u32,
+                    },
+                }
+            }
+        }
     }
 
     /// Ids of the edges leaving `symbol`, ascending.
-    pub fn from_source_symbol(&self, symbol: &str) -> &[u32] {
-        match self.text.symbol_rank.get(symbol) {
-            Some(rank) => self.by_source_symbol.run(*rank),
-            None => &self.empty,
+    pub fn from_source_symbol(&self, symbol: &str) -> Cow<'_, [u32]> {
+        match &self.storage {
+            EdgeStorage::Flat(flat) => Cow::Borrowed(flat.from_source_symbol(symbol)),
+            EdgeStorage::Layered(layered) => layered.merge_runs(
+                layered.base_flat().from_source_symbol(symbol),
+                layered.delta_flat().from_source_symbol(symbol),
+            ),
         }
     }
 
     /// Ids of the edges entering `symbol`, ascending.
-    pub fn into_target_symbol(&self, symbol: &str) -> &[u32] {
-        match self.text.symbol_rank.get(symbol) {
-            Some(rank) => self.by_target_symbol.run(*rank),
-            None => &self.empty,
+    pub fn into_target_symbol(&self, symbol: &str) -> Cow<'_, [u32]> {
+        match &self.storage {
+            EdgeStorage::Flat(flat) => Cow::Borrowed(flat.into_target_symbol(symbol)),
+            EdgeStorage::Layered(layered) => layered.merge_runs(
+                layered.base_flat().into_target_symbol(symbol),
+                layered.delta_flat().into_target_symbol(symbol),
+            ),
         }
+    }
+
+    /// Ids of the edges whose `source_file == path`, ascending.
+    ///
+    /// Uses binary search over the byte-sorted file table (`O(log F)`).
+    pub fn edges_from_file(&self, path: &str) -> Cow<'_, [u32]> {
+        match &self.storage {
+            EdgeStorage::Flat(flat) => Cow::Borrowed(flat.edges_from_file(path)),
+            EdgeStorage::Layered(layered) => layered.merge_runs(
+                layered.base_flat().edges_from_file(path),
+                layered.delta_flat().edges_from_file(path),
+            ),
+        }
+    }
+
+    /// Ids of the edges whose `target_file == path`, ascending.
+    ///
+    /// Uses binary search over the byte-sorted file table (`O(log F)`).
+    pub fn edges_into_file(&self, path: &str) -> Cow<'_, [u32]> {
+        match &self.storage {
+            EdgeStorage::Flat(flat) => Cow::Borrowed(flat.edges_into_file(path)),
+            EdgeStorage::Layered(layered) => layered.merge_runs(
+                layered.base_flat().edges_into_file(path),
+                layered.delta_flat().edges_into_file(path),
+            ),
+        }
+    }
+
+    /// Indexed file paths directly inside `dir` (`""` for root-level files).
+    ///
+    /// Uses binary search over the byte-sorted file table when `dir` is non-empty.
+    pub fn files_in_dir(&self, dir: &str) -> Vec<&str> {
+        fn collect_from_flat<'a>(dir: &str, flat: &'a FlatGenerationEdges, out: &mut Vec<&'a str>) {
+            if dir.is_empty() {
+                for file in &flat.text.files {
+                    if !file.contains('/') {
+                        out.push(file.as_ref());
+                    }
+                }
+            } else {
+                let prefix = format!("{dir}/");
+                let start = flat
+                    .text
+                    .files
+                    .partition_point(|s| s.as_bytes() < prefix.as_bytes());
+                for file in &flat.text.files[start..] {
+                    let Some(rest) = file.strip_prefix(&prefix) else {
+                        break;
+                    };
+                    if !rest.contains('/') {
+                        out.push(file.as_ref());
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        match &self.storage {
+            EdgeStorage::Flat(flat) => collect_from_flat(dir, flat, &mut out),
+            EdgeStorage::Layered(layered) => {
+                collect_from_flat(dir, layered.base_flat(), &mut out);
+                collect_from_flat(dir, layered.delta_flat(), &mut out);
+                out.sort_unstable();
+                out.dedup();
+            }
+        }
+        out
     }
 
     /// Number of distinct ranked symbols in this generation's edge index.
     pub fn symbol_count(&self) -> usize {
-        self.text.symbols.len()
+        match &self.storage {
+            EdgeStorage::Flat(flat) => flat.text.symbols.len(),
+            EdgeStorage::Layered(layered) => {
+                layered.base_flat().text.symbols.len() + layered.delta_only_symbols.len()
+            }
+        }
     }
 
     /// Look up the dense CSR node rank (`0..symbol_count`) for `symbol`.
     pub fn symbol_rank(&self, symbol: &str) -> Option<u32> {
-        self.text.symbol_rank.get(symbol).copied()
+        match &self.storage {
+            EdgeStorage::Flat(flat) => flat.text.symbol_rank.get(symbol).copied(),
+            EdgeStorage::Layered(layered) => {
+                let base_flat = layered.base_flat();
+                if let Some(&rank) = base_flat.text.symbol_rank.get(symbol) {
+                    return Some(rank);
+                }
+                let delta_rank = *layered.delta_flat().text.symbol_rank.get(symbol)?;
+                let pos = layered.delta_only_symbols.binary_search(&delta_rank).ok()?;
+                Some(base_flat.text.symbols.len() as u32 + pos as u32)
+            }
+        }
     }
 
     /// Look up the symbol name for a dense CSR node rank (`0..symbol_count`).
     pub fn symbol_at_rank(&self, rank: u32) -> Option<&str> {
-        self.text.symbols.get(rank as usize).map(|s| &**s)
+        match &self.storage {
+            EdgeStorage::Flat(flat) => flat.text.symbols.get(rank as usize).map(|s| &**s),
+            EdgeStorage::Layered(layered) => {
+                let base_flat = layered.base_flat();
+                let idx = rank as usize;
+                if idx < base_flat.text.symbols.len() {
+                    Some(&*base_flat.text.symbols[idx])
+                } else {
+                    let delta_rank = *layered
+                        .delta_only_symbols
+                        .get(idx - base_flat.text.symbols.len())?;
+                    layered
+                        .delta_flat()
+                        .text
+                        .symbols
+                        .get(delta_rank as usize)
+                        .map(|s| &**s)
+                }
+            }
+        }
     }
 
     /// Materialize this generation's symbol adjacency into a flat zero-copy
     /// [`crate::csr::CsrGraphWriter`] stamped with `self.generation().unwrap_or(0)`.
     pub fn to_csr_writer(&self) -> crate::csr::CsrGraphWriter {
+        let flat = match &self.storage {
+            EdgeStorage::Flat(flat) => flat,
+            EdgeStorage::Layered(_) => {
+                return self.materialize_flat().to_csr_writer();
+            }
+        };
         use crate::csr::{CsrGraphWriter, CsrNodeRecord, IncrementalDigestEngine};
         let gen = u64::from(self.generation.unwrap_or(0));
         let mut writer = CsrGraphWriter::new(gen);
-        for (rank, sym) in self.text.symbols.iter().enumerate() {
-            let out_edges = self.by_source_symbol.run(rank as u32);
+        for (rank, sym) in flat.text.symbols.iter().enumerate() {
+            let out_edges = flat.by_source_symbol.run(rank as u32);
             let file_hash = out_edges
                 .first()
                 .map(|&eid| {
-                    let f = self.source_file(eid);
+                    let f = &flat.text.files[flat.source_file[eid as usize] as usize];
                     IncrementalDigestEngine::hash_bytes(f.as_bytes())
                 })
                 .unwrap_or(0);
@@ -1247,10 +1924,10 @@ impl GenerationEdges {
                 file_path_hash: file_hash,
             });
         }
-        for id in 0..self.len() {
-            let src = self.source_symbol[id];
-            let dst = self.target_symbol[id];
-            let attr = confidence_millis(self.confidence[id]).clamp(0, i64::from(u16::MAX)) as u16;
+        for id in 0..flat.len() {
+            let src = flat.source_symbol[id];
+            let dst = flat.target_symbol[id];
+            let attr = confidence_millis(flat.confidence[id]).clamp(0, i64::from(u16::MAX)) as u16;
             writer.add_edge(src, dst, attr);
         }
         writer
@@ -1294,7 +1971,7 @@ impl GraphIndex for DirectedEdges<'_> {
         self.reverse
     }
 
-    fn neighbors(&self, node: &str) -> &[u32] {
+    fn neighbors(&self, node: &str) -> Cow<'_, [u32]> {
         if self.reverse {
             self.index.into_target_symbol(node)
         } else {
@@ -1335,27 +2012,33 @@ impl GenerationEdges {
     /// edge columns, and pre-sorted forward/reverse CSR adjacencies) into a
     /// compact, checksummed zstd-compressed binary blob keyed to `generation_id`.
     pub fn encode_snapshot(&self, generation_id: u32) -> Result<Vec<u8>, String> {
-        let edge_count = u32::try_from(self.len())
+        let flat = match &self.storage {
+            EdgeStorage::Flat(flat) => flat,
+            EdgeStorage::Layered(_) => {
+                return self.materialize_flat().encode_snapshot(generation_id);
+            }
+        };
+        let edge_count = u32::try_from(flat.len())
             .map_err(|_| "edge count exceeds u32::MAX for snapshot encoding".to_string())?;
-        let confidence_mismatches = u32::try_from(self.confidence_mismatches)
+        let confidence_mismatches = u32::try_from(flat.confidence_mismatches)
             .map_err(|_| "confidence mismatch count exceeds u32::MAX".to_string())?;
 
         // Estimate uncompressed capacity to avoid repeated reallocations.
-        let est_strings: usize = self
+        let est_strings: usize = flat
             .text
             .symbols
             .iter()
-            .chain(&self.text.files)
-            .chain(&self.text.kind_labels)
-            .chain(&self.text.resolution_labels)
+            .chain(&flat.text.files)
+            .chain(&flat.text.kind_labels)
+            .chain(&flat.text.resolution_labels)
             .map(|s| s.len() + 4)
             .sum();
-        let est_columns = self.len().saturating_mul(7 * 4);
-        let est_adj = (self.by_source_symbol.offsets.len()
-            + self.by_target_symbol.offsets.len()
-            + self.by_source_file.offsets.len()
-            + self.by_target_file.offsets.len()
-            + self.len().saturating_mul(4))
+        let est_columns = flat.len().saturating_mul(7 * 4);
+        let est_adj = (flat.by_source_symbol.offsets.len()
+            + flat.by_target_symbol.offsets.len()
+            + flat.by_source_file.offsets.len()
+            + flat.by_target_file.offsets.len()
+            + flat.len().saturating_mul(4))
         .saturating_mul(4);
         let mut raw = Vec::with_capacity(24 + est_strings + est_columns + est_adj);
 
@@ -1365,25 +2048,25 @@ impl GenerationEdges {
         raw.extend_from_slice(&edge_count.to_le_bytes());
         raw.extend_from_slice(&confidence_mismatches.to_le_bytes());
 
-        write_string_table(&mut raw, &self.text.symbols)?;
-        write_string_table(&mut raw, &self.text.files)?;
-        write_string_table(&mut raw, &self.text.kind_labels)?;
-        write_string_table(&mut raw, &self.text.resolution_labels)?;
+        write_string_table(&mut raw, &flat.text.symbols)?;
+        write_string_table(&mut raw, &flat.text.files)?;
+        write_string_table(&mut raw, &flat.text.kind_labels)?;
+        write_string_table(&mut raw, &flat.text.resolution_labels)?;
 
-        write_u32_slice(&mut raw, &self.source_symbol);
-        write_u32_slice(&mut raw, &self.target_symbol);
-        write_u32_slice(&mut raw, &self.source_file);
-        write_u32_slice(&mut raw, &self.target_file);
-        write_u32_slice(&mut raw, &self.kind);
-        write_u32_slice(&mut raw, &self.resolution);
-        for &val in &self.confidence {
+        write_u32_slice(&mut raw, &flat.source_symbol);
+        write_u32_slice(&mut raw, &flat.target_symbol);
+        write_u32_slice(&mut raw, &flat.source_file);
+        write_u32_slice(&mut raw, &flat.target_file);
+        write_u32_slice(&mut raw, &flat.kind);
+        write_u32_slice(&mut raw, &flat.resolution);
+        for &val in &flat.confidence {
             raw.extend_from_slice(&val.to_le_bytes());
         }
 
-        write_adjacency(&mut raw, &self.by_source_symbol);
-        write_adjacency(&mut raw, &self.by_target_symbol);
-        write_adjacency(&mut raw, &self.by_source_file);
-        write_adjacency(&mut raw, &self.by_target_file);
+        write_adjacency(&mut raw, &flat.by_source_symbol);
+        write_adjacency(&mut raw, &flat.by_target_symbol);
+        write_adjacency(&mut raw, &flat.by_source_file);
+        write_adjacency(&mut raw, &flat.by_target_file);
 
         if raw.len() > MAX_EDGE_SNAPSHOT_BYTES {
             return Err(format!(
@@ -1555,31 +2238,32 @@ impl GenerationEdges {
         }
 
         Ok(GenerationEdges {
-            text: EdgeText {
-                symbols,
-                symbol_rank,
-                files,
-                kind_labels,
-                kind_values,
-                resolution_labels,
-            },
-            source_symbol,
-            target_symbol,
-            source_file,
-            target_file,
-            kind,
-            resolution,
-            confidence,
-            resolutions,
-            confidence_mismatches: computed_mismatches,
+            storage: EdgeStorage::Flat(FlatGenerationEdges {
+                text: EdgeText {
+                    symbols,
+                    symbol_rank,
+                    files,
+                    kind_labels,
+                    kind_values,
+                    resolution_labels,
+                },
+                source_symbol,
+                target_symbol,
+                source_file,
+                target_file,
+                kind,
+                resolution,
+                confidence,
+                resolutions,
+                confidence_mismatches: computed_mismatches,
+                by_source_symbol,
+                by_target_symbol,
+                by_source_file,
+                by_target_file,
+            }),
             analysis,
             generation: Some(generation_id),
             is_subgraph: false,
-            by_source_symbol,
-            by_target_symbol,
-            by_source_file,
-            by_target_file,
-            empty: Vec::new(),
         })
     }
 
@@ -1664,40 +2348,51 @@ impl GenerationEdges {
         deleted_files: &std::collections::HashSet<&str>,
         replacement_edges: &[PatchEdge<'_>],
     ) -> Result<Self, String> {
-        let old_file_len = self.text.files.len();
+        let flat = match &self.storage {
+            EdgeStorage::Flat(flat) => flat,
+            EdgeStorage::Layered(_) => {
+                return self.materialize_flat().patch_files(
+                    new_gen,
+                    affected_source_files,
+                    deleted_files,
+                    replacement_edges,
+                );
+            }
+        };
+        let old_file_len = flat.text.files.len();
         let mut drop_source = vec![false; old_file_len];
         let mut drop_target = vec![false; old_file_len];
         for path in affected_source_files {
-            if let Ok(rank) = self.text.files.binary_search_by(|s| (**s).cmp(path)) {
+            if let Ok(rank) = flat.text.files.binary_search_by(|s| (**s).cmp(path)) {
                 drop_source[rank] = true;
             }
         }
         for path in deleted_files {
-            if let Ok(rank) = self.text.files.binary_search_by(|s| (**s).cmp(path)) {
+            if let Ok(rank) = flat.text.files.binary_search_by(|s| (**s).cmp(path)) {
                 drop_source[rank] = true;
                 drop_target[rank] = true;
             }
         }
 
         let mut used_files = vec![false; old_file_len];
-        let mut used_symbols = vec![false; self.text.symbols.len()];
-        let mut used_kinds = vec![false; self.text.kind_labels.len()];
-        let mut used_resolutions = vec![false; self.text.resolution_labels.len()];
-        let mut surviving_ids = Vec::with_capacity(self.len());
+        let mut used_symbols = vec![false; flat.text.symbols.len()];
+        let mut used_kinds = vec![false; flat.text.kind_labels.len()];
+        let mut used_resolutions = vec![false; flat.text.resolution_labels.len()];
+        let mut surviving_ids = Vec::with_capacity(flat.len());
 
-        for id in 0..self.len() {
-            let sf = self.source_file[id] as usize;
-            let tf = self.target_file[id] as usize;
+        for id in 0..flat.len() {
+            let sf = flat.source_file[id] as usize;
+            let tf = flat.target_file[id] as usize;
             if drop_source[sf] || drop_target[tf] {
                 continue;
             }
             surviving_ids.push(id as u32);
             used_files[sf] = true;
             used_files[tf] = true;
-            used_symbols[self.source_symbol[id] as usize] = true;
-            used_symbols[self.target_symbol[id] as usize] = true;
-            used_kinds[self.kind[id] as usize] = true;
-            let res = self.resolution[id];
+            used_symbols[flat.source_symbol[id] as usize] = true;
+            used_symbols[flat.target_symbol[id] as usize] = true;
+            used_kinds[flat.kind[id] as usize] = true;
+            let res = flat.resolution[id];
             if res != NO_RESOLUTION {
                 used_resolutions[res as usize] = true;
             }
@@ -1730,13 +2425,13 @@ impl GenerationEdges {
         }
 
         let (files, file_remap) =
-            merge_sorted_string_table(&self.text.files, &used_files, extra_files);
+            merge_sorted_string_table(&flat.text.files, &used_files, extra_files);
         let (symbols, symbol_remap) =
-            merge_sorted_string_table(&self.text.symbols, &used_symbols, extra_symbols);
+            merge_sorted_string_table(&flat.text.symbols, &used_symbols, extra_symbols);
         let (kind_labels, kind_remap) =
-            merge_sorted_string_table(&self.text.kind_labels, &used_kinds, extra_kinds);
+            merge_sorted_string_table(&flat.text.kind_labels, &used_kinds, extra_kinds);
         let (resolution_labels, res_remap) = merge_sorted_string_table(
-            &self.text.resolution_labels,
+            &flat.text.resolution_labels,
             &used_resolutions,
             extra_resolutions,
         );
@@ -1817,14 +2512,14 @@ impl GenerationEdges {
 
         let remap_surviving = |id: u32| -> PatchRow {
             let idx = id as usize;
-            let old_res = self.resolution[idx];
+            let old_res = flat.resolution[idx];
             PatchRow {
-                confidence: self.confidence[idx],
-                source_file: file_remap[self.source_file[idx] as usize],
-                target_file: file_remap[self.target_file[idx] as usize],
-                source_symbol: symbol_remap[self.source_symbol[idx] as usize],
-                target_symbol: symbol_remap[self.target_symbol[idx] as usize],
-                kind: kind_remap[self.kind[idx] as usize],
+                confidence: flat.confidence[idx],
+                source_file: file_remap[flat.source_file[idx] as usize],
+                target_file: file_remap[flat.target_file[idx] as usize],
+                source_symbol: symbol_remap[flat.source_symbol[idx] as usize],
+                target_symbol: symbol_remap[flat.target_symbol[idx] as usize],
+                kind: kind_remap[flat.kind[idx] as usize],
                 resolution: if old_res == NO_RESOLUTION {
                     NO_RESOLUTION
                 } else {
@@ -1902,31 +2597,32 @@ impl GenerationEdges {
         }
 
         Ok(GenerationEdges {
-            text: EdgeText {
-                symbols,
-                symbol_rank,
-                files,
-                kind_labels,
-                kind_values,
-                resolution_labels,
-            },
-            source_symbol,
-            target_symbol,
-            source_file,
-            target_file,
-            kind,
-            resolution,
-            confidence,
-            resolutions,
-            confidence_mismatches,
+            storage: EdgeStorage::Flat(FlatGenerationEdges {
+                text: EdgeText {
+                    symbols,
+                    symbol_rank,
+                    files,
+                    kind_labels,
+                    kind_values,
+                    resolution_labels,
+                },
+                source_symbol,
+                target_symbol,
+                source_file,
+                target_file,
+                kind,
+                resolution,
+                confidence,
+                resolutions,
+                confidence_mismatches,
+                by_source_symbol,
+                by_target_symbol,
+                by_source_file,
+                by_target_file,
+            }),
             analysis: None,
             generation: Some(new_gen),
             is_subgraph: false,
-            by_source_symbol,
-            by_target_symbol,
-            by_source_file,
-            by_target_file,
-            empty: Vec::new(),
         })
     }
 }
@@ -2187,9 +2883,9 @@ mod tests {
             edge("a", "d", "Calls", 0.8),
         ];
         let index = GenerationEdges::build(Arc::new(rows), None).expect("index");
-        assert_eq!(index.from_source_symbol("a"), &[0, 2]);
-        assert_eq!(index.into_target_symbol("b"), &[0, 1]);
-        assert_eq!(index.from_source_symbol("nothing"), &[] as &[u32]);
+        assert_eq!(&*index.from_source_symbol("a"), &[0, 2]);
+        assert_eq!(&*index.into_target_symbol("b"), &[0, 1]);
+        assert_eq!(&*index.from_source_symbol("nothing"), &[] as &[u32]);
     }
 
     #[test]
@@ -2200,8 +2896,8 @@ mod tests {
             edge("a", "a", "Contains", 1.0),
         ];
         let index = GenerationEdges::build(Arc::new(rows), None).expect("index");
-        assert_eq!(index.from_source_symbol("a"), &[0, 1, 2]);
-        assert_eq!(index.into_target_symbol("a"), &[0, 1, 2]);
+        assert_eq!(&*index.from_source_symbol("a"), &[0, 1, 2]);
+        assert_eq!(&*index.into_target_symbol("a"), &[0, 1, 2]);
     }
 
     #[test]
@@ -2528,5 +3224,138 @@ mod tests {
         let decoded = GenerationEdges::decode_snapshot(&patched_blob, 2, None).expect("decode");
         assert_eq!(decoded.len(), 4);
         assert_eq!(decoded.generation(), Some(2));
+    }
+
+    #[test]
+    fn file_edge_lookups_and_layered_overlay_preserve_exact_semantics() {
+        let base_rows = vec![
+            StoredEdge {
+                source_file: "src/a.rs".into(),
+                target_file: "src/b.rs".into(),
+                source_symbol: "src/a.rs::alpha".into(),
+                target_symbol: "src/b.rs::beta".into(),
+                edge_kind: "Calls".into(),
+                confidence: 0.9,
+                resolution: Some("ImportScoped".into()),
+            },
+            StoredEdge {
+                source_file: "src/b.rs".into(),
+                target_file: "src/c.rs".into(),
+                source_symbol: "src/b.rs::beta".into(),
+                target_symbol: "src/c.rs::gamma".into(),
+                edge_kind: "Calls".into(),
+                confidence: 0.85,
+                resolution: Some("UniqueGlobal".into()),
+            },
+            StoredEdge {
+                source_file: "src/c.rs".into(),
+                target_file: "src/d.rs".into(),
+                source_symbol: "src/c.rs::gamma".into(),
+                target_symbol: "src/d.rs::delta".into(),
+                edge_kind: "Imports".into(),
+                confidence: 1.0,
+                resolution: Some("Structural".into()),
+            },
+        ];
+        let base = Arc::new(
+            GenerationEdges::build_with_stored_evidence(Arc::new(base_rows.clone()), None)
+                .expect("base"),
+        );
+
+        // Flat fast path returns Cow::Borrowed for file and symbol lookups.
+        assert!(matches!(
+            base.edges_from_file("src/a.rs"),
+            Cow::Borrowed(&[0])
+        ));
+        assert!(matches!(
+            base.edges_into_file("src/b.rs"),
+            Cow::Borrowed(&[0])
+        ));
+        assert!(matches!(
+            base.edges_into_file("src/missing.rs"),
+            Cow::Borrowed(&[])
+        ));
+        assert_eq!(
+            base.files_in_dir("src"),
+            vec!["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"]
+        );
+
+        // Tombstone edge 1 (src/b.rs::beta -> src/c.rs::gamma) and add a delta edge
+        // leaving src/b.rs::beta -> src/e.rs::epsilon.
+        let mut tombstoned = vec![0u64; base.len().div_ceil(64)];
+        tombstoned[0] |= 1u64 << 1;
+
+        let delta_rows = vec![StoredEdge {
+            source_file: "src/b.rs".into(),
+            target_file: "src/e.rs".into(),
+            source_symbol: "src/b.rs::beta".into(),
+            target_symbol: "src/e.rs::epsilon".into(),
+            edge_kind: "Calls".into(),
+            confidence: 0.9,
+            resolution: Some("ImportScoped".into()),
+        }];
+        let delta = GenerationEdges::build_with_stored_evidence(Arc::new(delta_rows.clone()), None)
+            .expect("delta");
+
+        let layered = GenerationEdges::from_layered(Arc::clone(&base), tombstoned, delta, None)
+            .with_generation(7);
+
+        assert!(Arc::ptr_eq(
+            layered.layered_base().expect("layered base"),
+            &base
+        ));
+        assert_eq!(layered.len(), 3);
+        assert_eq!(layered.generation(), Some(7));
+        assert_eq!(layered.edge_ids().collect::<Vec<_>>(), vec![0, 2, 3]);
+
+        // Untouched symbol/file still returns Cow::Borrowed with zero allocation.
+        assert!(matches!(
+            layered.from_source_symbol("src/a.rs::alpha"),
+            Cow::Borrowed(&[0])
+        ));
+        assert!(matches!(
+            layered.edges_from_file("src/a.rs"),
+            Cow::Borrowed(&[0])
+        ));
+
+        // Tombstoned + replaced symbol yields only the delta virtual ID (3).
+        assert_eq!(&*layered.from_source_symbol("src/b.rs::beta"), &[3]);
+        assert_eq!(
+            &*layered.into_target_symbol("src/c.rs::gamma"),
+            &[] as &[u32]
+        );
+        assert_eq!(&*layered.into_target_symbol("src/e.rs::epsilon"), &[3]);
+        assert_eq!(&*layered.edges_from_file("src/b.rs"), &[3]);
+        assert_eq!(&*layered.edges_into_file("src/e.rs"), &[3]);
+
+        // Compare against flat index built from surviving + delta rows.
+        let mut expected_rows = vec![base_rows[0].clone(), base_rows[2].clone()];
+        expected_rows.extend(delta_rows);
+        let flat = GenerationEdges::build_with_stored_evidence(Arc::new(expected_rows), None)
+            .expect("flat")
+            .with_generation(7);
+
+        assert_eq!(layered.stored_edges(), flat.stored_edges());
+        let layered_out_syms: Vec<&str> = layered.symbols(false).map(|(s, _)| s).collect();
+        let flat_out_syms: Vec<&str> = flat.symbols(false).map(|(s, _)| s).collect();
+        assert_eq!(layered_out_syms, flat_out_syms);
+        let layered_in_syms: Vec<&str> = layered.symbols(true).map(|(s, _)| s).collect();
+        let flat_in_syms: Vec<&str> = flat.symbols(true).map(|(s, _)| s).collect();
+        assert_eq!(layered_in_syms, flat_in_syms);
+        let layered_out_files: Vec<&str> = layered.files(false).map(|(f, _)| f).collect();
+        let flat_out_files: Vec<&str> = flat.files(false).map(|(f, _)| f).collect();
+        assert_eq!(layered_out_files, flat_out_files);
+        let layered_in_files: Vec<&str> = layered.files(true).map(|(f, _)| f).collect();
+        let flat_in_files: Vec<&str> = flat.files(true).map(|(f, _)| f).collect();
+        assert_eq!(layered_in_files, flat_in_files);
+
+        // Symbol rank bijectivity and CSR export on layered index.
+        for rank in 0..layered.symbol_count() as u32 {
+            let sym = layered.symbol_at_rank(rank).expect("symbol at rank");
+            assert_eq!(layered.symbol_rank(sym), Some(rank));
+        }
+        let csr = layered.to_csr_reader().expect("layered csr");
+        assert_eq!(csr.generation(), 7);
+        assert_eq!(csr.edge_count(), 3);
     }
 }

@@ -796,8 +796,8 @@ where
                 &'static str,
                 &'static str,
             )> = Vec::new();
-            for eid in 0..edge_index.len() as u32 {
-                cancel.check_every(eid as usize + 1)?;
+            for (checked, eid) in edge_index.edge_ids().enumerate() {
+                cancel.check_every(checked + 1)?;
                 let kind_label = crate::code_graph::edge_kind_label(edge_index.kind(eid));
                 if !pattern.relationships.iter().any(|k| k == kind_label) {
                     continue;

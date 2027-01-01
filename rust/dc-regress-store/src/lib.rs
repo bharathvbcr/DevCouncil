@@ -777,7 +777,7 @@ impl<'a> StoreGraph<'a> {
                 if distances.get(symbol).is_none_or(|&at| at > depth) {
                     return true;
                 }
-                for &id in edges.into_target_symbol(symbol) {
+                for &id in edges.into_target_symbol(symbol).iter() {
                     let caller = edges.source_symbol(id);
                     if seen.insert(caller) {
                         pending.push(caller);

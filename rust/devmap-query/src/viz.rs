@@ -843,7 +843,7 @@ pub fn build_payload_from_store(
             &'static str,
             &'static str,
         )> = Vec::new();
-        for eid in 0..edge_index.len() as u32 {
+        for eid in edge_index.edge_ids() {
             let kind_label = crate::code_graph::edge_kind_label(edge_index.kind(eid));
             if !SYMBOL_EDGE_KINDS.contains(&kind_label)
                 && (options.symbols || !FILE_EDGE_KINDS.contains(&kind_label))
