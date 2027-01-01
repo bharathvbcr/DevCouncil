@@ -32,6 +32,7 @@ import math
 import os
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -1259,8 +1260,178 @@ def _run_fixture_replay_arm(
         "wall_clock_latency_s": round(elapsed_s, 6),
         "cost_usd": cost_usd,
         "findings_count": len(findings),
+        "provenance": {
+            "provider": "fixture_replay",
+            "endpoint_class": "fixture_replay",
+            "resolved_endpoint": "fixture_replay",
+            "models_used": [],
+            "attested": False,
+        },
         **scored,
     }
+
+
+_COMMIT_RE = re.compile(r"\b([0-9a-f]{7,40}(?:-dirty)?)\b")
+
+
+def _probe_manvi_version(manvi_bin: str, timeout_s: float = 5.0) -> dict[str, Any]:
+    """Probe `manvi version --json` offline without failing the benchmark if absent."""
+    resolved = shutil.which(manvi_bin) if not os.path.sep in manvi_bin else (manvi_bin if os.path.isfile(manvi_bin) else None)
+    base: dict[str, Any] = {
+        "binary": manvi_bin,
+        "resolved_path": os.path.abspath(resolved) if resolved else None,
+        "version": None,
+        "commit": None,
+        "source": "probe",
+        "probe_ok": False,
+    }
+    if not resolved:
+        return base
+    try:
+        proc = subprocess.run(
+            [resolved, "version", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=_isolated_subprocess_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return base
+    if proc.returncode != 0:
+        return base
+    try:
+        data = json.loads(proc.stdout)
+        if isinstance(data, dict):
+            ver = str(data.get("version") or "").strip() or None
+            rev = str(data.get("revision") or "").strip() or None
+            tree = str(data.get("tree_state") or "").strip()
+            if rev and tree == "modified" and not rev.endswith("-dirty"):
+                rev = f"{rev}-dirty"
+            base["version"] = ver
+            base["commit"] = rev
+            base["probe_ok"] = True
+            return base
+    except ValueError:
+        pass
+    first_line = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
+    if first_line:
+        base["version"] = first_line[0].strip()
+        base["probe_ok"] = True
+    return base
+
+
+def _probe_cli_version(
+    binary_path: str,
+    arg_candidates: tuple[tuple[str, ...], ...] = (("--version",), ("version",)),
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Probe a local CLI binary for its version/commit string."""
+    if not binary_path:
+        return {"binary": None, "resolved_path": None, "version": None, "commit": None, "probe_ok": False}
+    resolved = shutil.which(binary_path) if os.path.sep not in binary_path else (binary_path if os.path.isfile(binary_path) else None)
+    info: dict[str, Any] = {
+        "binary": binary_path,
+        "resolved_path": os.path.abspath(resolved) if resolved else None,
+        "version": None,
+        "commit": None,
+        "probe_ok": False,
+    }
+    if not resolved:
+        return info
+    env = _isolated_subprocess_env()
+    for args in arg_candidates:
+        try:
+            proc = subprocess.run([resolved, *args], capture_output=True, text=True, timeout=timeout_s, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        text = (proc.stdout.strip() or proc.stderr.strip()).strip()
+        if proc.returncode == 0 and text:
+            first_line = text.splitlines()[0].strip()
+            info["version"] = first_line
+            m = _COMMIT_RE.search(text)
+            if m:
+                info["commit"] = m.group(1)
+            info["probe_ok"] = True
+            return info
+    return info
+
+
+def _collect_binary_versions(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
+    """Collect probed binary version metadata for Manvi, DevCouncil, DevMap, dcverify, and Lappi-PR."""
+    if args.mode != "live":
+        return {}
+    return {
+        "manvi": _probe_manvi_version(args.manvi_bin),
+        "devcouncil": _probe_cli_version(args.devcouncil_bin, (("version",), ("--version",))),
+        "devmap": _probe_cli_version(args.devmap_bin, (("--version",), ("version",))) if args.devmap_bin else {
+            "binary": None,
+            "resolved_path": None,
+            "version": None,
+            "commit": None,
+            "probe_ok": False,
+        },
+        "dcverify": _probe_cli_version(args.dcverify_bin, (("--version",), ("version",))),
+        "lappi_pr": {
+            "socket": args.lappi_socket or None,
+            "version": None,
+            "commit": None,
+            "backend": None,
+        },
+    }
+
+
+def _extract_manvi_record_provenance(
+    payload: dict[str, Any],
+    *,
+    configured_provider: str,
+    configured_endpoint: str,
+    configured_model: str,
+    configured_context_window: int,
+    binary_versions: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Extract attested Manvi provenance from PRReviewResult JSON."""
+    attestation = payload.get("attestation") if isinstance(payload.get("attestation"), dict) else {}
+    provider_obj = payload.get("provider") if isinstance(payload.get("provider"), dict) else {}
+
+    att_sig = str(attestation.get("signature") or "").strip()
+    att_version = str(attestation.get("manvi_version") or "").strip()
+    att_commit = str(attestation.get("manvi_commit") or "").strip()
+    att_provider = str(attestation.get("provider_name") or "").strip()
+    att_ep_class = str(attestation.get("endpoint_class") or "").strip()
+    att_endpoint = str(attestation.get("resolved_endpoint") or "").strip()
+    att_models = attestation.get("models_used") if isinstance(attestation.get("models_used"), list) else None
+
+    manvi_version = att_version or str(payload.get("manvi_version") or "").strip() or None
+    manvi_commit = att_commit or str(payload.get("manvi_commit") or "").strip() or None
+    provider_name = att_provider or str(provider_obj.get("name") or "").strip() or str(configured_provider or "").strip() or None
+    endpoint_class = att_ep_class or str(provider_obj.get("endpoint_class") or "").strip() or None
+    resolved_endpoint = att_endpoint or str(provider_obj.get("resolved_endpoint") or "").strip() or None
+
+    raw_models = att_models if att_models is not None else provider_obj.get("models_used")
+    models_used = sorted({str(m).strip() for m in (raw_models or []) if str(m).strip()}) if isinstance(raw_models, list) else []
+
+    attested = bool(att_sig and att_version and att_commit and att_endpoint)
+    prov: dict[str, Any] = {
+        "manvi_version": manvi_version,
+        "manvi_commit": manvi_commit,
+        "provider": provider_name,
+        "endpoint_class": endpoint_class,
+        "resolved_endpoint": resolved_endpoint,
+        "models_used": models_used,
+        "attested": attested,
+        "attestation_key_id": str(attestation.get("key_id") or "").strip() or None,
+        "attestation_schema": str(attestation.get("schema") or "").strip() or None,
+        "configured_provider": configured_provider,
+        "configured_endpoint": configured_endpoint if str(configured_provider or "").strip().lower() == "local" else None,
+        "configured_model": configured_model or None,
+        "configured_context_window": configured_context_window if str(configured_provider or "").strip().lower() == "local" else None,
+    }
+    if binary_versions:
+        for tool_key in ("devcouncil", "devmap", "dcverify"):
+            info = binary_versions.get(tool_key)
+            if isinstance(info, dict) and info.get("version"):
+                prov[f"{tool_key}_version"] = info.get("version")
+    return prov
 
 
 def _make_error_record(
@@ -1318,6 +1489,7 @@ def _run_live_manvi(
     devmap_bin: str | None = None,
     dcverify_bin: str | None = None,
     devcouncil_bin: str | None = None,
+    binary_versions: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Invoke live `manvi review --json` inside an isolated sandbox with zero regex fallback."""
     t0 = time.perf_counter()
@@ -1461,6 +1633,14 @@ def _run_live_manvi(
     tokens_used = int(budget.get("input_tokens", 0) or 0) + int(budget.get("output_tokens", 0) or 0)
     review_nano = budget.get("review_nano_usd")
     cost_usd = 0.0 if (budget.get("unpriced") or review_nano is None) else float(review_nano) / 1e9
+    provenance = _extract_manvi_record_provenance(
+        payload,
+        configured_provider=manvi_provider,
+        configured_endpoint=manvi_local_base_url,
+        configured_model=manvi_local_model,
+        configured_context_window=manvi_local_context_window,
+        binary_versions=binary_versions,
+    )
 
     return {
         "arm": arm,
@@ -1483,6 +1663,7 @@ def _run_live_manvi(
         "raw_findings_count": len(adapted) + pre_rejected,
         "findings_count": len(adapted),
         "rejected_finding_details": rejected_details,
+        "provenance": provenance,
         **scored,
     }
 
@@ -1497,6 +1678,7 @@ def _run_live_prgate(
     sandbox_home: Path,
     devmap_bin: str | None = None,
     dcverify_bin: str | None = None,
+    binary_versions: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Invoke live `devcouncil pr-gate --format json` over pinned base/head SHAs."""
     t0 = time.perf_counter()
@@ -1642,6 +1824,18 @@ def _run_live_prgate(
     scored["rejected_findings"] += pre_rejected
     scored["rejection_reasons"] = pre_reasons + list(scored["rejection_reasons"])
 
+    prgate_prov: dict[str, Any] = {
+        "provider": "devcouncil_prgate",
+        "endpoint_class": "local_binary",
+        "resolved_endpoint": "local_binary",
+        "models_used": [],
+        "attested": False,
+        "devcouncil_version": (binary_versions or {}).get("devcouncil", {}).get("version"),
+        "devcouncil_commit": (binary_versions or {}).get("devcouncil", {}).get("commit"),
+        "devmap_version": (binary_versions or {}).get("devmap", {}).get("version"),
+        "dcverify_version": (binary_versions or {}).get("dcverify", {}).get("version"),
+    }
+
     return {
         "arm": "devcouncil_prgate",
         "execution_mode": "live",
@@ -1665,6 +1859,7 @@ def _run_live_prgate(
         "raw_findings_count": len(adapted) + pre_rejected,
         "findings_count": len(adapted),
         "rejected_finding_details": rejected_details,
+        "provenance": prgate_prov,
         **scored,
     }
 
@@ -1898,6 +2093,14 @@ def _run_live_lappi_first_pass(
         "findings_count": len(findings),
         "first_pass_escalated": escalated,
         "first_pass_missed": first_pass_missed,
+        "provenance": {
+            "provider": "lappi-pr",
+            "endpoint_class": "loopback",
+            "resolved_endpoint": lappi_socket or "lappi-pr",
+            "models_used": ["lappi-pr"],
+            "lappi_socket": lappi_socket or None,
+            "attested": False,
+        },
         **scored,
     }
     return rec, escalated
@@ -1920,6 +2123,7 @@ def _run_live_lappi_plus_manvi(
     devmap_bin: str | None = None,
     dcverify_bin: str | None = None,
     devcouncil_bin: str | None = None,
+    binary_versions: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run Lappi-PR first pass; escalate to live `manvi_full` only when Lappi does not clear the PR."""
     lappi_rec, escalated = _run_live_lappi_first_pass(
@@ -1954,12 +2158,15 @@ def _run_live_lappi_plus_manvi(
         devmap_bin=devmap_bin,
         dcverify_bin=dcverify_bin,
         devcouncil_bin=devcouncil_bin,
+        binary_versions=binary_versions,
     )
     manvi_rec["wall_clock_latency_s"] = round(
         float(lappi_rec["wall_clock_latency_s"]) + float(manvi_rec["wall_clock_latency_s"]), 6
     )
     manvi_rec["first_pass_escalated"] = True
     manvi_rec["first_pass_missed"] = False
+    if isinstance(manvi_rec.get("provenance"), dict):
+        manvi_rec["provenance"]["lappi_socket"] = lappi_socket or None
     return manvi_rec
 
 
@@ -1972,6 +2179,7 @@ def _run_live_dcverify(
     timeout_s: float,
     worktree_dir: Path | None = None,
     sandbox_home: Path | None = None,
+    binary_versions: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Invoke live `dcverify check` subprocess and classify timeouts/infra failures explicitly.
 
@@ -2094,6 +2302,15 @@ def _run_live_dcverify(
         "wall_clock_latency_s": round(elapsed_s, 6),
         "cost_usd": 0.0,
         "findings_count": len(adapted),
+        "provenance": {
+            "provider": "devcouncil_dcverify",
+            "endpoint_class": "local_binary",
+            "resolved_endpoint": "local_binary",
+            "models_used": [],
+            "attested": False,
+            "dcverify_version": (binary_versions or {}).get("dcverify", {}).get("version"),
+            "dcverify_commit": (binary_versions or {}).get("dcverify", {}).get("commit"),
+        },
         **scored,
     }
 
@@ -2481,7 +2698,133 @@ def summarize_arm(
     if unverified_reason is not None:
         summary_out["unverified_reason"] = unverified_reason
         summary_out["validity_failures"] = validity_failures
+    arm_prov = _aggregate_arm_provenance(usable)
+    if arm_prov is not None:
+        summary_out["provenance"] = arm_prov
     return summary_out
+
+
+def _aggregate_arm_provenance(usable_rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Aggregate per-record provenance for a summarized arm."""
+    provs = [r["provenance"] for r in usable_rows if isinstance(r.get("provenance"), dict)]
+    if not provs:
+        return None
+    providers = sorted({str(p["provider"]).strip() for p in provs if p.get("provider")})
+    ep_classes = sorted({str(p["endpoint_class"]).strip() for p in provs if p.get("endpoint_class")})
+    endpoints = sorted({str(p["resolved_endpoint"]).strip() for p in provs if p.get("resolved_endpoint")})
+    commits = sorted({str(p["manvi_commit"]).strip() for p in provs if p.get("manvi_commit")})
+    versions = sorted({str(p["manvi_version"]).strip() for p in provs if p.get("manvi_version")})
+    model_sets = sorted(
+        {
+            tuple(sorted({str(m).strip() for m in (p.get("models_used") or []) if str(m).strip()}))
+            for p in provs
+        }
+    )
+    all_models = sorted({m for ms in model_sets for m in ms})
+    attested_count = sum(1 for p in provs if p.get("attested") is True)
+    return {
+        "provider": providers[0] if len(providers) == 1 else (providers if providers else None),
+        "endpoint_class": ep_classes[0] if len(ep_classes) == 1 else (ep_classes if ep_classes else None),
+        "resolved_endpoint": endpoints[0] if len(endpoints) == 1 else (endpoints if endpoints else None),
+        "models_used": all_models,
+        "manvi_version": versions[0] if len(versions) == 1 else (versions if versions else None),
+        "manvi_commit": commits[0] if len(commits) == 1 else (commits if commits else None),
+        "attested": attested_count == len(provs) and attested_count > 0,
+        "attested_records": attested_count,
+        "unattested_records": len(provs) - attested_count,
+        "mixed_endpoints": len(endpoints) > 1,
+        "mixed_models": len(model_sets) > 1,
+        "mixed_commits": len(commits) > 1,
+    }
+
+
+def _build_run_provenance(
+    args: argparse.Namespace,
+    records: list[dict[str, Any]],
+    binary_versions: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build top-level run provenance for summary.json from attested records and probed binaries."""
+    manvi_arms = {
+        "manvi_work_review_pr",
+        "manvi_full",
+        "manvi_no_devmap",
+        "manvi_no_devcouncil",
+        "manvi_bare_llm",
+        "lappi_pr_plus_manvi_full",
+    }
+    manvi_rows = [
+        r for r in records
+        if r.get("arm") in manvi_arms
+        and r.get("status") == "ok"
+        and isinstance(r.get("provenance"), dict)
+    ]
+
+    manvi_prov: dict[str, Any] | None = None
+    binaries_out: dict[str, dict[str, Any]] = {}
+    for name, info in binary_versions.items():
+        binaries_out[name] = {
+            "version": info.get("version"),
+            "commit": info.get("commit"),
+            **({"source": info.get("source")} if info.get("source") else {}),
+            **({"socket": info.get("socket")} if "socket" in info else {}),
+            **({"backend": info.get("backend")} if "backend" in info else {}),
+        }
+
+    if args.mode == "live":
+        if manvi_rows:
+            agg = _aggregate_arm_provenance(manvi_rows) or {}
+            manvi_prov = {
+                "provider": agg.get("provider"),
+                "endpoint_class": agg.get("endpoint_class"),
+                "resolved_endpoint": agg.get("resolved_endpoint"),
+                "models_used": agg.get("models_used") or [],
+                "manvi_version": agg.get("manvi_version"),
+                "manvi_commit": agg.get("manvi_commit"),
+                "attested": bool(agg.get("attested")),
+                "attested_records": int(agg.get("attested_records", 0)),
+                "unattested_records": int(agg.get("unattested_records", 0)),
+                "mixed_endpoints": bool(agg.get("mixed_endpoints")),
+                "mixed_models": bool(agg.get("mixed_models")),
+                "mixed_commits": bool(agg.get("mixed_commits")),
+                "configured_provider": args.manvi_provider,
+                "configured_endpoint": args.manvi_local_base_url if str(args.manvi_provider).strip().lower() == "local" else None,
+                "configured_model": args.manvi_local_model or None,
+                "configured_context_window": args.manvi_local_context_window if str(args.manvi_provider).strip().lower() == "local" else None,
+            }
+            if isinstance(agg.get("manvi_version"), str) or isinstance(agg.get("manvi_commit"), str):
+                binaries_out["manvi"] = {
+                    "version": agg.get("manvi_version") if isinstance(agg.get("manvi_version"), str) else binaries_out.get("manvi", {}).get("version"),
+                    "commit": agg.get("manvi_commit") if isinstance(agg.get("manvi_commit"), str) else binaries_out.get("manvi", {}).get("commit"),
+                    "source": "attestation" if agg.get("attested") else "result",
+                }
+        else:
+            probed_manvi = binary_versions.get("manvi") or {}
+            is_local = str(args.manvi_provider or "").strip().lower() == "local"
+            manvi_prov = {
+                "provider": args.manvi_provider,
+                "endpoint_class": "loopback" if is_local else None,
+                "resolved_endpoint": args.manvi_local_base_url.rstrip("/") if is_local and args.manvi_local_base_url else None,
+                "models_used": [args.manvi_local_model] if args.manvi_local_model else [],
+                "manvi_version": probed_manvi.get("version"),
+                "manvi_commit": probed_manvi.get("commit"),
+                "attested": False,
+                "attested_records": 0,
+                "unattested_records": 0,
+                "mixed_endpoints": False,
+                "mixed_models": False,
+                "mixed_commits": False,
+                "configured_provider": args.manvi_provider,
+                "configured_endpoint": args.manvi_local_base_url if is_local else None,
+                "configured_model": args.manvi_local_model or None,
+                "configured_context_window": args.manvi_local_context_window if is_local else None,
+            }
+
+    return {
+        "provenance_schema_version": 1,
+        "execution_mode": args.mode,
+        "manvi": manvi_prov,
+        "binaries": binaries_out,
+    }
 
 
 _DELTA_METRICS = (
@@ -2663,6 +3006,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional baseline summary.json for paired delta regression gating",
     )
+    parser.add_argument(
+        "--allow-legacy-baseline",
+        action="store_true",
+        help="Allow --baseline against legacy summaries lacking provenance metadata",
+    )
+    parser.add_argument(
+        "--allow-provenance-mismatch",
+        action="store_true",
+        help="Allow --baseline despite provider/model/endpoint/attestation provenance mismatch",
+    )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output directory for records.json & summary.json")
     return parser.parse_args(argv)
 
@@ -2676,6 +3029,7 @@ def _dispatch_live_arm(
     diff_text: str,
     rep: int,
     sandbox_home: Path,
+    binary_versions: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one local or ablation arm in live mode with ZERO regex fallback."""
     if arm in ("manvi_work_review_pr", "manvi_full"):
@@ -2697,6 +3051,7 @@ def _dispatch_live_arm(
             devmap_bin=args.devmap_bin or None,
             dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
             devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            binary_versions=binary_versions,
         )
     if arm == "manvi_no_devmap":
         return _run_live_manvi(
@@ -2717,6 +3072,7 @@ def _dispatch_live_arm(
             devmap_bin=args.devmap_bin or None,
             dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
             devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            binary_versions=binary_versions,
         )
     if arm == "manvi_no_devcouncil":
         return _run_live_manvi(
@@ -2737,6 +3093,7 @@ def _dispatch_live_arm(
             devmap_bin=args.devmap_bin or None,
             dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
             devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            binary_versions=binary_versions,
         )
     if arm == "manvi_bare_llm":
         return _run_live_manvi(
@@ -2757,6 +3114,7 @@ def _dispatch_live_arm(
             devmap_bin=args.devmap_bin or None,
             dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
             devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            binary_versions=binary_versions,
         )
     if arm == "devcouncil_prgate":
         return _run_live_prgate(
@@ -2769,6 +3127,7 @@ def _dispatch_live_arm(
             sandbox_home=sandbox_home,
             devmap_bin=args.devmap_bin or None,
             dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+            binary_versions=binary_versions,
         )
     if arm == "devcouncil_dcverify":
         return _run_live_dcverify(
@@ -2780,6 +3139,7 @@ def _dispatch_live_arm(
             timeout_s=args.timeout,
             worktree_dir=worktree_dir,
             sandbox_home=sandbox_home,
+            binary_versions=binary_versions,
         )
     if arm == "lappi_pr_first_pass":
         rec, _ = _run_live_lappi_first_pass(
@@ -2810,6 +3170,7 @@ def _dispatch_live_arm(
             devmap_bin=args.devmap_bin or None,
             dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
             devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
+            binary_versions=binary_versions,
         )
     return _make_error_record(
         arm=arm,
@@ -2848,6 +3209,7 @@ def main(argv: list[str] | None = None) -> int:
 
     schema_version = int(manifest.get("schema_version", 1))
     cases = manifest["cases"]
+    binary_versions = _collect_binary_versions(args)
     records: list[dict[str, Any]] = []
 
     for rep in range(args.repeats):
@@ -2920,6 +3282,7 @@ def main(argv: list[str] | None = None) -> int:
                                 diff_text=diff_text,
                                 rep=rep,
                                 sandbox_home=sandbox_home,
+                                binary_versions=binary_versions,
                             )
                         records.append(rec)
             else:
@@ -2969,23 +3332,14 @@ def main(argv: list[str] | None = None) -> int:
         for arm in requested_arms
     }
 
-    paired_deltas: dict[str, Any] = {}
-    if args.baseline is not None:
-        baseline_summary = json.loads(args.baseline.resolve().read_text(encoding="utf-8"))
-        paired_deltas = compute_paired_deltas(
-            arm_summaries,
-            baseline_summary.get("arms", {}),
-            n_boot=args.n_boot,
-            rng_seed=args.seed,
-        )
-
     ablation_lifts = compute_ablation_lifts(
         arm_summaries,
         n_boot=args.n_boot,
         rng_seed=args.seed,
     )
+    run_provenance = _build_run_provenance(args, records, binary_versions)
 
-    summary = {
+    summary: dict[str, Any] = {
         "schema_version": schema_version,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "corpus_version": manifest["corpus_version"],
@@ -2995,10 +3349,38 @@ def main(argv: list[str] | None = None) -> int:
         "seed": args.seed,
         "n_boot": args.n_boot,
         "execution_mode": args.mode,
+        "provenance": run_provenance,
         "arms": arm_summaries,
         "ablation_lifts": ablation_lifts,
-        "paired_deltas_vs_baseline": paired_deltas,
+        "paired_deltas_vs_baseline": {},
     }
+
+    if args.baseline is not None:
+        try:
+            from benchmarks import compare_pr_review_runs  # type: ignore[import-not-found]
+        except ImportError:
+            import compare_pr_review_runs  # type: ignore[import-not-found]
+
+        baseline_summary = json.loads(args.baseline.resolve().read_text(encoding="utf-8"))
+        comparison = compare_pr_review_runs.compare_summaries(
+            baseline_summary,
+            summary,
+            n_boot=args.n_boot,
+            rng_seed=args.seed,
+            allow_legacy_baseline=args.allow_legacy_baseline,
+            allow_provenance_mismatch=args.allow_provenance_mismatch,
+            raise_on_incompatible=False,
+        )
+        if not comparison["compatible"]:
+            sys.stderr.write(compare_pr_review_runs.format_comparison_text(comparison) + "\n")
+            return 2
+        summary["paired_deltas_vs_baseline"] = comparison["arms"]
+        summary["baseline_comparison"] = {
+            "compatible": comparison["compatible"],
+            "warnings": comparison["warnings"],
+            "overrides_applied": comparison["overrides_applied"],
+            "binary_version_diffs": comparison["binary_version_diffs"],
+        }
 
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
