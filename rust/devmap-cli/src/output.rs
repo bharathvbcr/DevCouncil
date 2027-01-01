@@ -154,9 +154,6 @@ pub(crate) fn open_for_read(cli: &Cli) -> anyhow::Result<ReadStore> {
 
 /// [`open_for_read`], for a command that asks one graph question and exits: the
 /// edges it needs are read by index rather than by decoding all of them.
-///
-/// Not for `ask --evidence`, which decodes the edges anyway for the calls
-/// between its hits.
 pub(crate) fn open_for_one_question(cli: &Cli) -> anyhow::Result<ReadStore> {
     let store = open_for_read(cli)?;
     match &store {

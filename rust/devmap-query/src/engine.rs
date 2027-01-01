@@ -7088,20 +7088,85 @@ path, or `file::symbol` for both `from` and `to`"
                 &test_cell,
             )?;
             let no_tests = std::collections::HashSet::new();
-            let (edges, test_symbols) = if response.items.is_empty() {
-                (None, &no_tests)
+            let mut owned_edges: Option<GenerationEdges> = None;
+            let mut cached_edges: Option<std::sync::Arc<GenerationEdges>> = None;
+            let mut precomputed_starts: Option<Vec<Vec<(String, String)>>> = None;
+            let mut scoped_hit_tests: Option<std::collections::HashSet<String>> = None;
+            let mut use_scoped_test_symbols = false;
+
+            if !response.items.is_empty() {
+                match self.cold_edge_readiness()? {
+                    devmap_store::ColdEdgeReadiness::NoGeneration => {}
+                    devmap_store::ColdEdgeReadiness::Cached(generation, edges) => {
+                        cached_edges = Some(edges);
+                        if test_cell.get().is_none()
+                            && self.stacked.is_none_or(|s| !s.has_delta_changes())
+                        {
+                            scoped_hit_tests = Some(self.scoped_test_symbols_for_hits(
+                                generation,
+                                &response.items,
+                                &qualified,
+                            )?);
+                            use_scoped_test_symbols = true;
+                        }
+                    }
+                    devmap_store::ColdEdgeReadiness::Indexed {
+                        generation,
+                        analysis,
+                    } => {
+                        let hit_tests = if test_cell.get().is_none() {
+                            let syms = self.scoped_test_symbols_for_hits(
+                                generation,
+                                &response.items,
+                                &qualified,
+                            )?;
+                            scoped_hit_tests = Some(syms);
+                            scoped_hit_tests.as_ref().unwrap()
+                        } else {
+                            self.test_symbols_once(&test_cell)?
+                        };
+                        let targets =
+                            Self::evidence_impl_targets(&response.items, &qualified, hit_tests);
+                        if let Some(sub) = self.build_cold_subgraph_for_evidence(
+                            generation,
+                            analysis,
+                            &targets,
+                            &qualified,
+                            min_confidence,
+                        )? {
+                            owned_edges = Some(sub.index);
+                            precomputed_starts = Some(sub.inbound_starts);
+                            use_scoped_test_symbols = test_cell.get().is_none();
+                        } else {
+                            // Frontier reached TRAVERSAL_MAX_NODES: fall back to
+                            // full generation_edges() and latest_test_entry_symbols().
+                            scoped_hit_tests = None;
+                            cached_edges = self.generation_edges()?;
+                        }
+                    }
+                    devmap_store::ColdEdgeReadiness::Fallback => {
+                        cached_edges = self.generation_edges()?;
+                    }
+                }
+            }
+
+            let edges: Option<&GenerationEdges> = owned_edges.as_ref().or(cached_edges.as_deref());
+            let test_symbols: &std::collections::HashSet<String> = if response.items.is_empty() {
+                &no_tests
+            } else if let Some(ref scoped) = scoped_hit_tests {
+                scoped
             } else {
-                (
-                    self.generation_edges()?,
-                    self.test_symbols_once(&test_cell)?,
-                )
+                self.test_symbols_once(&test_cell)?
             };
-            let (related_tests, coverage_gap, outside_scope) = match edges.as_deref() {
+
+            let (related_tests, coverage_gap, outside_scope) = match edges {
                 Some(edges) => self.evidence_related_tests(
                     edges,
                     &response,
                     &qualified,
                     test_symbols,
+                    use_scoped_test_symbols,
+                    precomputed_starts,
                     test_budget,
                     min_confidence,
                     resolved.as_ref(),
@@ -7112,7 +7177,7 @@ path, or `file::symbol` for both `from` and `to`"
             // `called_by` — so its gap does too: the walk above asked about the
             // callers it could not follow, and this asks about the calls inside the
             // hits themselves.
-            let callee_gap = match edges.as_deref() {
+            let callee_gap = match edges {
                 Some(edges) => {
                     let hits: BTreeSet<(String, String)> = response
                         .items
@@ -7132,7 +7197,7 @@ path, or `file::symbol` for both `from` and `to`"
             let mut pack = crate::evidence::assemble(
                 response,
                 &qualified,
-                edges.as_deref(),
+                edges,
                 min_confidence,
                 test_symbols,
                 related_tests,
@@ -7166,6 +7231,41 @@ path, or `file::symbol` for both `from` and `to`"
     /// counted: the third value is how many distinct such files there were.
     /// The walk itself is not scoped — a test in scope that reaches a hit
     /// through code outside it is still found.
+    fn scoped_test_symbols_for_hits(
+        &self,
+        generation: u32,
+        items: &[SymbolHit],
+        qualified: &[String],
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
+        let mut paths: Vec<&str> = items
+            .iter()
+            .zip(qualified)
+            .flat_map(|(hit, name)| {
+                std::iter::once(hit.file_path.as_str()).chain(Store::files_a_name_can_be_in(name))
+            })
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(self
+            .store
+            .test_entry_symbols_for_paths_in_generation(generation, &paths)?)
+    }
+
+    fn evidence_impl_targets(
+        items: &[SymbolHit],
+        qualified: &[String],
+        test_symbols: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        let mut targets: Vec<String> = Vec::new();
+        for (hit, name) in items.iter().zip(qualified) {
+            let is_test = is_test_path(&hit.file_path) || test_symbols.contains(name);
+            if !is_test && targets.len() < MAX_NEIGHBOR_TARGETS && !targets.contains(name) {
+                targets.push(name.clone());
+            }
+        }
+        targets
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn evidence_related_tests(
         &self,
@@ -7173,30 +7273,67 @@ path, or `file::symbol` for both `from` and `to`"
         response: &Response<SymbolHit>,
         qualified: &[String],
         test_symbols: &std::collections::HashSet<String>,
+        use_scoped_test_symbols: bool,
+        precomputed_starts: Option<Vec<Vec<(String, String)>>>,
         token_budget: u32,
         min_confidence: f32,
         scope: Option<&crate::scope::ResolvedScope>,
     ) -> anyhow::Result<(Response<AffectedTest>, Option<String>, u32)> {
-        let mut targets: Vec<String> = Vec::new();
-        let mut hits: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for (hit, name) in response.items.iter().zip(qualified) {
-            hits.insert((hit.file_path.as_str(), name.as_str()));
-            let is_test = is_test_path(&hit.file_path) || test_symbols.contains(name);
-            if !is_test && targets.len() < MAX_NEIGHBOR_TARGETS && !targets.contains(name) {
-                targets.push(name.clone());
-            }
-        }
+        let targets = Self::evidence_impl_targets(&response.items, qualified, test_symbols);
+        let hits: BTreeSet<(&str, &str)> = response
+            .items
+            .iter()
+            .zip(qualified)
+            .map(|(hit, name)| (hit.file_path.as_str(), name.as_str()))
+            .collect();
         if targets.is_empty() {
             return Ok((budget_take(Vec::new(), token_budget, |_| 0), None, 0));
         }
-        let walk = self.blast_walk(edges, &targets, EVIDENCE_TEST_DEPTH, min_confidence)?;
+        let summary = self.generation_summary(edges.generation())?;
+        let walk = self.blast_walk_with_summary(
+            edges,
+            &targets,
+            EVIDENCE_TEST_DEPTH,
+            min_confidence,
+            summary.as_deref(),
+            precomputed_starts,
+        )?;
+        let walk_test_symbols: Option<std::collections::HashSet<String>> =
+            if use_scoped_test_symbols {
+                if let Some(edge_gen) = edges.generation() {
+                    let mut walk_paths: Vec<&str> = walk
+                        .bands
+                        .iter()
+                        .flat_map(|band| band.members.iter())
+                        .filter(|(_, file)| !is_test_path(file))
+                        .flat_map(|(symbol, file)| {
+                            std::iter::once(file.as_str())
+                                .chain(Store::files_a_name_can_be_in(symbol))
+                        })
+                        .collect();
+                    walk_paths.sort_unstable();
+                    walk_paths.dedup();
+                    Some(
+                        self.store
+                            .test_entry_symbols_for_paths_in_generation(edge_gen, &walk_paths)?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         // Seeds are implementation hits by construction, so only the bands can
         // hold a test.
         let mut nearest: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
         let mut outside_scope: BTreeSet<&str> = BTreeSet::new();
         for band in &walk.bands {
             for (symbol, file) in &band.members {
-                let is_test = is_test_path(file) || test_symbols.contains(symbol);
+                let is_test = is_test_path(file)
+                    || test_symbols.contains(symbol)
+                    || walk_test_symbols
+                        .as_ref()
+                        .is_some_and(|syms| syms.contains(symbol));
                 if !is_test || hits.contains(&(file.as_str(), symbol.as_str())) {
                     continue;
                 }
@@ -7417,6 +7554,7 @@ path, or `file::symbol` for both `from` and `to`"
         }
 
         self.cancel.check()?;
+        let generation = page.generation;
         let repo_root = page.repo_root.clone();
 
         // Evaluate `dc-grep::ranked_search` outcome and apply scope + freshness
@@ -7527,7 +7665,32 @@ path, or `file::symbol` for both `from` and `to`"
         // `ask` keeps fused score order and needs no test set.
         let (ordered, ranked_files) = match shape {
             crate::ask::AskShape::Evidence => {
-                let test_symbols = self.test_symbols_once(test_cell)?;
+                let scoped_test_symbols_owned: Option<std::collections::HashSet<String>> =
+                    if test_cell.get().is_none()
+                        && self.stacked.is_none_or(|s| !s.has_delta_changes())
+                    {
+                        let mut candidate_paths: Vec<&str> = symbols
+                            .iter()
+                            .flat_map(|sym| {
+                                std::iter::once(sym.path.as_str())
+                                    .chain(Store::files_a_name_can_be_in(&sym.qualified_name))
+                            })
+                            .collect();
+                        candidate_paths.sort_unstable();
+                        candidate_paths.dedup();
+                        Some(self.store.test_entry_symbols_for_paths_in_generation(
+                            generation,
+                            &candidate_paths,
+                        )?)
+                    } else {
+                        None
+                    };
+                let test_symbols: &std::collections::HashSet<String> =
+                    if let Some(ref scoped) = scoped_test_symbols_owned {
+                        scoped
+                    } else {
+                        self.test_symbols_once(test_cell)?
+                    };
                 let ordered = crate::ask::implementation_first(&symbols, ordered, test_symbols);
                 let ranked_files = crate::evidence::build_ranked_files(
                     &symbols,

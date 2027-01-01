@@ -37,6 +37,11 @@ pub(super) struct ColdExploreSubgraph {
     pub outbound_starts: Vec<Vec<(String, String)>>,
 }
 
+pub(super) struct ColdEvidenceSubgraph {
+    pub index: GenerationEdges,
+    pub inbound_starts: Vec<Vec<(String, String)>>,
+}
+
 impl<'a> StoreQueryEngine<'a> {
     /// Check whether a cold query on this engine can use indexed SQLite
     /// `edge_facts` lookups without decoding `generation_edge_snapshots`.
@@ -274,6 +279,80 @@ impl<'a> StoreQueryEngine<'a> {
             index,
             inbound_starts,
             outbound_starts,
+        }))
+    }
+
+    /// Resolve inbound starts for implementation `targets` and build a compact
+    /// local `GenerationEdges` for a cold `ask --evidence` query:
+    /// - inbound BFS up to [`super::hits::EVIDENCE_TEST_DEPTH`] for
+    ///   `evidence_related_tests`, and
+    /// - outbound `Calls` edges from `hit_symbols` for `crate::evidence::relate`.
+    ///
+    /// Returns `Ok(None)` when the inbound frontier reaches
+    /// `TRAVERSAL_MAX_NODES`, signalling the caller to fall back to
+    /// `generation_edges()`.
+    pub(super) fn build_cold_subgraph_for_evidence(
+        &self,
+        generation: u32,
+        analysis: Option<AnalysisDisclosure>,
+        targets: &[String],
+        hit_symbols: &[String],
+        min_confidence: f32,
+    ) -> anyhow::Result<Option<ColdEvidenceSubgraph>> {
+        let mut inbound_starts = Vec::with_capacity(targets.len());
+        let in_edges = if targets.is_empty() {
+            Vec::new()
+        } else {
+            let repo_root = self.latest_repo_root()?;
+            let normalized: Vec<String> = targets
+                .iter()
+                .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+                .collect();
+            let paths = self.store.all_paths()?;
+            for norm in &normalized {
+                self.cancel.check()?;
+                inbound_starts.push(self.resolve_starts_from_store(
+                    generation,
+                    norm.trim(),
+                    true,
+                    min_confidence,
+                    &paths,
+                )?);
+            }
+            let in_seeds: Vec<String> = inbound_starts
+                .iter()
+                .flat_map(|starts| starts.iter().map(|(s, _)| s.clone()))
+                .collect();
+            let Some(edges) = self.expand_frontier_from_store(
+                generation,
+                &in_seeds,
+                true,
+                min_confidence,
+                super::hits::EVIDENCE_TEST_DEPTH,
+                false,
+            )?
+            else {
+                return Ok(None);
+            };
+            edges
+        };
+
+        let mut unique_hits: Vec<&str> = hit_symbols.iter().map(String::as_str).collect();
+        unique_hits.sort_unstable();
+        unique_hits.dedup();
+        let hit_edges = self.store.numbered_edges_for_symbols_in_generation(
+            generation,
+            &unique_hits,
+            SymbolEdgeSide::Outbound,
+            min_confidence,
+            Some("Calls"),
+        )?;
+
+        let merged = merge_edges([in_edges, hit_edges, Vec::new()]);
+        let index = GenerationEdges::from_stored_subgraph(generation, &merged, analysis)?;
+        Ok(Some(ColdEvidenceSubgraph {
+            index,
+            inbound_starts,
         }))
     }
 
