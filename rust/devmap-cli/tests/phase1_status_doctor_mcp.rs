@@ -27,8 +27,21 @@ fn devmap() -> PathBuf {
 fn run(root: &Path, args: &[&str]) -> Output {
     Command::new(devmap())
         .args(args)
+        .env_remove("DEVMAP_MCP_ANSWERS")
         .current_dir(root)
         .output()
+        .unwrap_or_else(|e| panic!("devmap {args:?}: {e}"))
+}
+
+fn run_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(devmap());
+    cmd.args(args)
+        .env_remove("DEVMAP_MCP_ANSWERS")
+        .current_dir(root);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.output()
         .unwrap_or_else(|e| panic!("devmap {args:?}: {e}"))
 }
 
@@ -101,6 +114,66 @@ fn mcp_print_config_omits_db_by_default_and_uses_absolute_command() {
         payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
         json!("core"),
         "mcp --print-config must emit DEVMAP_MCP_TOOLS=core by default: {payload}"
+    );
+    assert!(
+        payload["mcpServers"]["devmap"]["env"]
+            .get("DEVMAP_MCP_ANSWERS")
+            .is_none(),
+        "mcp --print-config must omit DEVMAP_MCP_ANSWERS by default: {payload}"
+    );
+}
+
+#[test]
+fn mcp_print_config_emits_full_answers_when_flag_requested() {
+    let root = scratch("mcp-print-answers-full");
+    let out = run(
+        &root,
+        &["--json", "mcp", "--answers", "full", "--print-config"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = one_json(&out, "mcp --answers full --print-config");
+    let args = payload["mcpServers"]["devmap"]["args"]
+        .as_array()
+        .expect("args");
+    assert_eq!(args, &vec![json!("mcp")], "{payload}");
+    assert_eq!(
+        payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
+        json!("core"),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_ANSWERS"],
+        json!("full"),
+        "mcp --answers full --print-config must emit DEVMAP_MCP_ANSWERS=full: {payload}"
+    );
+}
+
+#[test]
+fn mcp_print_config_emits_full_answers_from_env() {
+    let root = scratch("mcp-print-answers-env");
+    let out = run_with_env(
+        &root,
+        &["--json", "mcp", "--print-config"],
+        &[("DEVMAP_MCP_ANSWERS", "full")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = one_json(&out, "DEVMAP_MCP_ANSWERS=full mcp --print-config");
+    let args = payload["mcpServers"]["devmap"]["args"]
+        .as_array()
+        .expect("args");
+    assert_eq!(args, &vec![json!("mcp")], "{payload}");
+    assert_eq!(
+        payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_ANSWERS"],
+        json!("full"),
+        "DEVMAP_MCP_ANSWERS=full must be forwarded in env: {payload}"
     );
 }
 
@@ -311,6 +384,8 @@ fn mcp_print_config_http_ignores_stdio_flags() {
             "--http",
             "127.0.0.1:8080",
             "--workspace-tools",
+            "--answers",
+            "full",
             "--print-config",
         ],
     );
