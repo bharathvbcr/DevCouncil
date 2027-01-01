@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "updated_date": "2026-12-25",
+  "updated_date": "2027-01-01",
   "tools": [
     {
       "id": "devmap",
@@ -177,22 +177,22 @@
       "tool_id": "devmap",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "39 native MCP tools in the read-only catalog, 11 of them in the core set; `devmap mcp` serves the core set by default and all 39 with `--tools all` ([flag source](https://github.com/bharathvbcr/DevCouncil/blob/fd3b27d139840fd33878d870a54e24cf9e1f2368/rust/devmap-cli/src/commands/mcp.rs))",
-      "pinned_version": "fd3b27d139840fd33878d870a54e24cf9e1f2368",
-      "verified_date": "2026-12-25",
+      "summary": "39 native MCP tools served via devmap mcp over stdio",
+      "pinned_version": "0.2.5",
+      "verified_date": "2027-01-01",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/bharathvbcr/DevCouncil/blob/fd3b27d139840fd33878d870a54e24cf9e1f2368/docs/cli-reference.md"
+      "source_ref": "docs/STACK.md"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native devmap binary; 1,754 MiB cold peak RSS on DevCouncil (4,955 files, measured before store schema 49), rising with repository size: the previous store layout took 52 MiB on an 846-file fixture",
+      "summary": "Single native devmap binary; 1,109 MiB cold peak RSS on DevCouncil (schema 49); ahead of DevMap in this run: Graphify 671 MiB",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-24",
+      "verified_date": "2027-01-01",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261224-parity-refresh/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261224-parity-refresh/summary.json"
+      "source_ref": "benchmarks/results/competition/20270101-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20270101-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
