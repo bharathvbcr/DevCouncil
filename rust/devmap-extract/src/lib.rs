@@ -184,7 +184,9 @@ pub use paths::{
 };
 pub use swifttargets::SwiftTarget;
 #[cfg(feature = "parse")]
-pub use treesitter::{extract_treesitter, linked_grammar_count, linked_grammar_keys};
+pub use treesitter::{
+    extract_treesitter, linked_grammar_count, linked_grammar_keys, restamp_declaration_hashes,
+};
 
 pub struct FileRef<'a> {
     pub path: &'a str,

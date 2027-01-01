@@ -257,6 +257,38 @@ pub fn extract_treesitter(path: &str, lang: &str, source: &str) -> Extraction {
     extract_treesitter_with_budget(path, lang, source, DEFAULT_PARSE_BUDGET)
 }
 
+/// Populates in-memory `declaration_hash` fields on a deserialized [`Extraction`]
+/// (whose `declaration_hash` is `#[serde(skip_serializing)]`) by parsing only the
+/// syntax tree and running `clonesig::stamp_declaration_hashes`, skipping full
+/// symbol/call/import/clone extraction.
+pub fn restamp_declaration_hashes(source: &str, extraction: &mut Extraction) {
+    if !matches!(extraction.engine, ExtractionEngine::TreeSitter { .. })
+        || extraction.symbols.is_empty()
+        || source.as_bytes().contains(&0)
+        || extraction
+            .symbols
+            .iter()
+            .any(|s| s.declaration_hash.is_some())
+    {
+        return;
+    }
+    let Some((grammar, ts_l)) = grammar_for(&extraction.language) else {
+        return;
+    };
+    let Ok(mut lease) = PrimaryParserLease::acquire(grammar, &ts_l) else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + DEFAULT_PARSE_BUDGET;
+    let _budget = BudgetGuard::arm(deadline);
+    if let ParseAttempt::Parsed(tree) = parse_within_budget(lease.parser_mut(), source, deadline) {
+        crate::clonesig::stamp_declaration_hashes(
+            &mut extraction.symbols,
+            tree.root_node(),
+            source,
+        );
+    }
+}
+
 /// What a bounded parse attempt produced.
 ///
 /// Distinguishing these is the point: before, "no grammar arm for this

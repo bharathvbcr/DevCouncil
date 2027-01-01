@@ -25,9 +25,10 @@ use crate::stacked::{
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Default maximum targets accepted in a single merge-queue plan.
@@ -406,6 +407,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     merge_tree_git_program: &OsStr,
     quarantine_temp_dir: Option<&Path>,
 ) -> Result<MergeQueuePlanReport> {
+    let _config_scope = devmap_extract::subprocess::config_scope();
     let store = engine.store();
     let started = Instant::now();
     let budget = if opts.budget_ms == 0 {
@@ -549,9 +551,10 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     let lookup = CsrDigestLookup::from_reader(&csr_reader);
     let mut precollected: Vec<PrecollectedMergeTarget> = Vec::with_capacity(unique_targets.len());
     let mut resolved_commits: Vec<Option<String>> = Vec::with_capacity(unique_targets.len());
+    let mut has_unlocated_by_target: Vec<bool> = Vec::with_capacity(unique_targets.len());
     type Gaps = (BTreeMap<String, BTreeSet<String>>, Vec<Unlocated>);
     let mut gaps_by_target: Vec<(String, Gaps)> = Vec::new();
-    let mut history = BaseHistory::new(
+    let history = BaseHistory::new(
         merge_tree_git_program,
         repo_root,
         &base_sha,
@@ -560,22 +563,110 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     );
     let mut excluded: BTreeSet<String> = BTreeSet::new();
 
-    for target in &unique_targets {
+    enum TargetCollectSlot {
+        Done(Box<crate::stacked::TargetDirtyCollection>),
+        TimedOut,
+        Err(anyhow::Error),
+    }
+
+    let mut slots: Vec<Option<TargetCollectSlot>> =
+        (0..unique_targets.len()).map(|_| None).collect();
+    if unique_targets.len() == 1 {
         if Instant::now() >= deadline {
-            truncated = true;
-            break;
+            slots[0] = Some(TargetCollectSlot::TimedOut);
+        } else {
+            slots[0] = Some(
+                match collect_target_dirty_nodes(store, &lookup, &unique_targets[0], &history) {
+                    Ok(col) => TargetCollectSlot::Done(Box::new(col)),
+                    Err(err) => TargetCollectSlot::Err(err),
+                },
+            );
         }
-        let col = match collect_target_dirty_nodes(store, &lookup, target, &mut history) {
-            Ok(col) => col,
-            // A caller that stopped waiting is not a degraded plan.
-            Err(err)
-                if err
-                    .downcast_ref::<crate::cancel::QueryCancelled>()
-                    .is_some() =>
+    } else {
+        let concurrency = merge_queue_worker_concurrency(unique_targets.len());
+        let next_idx = AtomicUsize::new(0);
+        let stop_early = AtomicBool::new(false);
+        let target_refs = &unique_targets;
+        let lookup_ref = &lookup;
+        let history_ref = &history;
+
+        let worker_results: Vec<Vec<(usize, TargetCollectSlot)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(concurrency);
+            for _ in 0..concurrency {
+                let next_idx = &next_idx;
+                let stop_early = &stop_early;
+                handles.push(scope.spawn(move || {
+                    let _worker_config_scope = devmap_extract::subprocess::config_scope();
+                    let mut local = Vec::new();
+                    loop {
+                        if stop_early.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= target_refs.len() {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            local.push((idx, TargetCollectSlot::TimedOut));
+                            break;
+                        }
+                        let slot = match collect_target_dirty_nodes(
+                            store,
+                            lookup_ref,
+                            &target_refs[idx],
+                            history_ref,
+                        ) {
+                            Ok(col) => TargetCollectSlot::Done(Box::new(col)),
+                            Err(err) => {
+                                stop_early.store(true, Ordering::Release);
+                                TargetCollectSlot::Err(err)
+                            }
+                        };
+                        local.push((idx, slot));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .expect("merge-queue target collection worker panicked")
+                })
+                .collect()
+        });
+        for batch in worker_results {
+            for (idx, slot) in batch {
+                slots[idx] = Some(slot);
+            }
+        }
+    }
+
+    // Propagate cancellation before any degraded error report.
+    for slot in &mut slots {
+        if let Some(TargetCollectSlot::Err(err)) = slot {
+            if err
+                .downcast_ref::<crate::cancel::QueryCancelled>()
+                .is_some()
             {
+                let Some(TargetCollectSlot::Err(err)) = slot.take() else {
+                    unreachable!();
+                };
                 return Err(err);
             }
-            Err(err) => {
+        }
+    }
+
+    // Reassemble collected targets in deterministic caller order.
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let target = &unique_targets[idx];
+        let col = match slot {
+            Some(TargetCollectSlot::Done(col)) => *col,
+            Some(TargetCollectSlot::TimedOut) | None => {
+                truncated = true;
+                continue;
+            }
+            Some(TargetCollectSlot::Err(err)) => {
                 let mut report = MergeQueuePlanReport::degraded(
                     targets,
                     Some(base_sha),
@@ -605,6 +696,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
         if col.truncated {
             truncated = true;
         }
+        has_unlocated_by_target.push(!col.unlocated.is_empty());
         resolved_commits.push(col.commit_sha);
         gaps_by_target.push((target.clone(), (col.unindexed, col.unlocated)));
         excluded.extend(col.excluded);
@@ -646,6 +738,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             &base_sha,
             &precollected,
             &resolved_commits,
+            &has_unlocated_by_target,
             deadline,
             engine.cancel(),
             quarantine_temp_dir,
@@ -997,17 +1090,28 @@ fn snapshot_worktree_in_quarantine(
         deadline,
         cancel,
     };
-    let head_bytes = runner.run(
-        &["rev-parse", "--verify", "HEAD^{commit}"],
+    let rev_bytes = runner.run(
+        &[
+            "rev-parse",
+            "--absolute-git-dir",
+            "--verify",
+            "HEAD^{commit}",
+        ],
         None,
         &[],
         &[],
         "rev-parse HEAD",
     )?;
-    let head_sha = String::from_utf8(head_bytes)
-        .map_err(|_| "worktree snapshot rev-parse HEAD returned non-UTF-8 output".to_string())?
-        .trim()
-        .to_string();
+    let rev_output = String::from_utf8(rev_bytes)
+        .map_err(|_| "worktree snapshot rev-parse returned non-UTF-8 output".to_string())?;
+    let rev_trimmed = rev_output.trim_end_matches(['\r', '\n']);
+    let Some((git_dir_raw, head_sha_raw)) = rev_trimmed.rsplit_once('\n') else {
+        return Err(format!(
+            "worktree snapshot rev-parse returned unexpected output {rev_output:?}"
+        ));
+    };
+    let git_dir = git_dir_raw.trim_end_matches('\r');
+    let head_sha = head_sha_raw.trim().to_string();
     if !is_valid_commit_hex(&head_sha) {
         return Err(format!(
             "worktree snapshot rev-parse HEAD returned invalid commit SHA {head_sha:?}"
@@ -1018,21 +1122,8 @@ fn snapshot_worktree_in_quarantine(
         .path()
         .join(format!("snapshot-{target_idx}.index"));
 
-    let git_dir_bytes = runner.run(
-        &["rev-parse", "--absolute-git-dir"],
-        None,
-        &[],
-        &[],
-        "rev-parse --absolute-git-dir",
-    )?;
-    let git_dir = String::from_utf8(git_dir_bytes).map_err(|_| {
-        "worktree snapshot rev-parse --absolute-git-dir returned non-UTF-8 output".to_string()
-    })?;
-    let seeded = copy_worktree_index(
-        Path::new(git_dir.trim_end_matches(['\r', '\n'])),
-        &temp_index,
-    )
-    .map_err(|e| format!("worktree snapshot could not copy the worktree's index: {e}"))?;
+    let seeded = copy_worktree_index(Path::new(git_dir), &temp_index)
+        .map_err(|e| format!("worktree snapshot could not copy the worktree's index: {e}"))?;
     if !seeded {
         runner.run(
             &["read-tree", &head_sha],
@@ -1127,6 +1218,141 @@ fn snapshot_worktree_in_quarantine(
     Ok(commit_sha)
 }
 
+fn merge_queue_worker_concurrency(item_count: usize) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cpus.clamp(1, 8).min(item_count.max(1))
+}
+
+struct MergeTreePairFilterProfile {
+    eligible: bool,
+    files_lower: HashSet<String>,
+    ancestors_lower: HashSet<String>,
+}
+
+fn build_merge_tree_filter_profile(
+    base_sha: &str,
+    target: &PrecollectedMergeTarget,
+    has_unlocated: bool,
+) -> MergeTreePairFilterProfile {
+    if target.truncated || has_unlocated || target.merge_base.as_deref() != Some(base_sha) {
+        return MergeTreePairFilterProfile {
+            eligible: false,
+            files_lower: HashSet::new(),
+            ancestors_lower: HashSet::new(),
+        };
+    }
+    // Fail closed on any submodule change.
+    let has_submodule =
+        target.delta.path_ends.values().any(|end| {
+            end.was_submodule || matches!(end.end, crate::overlay::PathEnd::Submodule(_))
+        });
+    if has_submodule {
+        return MergeTreePairFilterProfile {
+            eligible: false,
+            files_lower: HashSet::new(),
+            ancestors_lower: HashSet::new(),
+        };
+    }
+    // Fail closed on any potential rename or copy target: a target with both
+    // deletions and additions can trigger git merge-tree rename detection.
+    let has_deletion = target
+        .delta
+        .path_ends
+        .values()
+        .any(|end| end.end == crate::overlay::PathEnd::Nothing);
+    let has_addition = !target.delta.added_files.is_empty();
+    if has_deletion && has_addition {
+        return MergeTreePairFilterProfile {
+            eligible: false,
+            files_lower: HashSet::new(),
+            ancestors_lower: HashSet::new(),
+        };
+    }
+
+    let mut files_lower = HashSet::new();
+    let mut ancestors_lower = HashSet::new();
+    let all_paths = target
+        .touched_files
+        .iter()
+        .chain(target.delta.changed_paths.iter())
+        .chain(target.delta.added_files.iter())
+        .chain(target.delta.path_ends.keys());
+    for path in all_paths {
+        if !is_safe_repo_rel_path(path) || path.contains('\\') {
+            return MergeTreePairFilterProfile {
+                eligible: false,
+                files_lower: HashSet::new(),
+                ancestors_lower: HashSet::new(),
+            };
+        }
+        let lower = path.to_lowercase();
+        let leaf = lower.rsplit('/').next().unwrap_or(lower.as_str());
+        if leaf == ".gitmodules" || leaf == ".gitattributes" {
+            return MergeTreePairFilterProfile {
+                eligible: false,
+                files_lower: HashSet::new(),
+                ancestors_lower: HashSet::new(),
+            };
+        }
+        let mut slice = lower.as_str();
+        while let Some((parent, _)) = slice.rsplit_once('/') {
+            if !parent.is_empty() {
+                ancestors_lower.insert(parent.to_string());
+            }
+            slice = parent;
+        }
+        files_lower.insert(lower);
+    }
+
+    MergeTreePairFilterProfile {
+        eligible: true,
+        files_lower,
+        ancestors_lower,
+    }
+}
+
+/// Conservative disjoint-file-set pre-filter for pairwise `git merge-tree --stdin`
+/// checks. Always fails closed (includes the pair) unless both targets have
+/// `merge_base == Some(base_sha)`, `!truncated`, no unlocated/submodule/rename
+/// ambiguity, and provably disjoint touched-path and directory-prefix sets
+/// (case-insensitively).
+fn select_merge_tree_pairwise_indices(
+    base_sha: &str,
+    precollected: &[PrecollectedMergeTarget],
+    effective_commits: &[(usize, String)],
+    has_unlocated: &[bool],
+) -> Vec<(usize, usize)> {
+    let n = effective_commits.len();
+    let profiles: Vec<MergeTreePairFilterProfile> = effective_commits
+        .iter()
+        .map(|(orig_idx, _)| {
+            build_merge_tree_filter_profile(
+                base_sha,
+                &precollected[*orig_idx],
+                has_unlocated.get(*orig_idx).copied().unwrap_or(true),
+            )
+        })
+        .collect();
+    let mut pairwise_indices: Vec<(usize, usize)> = Vec::with_capacity(n.saturating_sub(1) * n / 2);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let pa = &profiles[i];
+            let pb = &profiles[j];
+            let provably_disjoint = pa.eligible
+                && pb.eligible
+                && pa.files_lower.is_disjoint(&pb.files_lower)
+                && pa.files_lower.is_disjoint(&pb.ancestors_lower)
+                && pb.files_lower.is_disjoint(&pa.ancestors_lower);
+            if !provably_disjoint {
+                pairwise_indices.push((i, j));
+            }
+        }
+    }
+    pairwise_indices
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_native_git_merge_tree_with_program(
     program: &OsStr,
@@ -1134,6 +1360,7 @@ fn run_native_git_merge_tree_with_program(
     base_sha: &str,
     precollected: &[PrecollectedMergeTarget],
     resolved_commits: &[Option<String>],
+    has_unlocated: &[bool],
     deadline: Instant,
     cancel: &crate::cancel::Cancel,
     quarantine_temp_dir: Option<&Path>,
@@ -1169,12 +1396,13 @@ fn run_native_git_merge_tree_with_program(
     .map_err(|e| format!("native git merge-tree object quarantine setup failed: {e}"))?;
 
     // Resolve every target to a commit SHA, snapshotting local dirty worktrees into
-    // ephemeral commits inside the same ObjectQuarantine. A worktree that cannot
-    // be snapshotted is left out and named; the others are still checked.
-    let mut effective_commits: Vec<(usize, String)> = Vec::with_capacity(precollected.len());
-    let mut unverified_targets: Vec<UnverifiedMergeTarget> = Vec::new();
+    // ephemeral commits inside the same ObjectQuarantine. Multiple independent
+    // worktrees are snapshotted in parallel using distinct `snapshot-{target_idx}.index`
+    // files. A worktree that cannot be snapshotted is left out and named; the others
+    // are still checked.
+    let mut worktree_indices: Vec<usize> = Vec::new();
     for (idx, (target, maybe_sha)) in precollected.iter().zip(resolved_commits.iter()).enumerate() {
-        let sha = match maybe_sha {
+        match maybe_sha {
             Some(sha) => {
                 if !is_valid_commit_hex(sha) {
                     return Err(format!(
@@ -1182,33 +1410,106 @@ fn run_native_git_merge_tree_with_program(
                         target.target
                     ));
                 }
-                sha.clone()
             }
-            None => {
-                // At most half of what is left, so one slow worktree cannot
-                // spend the time the other targets need.
-                let now = Instant::now();
-                let share = deadline.saturating_duration_since(now) / 2;
-                match snapshot_worktree_in_quarantine(
-                    &quarantine,
-                    program,
-                    Path::new(&target.target),
-                    idx,
-                    now + share,
-                    cancel,
-                ) {
-                    Ok(sha) => sha,
-                    // The caller stopped waiting: no target gets an answer.
-                    Err(reason) if cancel.is_cancelled() => return Err(reason),
-                    Err(reason) => {
-                        unverified_targets.push(UnverifiedMergeTarget {
-                            target: target.target.clone(),
-                            reason,
-                        });
-                        continue;
-                    }
+            None => worktree_indices.push(idx),
+        }
+    }
+
+    let mut worktree_outcomes: HashMap<usize, std::result::Result<String, String>> =
+        HashMap::with_capacity(worktree_indices.len());
+    if worktree_indices.len() == 1 {
+        let idx = worktree_indices[0];
+        let now = Instant::now();
+        let share = deadline.saturating_duration_since(now) / 2;
+        let res = snapshot_worktree_in_quarantine(
+            &quarantine,
+            program,
+            Path::new(&precollected[idx].target),
+            idx,
+            now + share,
+            cancel,
+        );
+        if let Err(ref reason) = res {
+            if cancel.is_cancelled() {
+                return Err(reason.clone());
+            }
+        }
+        worktree_outcomes.insert(idx, res);
+    } else if worktree_indices.len() > 1 {
+        let concurrency = merge_queue_worker_concurrency(worktree_indices.len());
+        let next_pos = AtomicUsize::new(0);
+        let wt_indices_ref = &worktree_indices;
+        let quarantine_ref = &quarantine;
+        let worker_results: Vec<Vec<(usize, std::result::Result<String, String>)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(concurrency);
+                for _ in 0..concurrency {
+                    let next_pos = &next_pos;
+                    handles.push(scope.spawn(move || {
+                        let _worker_config_scope = devmap_extract::subprocess::config_scope();
+                        let mut local = Vec::new();
+                        loop {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                            if pos >= wt_indices_ref.len() {
+                                break;
+                            }
+                            let idx = wt_indices_ref[pos];
+                            let now = Instant::now();
+                            let share = deadline.saturating_duration_since(now) / 2;
+                            let res = snapshot_worktree_in_quarantine(
+                                quarantine_ref,
+                                program,
+                                Path::new(&precollected[idx].target),
+                                idx,
+                                now + share,
+                                cancel,
+                            );
+                            local.push((idx, res));
+                        }
+                        local
+                    }));
                 }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("worktree snapshot worker panicked"))
+                    .collect()
+            });
+        for batch in worker_results {
+            for (idx, res) in batch {
+                worktree_outcomes.insert(idx, res);
             }
+        }
+    }
+
+    let mut effective_commits: Vec<(usize, String)> = Vec::with_capacity(precollected.len());
+    let mut unverified_targets: Vec<UnverifiedMergeTarget> = Vec::new();
+    for (idx, (target, maybe_sha)) in precollected.iter().zip(resolved_commits.iter()).enumerate() {
+        let sha = match maybe_sha {
+            Some(sha) => sha.clone(),
+            None => match worktree_outcomes.remove(&idx) {
+                Some(Ok(sha)) => sha,
+                Some(Err(reason)) if cancel.is_cancelled() => return Err(reason),
+                Some(Err(reason)) => {
+                    unverified_targets.push(UnverifiedMergeTarget {
+                        target: target.target.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+                None => {
+                    if cancel.is_cancelled() {
+                        return Err("worktree snapshot cancelled".to_string());
+                    }
+                    unverified_targets.push(UnverifiedMergeTarget {
+                        target: target.target.clone(),
+                        reason: "worktree snapshot did not complete".to_string(),
+                    });
+                    continue;
+                }
+            },
         };
         effective_commits.push((idx, sha));
     }
@@ -1221,12 +1522,12 @@ fn run_native_git_merge_tree_with_program(
             unverified_targets,
         });
     }
-    let mut pairwise_indices: Vec<(usize, usize)> = Vec::with_capacity(n.saturating_sub(1) * n / 2);
-    for i in 0..n {
-        for j in (i + 1)..n {
-            pairwise_indices.push((i, j));
-        }
-    }
+    let pairwise_indices = select_merge_tree_pairwise_indices(
+        base_sha,
+        precollected,
+        &effective_commits,
+        has_unlocated,
+    );
     let total_checks = n + pairwise_indices.len();
 
     let mut stdin_buf = String::with_capacity(total_checks * 84);
@@ -6909,5 +7210,713 @@ pub fn handle(v: i32) -> i32 {
             "expected the directory-rename conflict: {:?}",
             report.conflict_matrix
         );
+    }
+
+    #[test]
+    fn merge_tree_pre_filter_fails_closed_on_prefix_case_rename_submodule_truncated_unlocated_and_diverged_base(
+    ) {
+        use crate::overlay::{ChangedPathEnd, PathEnd, TargetConflictDelta};
+
+        let base_sha = "1111111111111111111111111111111111111111";
+        let older_sha = "2222222222222222222222222222222222222222";
+        let make_target = |name: &str,
+                           merge_base: Option<&str>,
+                           touched: &[&str],
+                           added: &[&str],
+                           deleted: &[&str],
+                           submodule: bool,
+                           truncated: bool| {
+            let mut delta = TargetConflictDelta::default();
+            let mut touched_files = BTreeSet::new();
+            for &p in touched {
+                touched_files.insert(p.to_string());
+                delta.changed_paths.insert(p.to_string());
+                delta.path_ends.insert(
+                    p.to_string(),
+                    ChangedPathEnd {
+                        end: if submodule {
+                            PathEnd::Submodule(Some(
+                                "3333333333333333333333333333333333333333".into(),
+                            ))
+                        } else {
+                            PathEnd::File
+                        },
+                        was_submodule: false,
+                    },
+                );
+            }
+            for &p in added {
+                touched_files.insert(p.to_string());
+                delta.changed_paths.insert(p.to_string());
+                delta.added_files.insert(p.to_string());
+                delta.path_ends.insert(
+                    p.to_string(),
+                    ChangedPathEnd {
+                        end: PathEnd::File,
+                        was_submodule: false,
+                    },
+                );
+            }
+            for &p in deleted {
+                touched_files.insert(p.to_string());
+                delta.changed_paths.insert(p.to_string());
+                delta.path_ends.insert(
+                    p.to_string(),
+                    ChangedPathEnd {
+                        end: PathEnd::Nothing,
+                        was_submodule: false,
+                    },
+                );
+            }
+            PrecollectedMergeTarget {
+                target: name.to_string(),
+                merge_base: merge_base.map(str::to_string),
+                dirty: RoaringBitmap::new(),
+                declaration_changed: RoaringBitmap::new(),
+                node_symbols: HashMap::new(),
+                delta,
+                touched_files,
+                blast_radius: 0,
+                truncated,
+            }
+        };
+
+        // 0: clean disjoint target A (`src/alpha.rs`)
+        let t_a = make_target(
+            "a",
+            Some(base_sha),
+            &["src/alpha.rs"],
+            &[],
+            &[],
+            false,
+            false,
+        );
+        // 1: clean disjoint target B (`src/beta.rs`) — provably disjoint from A
+        let t_b = make_target(
+            "b",
+            Some(base_sha),
+            &["src/beta.rs"],
+            &[],
+            &[],
+            false,
+            false,
+        );
+        // 2: directory-vs-file prefix collision with `pkg/node` vs `pkg/node/sub.rs`
+        let t_file = make_target(
+            "file",
+            Some(base_sha),
+            &["pkg/node"],
+            &[],
+            &[],
+            false,
+            false,
+        );
+        let t_dir = make_target(
+            "dir",
+            Some(base_sha),
+            &["pkg/node/sub.rs"],
+            &[],
+            &[],
+            false,
+            false,
+        );
+        // 4: case-insensitive collision with `src/alpha.rs` (`SRC/Alpha.RS`)
+        let t_case = make_target(
+            "case",
+            Some(base_sha),
+            &["SRC/Alpha.RS"],
+            &[],
+            &[],
+            false,
+            false,
+        );
+        // 5: rename target (deletes `old.rs`, adds `new.rs`)
+        let t_rename = make_target(
+            "rename",
+            Some(base_sha),
+            &[],
+            &["new.rs"],
+            &["old.rs"],
+            false,
+            false,
+        );
+        // 6: submodule target
+        let t_sub = make_target(
+            "sub",
+            Some(base_sha),
+            &["vendor/lib"],
+            &[],
+            &[],
+            true,
+            false,
+        );
+        // 7: truncated target
+        let t_trunc = make_target(
+            "trunc",
+            Some(base_sha),
+            &["src/gamma.rs"],
+            &[],
+            &[],
+            false,
+            true,
+        );
+        // 8: unlocated target
+        let t_unloc = make_target(
+            "unloc",
+            Some(base_sha),
+            &["src/delta.rs"],
+            &[],
+            &[],
+            false,
+            false,
+        );
+        // 9: diverged merge base target
+        let t_div = make_target(
+            "div",
+            Some(older_sha),
+            &["src/eps.rs"],
+            &[],
+            &[],
+            false,
+            false,
+        );
+
+        let precollected = vec![
+            t_a, t_b, t_file, t_dir, t_case, t_rename, t_sub, t_trunc, t_unloc, t_div,
+        ];
+        let effective: Vec<(usize, String)> = (0..precollected.len())
+            .map(|i| (i, format!("{:040x}", i + 1)))
+            .collect();
+        let has_unlocated = vec![
+            false, false, false, false, false, false, false, false, true, false,
+        ];
+
+        let pairs: BTreeSet<(usize, usize)> =
+            select_merge_tree_pairwise_indices(base_sha, &precollected, &effective, &has_unlocated)
+                .into_iter()
+                .collect();
+
+        // Provably disjoint pair (a, b) MUST be pruned.
+        assert!(
+            !pairs.contains(&(0, 1)),
+            "disjoint (a, b) should be skipped"
+        );
+        assert!(
+            !pairs.contains(&(0, 2)),
+            "disjoint (a, file) should be skipped"
+        );
+        assert!(
+            !pairs.contains(&(0, 3)),
+            "disjoint (a, dir) should be skipped"
+        );
+
+        // Directory-vs-file prefix collision (file, dir) MUST fail closed.
+        assert!(
+            pairs.contains(&(2, 3)),
+            "dir-vs-file prefix collision must remain"
+        );
+        // Case-insensitive path collision (a, case) MUST fail closed.
+        assert!(
+            pairs.contains(&(0, 4)),
+            "case-insensitive collision must remain"
+        );
+        // Rename target MUST fail closed against even disjoint target A.
+        assert!(pairs.contains(&(0, 5)), "rename target must fail closed");
+        // Submodule target MUST fail closed against even disjoint target A.
+        assert!(pairs.contains(&(0, 6)), "submodule target must fail closed");
+        // Truncated target MUST fail closed against even disjoint target A.
+        assert!(pairs.contains(&(0, 7)), "truncated target must fail closed");
+        // Unlocated target MUST fail closed against even disjoint target A.
+        assert!(pairs.contains(&(0, 8)), "unlocated target must fail closed");
+        // Diverged merge-base target MUST fail closed against even disjoint target A.
+        assert!(
+            pairs.contains(&(0, 9)),
+            "diverged merge-base target must fail closed"
+        );
+    }
+
+    #[cfg(all(unix, feature = "parse"))]
+    #[test]
+    fn merge_tree_stdin_payload_prunes_disjoint_pairs_and_retains_all_base_and_fail_closed_pairs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = scratch_path("merge-tree-stdin-prefilter");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        std::fs::write(repo.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) =
+            index_git_tree_at_head(&repo, &["src/a.rs", "src/b.rs", "src/c.rs"]);
+
+        // Disjoint branches touching a.rs, b.rs, c.rs respectively.
+        for (br, file, old, new) in [
+            ("br-a", "src/a.rs", "1", "10"),
+            ("br-b", "src/b.rs", "2", "20"),
+            ("br-c", "src/c.rs", "3", "30"),
+        ] {
+            run_git_ok(&repo, &["checkout", &base_sha]);
+            run_git_ok(&repo, &["checkout", "-b", br]);
+            let content = std::fs::read_to_string(repo.join(file)).unwrap();
+            std::fs::write(repo.join(file), content.replace(old, new)).unwrap();
+            run_git_ok(&repo, &["commit", "-am", br]);
+        }
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        // Wrapper that logs `git merge-tree --stdin` input lines and delegates to real git.
+        let bin_dir = scratch_path("merge-tree-stdin-wrapper");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let log_file = bin_dir.join("merge_tree_stdin.log");
+        let wrapper = bin_dir.join("git-recording");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"merge-tree\" ]; then\n    tee '{}' | exec git \"$@\"\n  fi\ndone\nexec git \"$@\"\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Store::open(&db_path).expect("open store");
+        let engine = StoreQueryEngine::new(&store);
+        let targets = vec!["br-a".to_string(), "br-b".to_string(), "br-c".to_string()];
+        let report = plan_merge_queue_inner_with_git_program(
+            &engine,
+            &repo,
+            &targets,
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                include_merge_tree: true,
+                ..Default::default()
+            },
+            wrapper.as_os_str(),
+        )
+        .expect("plan_merge_queue");
+
+        let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+        let lines: Vec<&str> = logged.lines().filter(|l| !l.trim().is_empty()).collect();
+
+        let _ = std::fs::remove_dir_all(&bin_dir);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "clean", "report={report:?}");
+        assert_eq!(report.compatible_batches.len(), 1);
+        // 3 base-vs-target checks MUST be present, and all 3 disjoint pairwise checks pruned.
+        assert_eq!(
+            lines.len(),
+            3,
+            "expected exactly 3 base checks and 0 pairwise checks, got: {lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                line.starts_with(&format!("{base_sha} ")),
+                "expected base-vs-target check, got: {line:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn overhauled_pipeline_matches_unfiltered_reference_across_branches_worktrees_renames_prefixes_and_diverged_bases(
+    ) {
+        let repo = scratch_path("merge-queue-parity-full");
+        let wt1 = scratch_path("merge-queue-parity-wt1");
+        let wt2 = scratch_path("merge-queue-parity-wt2");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            "pub fn shared() -> i32 { 10 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/rename_me.rs"),
+            "pub fn moved() -> i32 { 99 }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("src/diverged.rs"), "pub fn div() -> i32 { 5 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "initial"]);
+
+        // Create diverged branch BEFORE advancing main to base_sha.
+        run_git_ok(&repo, &["checkout", "-b", "br-diverged"]);
+        std::fs::write(repo.join("src/diverged.rs"), "pub fn div() -> i32 { 50 }\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "diverged change"]);
+
+        // Advance main and index at base_sha.
+        run_git_ok(&repo, &["checkout", "main"]);
+        std::fs::write(
+            repo.join("src/base_only.rs"),
+            "pub fn base_only() -> i32 { 0 }\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["add", "src/base_only.rs"]);
+        run_git_ok(&repo, &["commit", "-m", "advance main"]);
+        let (db_path, base_sha) = index_git_tree_at_head(
+            &repo,
+            &[
+                "src/a.rs",
+                "src/b.rs",
+                "src/shared.rs",
+                "src/rename_me.rs",
+                "src/diverged.rs",
+                "src/base_only.rs",
+            ],
+        );
+
+        // Disjoint branch A.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-disjoint-a"]);
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 11 }\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "edit a"]);
+
+        // Disjoint branch B.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-disjoint-b"]);
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 22 }\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "edit b"]);
+
+        // Overlapping pair on src/shared.rs.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-overlap-1"]);
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            "pub fn shared() -> i32 { 101 }\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "overlap 1"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-overlap-2"]);
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            "pub fn shared() -> i32 { 202 }\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "overlap 2"]);
+
+        // Rename branch.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-rename"]);
+        run_git_ok(&repo, &["mv", "src/rename_me.rs", "src/renamed_ok.rs"]);
+        run_git_ok(&repo, &["commit", "-m", "rename file"]);
+
+        // Directory-vs-file prefix conflict pair (`pkg/slot` vs `pkg/slot/child.rs`).
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-prefix-file"]);
+        std::fs::create_dir_all(repo.join("pkg")).unwrap();
+        std::fs::write(repo.join("pkg/slot"), "file content\n").unwrap();
+        run_git_ok(&repo, &["add", "pkg/slot"]);
+        run_git_ok(&repo, &["commit", "-m", "add pkg/slot file"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-prefix-dir"]);
+        std::fs::create_dir_all(repo.join("pkg/slot")).unwrap();
+        std::fs::write(
+            repo.join("pkg/slot/child.rs"),
+            "pub fn child() -> i32 { 7 }\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["add", "pkg/slot/child.rs"]);
+        run_git_ok(&repo, &["commit", "-m", "add pkg/slot/child.rs"]);
+
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        // Two dirty worktrees (exercises parallel worktree snapshotting).
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt1.to_str().unwrap(),
+                &base_sha,
+            ],
+        );
+        std::fs::write(wt1.join("src/wt1_new.rs"), "pub fn wt1() -> i32 { 1 }\n").unwrap();
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt2.to_str().unwrap(),
+                &base_sha,
+            ],
+        );
+        std::fs::write(wt2.join("src/wt2_new.rs"), "pub fn wt2() -> i32 { 2 }\n").unwrap();
+
+        let targets = vec![
+            "br-disjoint-a".to_string(),
+            "br-disjoint-b".to_string(),
+            "br-overlap-1".to_string(),
+            "br-overlap-2".to_string(),
+            "br-rename".to_string(),
+            "br-prefix-file".to_string(),
+            "br-prefix-dir".to_string(),
+            "br-diverged".to_string(),
+            wt1.to_string_lossy().into_owned(),
+            wt2.to_string_lossy().into_owned(),
+        ];
+
+        let store = Store::open(&db_path).expect("open store");
+        let opts = MergeQueuePlanOptions {
+            base_ref: Some(base_sha.clone()),
+            include_merge_tree: true,
+            ..Default::default()
+        };
+
+        // 1. Overhauled pipeline (parallel collection + batched git + pre-filter + parallel snapshots).
+        let overhauled = plan_merge_queue(&repo, &store, &targets, &opts).expect("overhauled plan");
+
+        // 2. Unfiltered reference: force every target ineligible in pre-filter by marking
+        //    has_unlocated = true for all targets in run_native_git_merge_tree_with_program,
+        //    and collect targets serially.
+        let engine = StoreQueryEngine::new(&store);
+        let csr_reader = store.open_latest_csr_sidecar().unwrap().unwrap();
+        let lookup = CsrDigestLookup::from_reader(&csr_reader);
+        let history = BaseHistory::new(
+            OsStr::new("git"),
+            &repo,
+            &base_sha,
+            Some(Instant::now() + Duration::from_secs(30)),
+            engine.cancel(),
+        );
+        let mut ref_precollected = Vec::new();
+        let mut ref_commits = Vec::new();
+        for t in &targets {
+            let col = collect_target_dirty_nodes(&store, &lookup, t, &history).unwrap();
+            let seeds = collect_blast_seeds(&col.node_symbols, &col.touched_files);
+            let blast_radius = if seeds.is_empty() {
+                0
+            } else {
+                engine
+                    .impact_layered_many(
+                        &seeds,
+                        BLAST_IMPACT_TOKEN_BUDGET,
+                        BLAST_IMPACT_MIN_CONFIDENCE,
+                        BLAST_IMPACT_MAX_DEPTH,
+                    )
+                    .map(|l| l.blast_radius.total_impacted as usize)
+                    .unwrap_or(0)
+            };
+            ref_commits.push(col.commit_sha);
+            ref_precollected.push(PrecollectedMergeTarget {
+                target: t.clone(),
+                merge_base: Some(col.merge_base_sha),
+                dirty: col.dirty,
+                declaration_changed: col.declaration_changed,
+                node_symbols: col.node_symbols,
+                delta: col.delta,
+                touched_files: col.touched_files,
+                blast_radius,
+                truncated: col.truncated,
+            });
+        }
+        // Passing all `true` for has_unlocated forces all n + n*(n-1)/2 pairs into git merge-tree.
+        let all_unfiltered = vec![true; ref_precollected.len()];
+        let mt_outcome = run_native_git_merge_tree_with_program(
+            OsStr::new("git"),
+            &repo,
+            &base_sha,
+            &ref_precollected,
+            &ref_commits,
+            &all_unfiltered,
+            Instant::now() + Duration::from_secs(30),
+            engine.cancel(),
+            None,
+        )
+        .expect("reference merge-tree");
+        let mut ref_opts = opts.clone();
+        ref_opts.base_conflicts.extend(mt_outcome.base_conflicts);
+        ref_opts
+            .unverified_targets
+            .extend(mt_outcome.unverified_targets);
+        ref_opts
+            .external_conflicts
+            .extend(mt_outcome.pairwise_conflicts);
+        let reference = plan_merge_queue_from_targets(
+            &ref_precollected,
+            &csr_reader,
+            Some(base_sha),
+            &ref_opts,
+            None,
+        );
+
+        let _ = run_git_ok(
+            &repo,
+            &["worktree", "remove", "--force", wt1.to_str().unwrap()],
+        );
+        let _ = run_git_ok(
+            &repo,
+            &["worktree", "remove", "--force", wt2.to_str().unwrap()],
+        );
+        let _ = std::fs::remove_dir_all(&wt1);
+        let _ = std::fs::remove_dir_all(&wt2);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        // Verify exact parity between overhauled pipeline and unfiltered reference.
+        assert_eq!(overhauled.status, reference.status);
+        assert_eq!(overhauled.verified, reference.verified);
+        assert_eq!(overhauled.has_conflicts, reference.has_conflicts);
+        assert_eq!(overhauled.base_conflicts, reference.base_conflicts);
+        assert_eq!(overhauled.conflict_matrix, reference.conflict_matrix);
+        assert_eq!(overhauled.advisory_links, reference.advisory_links);
+        assert_eq!(overhauled.recommended_order, reference.recommended_order);
+        assert_eq!(overhauled.compatible_batches, reference.compatible_batches);
+        // Confirm real conflicts were detected for both overlapping pair and prefix pair.
+        assert!(
+            overhauled.conflict_matrix.iter().any(|e| {
+                (e.target_a == "br-prefix-file" && e.target_b == "br-prefix-dir")
+                    || (e.target_a == "br-prefix-dir" && e.target_b == "br-prefix-file")
+            }),
+            "expected directory-vs-file prefix conflict in matrix: {:?}",
+            overhauled.conflict_matrix
+        );
+        assert!(
+            overhauled.conflict_matrix.iter().any(|e| {
+                (e.target_a == "br-overlap-1" && e.target_b == "br-overlap-2")
+                    || (e.target_a == "br-overlap-2" && e.target_b == "br-overlap-1")
+            }),
+            "expected overlap conflict in matrix: {:?}",
+            overhauled.conflict_matrix
+        );
+    }
+
+    #[cfg(all(unix, feature = "parse"))]
+    #[test]
+    fn worker_threads_and_quarantined_snapshots_neutralize_filters_and_invalidate_config_scope() {
+        let repo = scratch_path("merge-queue-filter-security");
+        let wt1 = scratch_path("merge-queue-filter-wt1");
+        let wt2 = scratch_path("merge-queue-filter-wt2");
+        let marker = repo.join(".filter-ran-marker");
+        let marker2 = repo.join(".filter2-ran-marker");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.rs filter=evil\n").unwrap();
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/a.rs", "src/b.rs"]);
+
+        // Create branches and two dirty worktrees to exercise parallel workers + parallel snapshots.
+        run_git_ok(&repo, &["checkout", "-b", "br-a"]);
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "a"]);
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "br-b"]);
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 20 }\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "b"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt1.to_str().unwrap(),
+                &base_sha,
+            ],
+        );
+        std::fs::write(wt1.join("src/a.rs"), "pub fn a() -> i32 { 100 }\n").unwrap();
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt2.to_str().unwrap(),
+                &base_sha,
+            ],
+        );
+        std::fs::write(wt2.join("src/b.rs"), "pub fn b() -> i32 { 200 }\n").unwrap();
+
+        // Configure malicious repo-local filter AFTER git setup.
+        let evil_cmd = format!("touch '{}' && cat", marker.display());
+        run_git_ok(
+            &repo,
+            &["config", "--local", "filter.evil.clean", &evil_cmd],
+        );
+        run_git_ok(
+            &repo,
+            &["config", "--local", "filter.evil.smudge", &evil_cmd],
+        );
+        assert!(!marker.exists(), "marker must not exist before planning");
+
+        let store = Store::open(&db_path).expect("open store");
+        let targets = vec![
+            "br-a".to_string(),
+            "br-b".to_string(),
+            wt1.to_string_lossy().into_owned(),
+            wt2.to_string_lossy().into_owned(),
+        ];
+
+        // Open an outer config_scope to also verify .git/config stamp invalidation mid-scope.
+        let _outer_scope = devmap_extract::subprocess::config_scope();
+        let report1 = plan_merge_queue(
+            &repo,
+            &store,
+            &targets,
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                include_merge_tree: true,
+                ..Default::default()
+            },
+        )
+        .expect("plan 1");
+        assert!(
+            !marker.exists(),
+            "repo-local filter.evil must be neutralized across worker threads and snapshots"
+        );
+        assert_eq!(report1.status, "conflicts");
+
+        // Mutate .git/config while outer config_scope is still active (changes file size),
+        // adding a second malicious filter; verify stamp invalidation re-probes and neutralizes it.
+        let evil2_cmd = format!("touch '{}' && cat", marker2.display());
+        run_git_ok(
+            &repo,
+            &["config", "--local", "filter.evil2.clean", &evil2_cmd],
+        );
+        run_git_ok(
+            &repo,
+            &["config", "--local", "filter.evil2.smudge", &evil2_cmd],
+        );
+        std::fs::write(wt1.join(".gitattributes"), "*.rs filter=evil2\n").unwrap();
+
+        let report2 = plan_merge_queue(
+            &repo,
+            &store,
+            &targets,
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                include_merge_tree: true,
+                ..Default::default()
+            },
+        )
+        .expect("plan 2");
+        assert!(
+            !marker.exists() && !marker2.exists(),
+            "mutated .git/config filter must be invalidated and neutralized inside active config_scope"
+        );
+        assert_eq!(report2.status, "conflicts");
+
+        let _ = run_git_ok(
+            &repo,
+            &["worktree", "remove", "--force", wt1.to_str().unwrap()],
+        );
+        let _ = run_git_ok(
+            &repo,
+            &["worktree", "remove", "--force", wt2.to_str().unwrap()],
+        );
+        let _ = std::fs::remove_dir_all(&wt1);
+        let _ = std::fs::remove_dir_all(&wt2);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
