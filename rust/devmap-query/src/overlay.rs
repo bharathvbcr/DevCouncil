@@ -151,6 +151,9 @@ pub struct TargetConflictDelta {
     pub changed_paths: BTreeSet<String>,
     /// The names the target's own files declare that they did not before.
     pub newly_declared: BTreeSet<String>,
+    /// The target's own files that can declare more than is known, and why. They
+    /// matter where [`Self::shared_repeat`] finds a path.
+    pub unread_files: BTreeMap<String, String>,
     /// Every path the target changed and the base has not changed alike.
     pub path_ends: BTreeMap<String, ChangedPathEnd>,
     pub added_files: BTreeSet<String>,
@@ -159,6 +162,13 @@ pub struct TargetConflictDelta {
 }
 
 impl TargetConflictDelta {
+    /// A path both targets changed and one of them changed as the base did.
+    pub(crate) fn shared_repeat<'a>(&'a self, other: &'a Self) -> Option<&'a String> {
+        let ours = self.repeated_from_base.intersection(&other.changed_paths);
+        let theirs = other.repeated_from_base.intersection(&self.changed_paths);
+        ours.chain(theirs).next()
+    }
+
     /// The paths with a submodule, before or after, where the two targets leave
     /// different things: another commit, a file, or nothing. Also those where one
     /// has a submodule or a file, and the other something below it, of which one is
@@ -1004,16 +1014,7 @@ pub fn compare_dirty_bitmaps_with_csr_and_deltas(
 
     // Both changed a file that one of them changed as the base did, and both declare
     // one new name somewhere: merged, it is declared twice.
-    if let Some(repeated) = delta_a
-        .repeated_from_base
-        .intersection(&delta_b.changed_paths)
-        .chain(
-            delta_b
-                .repeated_from_base
-                .intersection(&delta_a.changed_paths),
-        )
-        .next()
-    {
+    if let Some(repeated) = delta_a.shared_repeat(delta_b) {
         for name in delta_a.newly_declared.intersection(&delta_b.newly_declared) {
             if direct_set.insert(SemanticSymbolRef {
                 file_path: repeated.clone(),
