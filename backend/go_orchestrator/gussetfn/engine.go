@@ -11,7 +11,7 @@ import "C"
 
 import "fmt"
 
-// register installs the dc-glob engine. The symbol lives in the umbrella
+// register installs the engines. The symbol lives in the umbrella
 // archive (rust/gusset-engine), which is the only libgusset.a this binary
 // may link. The linker finds it only through CGO_LDFLAGS, which
 // rust/gusset-engine/cgo-env.sh prints and which ci-local's "gusset engine"

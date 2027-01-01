@@ -30,6 +30,26 @@ func Check(ctx context.Context) error { return ErrUnsupported }
 // SelfTest reports ErrUnsupported: there is no engine in this build.
 func SelfTest(ctx context.Context) error { return ErrUnsupported }
 
+// EvaluateFloor reports ErrUnsupported and a confirm verdict: without the
+// engine nothing is allowed.
+func EvaluateFloor(ctx context.Context, req FloorRequest) (FloorVerdict, error) {
+	return failClosed(), ErrUnsupported
+}
+
+// ValidateRiskThreshold reports ErrUnsupported: there is no engine in this build.
+func ValidateRiskThreshold(ctx context.Context, threshold float64) error { return ErrUnsupported }
+
+// RedactAuthorization reports ErrUnsupported and RedactedValue, never the input.
+func RedactAuthorization(ctx context.Context, headerValue string) (string, error) {
+	return RedactedValue, ErrUnsupported
+}
+
+// FloorSelfTestPanic reports ErrUnsupported: there is no engine in this build.
+func FloorSelfTestPanic(ctx context.Context) error { return ErrUnsupported }
+
+// CheckPolicyGate reports ErrUnsupported: there is no engine in this build.
+func CheckPolicyGate(ctx context.Context) error { return ErrUnsupported }
+
 // Close has nothing to release in this build.
 func Close() error { return nil }
 

@@ -574,6 +574,8 @@ describe("ci:local declared dependencies", () => {
       "release identity": ["build dcrelease"],
       "release identity (tag path)": ["build dcrelease"],
       // `go test ./...` includes ./cmd/devcouncil and ./gussetfn, which link libgusset.a.
+      "gusset engine lint": ["gusset engine"],
+      "gusset engine tests": ["gusset engine"],
       "go host tests": ["gusset engine"],
       "go orchestrator tests": ["gusset engine"],
       // Built from this checkout's source, so it links libgusset.a too.
@@ -581,6 +583,18 @@ describe("ci:local declared dependencies", () => {
     });
     const labels = STEPS.map((s) => s.label);
     assert.equal(new Set(labels).size, labels.length);
+  });
+
+  it("lints and tests the gusset-engine workspace, which no other step reaches", () => {
+    for (const [label, verb] of [["gusset engine lint", "clippy"], ["gusset engine tests", "test"]]) {
+      const step = STEPS.find((s) => s.label === label);
+      assert.ok(step, `ci:local has no \`${label}\` step`);
+      assert.equal(step.command, "cargo");
+      assert.equal(step.args?.[0], verb);
+      assert.ok(step.args?.includes("--workspace"));
+      assert.ok(step.args?.some((a) => a.endsWith(path.join("rust", "gusset-engine", "Cargo.toml"))));
+      assert.equal(step.requires, undefined);
+    }
   });
 
   it("gates every specs/NNN-* spec under --strict with the source-built CLI, never skipping", () => {

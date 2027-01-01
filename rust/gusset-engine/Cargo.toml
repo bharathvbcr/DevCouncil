@@ -16,6 +16,8 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 gusset_core = { package = "gusset", path = "../../../gusset/crates/gusset" }
 dc-glob = { path = "../dc-glob" }
+devcouncil-floor-safety = { path = "floor-safety" }
+devcouncil-policy-gate = { path = "policy-gate" }
 
 [profile.dev]
 panic = "unwind"

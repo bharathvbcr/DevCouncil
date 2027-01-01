@@ -7,12 +7,22 @@ name = "dc-glob"
 version = "0.2.5"
 
 [[package]]
+name = "devcouncil-floor-safety"
+version = "0.1.0"
+
+[[package]]
 name = "devcouncil-gusset-engine"
 version = "0.1.0"
 dependencies = [
  "dc-glob",
+ "devcouncil-floor-safety",
+ "devcouncil-policy-gate",
  "gusset",
 ]
+
+[[package]]
+name = "devcouncil-policy-gate"
+version = "0.1.0"
 
 [[package]]
 name = "gusset"

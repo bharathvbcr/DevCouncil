@@ -34,6 +34,7 @@ import { stampedBuild } from "./gusset-engine-stamp.mjs";
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const GO_MODULE = path.join(REPO_ROOT, "backend", "go_orchestrator");
+const GUSSET_ENGINE = path.join(REPO_ROOT, "rust", "gusset-engine", "Cargo.toml");
 export const ACCURACY_MODULE = path.join(REPO_ROOT, "tools", "accuracy");
 
 /**
@@ -363,6 +364,10 @@ export const STEPS = [
   commandStep("npm runtime smoke", process.execPath, ["scripts/npm-runtime-smoke.mjs"]),
   { label: "gofmt", needs: [], run: gofmtClean },
   { label: "gusset engine", needs: [], run: ensureGussetEngine },
+  // A workspace of its own: verify.sh's `--workspace` does not reach it, and the
+  // Go tests see only what goes through the archive.
+  commandStep("gusset engine lint", "cargo", ["clippy", "--locked", "--manifest-path", GUSSET_ENGINE, "--workspace", "--all-targets", "--", "-D", "warnings"], { needs: ["gusset engine"] }),
+  commandStep("gusset engine tests", "cargo", ["test", "--locked", "--manifest-path", GUSSET_ENGINE, "--workspace"], { needs: ["gusset engine"] }),
   commandStep("go host tests", "go", ["test", "./cmd/devcouncil", "-count=1"], { cwd: GO_MODULE, needs: ["gusset engine"] }),
   // Every specs/NNN-* spec must pass --strict, judged by the CLI built from this
   // checkout (not whatever devcouncil is on PATH). Zero specs is a failure.

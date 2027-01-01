@@ -1,0 +1,289 @@
+{
+  "schema_version": 1,
+  "verdict_cases": [
+    {
+      "name": "floor_allows_routine_read_button",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "read",
+        "target_name": "Search",
+        "target_role": "button",
+        "reason": "blind_click",
+        "risk_score": 0.1,
+        "risk_threshold": 0.8,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "allow",
+      "want_code": "",
+      "want_category": ""
+    },
+    {
+      "name": "floor_allows_unknown_focus_routine_action",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "click",
+        "effect": "read",
+        "target_name": "Continue",
+        "target_role": "button",
+        "reason": "unknown_focus",
+        "risk_score": 0.2,
+        "risk_threshold": 0.7,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "allow",
+      "want_code": "",
+      "want_category": ""
+    },
+    {
+      "name": "floor_allows_low_risk_change_not_in_floor_categories",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "set_value",
+        "effect": "change",
+        "target_name": "Subaccount name",
+        "target_role": "text_field",
+        "reason": "risk_decider",
+        "risk_score": 0.3,
+        "risk_threshold": 0.75,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "allow",
+      "want_code": "",
+      "want_category": ""
+    },
+    {
+      "name": "floor_gates_send_category",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "change",
+        "target_name": "Send message",
+        "target_role": "button",
+        "reason": "change_approval",
+        "risk_score": 0.1,
+        "risk_threshold": 0.9,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "confirm",
+      "want_code": "FLOOR_PROTECTED",
+      "want_category": "send"
+    },
+    {
+      "name": "floor_gates_delete_category",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "change",
+        "target_name": "Delete account",
+        "target_role": "button",
+        "reason": "change_approval",
+        "risk_score": 0.1,
+        "risk_threshold": 0.9,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "confirm",
+      "want_code": "FLOOR_PROTECTED",
+      "want_category": "delete"
+    },
+    {
+      "name": "floor_gates_purchase_category",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "change",
+        "target_name": "Confirm purchase",
+        "target_role": "button",
+        "reason": "change_approval",
+        "risk_score": 0.1,
+        "risk_threshold": 0.9,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "confirm",
+      "want_code": "FLOOR_PROTECTED",
+      "want_category": "purchase"
+    },
+    {
+      "name": "floor_gates_payment_category",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "change",
+        "target_name": "Transfer funds",
+        "target_role": "button",
+        "reason": "change_approval",
+        "risk_score": 0.1,
+        "risk_threshold": 0.9,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "confirm",
+      "want_code": "FLOOR_PROTECTED",
+      "want_category": "payment"
+    },
+    {
+      "name": "floor_gates_credential_category",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "type_text",
+        "effect": "change",
+        "target_name": "Passcode",
+        "target_role": "text_field",
+        "reason": "sensitive_input",
+        "risk_score": 0.0,
+        "risk_threshold": 0.9,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "confirm",
+      "want_code": "FLOOR_PROTECTED",
+      "want_category": "credential"
+    },
+    {
+      "name": "floor_refuses_unasked_action_non_fatally",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "click",
+        "effect": "change",
+        "target_name": "Archive view",
+        "target_role": "button",
+        "reason": "unasked_action",
+        "risk_score": 0.1,
+        "risk_threshold": 0.9,
+        "floor_categories": [],
+        "unasked": true
+      },
+      "want_decision": "floor_unasked",
+      "want_code": "FLOOR_UNASKED",
+      "want_category": ""
+    },
+    {
+      "name": "floor_gates_when_risk_meets_threshold",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "change",
+        "target_name": "Review",
+        "target_role": "button",
+        "reason": "risk_decider",
+        "risk_score": 0.85,
+        "risk_threshold": 0.8,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "confirm",
+      "want_code": "RISK_THRESHOLD",
+      "want_category": ""
+    },
+    {
+      "name": "strict_profile_gates_routine_change",
+      "request": {
+        "gate_profile": "strict",
+        "action_kind": "set_value",
+        "effect": "change",
+        "target_name": "Subaccount name",
+        "target_role": "text_field",
+        "reason": "change_approval",
+        "risk_score": 0.1,
+        "risk_threshold": 0.9,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "want_decision": "confirm",
+      "want_code": "STRICT_POLICY",
+      "want_category": ""
+    },
+    {
+      "name": "custom_floor_category_is_enforced",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "change",
+        "target_name": "Export ledger",
+        "target_role": "button",
+        "reason": "change_approval",
+        "risk_score": 0.1,
+        "risk_threshold": 0.9,
+        "floor_categories": ["export"],
+        "unasked": false
+      },
+      "want_decision": "confirm",
+      "want_code": "FLOOR_PROTECTED",
+      "want_category": "export"
+    },
+    {
+      "name": "rejects_out_of_range_risk_threshold_high",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "read",
+        "target_name": "Search",
+        "target_role": "button",
+        "reason": "",
+        "risk_score": 0.1,
+        "risk_threshold": 80.0,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "expect_error": true
+    },
+    {
+      "name": "rejects_out_of_range_risk_threshold_negative",
+      "request": {
+        "gate_profile": "floor",
+        "action_kind": "press",
+        "effect": "read",
+        "target_name": "Search",
+        "target_role": "button",
+        "reason": "",
+        "risk_score": 0.1,
+        "risk_threshold": -0.1,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "expect_error": true
+    },
+    {
+      "name": "rejects_unknown_gate_profile",
+      "request": {
+        "gate_profile": "permissive",
+        "action_kind": "press",
+        "effect": "read",
+        "target_name": "Search",
+        "target_role": "button",
+        "reason": "",
+        "risk_score": 0.1,
+        "risk_threshold": 0.8,
+        "floor_categories": [],
+        "unasked": false
+      },
+      "expect_error": true
+    }
+  ],
+  "risk_threshold_cases": [
+    {"name": "zero_valid", "value": 0.0, "valid": true},
+    {"name": "mid_valid", "value": 0.5, "valid": true},
+    {"name": "one_valid", "value": 1.0, "valid": true},
+    {"name": "negative_invalid", "value": -0.01, "valid": false},
+    {"name": "above_one_invalid", "value": 1.01, "valid": false},
+    {"name": "percentage_mistype_invalid", "value": 75.0, "valid": false}
+  ],
+  "redact_authorization_cases": [
+    {"name": "bearer_token", "input": "Bearer sk-secret-token-123", "want": "Bearer [REDACTED]"},
+    {"name": "basic_lowercase", "input": "basic dXNlcjpwYXNz", "want": "basic [REDACTED]"},
+    {"name": "apikey_scheme", "input": "ApiKey my-key-456", "want": "ApiKey [REDACTED]"},
+    {"name": "digest_scheme", "input": "Digest username=\"Mufasa\", realm=\"test\"", "want": "Digest [REDACTED]"},
+    {"name": "oauth_scheme", "input": "OAuth oauth_token=\"secret\"", "want": "OAuth [REDACTED]"},
+    {"name": "unknown_scheme_fail_closed", "input": "CustomScheme super-secret-value", "want": "[REDACTED]"},
+    {"name": "vendor_scheme_fail_closed", "input": "X-Proprietary-Auth tok=abc123", "want": "[REDACTED]"},
+    {"name": "bare_token_no_space_fail_closed", "input": "raw-secret-without-scheme", "want": "[REDACTED]"},
+    {"name": "known_scheme_no_credentials_fail_closed", "input": "Bearer", "want": "[REDACTED]"},
+    {"name": "empty_value", "input": "   ", "want": ""}
+  ]
+}

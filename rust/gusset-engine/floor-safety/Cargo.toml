@@ -1,0 +1,21 @@
+[package]
+name = "devcouncil-floor-safety"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100" # the pin in ../../../rust-toolchain.toml
+license = "MIT OR Apache-2.0"
+description = "Floor safety verdicts for unattended runs: what may never happen without a person. No dependencies."
+publish = false
+
+# Zero dependencies on purpose: this decides whether an unattended run may send,
+# delete, buy, pay or use a credential, so all of it is readable here.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
