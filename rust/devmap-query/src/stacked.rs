@@ -65,7 +65,9 @@ use crate::artifacts::write_atomic;
 use crate::cas::{blake3_hash, CAS_TOMBSTONE};
 use crate::engine::traversal::node_id_of;
 use crate::overlay::CAS_REFUSED_PREFIX;
-use crate::overlay::{ChangedPathEnd, OverlayEdge, PathEnd, RoaringBitmap, WorktreeOverlay};
+use crate::overlay::{
+    ChangedPathEnd, OverlayEdge, PathEnd, RoaringBitmap, UnreadFile, WorktreeOverlay,
+};
 
 /// `(generation, repository root, [(path, language)])`: the file list a scope resolves against.
 pub type ScopeInputs = (u32, Option<String>, Vec<(String, String)>);
@@ -10223,8 +10225,8 @@ fn is_code(path: &str) -> bool {
         || capabilities_for_language(language).contains(Capability::Calls)
 }
 
-/// Why `file` can declare more than `parsed` says, or `None` when it cannot. The
-/// one place that decides whether an empty answer is one: no answer is not.
+/// Why `file` can declare more than `parsed` says, or `None` when it cannot. A
+/// readable text is never unknown by this alone: see [`NewNames::add_unread`].
 #[cfg(feature = "parse")]
 fn unread_cause(
     path: &str,
@@ -10236,30 +10238,28 @@ fn unread_cause(
     if !is_code(path) {
         return None;
     }
-    let (TargetFile::Text(text), Some(parsed)) = (file, parsed) else {
+    let (TargetFile::Text(_), Some(parsed)) = (file, parsed) else {
         return Some("it is no text that could be read");
     };
     if is_link {
         return Some("it is a link");
     }
     match &parsed.parse_outcome {
-        ParseOutcome::Clean => {}
+        ParseOutcome::Clean => None,
         // An error without a name in it hides no declaration.
         ParseOutcome::Partial {
             error_ranges,
             nameless_ranges,
         } if error_ranges
             .iter()
-            .all(|range| nameless_ranges.contains(range)) => {}
+            .all(|range| nameless_ranges.contains(range)) =>
+        {
+            None
+        }
         // A minified bundle, which is no source that anyone edits.
-        ParseOutcome::Skipped { .. } => return None,
-        _ => return Some("it could not be parsed in full"),
+        ParseOutcome::Skipped { .. } => None,
+        _ => Some("it could not be parsed in full"),
     }
-    let is_empty = parsed.symbols.iter().all(|s| s.kind == SymbolKind::File)
-        && parsed.imports.is_empty()
-        && parsed.calls.is_empty()
-        && parsed.references.is_empty();
-    (is_empty && text.contains(char::is_alphanumeric)).then_some("nothing in it was recognized")
 }
 
 #[cfg(feature = "parse")]
@@ -10625,14 +10625,7 @@ pub(crate) struct BaseHistory<'a> {
     changes: HashMap<String, std::result::Result<BaseChanges, String>>,
     renames: HashMap<String, std::result::Result<Renames, String>>,
     /// What a file of a merge base declares, by both.
-    names_at_fork: HashMap<(String, String), ForkNames>,
-}
-
-/// The last part of the names a file declares, and why there can be more.
-#[derive(Default)]
-struct ForkNames {
-    names: HashSet<String>,
-    unread: Option<&'static str>,
+    names_at_fork: HashMap<(String, String), Arc<HashSet<String>>>,
 }
 
 impl<'a> BaseHistory<'a> {
@@ -10662,28 +10655,31 @@ impl<'a> BaseHistory<'a> {
     }
 
     /// The names `path` declares at `merge_base`, read once for all targets.
-    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> &ForkNames {
+    fn names_at_fork(&mut self, merge_base: &str, path: &str) -> &Arc<HashSet<String>> {
         let key = (merge_base.to_string(), path.to_string());
         if !self.names_at_fork.contains_key(&key) {
             #[cfg(feature = "parse")]
             let names = {
                 let file = read_target_file(self.repo_root, false, merge_base, path);
                 let mut names = HashSet::new();
-                let mut parsed = None;
                 if let TargetFile::Text(text) = &file {
-                    let parsed = parsed.insert(devmap_extract::extract_file(path, text));
-                    names.extend(
-                        declared_names(text, parsed)
-                            .keys()
-                            .map(|name| crate::overlay::symbol_leaf_name(name).to_string()),
-                    );
+                    let leaf = |name: &str| crate::overlay::symbol_leaf_name(name).to_string();
+                    let parsed = devmap_extract::extract_file(path, text);
+                    names.extend(declared_names(text, &parsed).keys().map(|name| leaf(name)));
+                    if unread_cause(path, false, &file, Some(&parsed)).is_some() {
+                        let more = devmap_extract::fallback::scan_declarations(path, text);
+                        // Many files share the package they belong to.
+                        let own = |symbol: &&devmap_extract::model::ExtractedSymbol| {
+                            symbol.kind != SymbolKind::Module
+                        };
+                        names.extend(more.symbols.iter().filter(own).map(|s| leaf(&s.name)));
+                    }
                 }
-                let unread = unread_cause(path, false, &file, parsed.as_ref());
-                ForkNames { names, unread }
+                names
             };
             #[cfg(not(feature = "parse"))]
-            let names = ForkNames::default();
-            self.names_at_fork.insert(key.clone(), names);
+            let names = HashSet::new();
+            self.names_at_fork.insert(key.clone(), Arc::new(names));
         }
         &self.names_at_fork[&key]
     }
@@ -11013,7 +11009,7 @@ fn old_side_hunks(
 }
 
 /// Every symbol a text declares, and the file itself. None for prose and data,
-/// which have no symbols, and the file alone for source that was not parsed.
+/// which have no symbols.
 #[cfg(feature = "parse")]
 fn symbols_of_text(graph_path: &str, extraction: &Extraction) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = extraction
@@ -11028,7 +11024,7 @@ fn symbols_of_text(graph_path: &str, extraction: &Extraction) -> BTreeSet<String
             }
         })
         .collect();
-    if !names.is_empty() || is_unparsed(graph_path, extraction) {
+    if !names.is_empty() {
         names.insert(graph_path.to_string());
     }
     names
@@ -11058,9 +11054,6 @@ fn changed_symbols_by_text(
         let base_ext = devmap_extract::extract_file(graph_path, base_source);
         return symbols_of_text(graph_path, &base_ext);
     };
-    if is_unparsed(graph_path, base_ext) {
-        return symbols_of_text(graph_path, base_ext);
-    }
     let Some(symbols) = crate::overlay::respan_stored_symbols_on_base(&[], base_ext) else {
         return symbols_of_text(graph_path, base_ext);
     };
@@ -11127,18 +11120,21 @@ fn extension_of(path: &str) -> &str {
     file.rsplit_once('.').map_or("", |(_, extension)| extension)
 }
 
+/// How many different words of files that were not parsed in full are kept for one
+/// target. What is beyond counts as not read.
+#[cfg(feature = "parse")]
+const MAX_WORDS_SEARCHED: usize = 1 << 20;
+
 /// What a target wrote next to a deletion or a move that the base holds as well:
 /// the names its files declare that they did not before. It is filled from the
 /// texts the collection reads and parses anyway.
 #[derive(Default)]
 #[cfg_attr(not(feature = "parse"), allow(dead_code))]
 struct NewNames {
-    /// Whether the target wrote a file the base does not hold, and whether one of
-    /// them can hold source.
+    /// Whether the target wrote a file the base does not hold.
     has_own_file: bool,
-    has_own_text: bool,
-    /// Those of them that can declare more than is known, and why.
-    unread: BTreeMap<String, String>,
+    /// Those of them that can declare more than is known.
+    unread: BTreeMap<String, UnreadFile>,
     /// The last part of every name the deleted files declared, by their extension.
     deleted: HashMap<String, HashSet<String>>,
     declared: BTreeSet<String>,
@@ -11168,15 +11164,12 @@ impl NewNames {
                 .filter(move |(name, count)| *count > before.get(name).copied().unwrap_or(0))
                 .map(|(name, _)| name)
         }
-        let unread = unread_cause(path, is_link, file, parsed);
-        if let Some(cause) = unread {
-            self.unread.insert(path.to_string(), cause.to_string());
+        if let Some(cause) = unread_cause(path, is_link, file, parsed) {
+            self.add_unread(path, is_link, file, cause);
         }
-        self.has_own_text |= unread.is_some();
         let (TargetFile::Text(text), Some(parsed)) = (file, parsed) else {
             return;
         };
-        self.has_own_text = true;
         let now = (text.as_str(), parsed);
         self.declared.extend(new_in(before, now));
         if self.deleted.is_empty() {
@@ -11186,6 +11179,7 @@ impl NewNames {
             .0
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .collect();
+        let mut is_too_large = false;
         for (extension, deleted) in &self.deleted {
             let holds_one = extension_of(path) != extension
                 && deleted.iter().any(|name| {
@@ -11203,8 +11197,7 @@ impl NewNames {
                 before.map(|(text, _)| (text, devmap_extract::extract_file(&as_deleted, text)));
             let parsed = devmap_extract::extract_file(&as_deleted, now.0);
             if is_unparsed(&as_deleted, &parsed) {
-                let cause = "it is too large to parse".to_string();
-                self.unread.insert(path.to_string(), cause);
+                is_too_large = true;
             }
             let names = new_in(
                 before.as_ref().map(|(text, parsed)| (*text, parsed)),
@@ -11215,6 +11208,33 @@ impl NewNames {
                 .or_default()
                 .extend(names.map(|name| crate::overlay::symbol_leaf_name(&name).to_string()));
         }
+        if is_too_large {
+            self.add_unread(path, is_link, file, "it is too large to parse");
+        }
+    }
+
+    /// Records a file that was not parsed in full. What is readable in it decides
+    /// later whether it can declare a name two targets disagree about.
+    #[cfg(feature = "parse")]
+    fn add_unread(&mut self, path: &str, is_link: bool, file: &TargetFile, cause: &str) {
+        use crate::overlay::{hash_of, name_parts};
+        let known = self.unread.values().filter_map(|file| file.words.as_ref());
+        let room = MAX_WORDS_SEARCHED.saturating_sub(known.map(HashSet::len).sum());
+        let words = match file {
+            TargetFile::Text(text) if !is_link => {
+                let mut words = HashSet::new();
+                name_parts(text)
+                    .all(|part| {
+                        words.insert(hash_of(part));
+                        words.len() <= room
+                    })
+                    .then_some(words)
+            }
+            _ => None,
+        };
+        let cause = cause.to_string();
+        self.unread
+            .insert(path.to_string(), UnreadFile { cause, words });
     }
 
     /// Whether the target kept a name that `deleted` declared, in a file of its
@@ -11235,19 +11255,41 @@ impl NewNames {
 }
 
 /// What two targets leave open that share a path, where `ours` only repeats the
-/// base or `theirs` does: a name of that file, or a new one of both, can be in a
-/// file of `ours` that was not read in full.
+/// base or `theirs` does: a name of that file, or a new one of `theirs`, can be in
+/// a file of `ours` that was not parsed in full. A new name that the parser misses
+/// in both is not found.
 pub(crate) fn unread_next_to_a_repeat(
     ours: &crate::overlay::TargetConflictDelta,
     theirs: &crate::overlay::TargetConflictDelta,
 ) -> Option<Unlocated> {
-    let cause = ours.unread_files.values().next()?;
-    let shared = ours.shared_repeat(theirs)?;
+    if ours.unread_files.is_empty() {
+        return None;
+    }
+    let shared: BTreeSet<&String> = ours.shared_repeats(theirs).collect();
+    let first = *shared.first()?;
+    let gone = shared.iter().flat_map(|path| {
+        let names = [&ours.names_of_gone, &theirs.names_of_gone].map(|names| names.get(*path));
+        names.into_iter().flatten().flat_map(|names| names.iter())
+    });
+    let new = theirs.newly_declared.iter();
+    let names: HashSet<&str> = gone
+        .map(String::as_str)
+        .chain(new.map(|name| crate::overlay::symbol_leaf_name(name)))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let may_declare =
+        |file: &UnreadFile| file.words.is_none() || names.iter().any(|name| file.may_declare(name));
+    let found: BTreeMap<&String, &UnreadFile> = ours
+        .unread_files
+        .iter()
+        .filter(|(_, file)| may_declare(file))
+        .collect();
+    let cause = &found.values().next()?.cause;
     Some(Unlocated {
-        files: BTreeSet::from([shared.clone()]),
+        files: BTreeSet::from([first.clone()]),
         cause: format!(
             "the target can declare its names in {}: {cause}",
-            name_some_files(ours.unread_files.keys())
+            name_some_files(found.keys().copied())
         ),
     })
 }
@@ -11476,7 +11518,8 @@ pub(crate) fn collect_target_dirty_nodes(
                 .deleted
                 .entry(extension_of(path).to_string())
                 .or_default()
-                .extend(at_fork.names.iter().cloned());
+                .extend(at_fork.iter().cloned());
+            delta.names_of_gone.insert(path.clone(), at_fork.clone());
         }
     }
     let changed_paths = deltas.iter().map(|(path, _)| path.clone()).collect();
@@ -11598,15 +11641,7 @@ pub(crate) fn collect_target_dirty_nodes(
             let mut is_kept = Ok(false);
             if new_names.has_own_file {
                 let at_fork = history.names_at_fork(&merge_base_sha, &rel_path);
-                let is_found = new_names.keep_one_of(&rel_path, &at_fork.names);
-                if let Some(cause) = at_fork
-                    .unread
-                    .filter(|_| !is_found && new_names.has_own_text)
-                {
-                    let unread = &mut new_names.unread;
-                    unread.insert(rel_path.clone(), format!("{cause} at the merge base"));
-                }
-                is_kept = Ok(is_found);
+                is_kept = Ok(new_names.keep_one_of(&rel_path, at_fork));
             }
             if is_kept == Ok(false) && in_base == InBase::Deleted {
                 let moved = match &moved_by_target {

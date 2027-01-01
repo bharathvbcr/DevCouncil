@@ -10,6 +10,7 @@ use devmap_store::{CsrGraphReader, IncrementalDigestEngine, StoredSymbol};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const CAS_TOMBSTONE: &str = "CAS_TOMBSTONE";
 
@@ -139,6 +140,48 @@ pub struct ChangedPathEnd {
     pub was_submodule: bool,
 }
 
+/// A file of a target that can declare more than is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadFile {
+    pub cause: String,
+    /// The hashes of its [`name_parts`], or `None` when nobody could read it and
+    /// any name can be in it.
+    pub words: Option<HashSet<u64>>,
+}
+
+impl UnreadFile {
+    /// Whether the file can declare `name`: its text holds every part of it.
+    pub(crate) fn may_declare(&self, name: &str) -> bool {
+        let Some(words) = &self.words else {
+            return true;
+        };
+        let is_operator = !name.chars().any(is_word_char);
+        name_parts(name)
+            .filter(|part| is_operator || part.chars().any(is_word_char))
+            .all(|part| words.contains(&hash_of(part)))
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The whole words in `text`, and what stands between them that can be the name of
+/// an operator.
+pub(crate) fn name_parts(text: &str) -> impl Iterator<Item = &str> {
+    let is_space = |c: char| c.is_whitespace() || "()[]{},;".contains(c);
+    let words = text.split(|c| !is_word_char(c));
+    let operators = text.split(move |c| is_word_char(c) || is_space(c));
+    words.chain(operators).filter(|part| !part.is_empty())
+}
+
+pub(crate) fn hash_of(part: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    part.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Target-side overlay delta collected from added and modified files absent from (or
 /// updated relative to) the base CSR graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -151,9 +194,12 @@ pub struct TargetConflictDelta {
     pub changed_paths: BTreeSet<String>,
     /// The names the target's own files declare that they did not before.
     pub newly_declared: BTreeSet<String>,
-    /// The target's own files that can declare more than is known, and why. They
-    /// matter where [`Self::shared_repeat`] finds a path.
-    pub unread_files: BTreeMap<String, String>,
+    /// The names of each file in [`Self::repeated_from_base`] that is gone, at the
+    /// merge base. Empty when the target wrote no file of its own.
+    pub names_of_gone: BTreeMap<String, Arc<HashSet<String>>>,
+    /// The target's own files that can declare more than is known. They matter
+    /// where [`Self::shared_repeat`] finds a path.
+    pub unread_files: BTreeMap<String, UnreadFile>,
     /// Every path the target changed and the base has not changed alike.
     pub path_ends: BTreeMap<String, ChangedPathEnd>,
     pub added_files: BTreeSet<String>,
@@ -164,9 +210,17 @@ pub struct TargetConflictDelta {
 impl TargetConflictDelta {
     /// A path both targets changed and one of them changed as the base did.
     pub(crate) fn shared_repeat<'a>(&'a self, other: &'a Self) -> Option<&'a String> {
+        self.shared_repeats(other).next()
+    }
+
+    /// Every such path.
+    pub(crate) fn shared_repeats<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> impl Iterator<Item = &'a String> {
         let ours = self.repeated_from_base.intersection(&other.changed_paths);
         let theirs = other.repeated_from_base.intersection(&self.changed_paths);
-        ours.chain(theirs).next()
+        ours.chain(theirs)
     }
 
     /// The paths with a submodule, before or after, where the two targets leave

@@ -5027,6 +5027,198 @@ pub fn beta() -> i32 {
         assert_eq!(report.has_conflicts, Some(true), "{report:?}");
     }
 
+    /// Every kind of source has files that declare nothing, or that are not parsed
+    /// in full. They are read all the same, so only a name in question counts.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn ordinary_files_next_to_a_repeated_change_stay_verified() {
+        type Write<'a> = &'a dyn Fn(&Path, &str, &str);
+        let write: Write = &|repo, path, text| std::fs::write(repo.join(path), text).unwrap();
+        let go =
+            |name: &str, n: u8| format!("package app\n\nfunc {name}() int {{\n\treturn {n}\n}}\n");
+        let files = [
+            ("alter.sql", "ALTER TABLE t ADD COLUMN c1 INT;\n"),
+            ("insert.sql", "INSERT INTO t (id) VALUES (1);\n"),
+            ("x.h", "#define LIMIT 1\nint size_of(int a);\n"),
+            ("page.php", "<ul>\n<?php foreach ($rows as $r): ?>\n<li>1</li>\n<?php endforeach; ?>\n</ul>\n"),
+            ("note.py", "# version 1\n"),
+            ("note.js", "// version 1\n"),
+            ("conf.mjs", "export default { level: 1 };\n"),
+            ("conf.lua", "local M = {}\nM.level = 1\nreturn M\n"),
+            ("run.R", "x <- c(1, 2)\nsize <- function(a) {\n  a + 1\n}\n"),
+            ("a.html", "<!doctype html>\n<html><body>\n<p>1</p>\n</body></html>\n"),
+            ("mod.c", "static int __init start(void)\n{\n\treturn 1;\n}\nmodule_init(start);\n"),
+            ("w.cpp", "class API_EXPORT Widget : public QObject {\n  Q_OBJECT\npublic:\n  int size() { return 1; }\n};\n"),
+            (
+                "n.ipynb",
+                "{\"cells\": [{\"cell_type\": \"code\", \"source\": [\"x = 1\\n\"]}], \"nbformat\": 4}\n",
+            ),
+            ("c.vue", "<template>\n  <p>1</p>\n</template>\n"),
+        ];
+        let mut failures = Vec::new();
+        for (path, text) in files {
+            // The index of these tests holds only Go. A change of a symbol that is not
+            // in it is open anyway, so a file that has symbols is added.
+            let is_edited = !matches!(path, "run.R" | "mod.c" | "w.cpp" | "n.ipynb");
+            let twin = format!("twin_{path}");
+            let mut theirs = text.replace('1', "3");
+            for (name, other) in [("size", "count"), ("start", "stop"), ("Widget", "Gadget")] {
+                theirs = theirs.replace(name, other);
+            }
+            for (shared, is_deleted) in [("old.go", true), ("parent.go", false)] {
+                for both in [false, true] {
+                    let share = |repo: &Path| match is_deleted {
+                        true => std::fs::remove_file(repo.join(shared)).unwrap(),
+                        false => write(repo, shared, &go("parent", 1)),
+                    };
+                    let report = plan_from_fork_point(
+                        "ordinary",
+                        &|repo: &Path| {
+                            for (path, name) in [("o.go", "other"), ("p.go", "plain")] {
+                                write(repo, path, &go(name, 1));
+                            }
+                            if is_edited {
+                                write(repo, path, text);
+                                write(repo, &twin, text);
+                            }
+                            if is_deleted {
+                                write(repo, shared, &go("parent", 1));
+                            }
+                        },
+                        &share,
+                        &|repo: &Path| {
+                            share(repo);
+                            write(repo, path, &text.replace('1', "2"));
+                            write(repo, "o.go", &go("other", 2));
+                        },
+                        &|repo: &Path| {
+                            share(repo);
+                            write(repo, "p.go", &go("plain", 2));
+                            if both {
+                                write(repo, &twin, &theirs);
+                            }
+                        },
+                        false,
+                        &[],
+                        true,
+                    );
+                    if report.status != "clean" || !report.verified {
+                        let why = &report.unverified_targets;
+                        failures.push(format!("{path} {shared} {both}: {} {why:?}", report.status));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// An edit of a text that is too large to parse, or of a notebook without code,
+    /// is open to nobody: git compares its lines.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn edits_of_a_text_that_is_not_parsed_stay_verified() {
+        let pad = "// filler\n".repeat(20);
+        let large = format!(
+            "class A {{ }}\n// 1\n{pad}// 2\n{}",
+            "// filler\n".repeat(120_000)
+        );
+        let cell = |n: u8| format!("{{\"cell_type\": \"markdown\", \"source\": [\"v {n}\"]}}");
+        let book = format!(
+            "{{\"cells\": [{},\n{}{}], \"nbformat\": 4}}\n",
+            cell(1),
+            "\n".repeat(20),
+            cell(2)
+        );
+        for (path, text) in [("big.cs", &large), ("n.ipynb", &book)] {
+            let edit = |from: &'static str, to: &'static str| {
+                let text = text.replacen(from, to, 1);
+                move |repo: &Path| std::fs::write(repo.join(path), &text).unwrap()
+            };
+            let (first, last) = match path {
+                "big.cs" => (edit("// 1", "// 3"), edit("// 2", "// 4")),
+                _ => (edit("v 1", "v 3"), edit("v 2", "v 4")),
+            };
+            for merge_tree in [true, false] {
+                assert_clean(&plan_from_fork_point(
+                    "unparsed-edits",
+                    &|repo: &Path| std::fs::write(repo.join(path), text).unwrap(),
+                    &|_: &Path| {},
+                    &first,
+                    &last,
+                    false,
+                    &[],
+                    merge_tree,
+                ));
+            }
+        }
+    }
+
+    /// A file that is not parsed in full and holds a name in question can declare it.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_name_in_a_file_that_was_parsed_in_part_leaves_the_target_unverified() {
+        let go =
+            |name: &str, n: u8| format!("package app\n\nfunc {name}() int {{\n\treturn {n}\n}}\n");
+        let broken = |name: &str| format!("func (((\n{}", go(name, 2));
+        // The name of the deleted file, which only one of them may have kept.
+        // It is known from the pattern of its line when that file is too large to parse.
+        let old = |lines: usize| format!("{}{}", go("alpha", 1), "// padding\n".repeat(lines));
+        for (name, unverified, lines) in [
+            ("alpha", 1, 40),
+            ("alpha", 1, 100_000),
+            ("alphabet", 0, 40),
+            ("alphabet", 0, 100_000),
+        ] {
+            let old = old(lines);
+            let report = plan_next_to_a_deletion(
+                ("old.go", old.as_bytes()),
+                &[],
+                ("h.go", broken(name).as_bytes()),
+                ("s.go", go("beta", 1).as_bytes()),
+                true,
+            );
+            assert_eq!(report.unverified_targets.len(), unverified, "{report:?}");
+        }
+        // The new name of the other target, next to a file both add.
+        for (name, unverified) in [("beta", 1), ("gamma", 0)] {
+            let write = |repo: &Path, path: &str, text: &str| {
+                std::fs::write(repo.join("parent.go"), go("parent", 1)).unwrap();
+                std::fs::write(repo.join(path), text).unwrap();
+            };
+            let report = plan_from_fork_point(
+                "part-of-an-addition",
+                &|_: &Path| {},
+                &|repo: &Path| write(repo, "parent.go", &go("parent", 1)),
+                &|repo: &Path| write(repo, "h.go", &broken(name)),
+                &|repo: &Path| write(repo, "s.go", &go("beta", 1)),
+                false,
+                &[],
+                true,
+            );
+            assert_eq!(report.unverified_targets.len(), unverified, "{report:?}");
+        }
+    }
+
+    /// A deleted file that nobody could read says nothing about what was written
+    /// next to it.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_deleted_file_that_was_not_read_is_no_gap_by_itself() {
+        let wide = utf_16("class Alpha { }\n");
+        let cs = |name: &str| format!("class {name} {{\n  int Size() {{ return 1; }}\n}}\n");
+        let (ours, theirs, other) = (cs("Beta"), cs("Gamma"), utf_16(&cs("Alpha")));
+        for (head, unverified) in [(ours.as_bytes(), 0), (other.as_slice(), 1)] {
+            let report = plan_next_to_a_deletion(
+                ("old.cs", &wide),
+                &[],
+                ("h.cs", head),
+                ("s.cs", theirs.as_bytes()),
+                true,
+            );
+            assert_eq!(report.unverified_targets.len(), unverified, "{report:?}");
+        }
+    }
+
     #[cfg(feature = "parse")]
     #[test]
     fn stale_branch_conflicting_with_base_costs_a_clean_sibling_no_batch() {
