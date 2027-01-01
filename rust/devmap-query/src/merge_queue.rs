@@ -3888,6 +3888,19 @@ pub fn beta() -> i32 {
                 let report = semantic(&db, &base, a, b);
                 assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
             }
+
+            // The base put files below the path, and one target did the same.
+            branch("main", &fork, &|| {
+                remove();
+                put(&inside);
+            });
+            let (db, base) = index_git_tree_at_head(&repo, &["app.go"]);
+            for (a, b, conflict) in [("inside", "b", false), ("b", "c", true)] {
+                let report = plan(&db, &base, a, b, false);
+                assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
+                let report = semantic(&db, &base, a, b);
+                assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
+            }
             let _ = std::fs::remove_dir_all(&repo);
         }
     }

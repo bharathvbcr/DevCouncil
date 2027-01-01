@@ -11150,14 +11150,16 @@ pub(crate) fn collect_target_dirty_nodes(
             if moved_like_base.contains_key(&rel_path) {
                 continue;
             }
-            delta.path_ends.insert(rel_path.clone(), path_end);
             touched_files.insert(rel_path.clone());
             delta.added_files.insert(rel_path.clone());
             // The base added this file as well. Unless it is the same one, the
             // target changes what the base holds there.
-            if history.base != merge_base_sha
-                && !history.holds(&merge_base_sha, git_dir, is_worktree, &rel_path, &change)?
-            {
+            let is_held = history.base != merge_base_sha
+                && history.holds(&merge_base_sha, git_dir, is_worktree, &rel_path, &change)?;
+            if !is_held {
+                delta.path_ends.insert(rel_path.clone(), path_end);
+            }
+            if history.base != merge_base_sha && !is_held {
                 insert_file_wide_nodes(
                     lookup,
                     &rel_path,
