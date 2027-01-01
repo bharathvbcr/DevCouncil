@@ -2809,6 +2809,7 @@ pub fn paginate_blast_report(
             .values()
             .all(|members| members.len() <= effective_page_limit)
     {
+        report.apply_pagination(0, None);
         return (0, None);
     }
 
@@ -2876,6 +2877,13 @@ pub fn paginate_blast_report(
             generation_id,
         })
     };
+    let dc_cursor = next_cursor.as_ref().map(|c| dc_regress::BlastBandCursor {
+        depth: c.depth,
+        after_symbol: c.after_symbol.clone(),
+        page_limit: c.page_limit,
+        generation_id: c.generation_id,
+    });
+    report.apply_pagination(total_omitted, dc_cursor);
     (total_omitted, next_cursor)
 }
 
@@ -3930,17 +3938,8 @@ pub(crate) fn dispatch_with_stacked(
                     )
                 }
             };
-            let (nodes_omitted, next_cursor) =
-                paginate_blast_report(&mut report, cursor.as_ref(), current_generation);
-            let mut value = serde_json::to_value(report)?;
-            if nodes_omitted > 0 {
-                if let Some(map) = value.as_object_mut() {
-                    map.insert("nodes_omitted".into(), json!(nodes_omitted));
-                    if let Some(next) = next_cursor {
-                        map.insert("next_cursor".into(), serde_json::to_value(next)?);
-                    }
-                }
-            }
+            let _ = paginate_blast_report(&mut report, cursor.as_ref(), current_generation);
+            let value = serde_json::to_value(report)?;
             apply_optional_budget("devmap_blast", value, budget)
         }
         IpcCommand::Routes { filter, budget } => {
@@ -9962,6 +9961,75 @@ pub enum IpcCommand {
         assert!(mq_fields.contains("targets"));
         assert!(mq_fields.contains("custom_wire_name"));
         assert!(!mq_fields.contains("internal_name"));
+    }
+
+    #[test]
+    fn paginate_blast_report_embeds_pagination_and_marks_incomplete() {
+        let total = devmap_query::BLAST_LAYER_NODE_SAMPLE + 12;
+        let impacted: Vec<dc_regress::ImpactedSymbol> = (0..total)
+            .map(|i| dc_regress::ImpactedSymbol {
+                qualified_name: format!("pkg/mod.rs::caller_{i:03}"),
+                file_path: "pkg/mod.rs".into(),
+                distance: 1,
+                confidence: 1.0,
+            })
+            .collect();
+        let mut report = dc_regress::BlastReport::new(
+            "pkg/core.rs:1-5".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            impacted,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(report.complete);
+
+        let (omitted, next_cursor) = paginate_blast_report(&mut report, None, Some(9));
+        assert_eq!(omitted, 12);
+        assert!(next_cursor.is_some());
+        assert!(!report.complete, "paginated report must set complete=false");
+        assert_eq!(report.nodes_omitted, 12);
+        let embedded = report
+            .next_cursor
+            .as_ref()
+            .expect("next_cursor must be stored on BlastReport");
+        assert_eq!(embedded.depth, 1);
+        assert_eq!(embedded.generation_id, Some(9));
+
+        // Serializing the report directly preserves all pagination keys and complete=false.
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["complete"], json!(false));
+        assert_eq!(value["nodes_omitted"], json!(12));
+        assert_eq!(value["next_cursor"]["generation_id"], json!(9));
+
+        // Single-page report stays complete with no pagination metadata.
+        let mut small = dc_regress::BlastReport::new(
+            "pkg/core.rs:1-5".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![dc_regress::ImpactedSymbol {
+                qualified_name: "pkg/mod.rs::single_caller".into(),
+                file_path: "pkg/mod.rs".into(),
+                distance: 1,
+                confidence: 1.0,
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let (small_omitted, small_cursor) = paginate_blast_report(&mut small, None, Some(9));
+        assert_eq!(small_omitted, 0);
+        assert!(small_cursor.is_none());
+        assert!(small.complete);
+        assert_eq!(small.nodes_omitted, 0);
+        assert!(small.next_cursor.is_none());
     }
 }
 

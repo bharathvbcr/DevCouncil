@@ -364,8 +364,113 @@ fn default_index_state() -> String {
     "ready".to_string()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// One array cut recorded inside [`BlastResultTruncation::arrays`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastTruncationCut {
+    pub pointer: String,
+    pub kept: usize,
+    pub total: usize,
+}
+
+/// Wire-budget truncation metadata attached when a [`BlastReport`] payload was
+/// trimmed to fit a byte or token budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastResultTruncation {
+    pub budget_bytes: usize,
+    pub original_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arrays: Vec<BlastTruncationCut>,
+    #[serde(default)]
+    pub arrays_total: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub retry_guidance: String,
+}
+
+/// Deterministic cursor for resuming band-paginated [`BlastReport::impacted`]
+/// results. Matches the wire shape of `devmap_query::BlastBandCursor` without
+/// introducing a circular crate dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastBandCursor {
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+}
+
+/// Wire representation used to deserialize [`BlastReport`] while enforcing that
+/// any truncation, pagination omission, or unavailable entry forces
+/// `complete == false`.
+#[derive(Deserialize)]
+struct BlastReportWire {
+    #[serde(default = "default_index_state")]
+    index_state: String,
+    #[serde(default)]
+    recovery_action: Option<crate::RecoveryAction>,
+    change: String,
+    changed_files: Vec<FileChange>,
+    seeds: Vec<SeedSymbol>,
+    unattributed: Vec<UnattributedChange>,
+    impacted: Vec<ImpactedSymbol>,
+    files: Vec<ImpactedFile>,
+    modules: Vec<ImpactedModule>,
+    tests: Vec<AffectedTestFile>,
+    owners: Vec<Owner>,
+    unavailable: Vec<Unavailable>,
+    #[serde(default)]
+    walk_caveats: Vec<WalkCaveat>,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    result_truncation: Option<BlastResultTruncation>,
+    #[serde(default)]
+    nodes_omitted: u32,
+    #[serde(default)]
+    next_cursor: Option<BlastBandCursor>,
+    complete: bool,
+}
+
+impl From<BlastReportWire> for BlastReport {
+    fn from(wire: BlastReportWire) -> Self {
+        let truncated = wire.truncated || wire.result_truncation.is_some();
+        let complete =
+            wire.complete && wire.unavailable.is_empty() && !truncated && wire.nodes_omitted == 0;
+        Self {
+            index_state: wire.index_state,
+            recovery_action: wire.recovery_action,
+            change: wire.change,
+            changed_files: wire.changed_files,
+            seeds: wire.seeds,
+            unattributed: wire.unattributed,
+            impacted: wire.impacted,
+            files: wire.files,
+            modules: wire.modules,
+            tests: wire.tests,
+            owners: wire.owners,
+            unavailable: wire.unavailable,
+            walk_caveats: wire.walk_caveats,
+            truncated,
+            result_truncation: wire.result_truncation,
+            nodes_omitted: wire.nodes_omitted,
+            next_cursor: wire.next_cursor,
+            complete,
+        }
+    }
+}
+
 /// The answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BlastReportWire")]
 pub struct BlastReport {
     #[serde(default = "default_index_state")]
     pub index_state: String,
@@ -398,13 +503,29 @@ pub struct BlastReport {
     /// the report incomplete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub walk_caveats: Vec<WalkCaveat>,
-    /// False whenever anything at all could not be done.
+    /// True when wire budgeting trimmed one or more arrays in this response.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Structured wire-budget truncation metadata describing which arrays were
+    /// cut and how to retry, present when [`Self::truncated`] is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_truncation: Option<BlastResultTruncation>,
+    /// Count of impacted symbols omitted by band pagination beyond this page.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub nodes_omitted: u32,
+    /// Cursor to request the next page of impacted symbols when band pagination
+    /// omitted nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<BlastBandCursor>,
+    /// False whenever anything at all could not be done, including when band
+    /// pagination omitted nodes or wire budgeting trimmed arrays.
     pub complete: bool,
 }
 
 impl BlastReport {
-    /// Build a report, deriving `complete` from `unavailable` so the flag and
-    /// the list cannot disagree.
+    /// Build a report, deriving `complete` from `unavailable` (and the default
+    /// unpaginated, untruncated state) so the flag and the metadata cannot
+    /// disagree.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         change: String,
@@ -418,8 +539,7 @@ impl BlastReport {
         owners: Vec<Owner>,
         unavailable: Vec<Unavailable>,
     ) -> Self {
-        let complete = unavailable.is_empty();
-        Self {
+        let mut report = Self {
             index_state: default_index_state(),
             recovery_action: None,
             change,
@@ -433,8 +553,79 @@ impl BlastReport {
             owners,
             unavailable,
             walk_caveats: Vec::new(),
-            complete,
+            truncated: false,
+            result_truncation: None,
+            nodes_omitted: 0,
+            next_cursor: None,
+            complete: false,
+        };
+        report.recompute_complete();
+        report
+    }
+
+    /// Recompute [`Self::complete`] from `unavailable`, `truncated`,
+    /// `result_truncation`, and `nodes_omitted`.
+    pub fn recompute_complete(&mut self) {
+        self.complete = self.unavailable.is_empty()
+            && !self.truncated
+            && self.result_truncation.is_none()
+            && self.nodes_omitted == 0;
+    }
+
+    /// Record band-pagination state directly on the report and update
+    /// [`Self::complete`] accordingly.
+    pub fn apply_pagination(&mut self, nodes_omitted: u32, next_cursor: Option<BlastBandCursor>) {
+        self.nodes_omitted = nodes_omitted;
+        self.next_cursor = next_cursor;
+        self.recompute_complete();
+    }
+
+    /// Human-readable summary lines for every reason this report is incomplete:
+    /// analysis refusals in [`Self::unavailable`], band-pagination omissions,
+    /// and wire-budget truncation.
+    pub fn incompleteness_messages(&self) -> Vec<String> {
+        let mut messages: Vec<String> =
+            self.unavailable.iter().map(Unavailable::describe).collect();
+        if self.nodes_omitted > 0 {
+            messages.push(format!(
+                "band pagination omitted {} impacted symbol(s) on subsequent page(s); follow \
+                 `next_cursor` to retrieve the rest",
+                self.nodes_omitted
+            ));
         }
+        if let Some(trunc) = &self.result_truncation {
+            let cuts = if trunc.arrays.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = trunc
+                    .arrays
+                    .iter()
+                    .map(|cut| {
+                        format!(
+                            "{} (kept {}/{})",
+                            cut.pointer.trim_start_matches('/'),
+                            cut.kept,
+                            cut.total
+                        )
+                    })
+                    .collect();
+                format!(": {}", items.join(", "))
+            };
+            let guidance = if trunc.retry_guidance.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", trunc.retry_guidance)
+            };
+            messages.push(format!(
+                "response truncated to fit wire budget ({} -> {} bytes){cuts}{guidance}",
+                trunc.original_bytes, trunc.budget_bytes
+            ));
+        } else if self.truncated {
+            messages.push(
+                "response truncated to fit wire budget; lists below are a lower bound".to_string(),
+            );
+        }
+        messages
     }
 
     /// Attach non-fatal structured walk caveats without altering `complete`.
@@ -2468,5 +2659,111 @@ mod tests {
             assert!(!is_benign_unattributed(&change, true), "{path}");
             assert!(!is_benign_unattributed(&change, false), "{path}");
         }
+    }
+
+    #[test]
+    fn budgeted_json_round_trip_preserves_truncation_and_forces_incomplete() {
+        let base = BlastReport::new(
+            "cmd/manvi/refresh.go:307".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(base.complete);
+
+        // Unbudgeted single-page JSON omits the optional truncation/pagination fields.
+        let unbudgeted = serde_json::to_value(&base).unwrap();
+        assert!(unbudgeted.get("truncated").is_none());
+        assert!(unbudgeted.get("result_truncation").is_none());
+        assert!(unbudgeted.get("nodes_omitted").is_none());
+        assert!(unbudgeted.get("next_cursor").is_none());
+        assert_eq!(unbudgeted["complete"], serde_json::json!(true));
+
+        // Simulate a wire-budgeted payload (even if an older producer left `complete: true`).
+        let mut budgeted = unbudgeted.clone();
+        let obj = budgeted.as_object_mut().unwrap();
+        obj.insert("truncated".into(), serde_json::json!(true));
+        obj.insert(
+            "result_truncation".into(),
+            serde_json::json!({
+                "budget_bytes": 1800,
+                "original_bytes": 3200,
+                "arrays": [
+                    { "pointer": "/impacted", "kept": 1, "total": 7 },
+                    { "pointer": "/seeds", "kept": 0, "total": 1 },
+                    { "pointer": "/tests", "kept": 1, "total": 2 }
+                ],
+                "arrays_total": 3,
+                "retry_guidance": "Narrow the request using `depth`."
+            }),
+        );
+
+        let decoded: BlastReport = serde_json::from_value(budgeted).unwrap();
+        assert!(decoded.truncated);
+        assert!(!decoded.complete);
+        let trunc = decoded
+            .result_truncation
+            .as_ref()
+            .expect("result_truncation must survive deserialization");
+        assert_eq!(trunc.budget_bytes, 1800);
+        assert_eq!(trunc.original_bytes, 3200);
+        assert_eq!(trunc.arrays.len(), 3);
+        assert_eq!(trunc.arrays[0].pointer, "/impacted");
+        assert_eq!(trunc.arrays[0].kept, 1);
+        assert_eq!(trunc.arrays[0].total, 7);
+        assert_eq!(trunc.arrays_total, 3);
+        assert_eq!(trunc.retry_guidance, "Narrow the request using `depth`.");
+
+        let messages = decoded.incompleteness_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("wire budget"));
+        assert!(messages[0].contains("impacted (kept 1/7)"));
+    }
+
+    #[test]
+    fn paginated_json_round_trip_preserves_cursor_and_forces_incomplete() {
+        let mut report = BlastReport::new(
+            "core.py:1-2".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        report.apply_pagination(
+            20,
+            Some(BlastBandCursor {
+                depth: 1,
+                after_symbol: Some("callers.py::caller_49".into()),
+                page_limit: Some(50),
+                generation_id: Some(7),
+            }),
+        );
+        assert!(!report.complete);
+        assert_eq!(report.nodes_omitted, 20);
+
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["complete"], serde_json::json!(false));
+        assert_eq!(value["nodes_omitted"], serde_json::json!(20));
+        assert_eq!(value["next_cursor"]["depth"], serde_json::json!(1));
+
+        let decoded: BlastReport = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, report);
+        assert!(!decoded.complete);
+        assert_eq!(decoded.nodes_omitted, 20);
+        assert_eq!(
+            decoded.next_cursor.as_ref().and_then(|c| c.generation_id),
+            Some(7)
+        );
     }
 }

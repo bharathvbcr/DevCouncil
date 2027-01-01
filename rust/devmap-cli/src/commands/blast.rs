@@ -61,19 +61,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 emit_daemon_answer(cli, &cli.db(), value)?;
                 return Ok(());
             }
-            let nodes_omitted = value
-                .get("nodes_omitted")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(0);
-            let next_cursor = value.get("next_cursor").and_then(|v| {
-                serde_json::from_value::<devmap_query::BlastBandCursor>(v.clone()).ok()
-            });
             if let Ok(report) = serde_json::from_value::<dc_regress::BlastReport>(value) {
                 if *format == BlastFormat::Markdown {
-                    emit_blast_markdown(&report, nodes_omitted, next_cursor.as_ref());
+                    emit_blast_markdown(&report);
                 } else {
-                    emit_blast(&report, nodes_omitted, next_cursor.as_ref());
+                    emit_blast(&report);
                 }
                 emit_text_footer(&TextFooter::freshness_and_lane(None, None), cli.verbose)?;
                 return Ok(());
@@ -134,21 +126,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         })
     };
     let mut report = analyze(*depth)?;
-    let (nodes_omitted, next_cursor) = devmap_serve::paginate_blast_report(
+    let _ = devmap_serve::paginate_blast_report(
         &mut report,
         parsed_cursor.as_ref(),
         current_generation,
     );
     if cli.json || budget.is_some() {
-        let mut value = serde_json::to_value(&report)?;
-        if nodes_omitted > 0 {
-            if let Some(map) = value.as_object_mut() {
-                map.insert("nodes_omitted".into(), serde_json::json!(nodes_omitted));
-                if let Some(next) = &next_cursor {
-                    map.insert("next_cursor".into(), serde_json::to_value(next)?);
-                }
-            }
-        }
+        let value = serde_json::to_value(&report)?;
         let value = devmap_serve::apply_optional_budget("devmap_blast", value, *budget)?;
         if cli.json {
             read_store.emit_answer(cli, value)?;
@@ -159,13 +143,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         }
     }
     if *format == BlastFormat::Markdown {
-        emit_blast_markdown(&report, nodes_omitted, next_cursor.as_ref());
+        emit_blast_markdown(&report);
         emit_text_footer(
             &TextFooter::freshness_and_lane(None, Some(&read_store)),
             cli.verbose,
         )?;
     } else {
-        emit_blast(&report, nodes_omitted, next_cursor.as_ref());
+        emit_blast(&report);
         emit_text_footer(
             &TextFooter::freshness_and_lane(None, Some(&read_store)),
             cli.verbose,
@@ -198,17 +182,22 @@ pub(crate) fn line_span(start: u32, end: u32) -> String {
 /// they do in `emit_suspects`: a reader's question is "is this the whole
 /// story", and an impact list computed from half the change looks exactly like
 /// one computed from all of it.
-fn emit_blast(
-    report: &dc_regress::BlastReport,
-    nodes_omitted: u32,
-    next_cursor: Option<&devmap_query::BlastBandCursor>,
-) {
-    if !report.unavailable.is_empty() {
-        outln!("could not examine everything:");
-        for reason in &report.unavailable {
-            outln!("  - {}", reason.describe());
+fn emit_blast(report: &dc_regress::BlastReport) {
+    let rendered = render_blast_text(report);
+    crate::write_stdout(format_args!("{rendered}"));
+}
+
+fn render_blast_text(report: &dc_regress::BlastReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let warnings = report.incompleteness_messages();
+    if !warnings.is_empty() {
+        let _ = writeln!(out, "could not examine everything:");
+        for warning in &warnings {
+            let _ = writeln!(out, "  - {warning}");
         }
-        outln!("");
+        let _ = writeln!(out);
     }
 
     if report.changed_files.is_empty() {
@@ -218,25 +207,28 @@ fn emit_blast(
         // "changed no files" under a banner explaining that the diff could not
         // be read invites a reader to take the first sentence and leave.
         if report.complete {
-            outln!("{} changed no files", report.change);
+            let _ = writeln!(out, "{} changed no files", report.change);
         } else {
-            outln!(
+            let _ = writeln!(
+                out,
                 "{}: what changed could not be determined — see above. This is not a \
                  finding that nothing changed.",
                 report.change
             );
         }
-        return;
+        return out;
     }
 
-    outln!(
+    let _ = writeln!(
+        out,
         "{}: {} file(s) changed, {} symbol(s) touched",
         report.change,
         report.changed_files.len(),
         report.seeds.len()
     );
     for seed in report.seeds.iter().take(10) {
-        outln!(
+        let _ = writeln!(
+            out,
             "  changed  {} ({}-{}, {} line(s){})",
             seed.qualified_name,
             seed.start_line,
@@ -250,7 +242,11 @@ fn emit_blast(
         );
     }
     if report.seeds.len() > 10 {
-        outln!("  … {} more changed symbol(s)", report.seeds.len() - 10);
+        let _ = writeln!(
+            out,
+            "  … {} more changed symbol(s)",
+            report.seeds.len() - 10
+        );
     }
 
     // Printed even when empty is *not* the rule here — an empty list with
@@ -259,16 +255,18 @@ fn emit_blast(
     // full up to its own cap, because each entry is a place the walk could not
     // start.
     if !report.unattributed.is_empty() {
-        outln!("");
-        outln!(
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
             "{} range(s) landed in no symbol — the impact below cannot account for them:",
             report.unattributed.len()
         );
         for entry in report.unattributed.iter().take(10) {
             if entry.start_line == 0 {
-                outln!("  {}: {}", entry.path, entry.reason.describe());
+                let _ = writeln!(out, "  {}: {}", entry.path, entry.reason.describe());
             } else {
-                outln!(
+                let _ = writeln!(
+                    out,
                     "  {}:{}: {}",
                     entry.path,
                     line_span(entry.start_line, entry.end_line),
@@ -277,43 +275,49 @@ fn emit_blast(
             }
         }
         if report.unattributed.len() > 10 {
-            outln!("  … {} more", report.unattributed.len() - 10);
+            let _ = writeln!(out, "  … {} more", report.unattributed.len() - 10);
         }
     }
 
-    outln!("");
+    let _ = writeln!(out);
     if report.impacted.is_empty() {
         if report.complete {
-            outln!("nothing outside the changed symbols depends on them");
+            let _ = writeln!(out, "nothing outside the changed symbols depends on them");
         } else {
-            outln!(
+            let _ = writeln!(
+                out,
                 "no dependents found — but the analysis was incomplete, so this is not \
                  evidence that none exist"
             );
         }
     } else {
-        outln!("{} symbol(s) affected:", report.impacted.len());
+        let _ = writeln!(out, "{} symbol(s) affected:", report.impacted.len());
         for symbol in report.impacted.iter().take(15) {
-            outln!("  d{} {}", symbol.distance, symbol.qualified_name);
+            let _ = writeln!(out, "  d{} {}", symbol.distance, symbol.qualified_name);
         }
         if report.impacted.len() > 15 {
-            outln!("  … {} more", report.impacted.len() - 15);
+            let _ = writeln!(out, "  … {} more", report.impacted.len() - 15);
         }
-        if nodes_omitted > 0 {
-            outln!("  … {nodes_omitted} more impacted symbol(s) on subsequent page(s)");
+        if report.nodes_omitted > 0 {
+            let _ = writeln!(
+                out,
+                "  … {} more impacted symbol(s) on subsequent page(s)",
+                report.nodes_omitted
+            );
         }
     }
-    if let Some(cursor) = next_cursor {
+    if let Some(cursor) = report.next_cursor.as_ref() {
         if let Ok(json) = serde_json::to_string(cursor) {
-            outln!("next_cursor: {json}");
+            let _ = writeln!(out, "next_cursor: {json}");
         }
     }
 
     if !report.modules.is_empty() {
-        outln!("");
-        outln!("{} module(s) affected:", report.modules.len());
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{} module(s) affected:", report.modules.len());
         for module in report.modules.iter().take(15) {
-            outln!(
+            let _ = writeln!(
+                out,
                 "  d{} {} ({} file(s), {} symbol(s){}, tests: {})",
                 module.nearest_distance,
                 module.path,
@@ -324,79 +328,89 @@ fn emit_blast(
             );
         }
         if report.modules.len() > 15 {
-            outln!("  … {} more", report.modules.len() - 15);
+            let _ = writeln!(out, "  … {} more", report.modules.len() - 15);
         }
     }
 
     if !report.tests.is_empty() {
-        outln!("");
-        outln!("{} test file(s) to run:", report.tests.len());
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{} test file(s) to run:", report.tests.len());
         for test in report.tests.iter().take(20) {
-            outln!("  d{} {}", test.distance, test.path);
+            let _ = writeln!(out, "  d{} {}", test.distance, test.path);
         }
         if report.tests.len() > 20 {
-            outln!("  … {} more", report.tests.len() - 20);
+            let _ = writeln!(out, "  … {} more", report.tests.len() - 20);
         }
     }
 
     if !report.owners.is_empty() {
-        outln!("");
-        outln!("{} owner(s):", report.owners.len());
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{} owner(s):", report.owners.len());
         for owner in report.owners.iter().take(15) {
-            outln!("  {} <{}>", owner.name, owner.email);
+            let _ = writeln!(out, "  {} <{}>", owner.name, owner.email);
         }
         if report.owners.len() > 15 {
-            outln!("  … {} more", report.owners.len() - 15);
+            let _ = writeln!(out, "  … {} more", report.owners.len() - 15);
         }
     }
+    out
 }
 
 /// Markdown rendering of a blast report for review notes.
 ///
 /// Analysis stays in `dc-regress`; this is only presentation. Refusals and
 /// unattributed ranges print first for the same reason as [`emit_blast`].
-fn emit_blast_markdown(
-    report: &dc_regress::BlastReport,
-    nodes_omitted: u32,
-    next_cursor: Option<&devmap_query::BlastBandCursor>,
-) {
-    outln!("# Blast: {}", report.change);
-    outln!("");
-    outln!(
+fn emit_blast_markdown(report: &dc_regress::BlastReport) {
+    let rendered = render_blast_markdown(report);
+    crate::write_stdout(format_args!("{rendered}"));
+}
+
+fn render_blast_markdown(report: &dc_regress::BlastReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# Blast: {}", report.change);
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
         "Complete: **{}**",
         if report.complete { "yes" } else { "no" }
     );
 
-    if !report.unavailable.is_empty() {
-        outln!("");
-        outln!("## Could not examine everything");
-        for reason in &report.unavailable {
-            outln!("- {}", reason.describe());
+    let warnings = report.incompleteness_messages();
+    if !warnings.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Could not examine everything");
+        for warning in &warnings {
+            let _ = writeln!(out, "- {warning}");
         }
     }
 
     if report.changed_files.is_empty() {
-        outln!("");
+        let _ = writeln!(out);
         if report.complete {
-            outln!("Changed no files.");
+            let _ = writeln!(out, "Changed no files.");
         } else {
-            outln!(
+            let _ = writeln!(
+                out,
                 "What changed could not be determined — see above. This is not a finding \
                  that nothing changed."
             );
         }
-        return;
+        return out;
     }
 
-    outln!("");
-    outln!("## Change");
-    outln!(
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Change");
+    let _ = writeln!(
+        out,
         "{} file(s) changed, {} symbol(s) touched.",
         report.changed_files.len(),
         report.seeds.len()
     );
     for seed in report.seeds.iter().take(20) {
-        outln!(
+        let _ = writeln!(
+            out,
             "- `{}` ({}–{}, {} line(s){})",
             seed.qualified_name,
             seed.start_line,
@@ -410,21 +424,23 @@ fn emit_blast_markdown(
         );
     }
     if report.seeds.len() > 20 {
-        outln!("- … {} more", report.seeds.len() - 20);
+        let _ = writeln!(out, "- … {} more", report.seeds.len() - 20);
     }
 
     if !report.unattributed.is_empty() {
-        outln!("");
-        outln!("## Unattributed");
-        outln!(
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Unattributed");
+        let _ = writeln!(
+            out,
             "{} range(s) landed in no symbol — the impact below cannot account for them:",
             report.unattributed.len()
         );
         for entry in report.unattributed.iter().take(20) {
             if entry.start_line == 0 {
-                outln!("- `{}`: {}", entry.path, entry.reason.describe());
+                let _ = writeln!(out, "- `{}`: {}", entry.path, entry.reason.describe());
             } else {
-                outln!(
+                let _ = writeln!(
+                    out,
                     "- `{}:{}`: {}",
                     entry.path,
                     line_span(entry.start_line, entry.end_line),
@@ -433,44 +449,50 @@ fn emit_blast_markdown(
             }
         }
         if report.unattributed.len() > 20 {
-            outln!("- … {} more", report.unattributed.len() - 20);
+            let _ = writeln!(out, "- … {} more", report.unattributed.len() - 20);
         }
     }
 
-    outln!("");
-    outln!("## Impacted");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Impacted");
     if report.impacted.is_empty() {
         if report.complete {
-            outln!("Nothing outside the changed symbols depends on them.");
+            let _ = writeln!(out, "Nothing outside the changed symbols depends on them.");
         } else {
-            outln!(
+            let _ = writeln!(
+                out,
                 "No dependents found — but the analysis was incomplete, so this is not \
                  evidence that none exist."
             );
         }
     } else {
         for symbol in report.impacted.iter().take(30) {
-            outln!("- d{} `{}`", symbol.distance, symbol.qualified_name);
+            let _ = writeln!(out, "- d{} `{}`", symbol.distance, symbol.qualified_name);
         }
         if report.impacted.len() > 30 {
-            outln!("- … {} more", report.impacted.len() - 30);
+            let _ = writeln!(out, "- … {} more", report.impacted.len() - 30);
         }
-        if nodes_omitted > 0 {
-            outln!("- … {nodes_omitted} more impacted symbol(s) on subsequent page(s)");
+        if report.nodes_omitted > 0 {
+            let _ = writeln!(
+                out,
+                "- … {} more impacted symbol(s) on subsequent page(s)",
+                report.nodes_omitted
+            );
         }
     }
-    if let Some(cursor) = next_cursor {
+    if let Some(cursor) = report.next_cursor.as_ref() {
         if let Ok(json) = serde_json::to_string(cursor) {
-            outln!("");
-            outln!("Next cursor: `{json}`");
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Next cursor: `{json}`");
         }
     }
 
     if !report.modules.is_empty() {
-        outln!("");
-        outln!("## Modules");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Modules");
         for module in report.modules.iter().take(30) {
-            outln!(
+            let _ = writeln!(
+                out,
                 "- d{} `{}` ({} file(s), {} symbol(s){}, tests: {})",
                 module.nearest_distance,
                 module.path,
@@ -481,41 +503,42 @@ fn emit_blast_markdown(
             );
         }
         if report.modules.len() > 30 {
-            outln!("- … {} more", report.modules.len() - 30);
+            let _ = writeln!(out, "- … {} more", report.modules.len() - 30);
         }
     }
 
     if !report.tests.is_empty() {
-        outln!("");
-        outln!("## Tests");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Tests");
         for test in report.tests.iter().take(30) {
-            outln!("- d{} `{}`", test.distance, test.path);
+            let _ = writeln!(out, "- d{} `{}`", test.distance, test.path);
         }
         if report.tests.len() > 30 {
-            outln!("- … {} more", report.tests.len() - 30);
+            let _ = writeln!(out, "- … {} more", report.tests.len() - 30);
         }
     }
 
-    outln!("");
-    outln!("## Owners");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Owners");
     if report.owners.is_empty() {
         if report
             .unavailable
             .iter()
             .any(|u| matches!(u, dc_regress::Unavailable::OwnersUnavailable { .. }))
         {
-            outln!("Owners could not be read — see the refusals above.");
+            let _ = writeln!(out, "Owners could not be read — see the refusals above.");
         } else {
-            outln!("No owners recorded for the changed paths.");
+            let _ = writeln!(out, "No owners recorded for the changed paths.");
         }
     } else {
         for owner in report.owners.iter().take(30) {
-            outln!("- {} `<{}>`", owner.name, owner.email);
+            let _ = writeln!(out, "- {} `<{}>`", owner.name, owner.email);
         }
         if report.owners.len() > 30 {
-            outln!("- … {} more", report.owners.len() - 30);
+            let _ = writeln!(out, "- … {} more", report.owners.len() - 30);
         }
     }
+    out
 }
 
 fn test_signal_label(signal: dc_regress::TestSignal) -> &'static str {
@@ -525,5 +548,141 @@ fn test_signal_label(signal: dc_regress::TestSignal) -> &'static str {
         dc_regress::TestSignal::None => "none",
         dc_regress::TestSignal::Na => "n/a",
         dc_regress::TestSignal::Unavailable => "unavailable",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report() -> dc_regress::BlastReport {
+        dc_regress::BlastReport::new(
+            "cmd/manvi/refresh.go:307".into(),
+            vec![dc_regress::FileChange {
+                path: "cmd/manvi/refresh.go".into(),
+                status: dc_regress::ChangeStatus::Modified,
+                renamed_from: None,
+                ranges: vec![dc_regress::ChangedRange {
+                    start_line: 307,
+                    end_line: 307,
+                    deletion_only: false,
+                }],
+            }],
+            vec![dc_regress::SeedSymbol {
+                qualified_name: "cmd/manvi/refresh.go::planIndexRefresh".into(),
+                file_path: "cmd/manvi/refresh.go".into(),
+                start_line: 300,
+                end_line: 350,
+                changed_lines: 1,
+                deletion_only: false,
+            }],
+            Vec::new(),
+            (0..7)
+                .map(|i| dc_regress::ImpactedSymbol {
+                    qualified_name: format!("cmd/manvi/caller_{i}.go::caller_{i}"),
+                    file_path: format!("cmd/manvi/caller_{i}.go"),
+                    distance: 1,
+                    confidence: 1.0,
+                })
+                .collect(),
+            Vec::new(),
+            Vec::new(),
+            vec![
+                dc_regress::AffectedTestFile {
+                    path: "cmd/manvi/refresh_test.go".into(),
+                    distance: 1,
+                    reason: None,
+                },
+                dc_regress::AffectedTestFile {
+                    path: "cmd/manvi/cli_test.go".into(),
+                    distance: 2,
+                    reason: None,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn budgeted_report_renders_truncation_warnings_and_incomplete_in_text_and_markdown() {
+        let report = sample_report();
+        let value = serde_json::to_value(&report).unwrap();
+        let fitted_val = devmap_serve::apply_optional_budget("devmap_blast", value, Some(300))
+            .expect("budgeting must succeed");
+        assert_eq!(fitted_val["truncated"], serde_json::json!(true));
+        assert_eq!(fitted_val["complete"], serde_json::json!(false));
+
+        let fitted: dc_regress::BlastReport =
+            serde_json::from_value(fitted_val).expect("deserialize fitted BlastReport");
+        assert!(fitted.truncated);
+        assert!(fitted.result_truncation.is_some());
+        assert!(!fitted.complete);
+
+        let text = render_blast_text(&fitted);
+        let warn_pos = text
+            .find("could not examine everything:")
+            .expect("text must render warning header");
+        let change_pos = text
+            .find("cmd/manvi/refresh.go:307:")
+            .expect("text must render change summary");
+        assert!(
+            warn_pos < change_pos,
+            "truncation warning must print before change summary:\n{text}"
+        );
+        assert!(
+            text.contains("response truncated to fit wire budget"),
+            "text must explain wire-budget truncation:\n{text}"
+        );
+
+        let md = render_blast_markdown(&fitted);
+        assert!(
+            md.contains("Complete: **no**"),
+            "markdown must report Complete: **no**:\n{md}"
+        );
+        let md_warn_pos = md
+            .find("## Could not examine everything")
+            .expect("markdown must include Could not examine everything section");
+        let md_change_pos = md
+            .find("## Change")
+            .expect("markdown must include Change section");
+        assert!(
+            md_warn_pos < md_change_pos,
+            "markdown warnings must appear before Change section:\n{md}"
+        );
+        assert!(
+            md.contains("response truncated to fit wire budget"),
+            "markdown must describe wire-budget truncation:\n{md}"
+        );
+    }
+
+    #[test]
+    fn paginated_report_renders_omitted_warning_and_incomplete_in_markdown() {
+        let mut report = sample_report();
+        report.apply_pagination(
+            15,
+            Some(dc_regress::BlastBandCursor {
+                depth: 1,
+                after_symbol: Some("cmd/manvi/caller_6.go::caller_6".into()),
+                page_limit: Some(50),
+                generation_id: Some(4),
+            }),
+        );
+        let md = render_blast_markdown(&report);
+        assert!(md.contains("Complete: **no**"), "{md}");
+        assert!(md.contains("## Could not examine everything"), "{md}");
+        assert!(
+            md.contains("band pagination omitted 15 impacted symbol(s)"),
+            "{md}"
+        );
+        assert!(md.contains("Next cursor:"), "{md}");
+
+        let text = render_blast_text(&report);
+        assert!(text.contains("could not examine everything:"), "{text}");
+        assert!(
+            text.contains("band pagination omitted 15 impacted symbol(s)"),
+            "{text}"
+        );
+        assert!(text.contains("next_cursor:"), "{text}");
     }
 }

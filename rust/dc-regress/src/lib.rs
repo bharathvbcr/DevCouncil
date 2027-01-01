@@ -75,9 +75,10 @@ pub mod suspects;
 
 pub use blame::{BlameLine, BlameRefusal, FileBlame};
 pub use blast::{
-    blast, AffectedTestFile, AffectedTestReason, BlastReport, ImpactedFile, ImpactedModule,
-    ImpactedSymbol, NonSymbolKind, Owner, SeedSymbol, TestSignal, UnattributedChange,
-    UnattributedReason, DEFAULT_BLAST_DEPTH,
+    blast, AffectedTestFile, AffectedTestReason, BlastBandCursor, BlastReport,
+    BlastResultTruncation, BlastTruncationCut, ImpactedFile, ImpactedModule, ImpactedSymbol,
+    NonSymbolKind, Owner, SeedSymbol, TestSignal, UnattributedChange, UnattributedReason,
+    DEFAULT_BLAST_DEPTH,
 };
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};
