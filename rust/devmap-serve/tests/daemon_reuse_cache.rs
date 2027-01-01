@@ -12,16 +12,15 @@
 //! 3. After a daemon drain, `devmap_store::reuse_cache::load_resolution_reuse`
 //!    sees a bound cache ready for the next CLI build or daemon drain.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use devmap_resolve::{ResolutionLimits, Resolver};
+use devmap_resolve::ResolutionLimits;
 use devmap_serve::Daemon;
 use devmap_store::reuse_cache::{
-    check_reuse_binding, load_resolution_reuse, reuse_binding_path, reuse_dir, ChangedFileState,
+    check_delta_state_eligible, check_reuse_binding, reuse_binding_path, reuse_dir,
 };
 use devmap_store::Store;
 
@@ -108,54 +107,37 @@ fn daemon_drain_persists_and_reuses_resolution_cache_across_incremental_edits() 
         "reuse cache must be bound to the committed generation after initial drain: {:?}",
         check_reuse_binding(&cache_dir, &store)
     );
+    assert!(
+        check_delta_state_eligible(&store, &ResolutionLimits::default()).is_ok(),
+        "initial daemon drain must persist eligible SQLite delta state: {:?}",
+        check_delta_state_eligible(&store, &ResolutionLimits::default())
+    );
+    assert_eq!(store.delta_file_state_count().unwrap(), 4);
 
-    // Edit an unrelated file and drain again.
+    // Edit an unrelated file and drain again with a fresh (cold-cache) daemon.
+    // The cold daemon hydrates from SQLite delta state instead of full resolve
+    // and keeps SQLite delta state eligible for subsequent CLI and daemon builds.
     fs::write(fixture.root.join("z.py"), "def z():\n    return 2\n").unwrap();
     fixture.enqueue("z.py");
-    assert_eq!(fixture.daemon().drain_pending_batch().unwrap(), 1);
+    let second_daemon = fixture.daemon();
+    assert_eq!(second_daemon.drain_pending_batch().unwrap(), 1);
+    assert_eq!(
+        second_daemon.warm_cache().stats().delta_resolutions,
+        1,
+        "cold-cache incremental drain must hydrate from SQLite delta state"
+    );
 
     let gen2 = store.latest_generation_id().unwrap().unwrap();
     assert!(gen2 > gen1, "second drain must commit a new generation");
     assert!(
-        check_reuse_binding(&cache_dir, &store).is_ok(),
-        "reuse cache must be rebound to the new generation after incremental drain: {:?}",
-        check_reuse_binding(&cache_dir, &store)
+        check_delta_state_eligible(&store, &ResolutionLimits::default()).is_ok(),
+        "SQLite delta state must remain eligible after incremental drain: {:?}",
+        check_delta_state_eligible(&store, &ResolutionLimits::default())
     );
-
-    // A subsequent CLI build / daemon drain loading the reuse cache when
-    // `z.py` is affected must find the other 3 unchanged files warm in the cache.
-    let extractions = store.latest_extractions().unwrap();
-    // Cached blobs are also validated against the recorded resolver index
-    // dependencies, so the check needs the indexes this tree builds.
-    let mut resolver = Resolver::new();
-    resolver.index_extractions(&extractions);
-    let change_state = ChangedFileState {
-        changed: BTreeSet::from(["z.py".to_string()]),
-        can_reuse: true,
-        can_narrow_write: true,
-    };
-    let loaded = load_resolution_reuse(
-        &fixture.root,
-        &store,
-        &resolver,
-        &extractions,
-        Some(&change_state),
-        false,
-        false,
-        false,
-        &ResolutionLimits::default(),
-    )
-    .unwrap();
     assert_eq!(
-        loaded.files.len(),
-        3,
-        "all 3 unaffected files must be warm in the reuse cache after daemon drain, diagnostics: {:?}",
-        loaded.diagnostics
-    );
-    assert!(
-        loaded.diagnostics.is_empty(),
-        "unexpected reuse diagnostics after daemon drain: {:?}",
-        loaded.diagnostics
+        store.delta_file_state_count().unwrap(),
+        4,
+        "all 4 files must remain in delta_file_state after incremental drain"
     );
 
     // Graph parity: compare against a fresh cold daemon drain of the exact same tree.

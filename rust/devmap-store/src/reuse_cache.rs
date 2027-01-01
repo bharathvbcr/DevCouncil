@@ -1278,6 +1278,34 @@ pub fn load_resolution_meta_from_store(
     store.load_delta_resolution_meta(mutated_buckets, changed_or_deleted)
 }
 
+/// Load the full per-file resolver index dependency map from SQLite `store`
+/// (`delta_file_state`) for cold-cache warm-state hydration.
+pub fn load_delta_file_index_deps_from_store(
+    store: &Store,
+) -> Result<BTreeMap<String, Vec<u64>>, String> {
+    store.load_delta_file_index_deps()
+}
+
+/// Load [`ResolutionMetaSnapshot`] (including `file_index_deps`), invalidated
+/// paths, [`ResolutionEdgesSnapshot`], and `WiredTo` edges in a single SQLite
+/// scan and Rayon decode pass.
+#[allow(clippy::type_complexity)]
+pub fn load_delta_hydration_state_from_store(
+    store: &Store,
+    mutated_buckets: &BTreeSet<u64>,
+    changed_or_deleted: &BTreeSet<String>,
+) -> Result<
+    (
+        ResolutionMetaSnapshot,
+        Vec<String>,
+        ResolutionEdgesSnapshot,
+        Vec<ResolvedEdge>,
+    ),
+    String,
+> {
+    store.load_delta_hydration_state(mutated_buckets, changed_or_deleted)
+}
+
 /// Load [`ResolutionEdgesSnapshot`] and `WiredTo` edges from SQLite `store`.
 pub fn load_resolution_edges_from_store(
     store: &Store,
