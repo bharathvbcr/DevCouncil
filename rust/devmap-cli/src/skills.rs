@@ -1096,6 +1096,13 @@ mod tests {
                 body.contains("devmap paths --json"),
                 "{name}: no `devmap paths --json`"
             );
+            // `devmap status --summary` (< 2 KiB) is the quick index check
+            // recommended by `QUERY_PREFLIGHT_RULE`; omitting it drifts back
+            // to the ~27 KB `devmap status --json` dump.
+            assert!(
+                body.contains("devmap status --summary"),
+                "{name}: no `devmap status --summary`"
+            );
             // Two phrasings retired on purpose: guidance that forbids another
             // tool outright, and guidance that predicts breakage it cannot
             // observe. Both were removed from the corpus; neither may return.
