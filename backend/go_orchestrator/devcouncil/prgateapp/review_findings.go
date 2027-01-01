@@ -108,7 +108,7 @@ func placeableFindings(rec dc.ReviewRecord) (placed []PRReviewComment, unplaced 
 		placed = append(placed, PRReviewComment{
 			Path: path, Line: line, Side: "RIGHT", Severity: string(f.Severity),
 			Persona: f.Persona, Quote: f.Quote, Category: f.Category, Confidence: f.Confidence,
-			Body: f.Summary,
+			Body: f.Summary, SuggestedPatch: f.SuggestedPatch,
 		})
 	}
 	return placed, unplaced
@@ -412,6 +412,7 @@ func (s *Server) postInlineReview(ctx context.Context, token string, payload Rev
 		}
 	}()
 
+	sourceLine := s.headSourceLine(ctx, token, payload.Owner, payload.Repo, payload.HeadSHA)
 	comments := make([]PullRequestReviewComment, 0, len(placed))
 	for _, f := range placed {
 		text, err := prgate.UncoverReviewMarkdown(f.Body, s.newReviewCleaner(ctx).scrub)
@@ -419,13 +420,36 @@ func (s *Server) postInlineReview(ctx context.Context, token string, payload Rev
 			log.Warn("inline review not posted: redaction failed", "error", err)
 			return inlineReviewResult{}, false
 		}
+		patch, dropped, err := prgate.CleanSuggestedPatch(f.SuggestedPatch, s.newReviewCleaner(ctx).scrub)
+		if err != nil {
+			log.Warn("inline review not posted: suggested patch redaction failed", "error", err)
+			return inlineReviewResult{}, false
+		}
+		if dropped != "" {
+			path := f.Path
+			if redact.ContainsFallbackSecret(path) {
+				path = "(withheld)"
+			}
+			log.Warn("inline review suggested patch dropped", "path", path, "line", f.Line, "reason", dropped)
+		}
+		var srcLine string
+		if patch != "" && sourceLine != nil {
+			srcLine = sourceLine(f.Path, f.Line)
+		}
+		inlineFinding := prgate.InlineFinding{
+			Path: f.Path, Line: f.Line, Side: f.Side, Severity: f.Severity, Persona: f.Persona,
+			Category: f.Category, Confidence: f.Confidence, Quote: f.Quote, Body: text,
+			SuggestedPatch: patch, SourceLine: srcLine,
+		}
 		comments = append(comments, PullRequestReviewComment{
-			Path: f.Path, Line: f.Line, Side: f.Side, Severity: f.Severity,
-			Body: prgate.RenderInlineFinding(prgate.InlineFinding{
-				Path: f.Path, Line: f.Line, Side: f.Side, Severity: f.Severity, Persona: f.Persona,
-				Category: f.Category, Confidence: f.Confidence, Quote: f.Quote, Body: text,
-			}),
-			Fingerprint: prgate.FindingFingerprint(f.Path, f.Category, f.Quote),
+			Path:              f.Path,
+			Line:              f.Line,
+			Side:              f.Side,
+			Severity:          f.Severity,
+			Body:              prgate.RenderInlineFinding(inlineFinding),
+			Fingerprint:       prgate.FindingFingerprint(f.Path, f.Category, f.Quote),
+			SuggestedPatch:    patch,
+			SuggestionApplies: prgate.SuggestionApplies(inlineFinding),
 		})
 	}
 	var (
@@ -476,4 +500,32 @@ func (s *Server) pullRequestHeadSHA(ctx context.Context, token, owner, repo stri
 		return "", errGitHubCapabilityUnsupported
 	}
 	return reader.PullRequestHeadSHA(ctx, token, owner, repo, number)
+}
+
+// headSourceLine returns a per-callback lookup of 1-indexed lines in headSHA
+// via PullRequestFileReader. Files are cached per callback and bounded by
+// MaxPullRequestReviewComments; any lookup failure falls back to "".
+func (s *Server) headSourceLine(ctx context.Context, token, owner, repo, headSHA string) func(path string, line int) string {
+	reader, ok := s.cfg.GitHub.(PullRequestFileReader)
+	if !ok || !gitrev.IsSHA40(headSHA) {
+		return nil
+	}
+	files := make(map[string][]string)
+	return func(path string, line int) string {
+		if line < 1 || gitrev.CheckRepoPath(path) != nil {
+			return ""
+		}
+		lines, seen := files[path]
+		if !seen && len(files) < prgate.MaxPullRequestReviewComments {
+			raw, err := reader.ReadPullRequestFile(ctx, token, owner, repo, headSHA, path)
+			if err == nil {
+				lines = strings.Split(string(raw), "\n")
+			}
+			files[path] = lines
+		}
+		if line > len(lines) {
+			return ""
+		}
+		return lines[line-1]
+	}
 }

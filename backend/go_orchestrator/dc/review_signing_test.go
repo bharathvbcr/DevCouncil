@@ -224,3 +224,43 @@ func TestDuplicateSignerIDIsRefused(t *testing.T) {
 		t.Error("a duplicate signer id was accepted")
 	}
 }
+
+func TestSuggestedPatchIsCoveredBySignature(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(nil)
+	signers := trust(t, "manvi", priv)
+
+	r := validRecord()
+	r.Verdict = VerdictFailed
+	r.Findings = []ReviewFinding{{
+		ID:             "F1",
+		Severity:       SeverityMajor,
+		Summary:        "use constant-time compare",
+		Location:       "auth.go:12",
+		Quote:          "if sig == expected {",
+		SuggestedPatch: "if subtle.ConstantTimeCompare(sig, expected) == 1 {",
+		Resolution:     ResolutionOpen,
+	}}
+	if err := r.Sign("manvi", priv); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if err := r.VerifySignature(signers); err != nil {
+		t.Fatalf("VerifySignature: %v", err)
+	}
+
+	for name, patch := range map[string]string{
+		"modified": "if true {",
+		"cleared":  "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			tampered := r
+			tampered.Findings = append([]ReviewFinding(nil), r.Findings...)
+			tampered.Findings[0].SuggestedPatch = patch
+			if err := tampered.VerifySignature(signers); err == nil {
+				t.Errorf("record with %s suggested_patch still verified", name)
+			}
+		})
+	}
+}

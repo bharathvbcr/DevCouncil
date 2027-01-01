@@ -447,3 +447,223 @@ func TestCallbackTextHidesNothingFromTheScrub(t *testing.T) {
 		}
 	}
 }
+
+type fileReadingCallbackGitHub struct {
+	*callbackGitHub
+	files   map[string]string
+	fileErr map[string]error
+	reads   map[string]int
+}
+
+func (g *fileReadingCallbackGitHub) ReadPullRequestFile(_ context.Context, _, _, _, ref, path string) ([]byte, error) {
+	if g.reads == nil {
+		g.reads = make(map[string]int)
+	}
+	g.reads[ref+":"+path]++
+	if err, ok := g.fileErr[path]; ok {
+		return nil, err
+	}
+	content, ok := g.files[path]
+	if !ok {
+		return nil, errors.New("404 not found")
+	}
+	return []byte(content), nil
+}
+
+func TestInlineReviewSuggestedPatchWithHeadLines(t *testing.T) {
+	t.Run("matching single-line head source emits committable suggestion block and caches file reads", func(t *testing.T) {
+		var reader *fileReadingCallbackGitHub
+		h := newCallbackHarness(t, func(c *ServerConfig) {
+			c.EnableInlineReviewComments = true
+			reader = &fileReadingCallbackGitHub{
+				callbackGitHub: c.GitHub.(*callbackGitHub),
+				files: map[string]string{
+					"a.go": "package a\n\nfunc A() int {\n\treturn 10\n\treturn 20\n}\n",
+				},
+			}
+			c.GitHub = &ScrubbingGitHubClient{Inner: reader}
+		})
+		f1 := finding("F1", dc.SeverityMajor, "a.go:4", "return 42 instead")
+		f1.Quote = "\treturn 10"
+		f1.SuggestedPatch = "\treturn 42"
+		f2 := finding("F2", dc.SeverityNit, "a.go:5", "return 24 instead")
+		f2.Quote = "\treturn 20"
+		f2.SuggestedPatch = "\treturn 24"
+
+		h.mustPost(h.payload(f1, f2))
+		if len(h.gh.reviewCalls) != 1 || len(h.gh.reviewCalls[0].Comments) != 2 {
+			t.Fatalf("reviewCalls = %+v", h.gh.reviewCalls)
+		}
+		for i, want := range []string{"```suggestion\n\treturn 42\n```", "```suggestion\n\treturn 24\n```"} {
+			body := h.gh.reviewCalls[0].Comments[i].Body
+			if !strings.Contains(body, want) {
+				t.Errorf("comment[%d] lacks %q:\n%s", i, want, body)
+			}
+			if !h.gh.reviewCalls[0].Comments[i].SuggestionApplies {
+				t.Errorf("comment[%d] SuggestionApplies = false, want true", i)
+			}
+		}
+		if got := reader.reads[shaB+":a.go"]; got != 1 {
+			t.Errorf("ReadPullRequestFile(a.go) called %d times, want 1 (cached per callback)", got)
+		}
+	})
+
+	t.Run("mismatched head line, multiline patch, reader error, or unsupported reader falls back to plain fence", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			withReader  bool
+			fileContent string
+			fileErr     error
+			quote       string
+			patch       string
+		}{
+			{
+				name:        "line mismatch",
+				withReader:  true,
+				fileContent: "package a\n\nfunc A() int {\n\treturn 999\n}\n",
+				quote:       "\treturn 10",
+				patch:       "\treturn 42",
+			},
+			{
+				name:        "indentation mismatch",
+				withReader:  true,
+				fileContent: "package a\n\nfunc A() int {\n\treturn 10\n}\n",
+				quote:       "\treturn 10",
+				patch:       "    return 42",
+			},
+			{
+				name:        "multiline patch",
+				withReader:  true,
+				fileContent: "package a\n\nfunc A() int {\n\treturn 10\n}\n",
+				quote:       "\treturn 10",
+				patch:       "\tx := 42\n\treturn x",
+			},
+			{
+				name:       "reader error",
+				withReader: true,
+				fileErr:    errors.New("github 500"),
+				quote:      "\treturn 10",
+				patch:      "\treturn 42",
+			},
+			{
+				name:       "reader unsupported",
+				withReader: false,
+				quote:      "\treturn 10",
+				patch:      "\treturn 42",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newCallbackHarness(t, func(c *ServerConfig) {
+					c.EnableInlineReviewComments = true
+					if tc.withReader {
+						fr := &fileReadingCallbackGitHub{
+							callbackGitHub: c.GitHub.(*callbackGitHub),
+							files:          map[string]string{"a.go": tc.fileContent},
+						}
+						if tc.fileErr != nil {
+							fr.fileErr = map[string]error{"a.go": tc.fileErr}
+						}
+						c.GitHub = fr
+					}
+				})
+				f := finding("F1", dc.SeverityMajor, "a.go:4", "return 42 instead")
+				f.Quote = tc.quote
+				f.SuggestedPatch = tc.patch
+
+				h.mustPost(h.payload(f))
+				if len(h.gh.reviewCalls) != 1 || len(h.gh.reviewCalls[0].Comments) != 1 {
+					t.Fatalf("reviewCalls = %+v", h.gh.reviewCalls)
+				}
+				cm := h.gh.reviewCalls[0].Comments[0]
+				if strings.Contains(cm.Body, "```suggestion") {
+					t.Errorf("unexpected committable suggestion fence:\n%s", cm.Body)
+				}
+				if !strings.Contains(cm.Body, "Suggested change, to apply by hand:") || !strings.Contains(cm.Body, tc.patch) {
+					t.Errorf("expected plain fallback fence with patch %q:\n%s", tc.patch, cm.Body)
+				}
+				if cm.SuggestionApplies {
+					t.Errorf("SuggestionApplies = true, want false")
+				}
+			})
+		}
+	})
+
+	t.Run("patch with secret or redaction marker is dropped while finding body stays intact", func(t *testing.T) {
+		awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+		for name, unsafePatch := range map[string]string{
+			"secret":           `	const k = "` + awsKey + `"`,
+			"redaction marker": "\tconst k = \"[REDACTED:aws_key]\"",
+			"hidden rune":      "\treturn 42\u202e",
+		} {
+			t.Run(name, func(t *testing.T) {
+				h := newCallbackHarness(t, func(c *ServerConfig) {
+					c.EnableInlineReviewComments = true
+					c.GitHub = &fileReadingCallbackGitHub{
+						callbackGitHub: c.GitHub.(*callbackGitHub),
+						files: map[string]string{
+							"a.go": "package a\n\nfunc A() int {\n\treturn 10\n}\n",
+						},
+					}
+				})
+				f := finding("F1", dc.SeverityBlocker, "a.go:4", "do not hardcode credentials")
+				f.Quote = "\treturn 10"
+				f.SuggestedPatch = unsafePatch
+
+				h.mustPost(h.payload(f))
+				if len(h.gh.reviewCalls) != 1 || len(h.gh.reviewCalls[0].Comments) != 1 {
+					t.Fatalf("reviewCalls = %+v", h.gh.reviewCalls)
+				}
+				cm := h.gh.reviewCalls[0].Comments[0]
+				if !strings.Contains(cm.Body, "do not hardcode credentials") {
+					t.Errorf("finding body missing:\n%s", cm.Body)
+				}
+				for _, bad := range []string{"```suggestion", "Suggested change", awsKey, "[REDACTED"} {
+					if strings.Contains(cm.Body, bad) {
+						t.Errorf("comment leaked unsafe patch content %q:\n%s", bad, cm.Body)
+					}
+				}
+				if cm.SuggestedPatch != "" || cm.SuggestionApplies {
+					t.Errorf("comment retained patch metadata: patch=%q applies=%v", cm.SuggestedPatch, cm.SuggestionApplies)
+				}
+			})
+		}
+	})
+}
+
+func TestHTTPGitHubClientReadPullRequestFile(t *testing.T) {
+	var gotPath, gotRef, gotAccept string
+	var serveOversized bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotRef = r.URL.Query().Get("ref")
+		gotAccept = r.Header.Get("Accept")
+		if serveOversized {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("a"), maxHeadSourceFileBytes+1))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("line1\nline2\n"))
+	}))
+	defer srv.Close()
+
+	client := &ScrubbingGitHubClient{
+		Inner: &HTTPGitHubClient{APIBase: srv.URL, HTTPClient: srv.Client()},
+	}
+	raw, err := client.ReadPullRequestFile(context.Background(), "tok", "acme", "widget", shaB, "pkg/a b.go")
+	if err != nil {
+		t.Fatalf("ReadPullRequestFile: %v", err)
+	}
+	if string(raw) != "line1\nline2\n" {
+		t.Fatalf("content = %q, want %q", string(raw), "line1\nline2\n")
+	}
+	if gotPath != "/repos/acme/widget/contents/pkg/a b.go" || gotRef != shaB || gotAccept != "application/vnd.github.raw+json" {
+		t.Errorf("request mismatch: path=%q ref=%q accept=%q", gotPath, gotRef, gotAccept)
+	}
+
+	serveOversized = true
+	if _, err := client.ReadPullRequestFile(context.Background(), "tok", "acme", "widget", shaB, "pkg/big.go"); err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("oversized file err = %v, want size limit error", err)
+	}
+}

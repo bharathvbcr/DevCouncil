@@ -138,6 +138,12 @@ func RenderInlineFinding(f InlineFinding) string {
 	return body
 }
 
+// SuggestionApplies reports whether GitHub's "Commit suggestion" button would
+// do what the finding means.
+func SuggestionApplies(f InlineFinding) bool {
+	return suggestionApplies(f)
+}
+
 // suggestionApplies reports whether GitHub's "Commit suggestion" button would do
 // what the finding means. The button replaces the commented line, whole, with the
 // block's text. That is only sure when the finding quotes all of that line, which

@@ -77,15 +77,16 @@ func (r RunRequest) enterStage(stage prgate.ProgressStage) {
 // PRReviewComment mirrors Manvi's structured serve.PRInlineComment for
 // staged inline review delivery (Phase 1 Check Run annotations, Phase 2 PR Reviews).
 type PRReviewComment struct {
-	Path       string `json:"path"`
-	Line       int    `json:"line"`
-	Side       string `json:"side,omitempty"`
-	Severity   string `json:"severity"`
-	Persona    string `json:"persona"`
-	Quote      string `json:"quote,omitempty"`
-	Category   string `json:"category,omitempty"`
-	Confidence string `json:"confidence,omitempty"`
-	Body       string `json:"body"`
+	Path           string `json:"path"`
+	Line           int    `json:"line"`
+	Side           string `json:"side,omitempty"`
+	Severity       string `json:"severity"`
+	Persona        string `json:"persona"`
+	Quote          string `json:"quote,omitempty"`
+	Category       string `json:"category,omitempty"`
+	Confidence     string `json:"confidence,omitempty"`
+	Body           string `json:"body"`
+	SuggestedPatch string `json:"suggested_patch,omitempty"`
 }
 
 // SuiteResult aggregates all hosted PR Gate verification stages executed
