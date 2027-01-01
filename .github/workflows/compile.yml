@@ -102,7 +102,8 @@ jobs:
         dc-regress-store dc-lappi mcp-negotiation devmap-extract devmap-resolve
         devmap-analyze devmap-store devmap-query dc-breaking-check
         devmap-wire-budget devmap-serve devmap-cli devmap-accuracy-smoke
-        devmap-soak devmap-rustlabel devmap-tslabel
+        devmap-soak devmap-rustlabel devmap-tslabel devmap-clabel
+        devmap-javalabel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

@@ -48,6 +48,12 @@ pub struct DeadLabel {
     pub language: String,
     pub id: String,
     pub truly_dead: bool,
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// The labels file the corpus runner reads.

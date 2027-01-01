@@ -1,0 +1,192 @@
+{
+  "recall": [
+    {
+      "language": "java",
+      "construct": "method_ref",
+      "caller": "src/com/fx/service/AppService.java::AppService.describeItem",
+      "name": "add",
+      "truth": "src/com/fx/util/MathUtil.java::MathUtil.add",
+      "site": "src/com/fx/service/AppService.java:544-557"
+    },
+    {
+      "language": "java",
+      "construct": "super_method",
+      "caller": "src/com/fx/service/AppService.java::AppService.describeItem",
+      "name": "auditTag",
+      "truth": "src/com/fx/service/Auditable.java::Auditable.auditTag",
+      "site": "src/com/fx/service/AppService.java:633-662"
+    },
+    {
+      "language": "java",
+      "construct": "method_ref",
+      "caller": "src/com/fx/service/AppService.java::AppService.describeItem",
+      "name": "fetch",
+      "truth": "src/com/fx/store/DataStore.java::DataStore.fetch",
+      "site": "src/com/fx/service/AppService.java:599-616"
+    },
+    {
+      "language": "java",
+      "construct": "static",
+      "caller": "src/com/fx/service/AppService.java::AppService.loadItem",
+      "name": "add",
+      "truth": "src/com/fx/util/MathUtil.java::MathUtil.add",
+      "site": "src/com/fx/service/AppService.java:392-410"
+    },
+    {
+      "language": "java",
+      "construct": "typed_receiver",
+      "caller": "src/com/fx/service/AppService.java::AppService.loadItem",
+      "name": "fetch",
+      "truth": "src/com/fx/store/DataStore.java::DataStore.fetch",
+      "site": "src/com/fx/service/AppService.java:427-456"
+    },
+    {
+      "language": "java",
+      "construct": "constructor",
+      "caller": "src/com/fx/service/AppService.java::AppService.main",
+      "name": "AppService",
+      "truth": "src/com/fx/service/AppService.java::AppService.AppService|src/com/fx/service/AppService.java::AppService",
+      "site": "src/com/fx/service/AppService.java:781-799"
+    },
+    {
+      "language": "java",
+      "construct": "constructor",
+      "caller": "src/com/fx/service/AppService.java::AppService.main",
+      "name": "DataStore",
+      "truth": "src/com/fx/store/DataStore.java::DataStore",
+      "site": "src/com/fx/service/AppService.java:739-754"
+    },
+    {
+      "language": "java",
+      "construct": "typed_receiver",
+      "caller": "src/com/fx/service/AppService.java::AppService.main",
+      "name": "describeItem",
+      "truth": "src/com/fx/service/AppService.java::AppService.describeItem",
+      "site": "src/com/fx/service/AppService.java:836-857"
+    },
+    {
+      "language": "java",
+      "construct": "typed_receiver",
+      "caller": "src/com/fx/service/AppService.java::AppService.main",
+      "name": "loadItem",
+      "truth": "src/com/fx/service/AppService.java::AppService.loadItem",
+      "site": "src/com/fx/service/AppService.java:809-826"
+    },
+    {
+      "language": "java",
+      "construct": "self_method",
+      "caller": "src/com/fx/store/DataStore.java::DataStore.fetch",
+      "name": "normalize",
+      "truth": "src/com/fx/store/DataStore.java::DataStore.normalize",
+      "site": "src/com/fx/store/DataStore.java:119-133"
+    },
+    {
+      "language": "java",
+      "construct": "super_method",
+      "caller": "src/com/fx/store/DataStore.java::DataStore.normalize",
+      "name": "formatKey",
+      "truth": "src/com/fx/store/BaseStore.java::BaseStore.formatKey",
+      "site": "src/com/fx/store/DataStore.java:200-220"
+    }
+  ],
+  "oracle": [
+    {
+      "language": "java",
+      "covered_callers": [
+        "src/com/fx/other/OtherStore.java",
+        "src/com/fx/other/OtherStore.java::OtherStore.fetch",
+        "src/com/fx/service/AppService.java",
+        "src/com/fx/service/AppService.java::AppService.AppService",
+        "src/com/fx/service/AppService.java::AppService.describeItem",
+        "src/com/fx/service/AppService.java::AppService.loadItem",
+        "src/com/fx/service/AppService.java::AppService.main",
+        "src/com/fx/service/Auditable.java",
+        "src/com/fx/service/Auditable.java::Auditable.auditTag",
+        "src/com/fx/store/BaseStore.java",
+        "src/com/fx/store/BaseStore.java::BaseStore.formatKey",
+        "src/com/fx/store/DataStore.java",
+        "src/com/fx/store/DataStore.java::DataStore.deadCleanup",
+        "src/com/fx/store/DataStore.java::DataStore.fetch",
+        "src/com/fx/store/DataStore.java::DataStore.normalize",
+        "src/com/fx/util/MathUtil.java",
+        "src/com/fx/util/MathUtil.java::MathUtil.add",
+        "src/com/fx/util/MathUtil.java::MathUtil.unusedHelper"
+      ],
+      "uses": [
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.describeItem",
+          "callee": "src/com/fx/service/Auditable.java::Auditable.auditTag",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.describeItem",
+          "callee": "src/com/fx/store/DataStore.java::DataStore.fetch",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.describeItem",
+          "callee": "src/com/fx/util/MathUtil.java::MathUtil.add",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.loadItem",
+          "callee": "src/com/fx/store/DataStore.java::DataStore.fetch",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.loadItem",
+          "callee": "src/com/fx/util/MathUtil.java::MathUtil.add",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.main",
+          "callee": "src/com/fx/service/AppService.java::AppService.AppService",
+          "impls": [
+            "src/com/fx/service/AppService.java::AppService"
+          ]
+        },
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.main",
+          "callee": "src/com/fx/service/AppService.java::AppService.describeItem",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.main",
+          "callee": "src/com/fx/service/AppService.java::AppService.loadItem",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/service/AppService.java::AppService.main",
+          "callee": "src/com/fx/store/DataStore.java::DataStore",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/store/DataStore.java::DataStore.fetch",
+          "callee": "src/com/fx/store/DataStore.java::DataStore.normalize",
+          "impls": []
+        },
+        {
+          "caller": "src/com/fx/store/DataStore.java::DataStore.normalize",
+          "callee": "src/com/fx/store/BaseStore.java::BaseStore.formatKey",
+          "impls": []
+        }
+      ]
+    }
+  ],
+  "dead": [
+    {
+      "language": "java",
+      "id": "src/com/fx/util/MathUtil.java::MathUtil.unusedHelper",
+      "truly_dead": true,
+      "category": "rg_declaration_only",
+      "symbol_hash": "h:58888fb89295"
+    },
+    {
+      "language": "java",
+      "id": "src/com/fx/store/DataStore.java::DataStore.deadCleanup",
+      "truly_dead": true,
+      "category": "rg_declaration_only",
+      "symbol_hash": "h:5943d7d1055f"
+    }
+  ]
+}

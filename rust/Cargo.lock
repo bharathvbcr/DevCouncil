@@ -472,6 +472,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "devmap-clabel"
+version = "0.2.5"
+dependencies = [
+ "devmap-extract",
+ "devmap-rustlabel",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "devmap-cli"
 version = "0.2.5"
 dependencies = [
@@ -555,6 +565,16 @@ dependencies = [
  "tree-sitter-svelte-ng",
  "tree-sitter-swift",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "devmap-javalabel"
+version = "0.2.5"
+dependencies = [
+ "devmap-extract",
+ "devmap-rustlabel",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

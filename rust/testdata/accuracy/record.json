@@ -2485,6 +2485,218 @@
         }
       },
       "name": "GitPulse"
+    },
+    {
+      "corpus_commit": "dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4",
+      "languages": {
+        "c": {
+          "confident_edge_precision": {
+            "correct": 2362,
+            "rate": 0.7263222632226323,
+            "total": 3252
+          },
+          "date": "2027-01-01",
+          "dead_empty_tier": null,
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 2,
+              "rows": 5
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
+          "honest_miss": {
+            "absent": 152,
+            "rate": 0.6463414634146342,
+            "recorded": 53,
+            "silent": 29,
+            "wrongly_bound": 70
+          },
+          "labelled_rows": [
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:8671ac1b1b8c",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:36a530755fb8",
+              "verdict": "dead_true"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:f4e61e26184f",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:091d6152e88c",
+              "verdict": "dead_true"
+            },
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:bacf90b11cc2",
+              "verdict": "dead_true"
+            }
+          ],
+          "oracle_judged": {
+            "calls": {
+              "correct": 2362,
+              "rate": 0.7263222632226323,
+              "total": 3252
+            },
+            "heritage": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            },
+            "routes": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            }
+          },
+          "recall": {
+            "by_construct": {
+              "direct": {
+                "correct": 6080,
+                "rate": 0.9795392299017238,
+                "total": 6207
+              },
+              "value": {
+                "correct": 111,
+                "rate": 0.8161764705882353,
+                "total": 136
+              }
+            },
+            "present": 6191,
+            "rate": 0.9760365757527983,
+            "total": 6343
+          },
+          "site_recall": null,
+          "unique_global_precision": {
+            "correct": 1184,
+            "rate": 0.8505747126436781,
+            "total": 1392
+          },
+          "unsure": 0
+        }
+      },
+      "name": "lz4"
+    },
+    {
+      "corpus_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "languages": {
+        "java": {
+          "confident_edge_precision": {
+            "correct": 5462,
+            "rate": 0.9869895193350199,
+            "total": 5534
+          },
+          "date": "2027-01-01",
+          "dead_empty_tier": {
+            "below_by_reason": {
+              "an unresolved call site names this symbol — the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 1
+            },
+            "why": "no java dead row reached the 0.9 tier: 1 row(s) sit below it, by the reason that capped them"
+          },
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "dead_unmeasured": {
+            "malformed": 0,
+            "malformed_sample": [],
+            "sample_cap": 5,
+            "unlabelled": 0,
+            "unlabelled_sample": []
+          },
+          "devmap_commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
+          "honest_miss": {
+            "absent": 587,
+            "rate": 0.7418803418803419,
+            "recorded": 434,
+            "silent": 151,
+            "wrongly_bound": 2
+          },
+          "labelled_rows": [],
+          "oracle_judged": {
+            "calls": {
+              "correct": 5523,
+              "rate": 0.9871313672922252,
+              "total": 5595
+            },
+            "heritage": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            },
+            "routes": {
+              "correct": 0,
+              "rate": null,
+              "total": 0
+            }
+          },
+          "recall": {
+            "by_construct": {
+              "constructor": {
+                "correct": 2392,
+                "rate": 0.9668552950687146,
+                "total": 2474
+              },
+              "method_ref": {
+                "correct": 30,
+                "rate": 1.0,
+                "total": 30
+              },
+              "self_method": {
+                "correct": 627,
+                "rate": 0.9234167893961709,
+                "total": 679
+              },
+              "static": {
+                "correct": 1381,
+                "rate": 0.9478380233356212,
+                "total": 1457
+              },
+              "super_method": {
+                "correct": 1,
+                "rate": 1.0,
+                "total": 1
+              },
+              "typed_receiver": {
+                "correct": 6628,
+                "rate": 0.9461812990720914,
+                "total": 7005
+              }
+            },
+            "present": 11059,
+            "rate": 0.9495964279580972,
+            "total": 11646
+          },
+          "site_recall": null,
+          "unique_global_precision": {
+            "correct": 0,
+            "rate": null,
+            "total": 0
+          },
+          "unsure": 0
+        }
+      },
+      "name": "gson"
     }
   ],
   "fixtures": {
@@ -3073,10 +3285,10 @@
     {
       "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 23 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for c, cpp, cuda, html, makefile, metal, objc, yaml; python remain eligible for it; 17 of the 32 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 15 hold only regions the extraction accounts for)\" }",
       "corpus_commit": "dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4",
-      "date": "2026-12-21",
-      "dead_rows_exempt": 785,
-      "dead_rows_total": 792,
-      "devmap_commit": "9124980221b4e123a26fc268066bf34e4835de88",
+      "date": "2027-01-01",
+      "dead_rows_exempt": 780,
+      "dead_rows_total": 786,
+      "devmap_commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
       "includes_commits": [
         "d0552ae16cc969a98d2055bd90efba473306c278",
         "12dbea1b41fa77041e60015241593e0af85a86ce",
@@ -3091,21 +3303,22 @@
         "c": {
           "ambiguous_global_edges": 0,
           "dead_rows_by_tier": {
-            "0.9": 6
+            "0.9": 5
           },
-          "high_confidence_edges": 5077,
-          "net_resolution_permille": 514,
-          "unattributed_rows": 5054,
+          "high_confidence_edges": 5097,
+          "net_resolution_permille": 673,
+          "unattributed_rows": 2602,
           "unresolved_rows_by_class": {
+            "builtin": 3585,
             "local_binding": 259,
-            "no_namesake": 6010,
-            "unresolved": 4786,
+            "no_namesake": 4907,
+            "unresolved": 2334,
             "unresolved_member": 9
           },
-          "use_edges": 5077,
+          "use_edges": 5097,
           "use_edges_by_resolution": {
-            "SameFile": 2799,
-            "UniqueGlobal": 2278
+            "SameFile": 2815,
+            "UniqueGlobal": 2282
           }
         }
       },
@@ -3115,10 +3328,10 @@
     {
       "analysis_status": "Ok",
       "corpus_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
-      "date": "2026-12-21",
-      "dead_rows_exempt": 3474,
+      "date": "2027-01-01",
+      "dead_rows_exempt": 3488,
       "dead_rows_total": 3489,
-      "devmap_commit": "9124980221b4e123a26fc268066bf34e4835de88",
+      "devmap_commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
       "includes_commits": [
         "d0552ae16cc969a98d2055bd90efba473306c278",
         "12dbea1b41fa77041e60015241593e0af85a86ce",
@@ -3133,8 +3346,7 @@
         "java": {
           "ambiguous_global_edges": 0,
           "dead_rows_by_tier": {
-            "0.4": 4,
-            "0.9": 11
+            "0.4": 1
           },
           "high_confidence_edges": 14283,
           "net_resolution_permille": 775,
@@ -3159,6 +3371,153 @@
       },
       "name": "gson",
       "parse_failed_files": 0
+    },
+    {
+      "analysis_status": "Ok",
+      "corpus_commit": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+      "date": "2027-01-01",
+      "dead_rows_exempt": 1575,
+      "dead_rows_total": 1677,
+      "devmap_commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "python": {
+          "ambiguous_global_edges": 0,
+          "dead_rows_by_tier": {
+            "0.4": 59,
+            "0.9": 43
+          },
+          "high_confidence_edges": 4353,
+          "net_resolution_permille": 603,
+          "unattributed_rows": 3096,
+          "unresolved_rows_by_class": {
+            "builtin": 2511,
+            "external": 3645,
+            "local_binding": 83,
+            "no_namesake": 1109,
+            "uninferred_receiver": 2894,
+            "unresolved": 100,
+            "unresolved_member": 19
+          },
+          "use_edges": 4353,
+          "use_edges_by_resolution": {
+            "ImportScoped": 1506,
+            "ReceiverType": 1571,
+            "SameFile": 1276
+          }
+        }
+      },
+      "name": "click",
+      "parse_failed_files": 0
+    },
+    {
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for shell, yaml; swift remain eligible for it; 4 of the 5 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 1 hold only regions the extraction accounts for)\" }",
+      "corpus_commit": "56a2bc5f22e05cce8d3dfddda6112bd7aca01141",
+      "date": "2027-01-01",
+      "dead_rows_exempt": 2920,
+      "dead_rows_total": 3018,
+      "devmap_commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "swift": {
+          "ambiguous_global_edges": 0,
+          "dead_rows_by_tier": {
+            "0.4": 93,
+            "0.9": 5
+          },
+          "high_confidence_edges": 5813,
+          "net_resolution_permille": 516,
+          "unattributed_rows": 5602,
+          "unresolved_rows_by_class": {
+            "builtin": 3307,
+            "external": 122,
+            "local_binding": 141,
+            "no_namesake": 3652,
+            "uninferred_receiver": 4639,
+            "unresolved": 802,
+            "unresolved_member": 20
+          },
+          "use_edges": 5818,
+          "use_edges_by_resolution": {
+            "Dispatch": 5,
+            "ImportScoped": 2029,
+            "ReceiverType": 876,
+            "SameFile": 2023,
+            "SamePackage": 861,
+            "UniqueGlobal": 24
+          }
+        }
+      },
+      "name": "swift-argument-parser",
+      "parse_failed_files": 0
+    },
+    {
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 0 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings in every language are capped below the confident tier; 5 of the 6 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 1 hold only regions the extraction accounts for)\" }",
+      "corpus_commit": "6cffd79d6055d119e10216da9d801c8b9e32cf2a",
+      "date": "2027-01-01",
+      "dead_rows_exempt": 2731,
+      "dead_rows_total": 2776,
+      "devmap_commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
+      "includes_commits": [
+        "d0552ae16cc969a98d2055bd90efba473306c278",
+        "12dbea1b41fa77041e60015241593e0af85a86ce",
+        "c741fb54d97577a1e035daf70d82138cbbd24897",
+        "f302675b4aec6cc0ffa870a0126c15585681835a",
+        "c06a3ca813aa7e6c81fdc084c4947df418192312",
+        "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+        "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+        "5a990463dd61464d9721dffc973acaae9f95c8e4"
+      ],
+      "languages": {
+        "kotlin": {
+          "ambiguous_global_edges": 0,
+          "dead_rows_by_tier": {
+            "0.4": 18,
+            "0.9": 27
+          },
+          "high_confidence_edges": 4730,
+          "net_resolution_permille": 392,
+          "unattributed_rows": 7858,
+          "unresolved_rows_by_class": {
+            "builtin": 830,
+            "external": 10586,
+            "local_binding": 154,
+            "no_namesake": 4751,
+            "uninferred_receiver": 7225,
+            "unresolved": 326,
+            "unresolved_member": 153
+          },
+          "use_edges": 5036,
+          "use_edges_by_resolution": {
+            "Dispatch": 306,
+            "ImportScoped": 335,
+            "ReceiverType": 771,
+            "SameFile": 2922,
+            "SamePackage": 553,
+            "UniqueGlobal": 149
+          }
+        }
+      },
+      "name": "kotlinx-datetime",
+      "parse_failed_files": 0
     }
   ],
   "open_gates": [
@@ -3175,17 +3534,28 @@
     "GitPulse: rust: recall[non_self] 0.682 is below the card target 0.750",
     "Lappi-decision: python: UniqueGlobal precision 0.042 is below 0.950",
     "Lappi-decision: python: confident edge precision 0.858 does not meet the absolute floor 0.950",
-    "gson: java: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "gson: java: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "gson: java: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "gson: java: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
-    "gson: java: recall is unmeasured (no labels), so it cannot pass",
-    "lz4: c: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
-    "lz4: c: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
-    "lz4: c: confident edge precision is unmeasured (no labels), so it cannot pass",
-    "lz4: c: honest-miss rate is unmeasured (no labels), so it cannot pass",
-    "lz4: c: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
-    "lz4: c: recall is unmeasured (no labels), so it cannot pass"
+    "click: python: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "click: python: confident edge precision is unmeasured (no labels), so it cannot pass",
+    "click: python: honest-miss rate is unmeasured (no labels), so it cannot pass",
+    "click: python: recall card target 0.880 is unmeasured (no labels), so it cannot pass",
+    "click: python: recall is unmeasured (no labels), so it cannot pass",
+    "gson: java: honest-miss rate 0.742 does not meet the absolute floor 0.980",
+    "kotlinx-datetime: kotlin: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "kotlinx-datetime: kotlin: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
+    "kotlinx-datetime: kotlin: confident edge precision is unmeasured (no labels), so it cannot pass",
+    "kotlinx-datetime: kotlin: honest-miss rate is unmeasured (no labels), so it cannot pass",
+    "kotlinx-datetime: kotlin: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
+    "kotlinx-datetime: kotlin: recall is unmeasured (no labels), so it cannot pass",
+    "lz4: c: 0.9-tier dead false-positive rate 0.400 does not meet the absolute floor 0.050",
+    "lz4: c: UniqueGlobal precision 0.851 is below 0.950",
+    "lz4: c: confident edge precision 0.726 does not meet the absolute floor 0.950",
+    "lz4: c: honest-miss rate 0.646 does not meet the absolute floor 0.980",
+    "swift-argument-parser: swift: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "swift-argument-parser: swift: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
+    "swift-argument-parser: swift: confident edge precision is unmeasured (no labels), so it cannot pass",
+    "swift-argument-parser: swift: honest-miss rate is unmeasured (no labels), so it cannot pass",
+    "swift-argument-parser: swift: recall card target 0.900 is unmeasured (no labels), so it cannot pass",
+    "swift-argument-parser: swift: recall is unmeasured (no labels), so it cannot pass"
   ],
   "schema": 1,
   "superseded": [
@@ -6364,6 +6734,104 @@
       },
       "list": "measurements",
       "superseded_on": "2026-12-21"
+    },
+    {
+      "entry": {
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 23 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for c, cpp, cuda, html, makefile, metal, objc, yaml; python remain eligible for it; 17 of the 32 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 15 hold only regions the extraction accounts for)\" }",
+        "corpus_commit": "dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4",
+        "date": "2026-12-21",
+        "dead_rows_exempt": 785,
+        "dead_rows_total": 792,
+        "devmap_commit": "9124980221b4e123a26fc268066bf34e4835de88",
+        "includes_commits": [
+          "d0552ae16cc969a98d2055bd90efba473306c278",
+          "12dbea1b41fa77041e60015241593e0af85a86ce",
+          "c741fb54d97577a1e035daf70d82138cbbd24897",
+          "f302675b4aec6cc0ffa870a0126c15585681835a",
+          "c06a3ca813aa7e6c81fdc084c4947df418192312",
+          "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+          "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+          "5a990463dd61464d9721dffc973acaae9f95c8e4"
+        ],
+        "languages": {
+          "c": {
+            "ambiguous_global_edges": 0,
+            "dead_rows_by_tier": {
+              "0.9": 6
+            },
+            "high_confidence_edges": 5077,
+            "net_resolution_permille": 514,
+            "unattributed_rows": 5054,
+            "unresolved_rows_by_class": {
+              "local_binding": 259,
+              "no_namesake": 6010,
+              "unresolved": 4786,
+              "unresolved_member": 9
+            },
+            "use_edges": 5077,
+            "use_edges_by_resolution": {
+              "SameFile": 2799,
+              "UniqueGlobal": 2278
+            }
+          }
+        },
+        "name": "lz4",
+        "parse_failed_files": 0
+      },
+      "list": "measurements",
+      "superseded_on": "2027-01-01"
+    },
+    {
+      "entry": {
+        "analysis_status": "Ok",
+        "corpus_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+        "date": "2026-12-21",
+        "dead_rows_exempt": 3474,
+        "dead_rows_total": 3489,
+        "devmap_commit": "9124980221b4e123a26fc268066bf34e4835de88",
+        "includes_commits": [
+          "d0552ae16cc969a98d2055bd90efba473306c278",
+          "12dbea1b41fa77041e60015241593e0af85a86ce",
+          "c741fb54d97577a1e035daf70d82138cbbd24897",
+          "f302675b4aec6cc0ffa870a0126c15585681835a",
+          "c06a3ca813aa7e6c81fdc084c4947df418192312",
+          "b738ea6fb4039c3ebe003316d62b16860159c2d1",
+          "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
+          "5a990463dd61464d9721dffc973acaae9f95c8e4"
+        ],
+        "languages": {
+          "java": {
+            "ambiguous_global_edges": 0,
+            "dead_rows_by_tier": {
+              "0.4": 4,
+              "0.9": 11
+            },
+            "high_confidence_edges": 14283,
+            "net_resolution_permille": 775,
+            "unattributed_rows": 4478,
+            "unresolved_rows_by_class": {
+              "external": 16239,
+              "local_binding": 1138,
+              "no_namesake": 6400,
+              "uninferred_receiver": 2800,
+              "unresolved": 268,
+              "unresolved_member": 272
+            },
+            "use_edges": 14361,
+            "use_edges_by_resolution": {
+              "Dispatch": 78,
+              "ImportScoped": 4595,
+              "ReceiverType": 4633,
+              "SameFile": 3127,
+              "SamePackage": 1928
+            }
+          }
+        },
+        "name": "gson",
+        "parse_failed_files": 0
+      },
+      "list": "measurements",
+      "superseded_on": "2027-01-01"
     }
   ]
 }
