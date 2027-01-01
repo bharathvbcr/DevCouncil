@@ -153,6 +153,15 @@ pub(crate) use self::hits::{SOURCE_SPAN_BYTES, SOURCE_SPAN_READS};
 /// reach cost one round trip instead of thirty-two.
 pub const MAX_NEIGHBOR_TARGETS: usize = 16;
 
+/// Most targets one batched `affected` request may ask about.
+///
+/// Unlike `neighbors` (which executes `2 * N` separate sub-queries),
+/// `affected` runs a single multi-seed `blast_walk` whose resolved seed set is
+/// bounded by `TRAVERSAL_MAX_NODES` with honesty reporting on `starts_dropped`.
+/// Giving `affected` its own batch cap lets diff-sized target lists run in one
+/// walk while still refusing unbounded requests rather than silently trimming.
+pub const MAX_AFFECTED_TARGETS: usize = 512;
+
 /// Largest token budget any request may ask for.
 ///
 /// A budget is how much answer the caller is willing to read, and every budget
@@ -4295,10 +4304,10 @@ path, or `file::symbol` for both `from` and `to`"
                 "affected_tests requires at least one target".to_string(),
             ));
         }
-        if targets.len() > MAX_NEIGHBOR_TARGETS {
+        if targets.len() > MAX_AFFECTED_TARGETS {
             anyhow::bail!(
                 "affected accepts at most {} targets, got {}",
-                MAX_NEIGHBOR_TARGETS,
+                MAX_AFFECTED_TARGETS,
                 targets.len()
             );
         }

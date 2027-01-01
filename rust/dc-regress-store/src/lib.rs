@@ -70,6 +70,18 @@ const CONE_BUDGET: u32 = 60_000;
 /// list is short — not which tests fell off it.
 const TESTS_BUDGET: u32 = 60_000;
 
+/// Seeds asked about in one chunk of the affected-test walk.
+///
+/// Far below [`devmap_query::MAX_AFFECTED_TARGETS`], the most one question may
+/// name, because every limit of a walk is per question: [`TESTS_BUDGET`], the
+/// 5,000 nodes it may visit, and the 16 start files it checks for a language
+/// with no call extractor. A chunk of 512 makes a whole change share one of
+/// each, and the tests past the limit are missing from the answer. 16 seeds are
+/// at most 16 files, so a chunk never leaves a start file unchecked.
+const SEEDS_PER_TEST_WALK: usize = 16;
+
+const _: () = assert!(SEEDS_PER_TEST_WALK <= devmap_query::MAX_AFFECTED_TARGETS);
+
 /// How far the second walk in [`StoreGraph::seams_past_depth`] looks for a file
 /// other code starts or embeds.
 ///
@@ -107,7 +119,7 @@ fn deep_walk_tests(
         if engine.cancel().is_cancelled() {
             break;
         }
-        let chunks = || seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS);
+        let chunks = || seeds.chunks(SEEDS_PER_TEST_WALK);
         let found = alone_found_tests.unwrap_or_else(|| {
             chunks().any(|chunk| ask(chunk, depth).is_ok_and(|r| r.tests.total > 0))
         });
@@ -1219,13 +1231,10 @@ impl CodeGraph for StoreGraph<'_> {
         if seeds.is_empty() && changed_rust.is_empty() {
             return (Vec::new(), WalkCompleteness::Complete);
         }
-        // `affected_tests` refuses more than `MAX_NEIGHBOR_TARGETS` targets
-        // outright rather than trimming, so a change touching more symbols
-        // than that is asked in chunks and the answers unioned. Chunking
-        // keeps the answer complete: each chunk is a full walk from its own
-        // seeds, and a test's distance is the shortest any chunk reported.
-        // Trimming to the cap instead would drop tests reachable only from the
-        // seeds that did not fit, with nothing in the report to say so.
+        // Asked in chunks of `SEEDS_PER_TEST_WALK` and the answers unioned, so
+        // that a large change does not share the budget and node cap of one
+        // walk. Each chunk is a full walk from its own seeds, and a test's
+        // distance is the shortest any chunk reported.
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, u32> = HashMap::new();
         let mut collector = WalkReasonCollector::default();
@@ -1245,7 +1254,7 @@ impl CodeGraph for StoreGraph<'_> {
             }
         };
 
-        for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
+        for chunk in seeds.chunks(SEEDS_PER_TEST_WALK) {
             let chunk_all_known = chunk.iter().all(|s| self.is_known_call_indexed_symbol(s));
             let report = match preloaded_test_symbols.as_ref() {
                 Some(symbols) => engine.affected_tests_with_symbols(
@@ -1722,6 +1731,99 @@ mod tests {
         let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
         let (tests, completeness) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 16);
         assert_eq!(tests.len(), 1, "{tests:?}");
+        assert_eq!(completeness, dc_regress::WalkCompleteness::Complete);
+    }
+
+    /// Two chunks of seeds in one Rust file, each reached by one test whose long
+    /// path makes the whole list outgrow the budget of one walk while either
+    /// half fits. `callers` is how many calls lie between a seed and its test.
+    fn change_past_one_budget(callers: usize) -> (devmap_store::Store, Vec<String>) {
+        let mut edges = Vec::new();
+        let mut seeds = Vec::new();
+        for i in 0..32 {
+            let seed = format!("src/lib.rs::seed{i}");
+            let mut reached = seed.clone();
+            for hop in 0..callers {
+                let caller = format!("src/callers.rs::caller{i}_{hop}");
+                edges.push(call_edge(&caller, &reached, 1.0));
+                reached = caller;
+            }
+            let test = format!("tests/{}/t{i}.rs::t{i}", "d".repeat(3_000));
+            edges.push(call_edge(&test, &reached, 1.0));
+            seeds.push(seed);
+        }
+        let store = store_of(edges);
+        let truncated = |seeds: &[String]| {
+            devmap_query::StoreQueryEngine::new(&store)
+                .affected_tests(seeds, super::TESTS_BUDGET, 0.0, callers + 1)
+                .unwrap()
+                .tests
+                .truncated
+        };
+        assert!(
+            truncated(&seeds) && !truncated(&seeds[..16]) && !truncated(&seeds[16..]),
+            "premise: only the whole change is over the budget of one walk"
+        );
+        (store, seeds)
+    }
+
+    /// The tests of a change are not cut because the change is large.
+    #[test]
+    fn a_change_whose_tests_outgrow_one_budget_names_them_all() {
+        let (store, seeds) = change_past_one_budget(0);
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let (tests, completeness) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 3);
+        assert_eq!(tests.len(), seeds.len());
+        assert_eq!(completeness, dc_regress::WalkCompleteness::Complete);
+    }
+
+    /// The same for the deeper walk a Rust file gets when the walk at the depth
+    /// asked for found no test.
+    #[test]
+    fn a_deep_walk_whose_tests_outgrow_one_budget_names_them_all() {
+        let (store, seeds) = change_past_one_budget(2);
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let (tests, completeness) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 1);
+        assert_eq!(tests.len(), seeds.len());
+        assert!(tests
+            .iter()
+            .all(|t| t.reason == Some(dc_regress::AffectedTestReason::DeepWalk)));
+        let reason = completeness.reason().unwrap_or_default();
+        assert!(!reason.contains("truncated"), "{reason}");
+    }
+
+    /// A walk checks 16 start files for a language with no call extractor and
+    /// calls its answer incomplete past them, so a change to more files than
+    /// that is complete only when each walk starts from 16 or fewer.
+    #[test]
+    fn a_change_to_more_files_than_one_walk_checks_is_complete() {
+        let mut extractions = Vec::new();
+        let mut seeds = Vec::new();
+        for i in 0..20 {
+            extractions.push(devmap_extract::extract_file(
+                &format!("mod_{i}.py"),
+                &format!("def work_{i}():\n    return {i}\n"),
+            ));
+            extractions.push(devmap_extract::extract_file(
+                &format!("tests/test_mod_{i}.py"),
+                &format!(
+                    "from mod_{i} import work_{i}\n\n\ndef test_work_{i}():\n    assert work_{i}() == {i}\n"
+                ),
+            ));
+            seeds.push(format!("mod_{i}.py::work_{i}"));
+        }
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .unwrap();
+
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let (tests, completeness) = dc_regress::CodeGraph::affected_tests(&graph, &seeds, 3);
+        assert_eq!(tests.len(), seeds.len(), "{tests:?}");
         assert_eq!(completeness, dc_regress::WalkCompleteness::Complete);
     }
 
@@ -2723,9 +2825,9 @@ mod tests {
             fs::create_dir_all(root.join("app/src")).unwrap();
             fs::create_dir_all(root.join("app/tests")).unwrap();
 
-            // Create > MAX_NEIGHBOR_TARGETS seeds so affected_tests spans
-            // multiple chunks while reusing one hoisted latest_test_entry_symbols.
-            let seed_count = devmap_query::MAX_NEIGHBOR_TARGETS + 4;
+            // Enough seeds that affected_tests spans three chunks while
+            // reusing one hoisted latest_test_entry_symbols.
+            let seed_count = 2 * crate::SEEDS_PER_TEST_WALK + 4;
             let mut lib_src = String::from("pub mod callers;\n");
             let mut caller_src = String::new();
             let mut test_src = String::new();
@@ -2775,10 +2877,9 @@ mod tests {
             // `walk_incomplete` into `WalkCompleteness`. At depth 3 the walk
             // runs out of graph, so a depth-cap reason here would be a defect.
             //
-            // With `MAX_NAMESAKE_NAMES` (512) covering all
-            // `MAX_NEIGHBOR_TARGETS + 4` seeds (68 <= 512), both `impacted`
-            // and `affected_tests` must come back fully complete; any
-            // incompleteness reason (unmatched target, truncation, omitted
+            // With `MAX_NAMESAKE_NAMES` (512) covering all seeds, both
+            // `impacted` and `affected_tests` must come back fully complete;
+            // any incompleteness reason (unmatched target, truncation, omitted
             // band members, depth cap, namesake cap, or a failed query) would
             // mean the multi-seed walk lost something.
             let depth = 3;
@@ -2814,7 +2915,7 @@ mod tests {
             // Multi-chunk affected_tests with hoisted test symbols.
             let (tests, tests_completeness) = graph.affected_tests(&seeds, depth);
             // affected_tests reads no namesake ledger, so at a depth the
-            // walk exhausts it must come back complete across both chunks.
+            // walk exhausts it must come back complete across every chunk.
             assert!(
                 !tests_completeness.is_incomplete(),
                 "expected complete affected_tests: {tests_completeness:?}"

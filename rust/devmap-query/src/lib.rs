@@ -134,8 +134,8 @@ pub use engine::{
     parse_graph_intel_kind, resolved_edge_from_stored, traversal_starts,
     traversed_resolution_edges, workspace_search, CloneQueryOptions, DeadQueryOptions,
     DiagnosticsOptions, InvalidParameter, PathOutsideRepoRoot, QueryEngine, StoreQueryEngine,
-    BYTES_PER_TOKEN, EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS,
-    MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
+    BYTES_PER_TOKEN, EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_AFFECTED_TARGETS,
+    MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{

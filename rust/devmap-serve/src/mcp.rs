@@ -2965,7 +2965,7 @@ or line range.",
                         "minItems": 1,
                         // Declared because it is enforced: `validate_request`
                         // refuses a longer list rather than trimming it.
-                        "maxItems": devmap_query::MAX_NEIGHBOR_TARGETS,
+                        "maxItems": devmap_query::MAX_AFFECTED_TARGETS,
                         "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the \
             maximum is refused, never silently trimmed."
                     },

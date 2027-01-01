@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -188,25 +189,7 @@ func CollectDevMapConeWithGrep(
 				DegradedReasons: []string{"cone_targets_truncated"},
 			})
 		}
-		advRes, advErr := dm.Advanced(ctx, devmap.AdvancedQuery{
-			Kind:    devmap.QueryAffected,
-			Targets: targets,
-			Depth:   devMapConeDepth,
-		})
-		if advErr == nil {
-			advEnv := devmap.CompletenessEnvelopeFromAdvancedResult(advRes)
-			envelopes = append(envelopes, advEnv)
-			if advEnv.IsWalkIncomplete() || advEnv.Stale {
-				ev.WalkIncomplete = true
-			}
-			if advEnv.Truncated {
-				ev.Truncated = true
-			}
-			parseConeEnvelope(advRes.Data, ev, inConeFiles, inConeSymbols, partialSet)
-		} else {
-			// Fall back to Neighbors when Advanced(affected) is unavailable.
-			queryNeighborsCone(ctx, dm, targets, devMapConeDepth, ev, inConeFiles, inConeSymbols)
-		}
+		envelopes = append(envelopes, queryPlannedCone(ctx, dm, targets, ev, inConeFiles, inConeSymbols, partialSet)...)
 	}
 
 	// Collect changed symbols from Blast (when verifying a commit range) or from
@@ -344,6 +327,53 @@ func CollectDevMapConeWithGrep(
 	return ev
 }
 
+// queryPlannedCone adds what the planned files reach to the cone and returns
+// the completeness of each answer.
+//
+// The files are asked about in batches, because all targets of one devmap
+// query share its token budget. An affected answer names the tests that reach
+// its targets, not their callers and callees, so Neighbors is asked as well
+// for more files than one batch holds and whenever affected gives no answer.
+func queryPlannedCone(
+	ctx context.Context,
+	dm *devmap.Client,
+	targets []string,
+	ev *DevMapConeEvidence,
+	inConeFiles map[string]bool,
+	inConeSymbols map[string]bool,
+	partialSet map[string]struct{},
+) []devmap.DevMapCompletenessEnvelope {
+	var envelopes []devmap.DevMapCompletenessEnvelope
+	for batch := range slices.Chunk(targets, devMapMaxNeighborBatch) {
+		advRes, advErr := dm.Advanced(ctx, devmap.AdvancedQuery{
+			Kind:    devmap.QueryAffected,
+			Targets: batch,
+			Depth:   devMapConeDepth,
+		})
+		if advErr == nil {
+			advEnv := devmap.CompletenessEnvelopeFromAdvancedResult(advRes)
+			envelopes = append(envelopes, advEnv)
+			if advEnv.IsWalkIncomplete() || advEnv.Stale {
+				ev.WalkIncomplete = true
+			}
+			if advEnv.Truncated {
+				ev.Truncated = true
+			}
+			parseConeEnvelope(advRes.Data, ev, inConeFiles, inConeSymbols, partialSet)
+			if len(targets) <= devMapMaxNeighborBatch {
+				continue
+			}
+		}
+		if !queryNeighborsCone(ctx, dm, batch, devMapConeDepth, ev, inConeFiles, inConeSymbols) {
+			break
+		}
+	}
+	return envelopes
+}
+
+// queryNeighborsCone adds the callers and callees of at most
+// devMapMaxNeighborBatch targets to the cone. It reports false, and marks the
+// walk incomplete, when Neighbors gives no answer.
 func queryNeighborsCone(
 	ctx context.Context,
 	dm *devmap.Client,
@@ -352,35 +382,32 @@ func queryNeighborsCone(
 	ev *DevMapConeEvidence,
 	inConeFiles map[string]bool,
 	inConeSymbols map[string]bool,
-) {
-	for start := 0; start < len(targets); start += devMapMaxNeighborBatch {
-		end := start + devMapMaxNeighborBatch
-		if end > len(targets) {
-			end = len(targets)
+) bool {
+	res, err := dm.Neighbors(ctx, depth, targets...)
+	if err != nil {
+		ev.WalkIncomplete = true
+		return false
+	}
+	// A complete answer has one entry per target. devmap drops entries from an
+	// answer over its size limit, and Hidden does not count them.
+	if res.Hidden > 0 || len(res.Items) < len(targets) {
+		ev.Truncated = true
+	}
+	if res.Stale || len(res.Degraded) > 0 {
+		ev.WalkIncomplete = true
+	}
+	for _, entry := range res.Items {
+		for _, e := range entry.Callers.Items {
+			recordConeEdge(e, inConeFiles, inConeSymbols)
 		}
-		res, err := dm.Neighbors(ctx, depth, targets[start:end]...)
-		if err != nil {
+		for _, e := range entry.Callees.Items {
+			recordConeEdge(e, inConeFiles, inConeSymbols)
+		}
+		if entry.Callers.WalkIncomplete != "" || entry.Callees.WalkIncomplete != "" {
 			ev.WalkIncomplete = true
-			return
-		}
-		if res.Hidden > 0 {
-			ev.Truncated = true
-		}
-		if res.Stale || len(res.Degraded) > 0 {
-			ev.WalkIncomplete = true
-		}
-		for _, entry := range res.Items {
-			for _, e := range entry.Callers.Items {
-				recordConeEdge(e, inConeFiles, inConeSymbols)
-			}
-			for _, e := range entry.Callees.Items {
-				recordConeEdge(e, inConeFiles, inConeSymbols)
-			}
-			if entry.Callers.WalkIncomplete != "" || entry.Callees.WalkIncomplete != "" {
-				ev.WalkIncomplete = true
-			}
 		}
 	}
+	return true
 }
 
 func recordConeEdge(e devmap.Edge, inConeFiles, inConeSymbols map[string]bool) {

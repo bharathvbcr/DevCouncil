@@ -492,25 +492,165 @@ fn an_unbuilt_store_is_unavailable_rather_than_empty() {
     );
 }
 
-/// More targets than the fan-out bound is refused, not trimmed.
+/// More targets than the batch bound is refused, not trimmed.
 ///
-/// The same rule `neighbors` applies: answering the first sixteen of twenty
-/// hands back a short list that reads exactly like a complete one.
+/// The same rule `neighbors` applies: answering a prefix of an over-limit
+/// target list hands back a short list that reads exactly like a complete one.
 #[test]
 fn too_many_affected_targets_are_refused() {
     let root = scratch("fanout");
     let store = fixture(&root);
     let engine = StoreQueryEngine::new(&store);
 
-    let targets: Vec<String> = (0..devmap_query::MAX_NEIGHBOR_TARGETS + 1)
+    let targets: Vec<String> = (0..devmap_query::MAX_AFFECTED_TARGETS + 1)
         .map(|index| format!("target_{index}"))
         .collect();
     let error = engine
         .affected_tests(&targets, 2_000, 0.0, 3)
         .expect_err("an over-long target list must be refused");
     assert!(
-        error.to_string().contains("at most"),
+        error.to_string().contains("at most")
+            && error
+                .to_string()
+                .contains(&devmap_query::MAX_AFFECTED_TARGETS.to_string()),
         "the refusal must say what the bound is, got {error}"
+    );
+}
+
+/// Batched `affected_tests` accepts more than `MAX_NEIGHBOR_TARGETS` targets in
+/// a single walk and reports the unioned tests at their shortest depth.
+#[test]
+fn affected_tests_accepts_batched_targets_over_neighbor_cap() {
+    let root = scratch("affected-batch-20");
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    let mut core_src = String::new();
+    for index in 0..20 {
+        core_src.push_str(&format!("def target_{index}():\n    return {index}\n\n\n"));
+    }
+    let service_src = "from core import target_19\n\n\ndef wrap_19():\n    return target_19()\n";
+    let test_first = "from core import target_0\n\n\ndef test_first():\n    return target_0()\n";
+    let test_shortest = "from core import target_1\nfrom service import wrap_19\n\n\ndef test_shortest():\n    return target_1() + wrap_19()\n";
+    let test_indirect =
+        "from service import wrap_19\n\n\ndef test_last_indirect():\n    return wrap_19()\n";
+
+    let files = [
+        ("core.py", core_src.as_str()),
+        ("service.py", service_src),
+        ("tests/test_first.py", test_first),
+        ("tests/test_shortest.py", test_shortest),
+        ("tests/test_last_indirect.py", test_indirect),
+    ];
+    let mut extractions = Vec::new();
+    for (path, body) in files {
+        std::fs::write(root.join(path), body).unwrap();
+        extractions.push(extract_file(path, body));
+    }
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    let targets: Vec<String> = (0..20).map(|index| format!("target_{index}")).collect();
+    assert!(targets.len() > devmap_query::MAX_NEIGHBOR_TARGETS);
+
+    let report = engine
+        .affected_tests(&targets, 8_000, 0.0, 3)
+        .expect("20 targets must be accepted in one batched affected_tests call");
+    assert!(
+        report.blast_radius.unmatched_targets.is_empty(),
+        "all 20 targets should resolve, unmatched: {:?}",
+        report.blast_radius.unmatched_targets
+    );
+
+    let depths: std::collections::BTreeMap<&str, usize> = report
+        .tests
+        .items
+        .iter()
+        .map(|item| (item.path.as_str(), item.depth))
+        .collect();
+    assert_eq!(depths.get("tests/test_first.py"), Some(&1));
+    assert_eq!(depths.get("tests/test_shortest.py"), Some(&1));
+    assert_eq!(depths.get("tests/test_last_indirect.py"), Some(&2));
+    assert_eq!(depths.len(), 3, "unexpected tests: {depths:?}");
+}
+
+/// 512 targets are answered in one call and 513 are refused. Files of ten called
+/// functions each start the walk from 5,120 symbols, over the 5,000 it may
+/// visit, and the answer says how many it left out.
+#[test]
+fn a_full_affected_batch_is_answered_and_reports_the_seeds_it_dropped() {
+    let call = |source_file: &str, source: &str, target_file: &str, target: &str| {
+        devmap_resolve::model::ResolvedEdge {
+            source_file: source_file.to_string(),
+            source_symbol: format!("{source_file}::{source}"),
+            target_file: target_file.to_string(),
+            target_symbol: format!("{target_file}::{target}"),
+            edge_kind: devmap_extract::model::EdgeKind::Calls,
+            confidence: devmap_extract::model::Confidence(1.0),
+            evidence: None,
+            access_mode: None,
+            resolution: None,
+            details: None,
+        }
+    };
+    let targets: Vec<String> = (0..513).map(|i| format!("src/m{i:03}.py")).collect();
+    let edges = targets
+        .iter()
+        .flat_map(|file| {
+            (0..10).map(move |f| call("tests/test_all.py", "test_all", file, &format!("f{f}")))
+        })
+        .collect();
+    let resolution = devmap_resolve::ResolutionResult {
+        edges,
+        receiver_types: Default::default(),
+        reexport_chains: Default::default(),
+        unresolved: Vec::new(),
+    };
+    let analysis = devmap_analyze::analyze(&[], &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store.save_generation(&[], &resolution, &analysis).unwrap();
+    let engine = StoreQueryEngine::new(&store);
+
+    let report = engine
+        .affected_tests(&targets[..512], 8_000, 0.0, 1)
+        .expect("512 targets are one batch");
+    assert_eq!(report.targets.len(), 512);
+    assert!(report.blast_radius.unmatched_targets.is_empty());
+    assert_eq!(report.blast_radius.seeds_total, 5_000);
+    for (part, honesty) in [
+        ("tests", &report.tests.honesty),
+        ("layers", &report.blast_radius.layers.honesty),
+    ] {
+        assert!(
+            honesty
+                .caveats
+                .iter()
+                .any(|caveat| caveat.message().contains("120 start nodes dropped")),
+            "{part} must say which seeds the walk left out: {honesty:?}"
+        );
+    }
+
+    let refused = engine
+        .affected_tests(&targets, 8_000, 0.0, 1)
+        .expect_err("513 targets are refused")
+        .to_string();
+    assert!(
+        refused.contains("at most 512 targets, got 513"),
+        "{refused}"
     );
 }
 

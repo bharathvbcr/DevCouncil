@@ -2,9 +2,11 @@ package verify
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -109,6 +111,105 @@ echo '{}'
 	status, passed, reasons := Verdict(gaps, meta)
 	if status != "degraded" || passed || len(reasons) < 3 {
 		t.Fatalf("Verdict = (%q, %v, %v), want degraded with >=3 reasons", status, passed, reasons)
+	}
+}
+
+// devmap affected takes up to 512 files and answers them all from one token
+// budget, naming tests but not the files that call them. A task with more than
+// 16 planned files must still be asked about in batches and keep the callers
+// and callees that devmap neighbors adds, whether affected answers or not.
+func TestCollectDevMapConeOfManyPlannedFilesIsNotNarrowed(t *testing.T) {
+	const affectedAnswer = `{"targets":[],"tests":{"items":[],"resolution":"Available","shown":0,"total":9,"hidden":9,"truncated":true,"tokens_used":1},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1}}}`
+	for _, tc := range []struct {
+		name          string
+		planned       int
+		affected      string
+		wantAffected  int
+		wantNeighbors int
+		wantOutside   []string
+	}{
+		{"one batch", 16, "echo '" + affectedAnswer + "'; exit 0", 1, 0, []string{"pkg/caller.go::Call"}},
+		{"two batches", 20, "echo '" + affectedAnswer + "'; exit 0", 2, 2, nil},
+		{"two batches refused", 20, "echo refused >&2; exit 1", 2, 2, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			log := filepath.Join(root, "argv.log")
+			// The caller is an edge of the last planned file, so only the last
+			// batch names it. At depth 1 the same command answers what symbols
+			// the changed file holds.
+			bin := writeFakeDevMap(t, `
+echo "$*" >> '`+log+`'
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      echo '{"db_path":"/tmp/codeintel.db","generation_id":4,"node_count":42,"edge_count":15,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":1,"expected_schema_version":1,"host_contract_version":4,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
+      exit 0
+      ;;
+    affected)
+      `+tc.affected+`
+      ;;
+    neighbors)
+      case " $* " in
+        *" pkg/f19.go "*|*" --depth 1 "*)
+          echo '{"neighbors":[{"target":"pkg/f19.go","callers":{"items":[{"source_file":"pkg/caller.go","source_symbol":"Call","target_file":"pkg/f19.go","target_symbol":"Do","edge_kind":"calls","confidence":1.0}],"hidden":0},"callees":{"items":[],"hidden":0}}]}'
+          ;;
+        *) echo '{"neighbors":[]}' ;;
+      esac
+      exit 0
+      ;;
+  esac
+done
+echo '{}'
+`)
+			var planned []dc.PlannedFile
+			for i := range tc.planned {
+				planned = append(planned, dc.PlannedFile{Path: fmt.Sprintf("pkg/f%02d.go", i), AllowedChange: dc.ChangeModify})
+			}
+			ev := CollectDevMapCone(context.Background(), devmap.New(bin, root), root, []string{"pkg/caller.go"}, planned, "")
+			if ev == nil {
+				t.Fatal("expected non-nil DevMapConeEvidence")
+			}
+			if !slices.Equal(ev.OutOfConeTouches, tc.wantOutside) {
+				t.Errorf("OutOfConeTouches = %v, want %v", ev.OutOfConeTouches, tc.wantOutside)
+			}
+			// Either the affected answer was cut by its budget, or the
+			// neighbors answer for the first batch named none of its files.
+			if !ev.Truncated {
+				t.Error("a cut answer must leave the cone marked truncated")
+			}
+
+			argv, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := map[string]int{}
+			asked := map[string]map[string]bool{"affected": {}, "neighbors": {}}
+			for line := range strings.Lines(string(argv)) {
+				options, targets, ok := strings.Cut(strings.TrimSpace(line), " -- ")
+				if !ok || !strings.Contains(options, "--depth 2") {
+					continue
+				}
+				kind := "neighbors"
+				if strings.Contains(options, "affected") {
+					kind = "affected"
+				}
+				calls[kind]++
+				files := strings.Fields(targets)
+				if len(files) > 16 {
+					t.Errorf("%s was asked about %d files at once", kind, len(files))
+				}
+				for _, file := range files {
+					asked[kind][file] = true
+				}
+			}
+			if calls["affected"] != tc.wantAffected || calls["neighbors"] != tc.wantNeighbors {
+				t.Errorf("calls = %v, want %d affected and %d neighbors", calls, tc.wantAffected, tc.wantNeighbors)
+			}
+			if len(asked["affected"]) != tc.planned {
+				t.Errorf("affected was asked about %d of %d planned files", len(asked["affected"]), tc.planned)
+			}
+		})
 	}
 }
 
