@@ -247,6 +247,45 @@ func TestMergeQueuePlanWithholdsAWholeSecretPath(t *testing.T) {
 	}
 }
 
+// In doubt about where a path starts or ends, more is withheld than needed.
+func TestSecretPathsInFreeTextAreWithheldInDoubt(t *testing.T) {
+	for _, text := range []string{
+		`can't read "secrets/acme's prod key.go"`,
+		"can't read secrets/acme's prod key.go",
+		"can't read 'secrets/acme's prod key.go'",
+		"can't read `secrets/acme's prod key.go` now",
+		`say " and read "secrets/acme, prod key.go"`,
+		"a.go:secrets/acme prod key.go",
+		"(secrets/acme prod key.go)",
+		"[secrets/acme (prod) key.go]",
+		"path=secrets/acme prod key.go",
+		"path='secrets/acme' prod key.go'",
+		"read <secrets/acme;prod,key.go>: denied",
+		"error: |secrets/acme prod key.go",
+		"x secrets/acme prod key.go and deploy/.env prod",
+		`can't "a b.go", "secrets/acme's, prod key.go" or can't`,
+	} {
+		got := redactPathsInText(text)
+		if !strings.Contains(got, policy.WithheldSecretPath) {
+			t.Errorf("redactPathsInText(%q) = %q does not say that a path was withheld", text, got)
+		}
+		for _, part := range []string{"acme", "prod", "key", "s prod"} {
+			if strings.Contains(got, part) {
+				t.Errorf("redactPathsInText(%q) = %q names %q", text, got, part)
+			}
+		}
+	}
+	for text, want := range map[string]string{
+		"(secrets/a b.go): denied": "(secret_path): denied",
+		"path=secrets/a b.go":      "path=secret_path",
+		"a.go:secrets/x y.go":      "a.go:secret_path",
+	} {
+		if got := redactPathsInText(text); got != want {
+			t.Errorf("redactPathsInText(%q) = %q, want %q", text, got, want)
+		}
+	}
+}
+
 // Text the planner did not write, such as git's, names a path in any form.
 func TestSecretPathsInFreeTextLeaveNoPart(t *testing.T) {
 	for text, want := range map[string]string{
