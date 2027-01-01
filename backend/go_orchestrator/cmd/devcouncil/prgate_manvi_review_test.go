@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -126,38 +125,6 @@ func TestRunManviReviewActionRejectsOversizedOutput(t *testing.T) {
 	}
 }
 
-// Rewriting the review as pr-review.json must not take one that Manvi was allowed
-// to send over the size limit.
-func TestRunManviReviewActionKeepsAReviewNearTheSizeLimit(t *testing.T) {
-	testsupport.RequireShellFakes(t)
-	for name, finding := range map[string]string{
-		"many small findings": `{"id":"f","severity":"nit","tags":[1,2,3,4]}`,
-		"HTML characters":     `{"id":"f","summary":"` + strings.Repeat("<&>", 100) + `"}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			tmp := t.TempDir()
-			count := int(prgate.MaxReviewArtifactBytes)*9/10/(len(finding)+1) - 1
-			review := `{"summary":"S","review_record":{"findings":[` + strings.Repeat(finding+",", count) + finding + `]}}`
-			if err := os.WriteFile(filepath.Join(tmp, "review.json"), []byte(review), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			fakeManvi := filepath.Join(tmp, "manvi")
-			if err := os.WriteFile(fakeManvi, []byte(oldManviCLI+"cat '"+filepath.Join(tmp, "review.json")+"'\n"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			_, raw, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
-				ManviBin: fakeManvi, RepoRoot: tmp, BaseSHA: strings.Repeat("a", 40), HeadSHA: strings.Repeat("b", 40), Timeout: time.Minute,
-			})
-			if err != nil {
-				t.Fatalf("a review of %d bytes: %v", len(review), err)
-			}
-			if got := bytes.Count(raw, []byte(`"id":"f"`)); got != count+1 {
-				t.Fatalf("pr-review.json has %d findings, want %d", got, count+1)
-			}
-		})
-	}
-}
-
 func TestRunManviReviewActionHandlesExitCodesAndScrubs(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")
@@ -224,11 +191,8 @@ func TestRunManviReviewActionHandlesExitCodesAndScrubs(t *testing.T) {
 			if err := json.Unmarshal(raw, &decoded); err != nil {
 				t.Fatalf("invalid scrubbed JSON: %v", err)
 			}
-			if gotSchema, _ := decoded["schema"].(string); gotSchema != prgate.ReviewSchemaVersion {
-				t.Fatalf("schema = %q, want %q", gotSchema, prgate.ReviewSchemaVersion)
-			}
-			if gotHead, _ := decoded["head_sha"].(string); gotHead != headSHA {
-				t.Fatalf("head_sha = %q, want %q", gotHead, headSHA)
+			if gotHead, _ := decoded["reviewed_head_sha"].(string); gotHead != headSHA {
+				t.Fatalf("reviewed_head_sha = %q, want %q", gotHead, headSHA)
 			}
 		})
 	}
@@ -809,11 +773,8 @@ func TestRunPRGatePostRequiresValidExternalDCRedact(t *testing.T) {
 		t.Fatal(err)
 	}
 	revBytes, _ := json.Marshal(map[string]any{
-		"schema":   prgate.ReviewSchemaVersion,
-		"head_sha": headSHA,
-		"event":    "COMMENT",
-		"body":     "Looks good",
-		"comments": []any{},
+		"reviewed_head_sha": headSHA,
+		"summary":           "Looks good",
 	})
 	if err := os.WriteFile(filepath.Join(artDir, "pr-review.json"), revBytes, 0o644); err != nil {
 		t.Fatal(err)
@@ -986,28 +947,6 @@ func TestRunPRGateActionManviReviewExitCodes10And11AdvisoryAndEnforce(t *testing
 		wantWarning    bool
 	}{
 		{
-			name:           "advisory_exit0_same_repo",
-			mode:           "advisory",
-			manviExit:      0,
-			verdict:        "no_concerns_found",
-			summary:        "No concerns",
-			fork:           false,
-			wantExitCode:   prgate.ExitPass,
-			wantOutcome:    prgate.OutcomeSuccess,
-			wantReviewPost: true,
-		},
-		{
-			name:           "enforce_exit0_same_repo",
-			mode:           "enforce",
-			manviExit:      0,
-			verdict:        "no_concerns_found",
-			summary:        "No concerns in enforce",
-			fork:           false,
-			wantExitCode:   prgate.ExitPass,
-			wantOutcome:    prgate.OutcomeSuccess,
-			wantReviewPost: true,
-		},
-		{
 			name:           "advisory_exit10_same_repo",
 			mode:           "advisory",
 			manviExit:      10,
@@ -1126,8 +1065,7 @@ func TestRunPRGateActionManviReviewExitCodes10And11AdvisoryAndEnforce(t *testing
 			if report.Outcome != tc.wantOutcome || report.ExitCode != tc.wantExitCode || report.StatusState != tc.wantOutcome {
 				t.Fatalf("pr-gate.json = %+v, want outcome and status %q, exit %d", report, tc.wantOutcome, tc.wantExitCode)
 			}
-			// A clean review leaves the static gate's own description.
-			if tc.manviExit != 0 && !strings.Contains(report.StatusDescription, "manvi review") {
+			if !strings.Contains(report.StatusDescription, "manvi review") {
 				t.Fatalf("status description %q does not name the review", report.StatusDescription)
 			}
 			if tc.fork {
@@ -1150,18 +1088,8 @@ func TestRunPRGateActionManviReviewExitCodes10And11AdvisoryAndEnforce(t *testing
 			if err := json.Unmarshal(reviewBytes, &decoded); err != nil {
 				t.Fatalf("pr-review.json is not valid JSON: %v\n%s", err, string(reviewBytes))
 			}
-			if gotSchema, _ := decoded["schema"].(string); gotSchema != prgate.ReviewSchemaVersion {
-				t.Fatalf("schema = %q, want %q", gotSchema, prgate.ReviewSchemaVersion)
-			}
-			if gotHead, _ := decoded["head_sha"].(string); gotHead != headSHA {
-				t.Fatalf("head_sha = %q, want %q", gotHead, headSHA)
-			}
-			wantArtifactEvent := "COMMENT"
-			if tc.manviExit == 10 {
-				wantArtifactEvent = "REQUEST_CHANGES"
-			}
-			if gotEvent, _ := decoded["event"].(string); gotEvent != wantArtifactEvent {
-				t.Fatalf("artifact event = %q, want %q", gotEvent, wantArtifactEvent)
+			if gotHead, _ := decoded["reviewed_head_sha"].(string); gotHead != headSHA {
+				t.Fatalf("reviewed_head_sha = %q, want %q", gotHead, headSHA)
 			}
 
 			ghOutBytes, err := os.ReadFile(ghOut)
@@ -1182,10 +1110,6 @@ func TestRunPRGateActionManviReviewExitCodes10And11AdvisoryAndEnforce(t *testing
 			if tc.wantReviewPost {
 				if len(reviewPosts) != 1 {
 					t.Fatalf("reviewPosts = %d, want 1", len(reviewPosts))
-				}
-				// The commit status carries the verdict, also in enforce mode.
-				if reviewPosts[0].Event != "COMMENT" {
-					t.Fatalf("posted review event = %q, want COMMENT", reviewPosts[0].Event)
 				}
 				if strings.Contains(reviewPosts[0].Body, secretToken) {
 					t.Fatalf("posted review body leaked secret token: %s", reviewPosts[0].Body)
@@ -1391,94 +1315,5 @@ JSON
 		if !strings.Contains(c.Body, want) || strings.Contains(c.Body, "```suggestion") != (i == 0) {
 			t.Errorf("comment %d: want %q in:\n%s", i, want, c.Body)
 		}
-	}
-}
-
-func TestRunManviReviewActionEmitsPRReviewV1Schema(t *testing.T) {
-	testsupport.RequireShellFakes(t)
-	baseSHA := strings.Repeat("a", 40)
-	headSHA := strings.Repeat("b", 40)
-	secretToken := "ghp_" + "1111222233" + "abcdefghijklmnopqrstuvwxyz"
-
-	dcrBin := makeFakeDCRedactForPRGate(t)
-	scrubber, err := redact.ResolveStrict(redact.StrictOptions{
-		Root:         t.TempDir(),
-		ExplicitPath: dcrBin,
-	})
-	if err != nil {
-		t.Fatalf("ResolveStrict: %v", err)
-	}
-
-	cases := []struct {
-		name      string
-		exitCode  int
-		verdict   string
-		wantEvent string
-	}{
-		{name: "ok_emits_comment", exitCode: 0, verdict: "no_concerns_found", wantEvent: "COMMENT"},
-		{name: "changes_required_emits_request_changes", exitCode: 10, verdict: "changes_required", wantEvent: "REQUEST_CHANGES"},
-		{name: "needs_review_emits_comment", exitCode: 11, verdict: "needs_review", wantEvent: "COMMENT"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tmp := t.TempDir()
-			fakeManvi := filepath.Join(tmp, "manvi")
-			writeFakeManviReviewScript(t, fakeManvi, headSHA, secretToken, tc.verdict, "Summary text", tc.exitCode)
-
-			req, raw, gotExit, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
-				ManviBin: fakeManvi,
-				Scrubber: scrubber,
-				RepoRoot: tmp,
-				BaseSHA:  baseSHA,
-				HeadSHA:  headSHA,
-				Timeout:  15 * time.Second,
-			})
-			if err != nil {
-				t.Fatalf("runManviReviewAction: %v", err)
-			}
-			if gotExit != tc.exitCode {
-				t.Fatalf("exitCode = %d, want %d", gotExit, tc.exitCode)
-			}
-			if req.Event != tc.wantEvent {
-				t.Fatalf("req.Event = %q, want %q", req.Event, tc.wantEvent)
-			}
-			if strings.Contains(string(raw), secretToken) {
-				t.Fatalf("emitted pr-review.json leaked secret: %s", string(raw))
-			}
-
-			var doc map[string]any
-			if err := json.Unmarshal(raw, &doc); err != nil {
-				t.Fatalf("unmarshal emitted pr-review.json: %v", err)
-			}
-			if got, _ := doc["schema"].(string); got != "devcouncil.pr_review/v1" {
-				t.Fatalf("schema = %q, want devcouncil.pr_review/v1", got)
-			}
-			if got, _ := doc["head_sha"].(string); got != headSHA {
-				t.Fatalf("head_sha = %q, want %q", got, headSHA)
-			}
-			if got, _ := doc["event"].(string); got != tc.wantEvent {
-				t.Fatalf("event = %q, want %q", got, tc.wantEvent)
-			}
-			if got, _ := doc["body"].(string); !strings.Contains(got, "Summary text") {
-				t.Fatalf("body = %q, want Summary text", got)
-			}
-			comments, ok := doc["comments"].([]any)
-			if !ok || len(comments) != 1 {
-				t.Fatalf("comments = %#v, want 1 comment", doc["comments"])
-			}
-
-			// Round-trip: emitted pr-review.json must parse cleanly through ParseManviReviewArtifact.
-			parsed, parsedSHA, err := prgate.ParseManviReviewArtifact(raw, headSHA)
-			if err != nil {
-				t.Fatalf("ParseManviReviewArtifact round-trip failed: %v", err)
-			}
-			if parsedSHA != headSHA {
-				t.Fatalf("parsedSHA = %q, want %q", parsedSHA, headSHA)
-			}
-			if parsed.Event != tc.wantEvent {
-				t.Fatalf("parsed.Event = %q, want %q", parsed.Event, tc.wantEvent)
-			}
-		})
 	}
 }

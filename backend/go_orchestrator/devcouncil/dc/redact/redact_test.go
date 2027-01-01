@@ -8,11 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
@@ -334,147 +332,6 @@ sleep 5
 	})
 }
 
-// dcredact and the fallback do not know the same secrets, so what one takes out
-// can uncover a secret that only the other knows.
-func TestScrubRepeatsUntilNothingChanges(t *testing.T) {
-	const reply = `
-size() { bare=${1#?}; printf '%b' "${bare%?}" | wc -c | tr -d ' '; }
-printf '{"ok":true,"id":"dcredact","component":"dc-redact","schema_version":1,"redaction_ran":true,"input_bytes":%d,"output_bytes":%d,"text":%s}' "$(size "$in")" "$(size "$out")" "$out"
-`
-	const start = "#!/bin/sh\necho run >> \"$0.runs\"\nin=$(sed -e 's/^{\"text\"://' -e 's/}$//')\n"
-	runs := func(bin string) int {
-		raw, err := os.ReadFile(bin + ".runs")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strings.Count(string(raw), "run")
-	}
-	pemEnd := "-----END " + "RSA PRIVATE KEY-----"
-
-	// It misses a key that directly follows a PEM line, as dcredact once did.
-	bin := makeFakeDCRedact(t, start+`out=$(printf '%s' "$in" | sed -e '/-----END/!s/token=[a-z0-9]*/token=masked/')`+reply)
-	for text, want := range map[string]struct {
-		hidden string
-		runs   int
-	}{
-		pemEnd + "--" + "token=abcdef123": {"abcdef123", 2},
-		"token=abcdef123":                 {"abcdef123", 1},
-		"nothing to hide":                 {"RSA", 1},
-	} {
-		_ = os.Remove(bin + ".runs")
-		out, err := (&Scrubber{Client: New(bin), RequireBinary: true}).Scrub(t.Context(), text)
-		if err != nil || out == "" || strings.Contains(out, want.hidden) || runs(bin) != want.runs {
-			t.Errorf("%q: got %q, %v after %d runs, want %d", text, out, err, runs(bin), want.runs)
-		}
-	}
-
-	// Two that mask each other's marker have settled when a pass gives back the
-	// text it was given.
-	bin = makeFakeDCRedact(t, start+`out=$(printf '%s' "$in" | sed -e 's/password=[^ "]*/password=masked0value/')`+reply)
-	out, err := (&Scrubber{Client: New(bin), RequireBinary: true}).Scrub(t.Context(), "password=hunter2xyz")
-	if err != nil || !strings.Contains(out, "password=[REDACTED") || runs(bin) != 2 {
-		t.Errorf("masks each other's marker: got %q, %v after %d runs", out, err, runs(bin))
-	}
-
-	// This one puts a secret back every time, next to a longer text.
-	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
-	bin = makeFakeDCRedact(t, start+"out=$(printf '%s' \"$in\" | sed -e 's/\"$/ "+awsKey+"\"/')\n"+reply)
-	out, err = (&Scrubber{Client: New(bin), RequireBinary: true}).Scrub(t.Context(), "x")
-	if err == nil || out != "" || strings.Contains(err.Error(), awsKey) || runs(bin) != maxScrubPasses {
-		t.Errorf("never settles: got %q, %v after %d runs", out, err, runs(bin))
-	}
-
-	// All the passes together get the time that one run may take.
-	bin = makeFakeDCRedact(t, start+"sleep 0.6\nout=$(printf '%s' \"$in\" | sed -e 's/\"$/ "+awsKey+"\"/')\n"+reply)
-	client := New(bin)
-	client.Timeout = time.Second
-	out, err = (&Scrubber{Client: client, RequireBinary: true}).Scrub(t.Context(), "x")
-	if err == nil || out != "" || !strings.Contains(err.Error(), "timed out") {
-		t.Errorf("slow: got %q, %v", out, err)
-	}
-}
-
-// Redaction can make a text longer than dcredact takes at once.
-func TestScrubGoesOnWhenRedactionLengthensTheText(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 required for fake dcredact script")
-	}
-	// It knows one secret of its own, but misses it right after a PEM line.
-	bin := makeFakeDCRedact(t, "#!/bin/sh\nexec "+python+` -c '
-import json, re, sys
-t = json.loads(sys.stdin.read())["text"]
-n = len(t.encode("utf-8"))
-if n > 1048576:
-    sys.exit(3)
-out = re.sub(r"(?<!KEY-----)zebra: \d+", "zebra: ...", t)
-open("'"$0"'.runs", "a").write("run\n")
-print(json.dumps({"ok": True, "id": "dcredact", "component": "dc-redact", "schema_version": 1, "redaction_ran": True,
-    "text": out, "input_bytes": n, "output_bytes": len(out.encode("utf-8"))}))
-'`)
-	scrubber := &Scrubber{Client: New(bin), RequireBinary: true}
-	scrubber.Client.Timeout = time.Minute
-	const secret, own = "hunter2secret", "zebra: 1234567"
-	// Every password gets longer, and with the PEM line gone the other can be seen.
-	dirtyText := strings.Repeat("password="+secret+" ", 20) + "-----END " + "RSA PRIVATE KEY-----" + own
-
-	for _, tc := range []struct{ count, size, dirty, maxRuns int }{{20_000, 40, 3, 8}, {4_000, 400, 30, 12}} {
-		texts := make([]string, tc.count)
-		for i := range texts {
-			texts[i] = strings.Repeat("é", tc.size/2)
-			if i%(tc.count/tc.dirty) == 0 {
-				texts[i] = dirtyText
-			}
-		}
-		before := slices.Clone(texts)
-		_ = os.Remove(bin + ".runs")
-		if err := scrubber.ScrubStructured(t.Context(), &texts, StructuredOptions{}); err != nil {
-			t.Errorf("%d strings of %d bytes: %v", tc.count, tc.size, err)
-			continue
-		}
-		for i, text := range texts {
-			if dirty := i%(tc.count/tc.dirty) == 0; strings.Contains(text, secret) || strings.Contains(text, "1234567") || dirty == (text == before[i]) {
-				t.Fatalf("string %d is now %q", i, text)
-			}
-		}
-		if raw, err := os.ReadFile(bin + ".runs"); err != nil || strings.Count(string(raw), "run") > tc.maxRuns {
-			t.Errorf("%d strings of %d bytes: %v, %d runs, want at most %d", tc.count, tc.size, err, strings.Count(string(raw), "run"), tc.maxRuns)
-		}
-	}
-
-	for name, sep := range map[string]string{"lines": "\n", "one line": " ", "JSON": "\",\""} {
-		var b strings.Builder
-		for i := 0; b.Len() < MaxTextBytes-600; i++ {
-			if i%200 == 0 {
-				b.WriteString(sep + dirtyText)
-			}
-			b.WriteString(sep + strings.Repeat("a", 30))
-		}
-		out, err := scrubber.Scrub(t.Context(), b.String())
-		if err != nil || len(out) <= MaxTextBytes || strings.Contains(out, secret) || strings.Contains(out, "1234567") {
-			t.Errorf("%s: %v, %d bytes, left a secret = %v", name, err, len(out), strings.Contains(out, secret) || strings.Contains(out, "1234567"))
-		}
-		if got, want := strings.Count(out, strings.Repeat("a", 30)), strings.Count(b.String(), strings.Repeat("a", 30)); got != want || !utf8.ValidString(out) {
-			t.Errorf("%s: %d of %d other pieces are left", name, got, want)
-		}
-	}
-
-	// A cut between the name and the value of a secret, and one inside a character.
-	split := strings.Repeat("a", MaxTextBytes-7) + " " + own
-	if out, err := scrubber.Client.redactPieces(t.Context(), split); err != nil || strings.Contains(out, "1234567") {
-		t.Errorf("cut through a secret: %v, ends %q", err, out[max(len(out)-20, 0):])
-	}
-	split = "a" + strings.Repeat("é", MaxTextBytes/2+10)
-	if out, err := scrubber.Client.redactPieces(t.Context(), split); err != nil || out != split {
-		t.Errorf("cut inside a character: %v, %d bytes, want %d", err, len(out), len(split))
-	}
-
-	// The limit still holds for what a caller passes in.
-	if out, err := scrubber.Scrub(t.Context(), strings.Repeat("a", MaxTextBytes+1)); err == nil || out != "" {
-		t.Errorf("oversized input: %d bytes, %v", len(out), err)
-	}
-}
-
 func TestResolveOutsideRefusesRepoLocalBinary(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")
@@ -771,15 +628,14 @@ func TestScrubStructured(t *testing.T) {
 		Quote   string `json:"quote,omitempty"`
 	}
 	type payload struct {
-		Schema               string            `json:"schema"`
-		HeadSHA              string            `json:"head_sha"`
-		Signature            string            `json:"signature"`
-		LappiFirstPassSHA256 string            `json:"lappi_first_pass_sha256"`
-		Summary              string            `json:"summary"`
-		MaxSpendNanoUSD      int64             `json:"max_spend_nano_usd"`
-		Items                []nestedItem      `json:"items"`
-		Tags                 []string          `json:"tags"`
-		Meta                 map[string]string `json:"meta"`
+		Schema          string            `json:"schema"`
+		HeadSHA         string            `json:"head_sha"`
+		Signature       string            `json:"signature"`
+		Summary         string            `json:"summary"`
+		MaxSpendNanoUSD int64             `json:"max_spend_nano_usd"`
+		Items           []nestedItem      `json:"items"`
+		Tags            []string          `json:"tags"`
+		Meta            map[string]string `json:"meta"`
 	}
 
 	// Fake dcredact that replaces customSecret, counts invocations, and obeys the JSON wire contract.
@@ -808,17 +664,12 @@ print(json.dumps({
 	scrubber := &Scrubber{Client: New(fakeBin), RequireBinary: true}
 
 	t.Run("redacts_nested_fields_preserves_allowlist_and_batches_subprocess", func(t *testing.T) {
-		if _, ok := DefaultAllowFields()["lappi_first_pass_sha256"]; !ok {
-			t.Fatalf("DefaultAllowFields() missing lappi_first_pass_sha256")
-		}
-		lappiHash := "sha256:" + strings.Repeat("ab", 32)
 		p := payload{
-			Schema:               "devcouncil.test/v1",
-			HeadSHA:              headSHA,
-			Signature:            sigVal,
-			LappiFirstPassSHA256: lappiHash,
-			Summary:              "Found " + awsKey + " and " + customSecret,
-			MaxSpendNanoUSD:      5_000_000_000_123,
+			Schema:          "devcouncil.test/v1",
+			HeadSHA:         headSHA,
+			Signature:       sigVal,
+			Summary:         "Found " + awsKey + " and " + customSecret,
+			MaxSpendNanoUSD: 5_000_000_000_123,
 			Items: []nestedItem{
 				{Message: "token=" + ghpTok, Quote: "nested " + customSecret},
 				{Message: "clean text"},
@@ -844,9 +695,6 @@ print(json.dumps({
 		if p.Signature != sigVal {
 			t.Fatalf("allowlisted signature was scrubbed: %q", p.Signature)
 		}
-		if p.LappiFirstPassSHA256 != lappiHash {
-			t.Fatalf("allowlisted lappi_first_pass_sha256 was scrubbed: %q", p.LappiFirstPassSHA256)
-		}
 		if p.Meta["base_sha"] != headSHA {
 			t.Fatalf("nested allowlisted base_sha altered: %q", p.Meta["base_sha"])
 		}
@@ -866,64 +714,14 @@ print(json.dumps({
 			t.Fatalf("benign fields altered: items=%+v tags=%+v", p.Items, p.Tags)
 		}
 
-		// All strings go to dcredact in one batch: once, and once more because the
-		// fallback changed the result.
+		// Verify all strings were batched into a single dcredact invocation.
 		rawCount, err := os.ReadFile(countFile)
 		if err != nil {
 			t.Fatalf("read count file: %v", err)
 		}
 		lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n")
-		if len(lines) != 2 {
-			t.Fatalf("expected 2 batched dcredact invocations, got %d", len(lines))
-		}
-	})
-
-	t.Run("a_digest_field_keeps_a_digest_and_nothing_else", func(t *testing.T) {
-		sha1, sha256 := strings.Repeat("0a", 20), strings.Repeat("1b", 32)
-		type cases struct{ keeps, scrubs []string }
-		values := map[string]cases{}
-		for _, name := range []string{"base_sha", "head_sha", "merge_base_sha", "reviewed_head_sha", "incremental_from_sha", "commit_sha"} {
-			values[name] = cases{
-				keeps:  []string{sha1, sha256, strings.ToUpper(sha1)},
-				scrubs: []string{customSecret, "sha256:" + customSecret, sha1 + customSecret, sha1 + "\n" + customSecret, ghpTok},
-			}
-		}
-		for _, name := range []string{"sha256", "criterion_sha256", "pr_gate_sha256", "lappi_first_pass_sha256", "learnings_sha256", "rubric_sha256"} {
-			values[name] = cases{
-				keeps:  []string{sha256, "sha256:" + sha256},
-				scrubs: []string{customSecret, "sha256:" + customSecret, sha256 + customSecret, "sha256:" + sha256 + "\n" + customSecret, awsKey},
-			}
-		}
-		payload := map[string]any{}
-		for name, want := range values {
-			var fields []any
-			for _, v := range append(slices.Clone(want.keeps), want.scrubs...) {
-				fields = append(fields, map[string]any{name: v})
-			}
-			payload[name+"_values"] = fields
-			payload[name] = []any{want.keeps[0], customSecret}
-		}
-		if err := scrubber.ScrubStructured(ctx, &payload, StructuredOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		for name, want := range values {
-			for i, field := range payload[name+"_values"].([]any) {
-				got := field.(map[string]any)[name].(string)
-				if i < len(want.keeps) {
-					if got != want.keeps[i] {
-						t.Errorf("%s: the digest %q became %q", name, want.keeps[i], got)
-					}
-					continue
-				}
-				for _, secret := range []string{customSecret, awsKey, ghpTok} {
-					if strings.Contains(got, secret) {
-						t.Errorf("%s: %q was left as it is", name, got)
-					}
-				}
-			}
-			if got := payload[name].([]any); got[0] != want.keeps[0] || got[1] == customSecret {
-				t.Errorf("%s: a list of values became %v", name, got)
-			}
+		if len(lines) != 1 {
+			t.Fatalf("expected 1 batched dcredact invocation, got %d", len(lines))
 		}
 	})
 

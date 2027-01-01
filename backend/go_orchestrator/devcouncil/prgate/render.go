@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
@@ -292,32 +291,26 @@ func RenderMarkdown(r Report) string {
 	if r.MergeQueuePlan != nil {
 		b.WriteString("\n#### DevMap Merge Queue Plan\n\n")
 		fmt.Fprintf(&b, "- **Planner status:** `%s` (verified: `%t`)\n", safeWord(r.MergeQueuePlan.Status), r.MergeQueuePlan.Verified)
-		formatTarget := func(t string) string {
-			if label, ok := r.MergeQueueLabels[t]; ok && strings.TrimSpace(label) != "" {
-				return safeRef(label)
-			}
-			if s := shortSHA(t); s != "" {
-				return s
-			}
-			return safeRef(t)
-		}
 		if !r.MergeQueuePlan.Verified || r.MergeQueuePlan.Status == "degraded" {
 			b.WriteString("- **Fallback:** Failing closed because the DevMap merge-queue plan is unverified or degraded.\n")
-			WriteMergeQueueUnverified(&b, r.MergeQueuePlan.UnverifiedTargets, formatTarget)
 		} else {
+			formatTarget := func(t string) string {
+				if label, ok := r.MergeQueueLabels[t]; ok && strings.TrimSpace(label) != "" {
+					return safeRef(label)
+				}
+				if s := shortSHA(t); s != "" {
+					return s
+				}
+				return safeRef(t)
+			}
 			if len(r.MergeQueuePlan.Targets) > 0 {
 				b.WriteString("\n**Recommended Merge Order**\n\n")
 				b.WriteString("| Rank | Target | Risk | Tier | Blast Radius | Conflicts | Batch |\n| --- | --- | ---: | --- | ---: | ---: | --- |\n")
 				for _, t := range r.MergeQueuePlan.Targets {
-					batch := t.Exclusion()
-					if batch == "" {
-						batch = fmt.Sprintf("Batch %d", t.BatchIndex+1)
-					}
-					fmt.Fprintf(&b, "| %d | `%s` | %d | `%s` | %d | %d | %s |\n",
-						t.Rank, formatTarget(t.Target), t.RiskScore, safeWord(t.RiskTier), t.BlastRadius, t.ConflictDegree, batch)
+					fmt.Fprintf(&b, "| %d | `%s` | %d | `%s` | %d | %d | Batch %d |\n",
+						t.Rank, formatTarget(t.Target), t.RiskScore, safeWord(t.RiskTier), t.BlastRadius, t.ConflictDegree, t.BatchIndex+1)
 				}
 			}
-			WriteMergeQueueBaseConflicts(&b, r.MergeQueuePlan.BaseConflicts, formatTarget)
 			if len(r.MergeQueuePlan.ConflictMatrix) > 0 {
 				b.WriteString("\n**Conflict Matrix**\n\n")
 				b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop | Merge-Tree |\n| --- | --- | ---: | ---: | ---: | --- |\n")
@@ -366,46 +359,6 @@ func RenderMarkdown(r Report) string {
 	writeBlastDetails(&b, r.Blast)
 
 	return enforceCommentCap(b.String())
-}
-
-// WriteMergeQueueBaseConflicts lists the targets that do not merge cleanly into
-// the base, which the conflict matrix has no row for. Paths are written as
-// given: pass a plan that went through [RedactMergeQueuePlan].
-func WriteMergeQueueBaseConflicts(b *strings.Builder, conflicts []devmap.MergeQueueBaseConflict, formatTarget func(string) string) {
-	if len(conflicts) == 0 {
-		return
-	}
-	b.WriteString("\n**Base Conflicts**\n\n")
-	b.WriteString("These targets do not merge cleanly into the base, so they are in no batch until they are updated.\n\n")
-	b.WriteString("| Target | Conflicting Paths |\n| --- | --- |\n")
-	for _, c := range conflicts {
-		pathCell := "-"
-		if len(c.Paths) > 0 {
-			var escaped []string
-			for i, p := range c.Paths {
-				if i >= 5 {
-					escaped = append(escaped, fmt.Sprintf("(+%d more)", len(c.Paths)-i))
-					break
-				}
-				escaped = append(escaped, EscapeMarkdownPath(p))
-			}
-			pathCell = strings.Join(escaped, ", ")
-		}
-		fmt.Fprintf(b, "| `%s` | %s |\n", formatTarget(c.Target), pathCell)
-	}
-}
-
-// WriteMergeQueueUnverified names the targets whose merge was not checked, so an
-// unverified plan says which of them made it so.
-func WriteMergeQueueUnverified(b *strings.Builder, targets []devmap.MergeQueueUnverifiedTarget, formatTarget func(string) string) {
-	if len(targets) == 0 {
-		return
-	}
-	names := make([]string, 0, len(targets))
-	for _, t := range targets {
-		names = append(names, "`"+formatTarget(t.Target)+"`")
-	}
-	fmt.Fprintf(b, "- **Not checked:** %s\n", strings.Join(names, ", "))
 }
 
 // writeBlastDetails lists the affected test files, and the impacted modules
@@ -526,27 +479,20 @@ func shortSHA(sha string) string {
 	return sha
 }
 
-// enforceCommentCap cuts a comment to MaxCommentBytes, as counted after encoding:
-// JSON makes a three-byte character of every invalid byte, so that is done first.
 func enforceCommentCap(s string) string {
-	s = strings.ToValidUTF8(s, "\uFFFD")
 	if len(s) <= MaxCommentBytes {
 		return s
 	}
 	const footer = "\n\n_(Report truncated to fit GitHub comment size limit.)_\n"
-	// Only the report is cut. The marker line says whose comment it is.
-	trailer := resultMarkerLine(s)
-	if trailer != "" {
-		trailer = "\n" + trailer + "\n"
+	limit := MaxCommentBytes - len(footer)
+	if limit < 0 {
+		limit = 0
 	}
-	cut := MaxCommentBytes - len(footer) - len(trailer)
+	cut := limit
 	if nl := strings.LastIndexByte(s[:cut], '\n'); nl > 0 {
 		cut = nl
 	}
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + footer + trailer
+	return s[:cut] + footer
 }
 
 // RenderAnnotations emits GitHub Actions workflow annotations (`::error`,
@@ -840,17 +786,12 @@ type RenderedOutputs struct {
 // ScrubMarkdown runs fail-closed egress scrubbing on rendered Markdown while
 // preserving the sticky comment marker and GitHub's comment size cap.
 func ScrubMarkdown(ctx context.Context, md string, s *redact.Scrubber) (string, error) {
-	return scrubMarkedMarkdown(ctx, md, StickyMarker, s)
-}
-
-// scrubMarkedMarkdown is ScrubMarkdown for a comment with its own marker on line 1.
-func scrubMarkedMarkdown(ctx context.Context, md, marker string, s *redact.Scrubber) (string, error) {
 	scrubbed, err := s.Scrub(ctx, md)
 	if err != nil {
 		return "", fmt.Errorf("scrub markdown: %w", err)
 	}
 	scrubbed = enforceCommentCap(scrubbed)
-	if !strings.HasPrefix(scrubbed, marker+"\n") && scrubbed != marker {
+	if !strings.HasPrefix(scrubbed, StickyMarker+"\n") && scrubbed != StickyMarker {
 		return "", errors.New("scrub markdown: sticky comment marker was lost after redaction")
 	}
 	return scrubbed, nil

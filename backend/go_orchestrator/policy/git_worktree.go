@@ -439,8 +439,6 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+emptyCfg,
 		"GIT_TERMINAL_PROMPT=0",
-		"GIT_NO_LAZY_FETCH=1",
-		"GIT_ALLOW_PROTOCOL=none",
 	), args...)
 	err, timedOut := proc.RunBounded(ctx, cmd.Run)
 	return err == nil && !timedOut

@@ -49,17 +49,6 @@ type openBracket struct {
 	quote  rune
 	words  clauseWords
 	wordAt int
-	// runs is whether the bracket names a command when it ends its word
-	// (runsForFiles).
-	runs bool
-	// alone is whether it is no part of a longer pattern of `case`: it begins its
-	// word, or stands where a command does.
-	alone bool
-	// pair is where in the open brackets the inner one of the nearest `((` is,
-	// this one included, or -1. held is whether a bracket inside that one names a
-	// command, which it does not when `))` makes all of it arithmetic.
-	pair int
-	held bool
 }
 
 type bracketKind int
@@ -125,36 +114,7 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 	found := lineBrackets{groups: map[int]int{}, patterns: map[int]bool{}, unclosed: map[int]bool{}}
 	var open []openBracket
 	quote, wordAt := rune(0), 0
-	separator := -2 // where the last one between commands is
 	words := clauseWords{tests: tests}
-	enter := func(b openBracket) {
-		b.pair = -1
-		if n := len(open); n > 0 && b.kind != substitution {
-			b.pair = open[n-1].pair
-			if runes[open[n-1].at] == '(' && open[n-1].at+1 == b.at {
-				b.pair = n
-			}
-		}
-		open = append(open, b)
-	}
-	// leave is for the bracket b, which was the last open one and closes at i.
-	leave := func(b openBracket, i int) {
-		if !b.held && !(b.runs && endsWord(runes, i+1, explicitQualifiers(runes[b.at+1:]))) {
-			return
-		}
-		pair := b.pair
-		if pair == len(open) { // b is the inner one itself
-			if i+1 < len(runes) && runes[i+1] == ')' {
-				return // arithmetic
-			}
-			pair = open[len(open)-1].pair
-		}
-		if pair < 0 {
-			found.patternRuns = true
-		} else {
-			open[pair].held = true
-		}
-	}
 	for i := 0; i < len(runes); i++ {
 		if next, now, handled := shellQuoteStep(runes, i, quote); handled {
 			quote, i = now, next-1
@@ -169,39 +129,28 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 		case r == '`' && len(open) > 0 && runes[top.at] == '`':
 			open, quote, words, wordAt = open[:len(open)-1], top.quote, top.words, top.wordAt
 		case r == '`':
-			enter(openBracket{at: i, kind: substitution, quote: quote, words: words, wordAt: wordAt})
+			open = append(open, openBracket{i, substitution, quote, words, wordAt})
 			quote, words, wordAt = 0, clauseWords{tests: tests}, i+1
 		case r == '$' && i+1 < len(runes) && runes[i+1] == '(' && !text[i+1]:
 			i++
-			enter(openBracket{at: i, kind: substitution, quote: quote, words: words, wordAt: wordAt})
+			open = append(open, openBracket{i, substitution, quote, words, wordAt})
 			quote, words, wordAt = 0, clauseWords{tests: tests}, i+1
 		case quote != 0:
 		case r == '#' && i == wordAt && !words.inTest:
 			for i+1 < len(runes) && runes[i+1] != '\n' {
 				i++
 			}
-			wordAt = i + 1
 		case r == '(':
-			inCase := words.inCase
 			begins := words.bracket(runes[wordAt:i])
 			// A test reads only qualifiers that say so.
-			glued, atEnd := i > wordAt && (!begins || words.inTest), false
-			// One that could begin a subshell, as each does among the words of a
-			// loop or of a condition (`for f in *(…)`, `if ls *(…)`), is only
-			// taken for a pattern when all of it reads as one that runs a command.
-			listed := begins && i > wordAt && !words.inTest && !opensCommand(runes[wordAt:i])
-			if endsPattern(runes, i, glued || listed) && (!words.inTest || strings.HasPrefix(string(runes[i+1:min(i+3, len(runes))]), "#q")) {
-				var looks bool
-				looks, atEnd = runsForFiles(runes[i-1], runes[i+1:])
-				found.patternRuns = found.patternRuns || looks && (glued || runes[i-1] == ')')
-				atEnd = atEnd && !inCase
+			glued := i > wordAt && (!begins || words.inTest)
+			if endsPattern(runes, i, glued) && (!words.inTest || strings.HasPrefix(string(runes[i+1:min(i+3, len(runes))]), "#q")) {
+				found.patternRuns = found.patternRuns || runsForFiles(runes[i+1:])
 			}
-			alone := i == wordAt || !inCase
 			if begins && top.kind == subshell && !words.inTest {
-				enter(openBracket{at: i, runs: atEnd, alone: alone})
-				found.groups[i] = len(runes)
+				open, found.groups[i] = append(open, openBracket{at: i}), len(runes)
 			} else {
-				enter(openBracket{at: i, kind: otherBracket, runs: atEnd, alone: alone})
+				open = append(open, openBracket{at: i, kind: otherBracket})
 			}
 			if begins {
 				wordAt = i + 1
@@ -211,7 +160,6 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 			words.next()
 		case r == ')' && runes[top.at] == '(':
 			open = open[:len(open)-1]
-			leave(top, i)
 			if top.kind == substitution {
 				quote, words, wordAt = top.quote, top.words, top.wordAt
 				continue
@@ -219,22 +167,14 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 			if top.kind == subshell {
 				found.groups[top.at] = i
 			}
-			inCase := words.inCase && !top.alone // `(a)` was all of the pattern, or the case began in it
 			if top.kind == subshell || words.inTest || i == top.at+1 || unicode.IsSpace(runes[i-1]) {
 				wordAt = i + 1
 				words.next()
 			}
-			words.inCase = inCase
 		case strings.ContainsRune(";&|\n\r", r) && !isRedirection(runes, i):
 			words.end(runes[wordAt:i])
 			wordAt = i + 1
-			// Another choice of the pattern, what stands behind `;;`, or the line
-			// after either or after `in`.
-			inCase := words.inCase && r == '|' && separator != i-1 || separator == i-1 && i > 0 && runes[i-1] == ';' && r != '\n' && r != '\r' ||
-				words.inCase && words.awaits && r == '\n'
-			separator = i
 			words.next()
-			words.inCase, words.awaits = inCase, inCase
 		case unicode.IsSpace(r):
 			words.end(runes[wordAt:i])
 			wordAt = i + 1
@@ -243,7 +183,6 @@ func findBrackets(runes []rune, tests bool, text map[int]bool) lineBrackets {
 	words.end(runes[min(wordAt, len(runes)):])
 	found.whole = !words.inTest
 	for _, bracket := range open {
-		found.patternRuns = found.patternRuns || bracket.held || bracket.runs // what closes it may stand behind a `#`
 		if bracket.kind != subshell {
 			found.unclosed[bracket.at] = true
 		}
@@ -285,11 +224,6 @@ type clauseWords struct {
 	plain bool
 	// free is how many of the next words are such operands.
 	free int
-	// inCase is whether a pattern of `case` can stand here, which names no files.
-	inCase bool
-	// awaits is whether nothing of that pattern stands yet, so that it can begin
-	// on a later line.
-	awaits bool
 }
 
 // anyWords is more words than a command has.
@@ -298,7 +232,7 @@ const anyWords = 1 << 30
 // next begins another command.
 func (c *clauseWords) next() {
 	if !c.inTest {
-		c.plain, c.free, c.inCase, c.awaits = false, 0, false, false
+		c.plain, c.free = false, 0
 	}
 }
 
@@ -309,9 +243,6 @@ func (c *clauseWords) end(word []rune) {
 	if strings.HasPrefix(text, "{{") && strings.Trim(text, "{") == "" {
 		text = "{" // to zsh each of them begins a list
 	}
-	if text != "" {
-		c.awaits = c.inCase && c.free > 0 && (text == "in" || text == "{") // zsh takes `{` for `in`
-	}
 	switch {
 	case text == "":
 	case c.inTest:
@@ -320,15 +251,12 @@ func (c *clauseWords) end(word []rune) {
 			c.next()
 		}
 	case text == "}": // zsh needs no `;` in front of it
-		c.free, c.plain, c.inCase = anyWords, false, false
+		c.free, c.plain = anyWords, false
 	case c.plain:
 	case text == "[[" && c.tests:
 		c.inTest = true
 	case c.free > 0:
 		c.free--
-		if text == "esac" || text == "{}" { // a case without a pattern
-			c.inCase = false
-		}
 	case strings.HasPrefix(text, "-"): // an option of time
 	case strings.ContainsAny(text, "<>"):
 		if last := word[len(word)-1]; strings.ContainsRune("<>&|!", last) {
@@ -336,16 +264,8 @@ func (c *clauseWords) end(word []rune) {
 		}
 	default:
 		operands, opens := openingWords[text]
-		c.free, c.plain, c.inCase = operands, !opens && !shellReservedPrefixes[text], text == "case" || c.inCase && text != "esac"
+		c.free, c.plain = operands, !opens && !shellReservedPrefixes[text]
 	}
-}
-
-// opensCommand reports whether a bracket right behind word begins a command and
-// no part of a pattern, as in `if(ls)`. Behind a `!` it can be either.
-func opensCommand(word []rune) bool {
-	text := strings.ReplaceAll(string(word), "\\\n", "")
-	_, opens := openingWords[text]
-	return opens || shellReservedPrefixes[text] && text != "!" || text == "}" || strings.HasPrefix(text, "{") && strings.Trim(text, "{") == ""
 }
 
 // bracket reports whether one behind before, the part of a word in front of it,

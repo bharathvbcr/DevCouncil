@@ -97,14 +97,11 @@ func (r DedupReport) HasBlockingCollision() bool {
 			return true
 		}
 	}
-	return mergeQueuePlanHasConflicts(r.MergeQueuePlan, r.HeadSHA) || mergeQueuePlanIsDegraded(r.MergeQueuePlan)
+	return mergeQueuePlanHasConflicts(r.MergeQueuePlan) || mergeQueuePlanIsDegraded(r.MergeQueuePlan)
 }
 
-// mergeQueuePlanHasConflicts reports a conflict that blocks headSHA. A sibling
-// that no longer merges into the base is shown but does not block by itself;
-// its conflicts with other targets do, like any pair's.
-func mergeQueuePlanHasConflicts(plan *devmap.MergeQueuePlanReport, headSHA string) bool {
-	if plan == nil || plan.OnlyOtherBaseConflicts(headSHA) {
+func mergeQueuePlanHasConflicts(plan *devmap.MergeQueuePlanReport) bool {
+	if plan == nil {
 		return false
 	}
 	return plan.Status == "conflicts" || (plan.HasConflicts != nil && *plan.HasConflicts)
@@ -117,21 +114,16 @@ func mergeQueuePlanIsDegraded(plan *devmap.MergeQueuePlanReport) bool {
 	return plan.Status == "degraded" || !plan.Verified
 }
 
-// mergeQueueTargetPlacement returns the target's rank and its 1-based batch, or
-// why it is in no batch.
-func mergeQueueTargetPlacement(plan *devmap.MergeQueuePlanReport, headSHA string) (rank int, placement string, ok bool) {
+func mergeQueueTargetPlacement(plan *devmap.MergeQueuePlanReport, headSHA string) (rank int, batch int, ok bool) {
 	if plan == nil {
-		return 0, "", false
+		return 0, 0, false
 	}
 	for _, t := range plan.Targets {
 		if t.Target == headSHA {
-			if excluded := t.Exclusion(); excluded != "" {
-				return t.Rank, excluded, true
-			}
-			return t.Rank, fmt.Sprintf("batch %d", t.BatchIndex+1), true
+			return t.Rank, t.BatchIndex + 1, true
 		}
 	}
-	return 0, "", false
+	return 0, 0, false
 }
 
 func formatMergeQueueTitleMeta(plan *devmap.MergeQueuePlanReport, headSHA string) string {
@@ -143,8 +135,7 @@ func formatMergeQueueTitleMeta(plan *devmap.MergeQueuePlanReport, headSHA string
 		status = "unknown"
 	}
 	if mergeQueuePlanIsDegraded(plan) {
-		reason := prgate.RedactMergeQueuePlan(plan).DegradedReason
-		reason = strings.Join(strings.Fields(strings.ReplaceAll(reason, "`", "")), " ")
+		reason := strings.Join(strings.Fields(strings.ReplaceAll(plan.DegradedReason, "`", "")), " ")
 		if len(reason) > 80 {
 			reason = reason[:77] + "..."
 		}
@@ -153,11 +144,8 @@ func formatMergeQueueTitleMeta(plan *devmap.MergeQueuePlanReport, headSHA string
 		}
 		return fmt.Sprintf(" [merge-queue: %s, verified=%t]", status, plan.Verified)
 	}
-	if plan.OnlyOtherBaseConflicts(headSHA) {
-		status = fmt.Sprintf("%d sibling(s) conflict with the base, not blocking", len(plan.BaseConflicts))
-	}
-	if rank, placement, ok := mergeQueueTargetPlacement(plan, headSHA); ok {
-		return fmt.Sprintf(" [merge-queue: %s, verified=%t, rank %d, %s]", status, plan.Verified, rank, placement)
+	if rank, batch, ok := mergeQueueTargetPlacement(plan, headSHA); ok {
+		return fmt.Sprintf(" [merge-queue: %s, verified=%t, rank %d, batch %d]", status, plan.Verified, rank, batch)
 	}
 	return fmt.Sprintf(" [merge-queue: %s, verified=%t]", status, plan.Verified)
 }
@@ -760,7 +748,7 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 	}
 
 	planDegraded := mergeQueuePlanIsDegraded(report.MergeQueuePlan)
-	planHasConflicts := mergeQueuePlanHasConflicts(report.MergeQueuePlan, headSHA)
+	planHasConflicts := mergeQueuePlanHasConflicts(report.MergeQueuePlan)
 	planMeta := formatMergeQueueTitleMeta(report.MergeQueuePlan, headSHA)
 
 	conclusion := "success"
@@ -780,8 +768,6 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 		title = fmt.Sprintf("DevCouncil PR Dedup: 3-way merge conflict detected (%d sibling PR(s))%s", conflictCount, planMeta)
 	case planDegraded:
 		title = fmt.Sprintf("DevCouncil PR Dedup: merge-queue plan degraded (failing closed)%s", planMeta)
-	case planHasConflicts && len(report.MergeQueuePlan.BaseConflicts) > 0:
-		title = fmt.Sprintf("DevCouncil PR Dedup: merge-queue conflict(s) detected (%d pair(s), %d target(s) against the base; failing closed)%s", len(report.MergeQueuePlan.ConflictMatrix), len(report.MergeQueuePlan.BaseConflicts), planMeta)
 	case planHasConflicts:
 		title = fmt.Sprintf("DevCouncil PR Dedup: merge-queue semantic conflict(s) detected (%d pair(s); failing closed)%s", len(report.MergeQueuePlan.ConflictMatrix), planMeta)
 	case len(report.Overlaps) > 0:
@@ -1003,9 +989,6 @@ func formatMergeQueueTarget(target string, labels map[string]string) string {
 }
 
 func renderMergeQueuePlanMarkdown(b *strings.Builder, plan *devmap.MergeQueuePlanReport, labels map[string]string) {
-	// The check run is public text, and the plan spells the files it found.
-	plan = prgate.RedactMergeQueuePlan(plan)
-	formatTarget := func(t string) string { return formatMergeQueueTarget(t, labels) }
 	b.WriteString("\n#### DevMap Merge Queue Plan\n\n")
 	fmt.Fprintf(b, "- **Planner status:** `%s` (verified: `%t`)\n", sanitizeCode(plan.Status), plan.Verified)
 	if plan.Truncated {
@@ -1015,7 +998,6 @@ func renderMergeQueuePlanMarkdown(b *strings.Builder, plan *devmap.MergeQueuePla
 		fmt.Fprintf(b, "- **Fallback:** %s\n", sanitizeCode(plan.DegradedReason))
 	}
 	if !plan.Verified || plan.Status == "degraded" {
-		prgate.WriteMergeQueueUnverified(b, plan.UnverifiedTargets, formatTarget)
 		b.WriteString("- **Remediation:** Failing closed because the DevMap merge-queue plan is unverified or degraded. Rebuild the DevMap CSR index with `devmap build` and re-run checks.\n")
 		return
 	}
@@ -1024,24 +1006,19 @@ func renderMergeQueuePlanMarkdown(b *strings.Builder, plan *devmap.MergeQueuePla
 		b.WriteString("\n**Recommended Merge Order (Lowest Risk First)**\n\n")
 		b.WriteString("| Rank | Target | Risk | Tier | Blast Radius | Conflicts | Batch |\n| --- | --- | --- | --- | --- | --- | --- |\n")
 		for _, t := range plan.Targets {
-			batch := t.Exclusion()
-			if batch == "" {
-				batch = fmt.Sprintf("Batch %d", t.BatchIndex+1)
-			}
 			fmt.Fprintf(
 				b,
-				"| %d | `%s` | %d | `%s` | %d | %d | %s |\n",
+				"| %d | `%s` | %d | `%s` | %d | %d | Batch %d |\n",
 				t.Rank,
-				formatTarget(t.Target),
+				formatMergeQueueTarget(t.Target, labels),
 				t.RiskScore,
 				sanitizeCode(t.RiskTier),
 				t.BlastRadius,
 				t.ConflictDegree,
-				batch,
+				t.BatchIndex+1,
 			)
 		}
 	}
-	prgate.WriteMergeQueueBaseConflicts(b, plan.BaseConflicts, formatTarget)
 
 	if len(plan.ConflictMatrix) > 0 {
 		b.WriteString("\n**Semantic Conflict Matrix**\n\n")

@@ -141,11 +141,11 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	if siblingChecks := opts.MergeTree || opts.MergeQueue; siblingChecks && len(opts.Siblings) == 0 {
 		siblingNotice = noSiblingNotice()
 	} else if siblingChecks {
-		extraEval = func(runCtx context.Context, git *proc.GitSession, _, headSHA string, rangeGitErr error, in *prgate.EvalInput) {
+		extraEval = func(runCtx context.Context, git *proc.GitSession, mergeBaseSHA, headSHA string, rangeGitErr error, in *prgate.EvalInput) {
 			if rangeGitErr != nil {
 				return
 			}
-			siblingNotice = attachStandaloneSiblingChecks(runCtx, opts, git, headSHA, in)
+			siblingNotice = attachStandaloneSiblingChecks(runCtx, opts, git, mergeBaseSHA, headSHA, in)
 		}
 	}
 
@@ -273,7 +273,7 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&githubAPIBase, "github-api-base", os.Getenv("GITHUB_API_URL"), "GitHub REST API base URL")
 	fs.BoolVar(&deferExitCode, "defer-exit-code", false, "exit 0 after writing exit_code to GITHUB_OUTPUT so subsequent action steps run")
 	fs.StringVar(&mergeTreeFlag, "merge-tree", "false", "run hardened 3-way git merge-tree checks against sibling refs (true|false)")
-	fs.StringVar(&mergeQueueFlag, "merge-queue", "false", "run devmap merge-queue-plan across head and sibling refs against the base commit (true|false)")
+	fs.StringVar(&mergeQueueFlag, "merge-queue", "false", "run devmap merge-queue-plan across head and sibling refs (true|false)")
 	fs.StringVar(&siblingsFlag, "siblings", "", "optional comma- or newline-separated sibling commit SHAs or git refs")
 	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for merge-tree and merge-queue (repeatable)")
 
@@ -1408,80 +1408,27 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 			return nil, nil, 0, fmt.Errorf("exit error: %w", err)
 		}
 	}
-	if !gitrev.IsSHA40(opts.HeadSHA) {
-		return nil, nil, 0, fmt.Errorf("pr-review.json head_sha %q is not a valid 40-hex SHA", opts.HeadSHA)
-	}
 	raw := stdout.Bytes()
-	rawArt, parseErr := decodeRawManviReviewArtifact(raw)
+	_, reviewedHeadSHA, parseErr := prgate.ParseManviReviewArtifact(raw, opts.HeadSHA)
 	if parseErr != nil {
 		return nil, nil, 0, parseErr
 	}
-	if reviewedHeadSHA := strings.TrimSpace(rawArt.ReviewedHeadSHA); reviewedHeadSHA != "" && reviewedHeadSHA != opts.HeadSHA {
+	if reviewedHeadSHA != "" && reviewedHeadSHA != opts.HeadSHA {
 		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", reviewedHeadSHA, opts.HeadSHA)
 	}
 	scrubbedRaw, scrubErr := scrubManviReviewArtifact(reviewCtx, opts.Scrubber, raw)
 	if scrubErr != nil {
 		return nil, nil, 0, scrubErr
 	}
-	scrubbedArt, parseErr := decodeRawManviReviewArtifact(scrubbedRaw)
-	if parseErr != nil {
-		return nil, nil, 0, parseErr
-	}
-	if scrubbedHeadSHA := strings.TrimSpace(scrubbedArt.ReviewedHeadSHA); scrubbedHeadSHA != "" && scrubbedHeadSHA != opts.HeadSHA {
-		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", scrubbedHeadSHA, opts.HeadSHA)
-	}
-	event := "COMMENT"
-	if manviExitCode == manviReviewExitChangesRequired {
-		event = "REQUEST_CHANGES"
-	}
-	v1Art := prgate.PRReviewArtifact{
-		Schema:             prgate.ReviewSchemaVersion,
-		HeadSHA:            opts.HeadSHA,
-		Event:              event,
-		Body:               scrubbedArt.Summary,
-		Comments:           scrubbedArt.Comments,
-		IncrementalFromSHA: scrubbedArt.IncrementalFromSHA,
-		FilesReviewed:      scrubbedArt.FilesReviewed,
-		UnanchoredFindings: scrubbedArt.UnanchoredFindings,
-		ReviewRecord:       scrubbedArt.ReviewRecord,
-		FilesOmitted:       scrubbedArt.FilesOmitted,
-		FilesSkipped:       scrubbedArt.FilesSkipped,
-		FindingsOverCap:    scrubbedArt.FindingsOverCap,
-		ReviewersAtCap:     scrubbedArt.ReviewersAtCap,
-		Degraded:           scrubbedArt.Degraded,
-	}
-	v1Bytes, marshalErr := prgate.MarshalPRReviewArtifact(v1Art)
-	if marshalErr != nil {
-		return nil, nil, 0, fmt.Errorf("encode pr-review.json: %w", marshalErr)
-	}
-	if int64(len(v1Bytes)) > prgate.MaxReviewArtifactBytes {
-		return nil, nil, 0, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
-	}
-	req, v1HeadSHA, parseErr := prgate.ParseManviReviewArtifactWithSource(v1Bytes, opts.HeadSHA,
+	req, scrubbedHeadSHA, parseErr := prgate.ParseManviReviewArtifactWithSource(scrubbedRaw, opts.HeadSHA,
 		headSourceLine(reviewCtx, opts.RepoRoot, opts.HeadSHA))
 	if parseErr != nil {
 		return nil, nil, 0, parseErr
 	}
-	if v1HeadSHA != opts.HeadSHA {
-		return nil, nil, 0, fmt.Errorf("pr-review.json head_sha %q does not match head %q", v1HeadSHA, opts.HeadSHA)
+	if scrubbedHeadSHA != "" && scrubbedHeadSHA != opts.HeadSHA {
+		return nil, nil, 0, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", scrubbedHeadSHA, opts.HeadSHA)
 	}
-	return &req, v1Bytes, manviExitCode, nil
-}
-
-func decodeRawManviReviewArtifact(raw []byte) (prgate.ManviReviewArtifact, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return prgate.ManviReviewArtifact{}, errors.New("malformed pr-review.json")
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return prgate.ManviReviewArtifact{}, errors.New("malformed pr-review.json")
-	}
-	var art prgate.ManviReviewArtifact
-	if err := json.Unmarshal(trimmed, &art); err != nil {
-		return prgate.ManviReviewArtifact{}, fmt.Errorf("malformed pr-review.json: %w", err)
-	}
-	return art, nil
+	return &req, scrubbedRaw, manviExitCode, nil
 }
 
 // headSourceLine returns a lookup of lines in headSHA. It reads the commit, not
@@ -1520,13 +1467,11 @@ func scrubManviReviewArtifact(ctx context.Context, scrubber *redact.Scrubber, ra
 	if err := scrubber.ScrubStructured(ctx, &payload, redact.StructuredOptions{}); err != nil {
 		return nil, err
 	}
-	var scrubbed bytes.Buffer
-	enc := json.NewEncoder(&scrubbed)
-	enc.SetEscapeHTML(false) // see prgate.MarshalPRReviewArtifact
-	if err := enc.Encode(payload); err != nil {
+	scrubbed, err := json.Marshal(payload)
+	if err != nil {
 		return nil, fmt.Errorf("encode scrubbed pr-review.json: %w", err)
 	}
-	return scrubbed.Bytes(), nil
+	return append(scrubbed, '\n'), nil
 }
 
 func filterOutEnvKeys(environ []string, keys ...string) []string {

@@ -89,26 +89,12 @@ func (g FileGate) evaluateHostTree(path HostPath, task *dc.Task, taskID string) 
 	case err != nil || noRoot != nil:
 		return unchecked(gitListedNothing)
 	}
-	// To tell whether a touched file differs, git passes it through its filter, a
-	// program the repository can name. That one is not run, and a file that needs
-	// it ends the answer: without it nobody knows whether a reset changes the file.
-	filters, err := proc.FilterOverrides(ctx, git, root)
-	switch {
-	case ctx.Err() != nil:
-		return unchecked("it took longer than " + hostRequestTimeout.String())
-	case err != nil:
-		return unchecked(gitListedNothing)
-	}
-	args := []string{"-C", root, "-c", "core.fsmonitor=false"}
-	for _, arg := range filters {
-		if driver, optional := strings.CutSuffix(arg, ".required=false"); optional {
-			arg = driver + ".required=true"
-		}
-		args = append(args, arg)
-	}
+	env := append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
+		return strings.HasPrefix(pair, "GIT_")
+	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	// Submodules are named, not looked into.
-	cmd := gitCommand(ctx, git, askingGitEnv(), append(args,
-		"diff-index", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", path.Path, "--")...)
+	cmd := gitCommand(ctx, git, env, "-C", root, "-c", "core.fsmonitor=false",
+		"diff-index", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", path.Path, "--")
 	cmd.WaitDelay = time.Second
 	out := &proc.CappedBuffer{Limit: hostTreeOutputCap}
 	cmd.Stdout = out

@@ -403,22 +403,12 @@ func AppendResultMarker(report, headSHA, runID string) string {
 // Anywhere else it is quoted text. The caller must already know our bot wrote
 // the comment.
 func ParseResultMarker(body string) (ResultMarker, bool) {
-	m := resultMarkerRE().FindStringSubmatch(resultMarkerLine(body))
+	body = strings.TrimSpace(body)
+	m := resultMarkerRE().FindStringSubmatch(body[strings.LastIndexByte(body, '\n')+1:])
 	if m == nil {
 		return ResultMarker{}, false
 	}
 	return ResultMarker{HeadSHA: m[1], RunID: m[2]}, true
-}
-
-// resultMarkerLine returns the last line of a comment if it is a result marker,
-// and otherwise "".
-func resultMarkerLine(body string) string {
-	body = strings.TrimSpace(body)
-	line := body[strings.LastIndexByte(body, '\n')+1:]
-	if !resultMarkerRE().MatchString(line) {
-		return ""
-	}
-	return line
 }
 
 // BuildRunURL assembles the link to a workflow run. It returns "" unless every

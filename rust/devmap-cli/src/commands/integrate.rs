@@ -19,10 +19,7 @@ pub(crate) struct Args {
     pub(crate) project_root: PathBuf,
     /// Config scope to manage: `all` (default: user + project), `project`, or
     /// `user` (user-level MCP config only; skips guides, skills, hooks, and
-    /// project files). For Antigravity, `user` also writes the sidecar and the
-    /// DevMap skills under `~/.gemini/antigravity`. A skill there that is
-    /// unmanaged, was edited or is behind a symlink is left unchanged and
-    /// reported, also with `--force`.
+    /// project files).
     #[arg(long, value_enum, default_value_t = integrate::IntegrateScope::All)]
     pub(crate) scope: integrate::IntegrateScope,
     /// Report what would change without writing.
@@ -234,7 +231,6 @@ fn run_integrate(
             servers_only,
             dry_run,
             check,
-            force,
         )?;
         (report, executable)
     } else if servers_only {

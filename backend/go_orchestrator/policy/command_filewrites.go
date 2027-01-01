@@ -184,8 +184,6 @@ type optArgs struct {
 	// seen is every option occurrence in command-line order, with where its
 	// name and its value stand in args.
 	seen []optOccurrence
-	// end is the index in args of the "--" that ends the options, or -1.
-	end int
 }
 
 // optOccurrence is one option as written.
@@ -216,39 +214,7 @@ func parseOptArgs(args []shellWord, shortValue string, longValue ...string) optA
 // word: longArity maps a name to how many words follow it (`jq --arg NAME
 // VALUE` takes two). The value recorded is the last of them.
 func parseOptArgsArity(args []shellWord, shortValue string, longArity map[string]int) optArgs {
-	return parseShaped(args, optShape{short: shortValue, long: longArity})
-}
-
-// optShape is how a program's options take their values.
-type optShape struct {
-	short    string         // letters with a value, attached or in the next word
-	attached string         // letters whose value is only ever the rest of the word
-	long     map[string]int // how many words follow a long option
-	// shortened is whether a long option may be cut short. One that can only be
-	// one name of long is recorded by that name, any other as it is written.
-	shortened bool
-}
-
-// longName is the name of long that name stands for, and how many words follow.
-func (s optShape) longName(name string) (string, int) {
-	if words, known := s.long[name]; known || !s.shortened || name == "" {
-		return name, words
-	}
-	full, words, found := name, 0, 0
-	for candidate, n := range s.long {
-		if strings.HasPrefix(candidate, name) {
-			full, words = candidate, max(words, n)
-			found++
-		}
-	}
-	if found > 1 {
-		return name, words
-	}
-	return full, words
-}
-
-func parseShaped(args []shellWord, shape optShape) optArgs {
-	out := optArgs{opts: map[string]string{}, all: map[string][]string{}, end: -1}
+	out := optArgs{opts: map[string]string{}, all: map[string][]string{}}
 	record := func(name string, at, valueAt int, value string) {
 		out.opts[name] = value
 		out.all[name] = append(out.all[name], value)
@@ -263,17 +229,16 @@ func parseShaped(args []shellWord, shape optShape) optArgs {
 			continue
 		}
 		if w == "--" {
-			endOfOptions, out.end = true, k
+			endOfOptions = true
 			continue
 		}
 		if long, ok := strings.CutPrefix(w, "--"); ok {
 			at := k
 			name, value, hasValue := strings.Cut(long, "=")
-			name, n := shape.longName(name)
 			valueAt := -1
 			if hasValue {
 				valueAt = at
-			} else if n > 0 {
+			} else if n := longArity[name]; n > 0 {
 				if k+n >= len(args) {
 					out.missing = true
 					k = len(args) - 1
@@ -289,11 +254,7 @@ func parseShaped(args []shellWord, shape optShape) optArgs {
 		cluster := w[1:]
 		for c := 0; c < len(cluster); c++ {
 			name := "-" + string(cluster[c])
-			if strings.IndexByte(shape.attached, cluster[c]) >= 0 {
-				record(name, k, k, cluster[c+1:])
-				break
-			}
-			if strings.IndexByte(shape.short, cluster[c]) < 0 {
+			if strings.IndexByte(shortValue, cluster[c]) < 0 {
 				record(name, k, -1, "")
 				continue
 			}

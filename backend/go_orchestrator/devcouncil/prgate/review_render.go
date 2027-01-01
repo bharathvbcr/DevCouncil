@@ -581,7 +581,7 @@ func BoundPullRequestReview(req PullRequestReviewRequest) (PullRequestReviewRequ
 	}
 	return PullRequestReviewRequest{
 		CommitID: req.CommitID,
-		Event:    "COMMENT", // see ScrubPullRequestReviewRequest
+		Event:    "COMMENT",
 		Body:     summary,
 		Comments: comments,
 		Unplaced: req.Unplaced,

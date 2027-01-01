@@ -164,11 +164,6 @@ func TestMergeResultsWithholdSecretPathsAndNameSiblings(t *testing.T) {
 			CallerCalleeEdges:   []devmap.MergeQueueSymbolLink{{CallerFile: secret, CallerSymbol: secret + "::C", CalleeFile: secret, CalleeSymbol: secret + "::D"}},
 			MergeTreePaths:      []string{secret},
 		}},
-		Targets:       []devmap.MergeQueueTargetRisk{{Target: "feature-x", ConflictsWithBase: true, BaseConflictPaths: []string{secret, "b.go"}}},
-		BaseConflicts: []devmap.MergeQueueBaseConflict{{Target: "feature-x", Paths: []string{secret, "b.go"}}},
-		// The planner names files in these texts too.
-		DegradedReason: "'feature-x': 2 changed symbol(s) are not in the index of the base commit, in " + secret + ", c.go",
-		DiagnosticNote: "1 changed file(s) are left out of the index and were not compared by symbol: " + secret,
 	}
 	in.MergeQueueLabels = map[string]string{testHead: "topic/a-1"}
 	// The blast names the same file as one it could not attribute.
@@ -196,10 +191,7 @@ func TestMergeResultsWithholdSecretPathsAndNameSiblings(t *testing.T) {
 	if !strings.Contains(string(raw), "a.go::F") {
 		t.Error("an ordinary symbol was withheld too")
 	}
-	if want := "in the index of the base commit, in " + policy.WithheldSecretPath + ", c.go"; !strings.Contains(string(raw), want) {
-		t.Errorf("the report does not say %q:\n%s", want, raw)
-	}
-	for _, ref := range []string{"`origin/feature-x`", "`topic/a-1` <-> `feature-x`", "| `feature-x` | `" + policy.WithheldSecretPath + "`, `b.go` |"} {
+	for _, ref := range []string{"`origin/feature-x`", "`topic/a-1` <-> `feature-x`"} {
 		if !strings.Contains(md, ref) {
 			t.Errorf("markdown does not name %s:\n%s", ref, md)
 		}

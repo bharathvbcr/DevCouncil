@@ -331,13 +331,7 @@ memory, so a review that is pending across a restart is not timed out.
 its `subject_hash` and `criterion_sha256` match the head and base commits in the
 callback (HTTP 422 otherwise), so a review of one change cannot be presented for
 another. A callback that names a check opened for a different repository or commit
-is refused as well. The check passes only if the isolation probe passed and at least two
-reviewers completed. The triage model is not a reviewer, so a review by it alone fails. A
-review that does not meet this resolves no thread, and the next push is reviewed in full.
-A reviewer that failed beside two that completed does not fail the check, but it shows in
-the count (`2 of 3`), no thread is resolved and the next review does not start from that commit.
-A failed triage beside two that completed does the same, but is not in the count.
-Open findings that name a line become annotations, blockers first,
+is refused as well. Open findings that name a line become annotations, blockers first,
 at most 50, and the check says how many were left out. With
 `--enable-inline-review-comments` (which requests `pull_requests: write`) they are
 posted as review comments instead, without those already open, if the reviewed commit
@@ -413,13 +407,6 @@ process arguments, never through a shell, with control characters removed, and
 DevCouncil never posts them. Manvi redacts them before sending them to a model,
 under the same egress consent as the diff. The review has its own timeout, `review-timeout`
 (`DEVCOUNCIL_PR_GATE_REVIEW_TIMEOUT`, default `15m`).
-
-Every review that DevCouncil posts on GitHub is a `COMMENT`, in `advisory` and
-`enforce` mode and from the `pr-gate post` job. The commit status carries the
-verdict. A `REQUEST_CHANGES` review could block the merge after its findings are
-fixed, because nothing withdraws it, and DevCouncil never approves a pull
-request. The `event` in the `pr-review.json` artifact can still be
-`REQUEST_CHANGES`; one that asks for `APPROVE` is refused.
 
 Manvi reports how far it has got by appending to a file
 (`MANVI_REVIEW_PROGRESS_FILE`) that DevCouncil creates in a new private directory

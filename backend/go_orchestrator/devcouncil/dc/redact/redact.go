@@ -24,7 +24,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -54,18 +53,6 @@ const (
 	maxStderr       = 64 << 10
 	waitDelay       = 2 * time.Second
 	stderrEchoLimit = 256
-
-	// maxScrubPasses bounds how often Scrub starts dcredact for one text.
-	maxScrubPasses = 5
-
-	// maxBatchBytes leaves a batch room to grow: a marker can be longer than the
-	// secret it replaces, and the result goes to dcredact again.
-	maxBatchBytes = MaxTextBytes / 2
-
-	// cutSearchBytes is how far back a cut looks for a line break or a gap, and
-	// seamBytes how much on each side of a cut is redacted again as one text.
-	cutSearchBytes = 64 << 10
-	seamBytes      = 4 << 10
 )
 
 // ErrNoBinary is returned when a dcredact binary is required but not configured.
@@ -354,113 +341,19 @@ type Scrubber struct {
 //   - Even after `dcredact` succeeds (or when no binary is configured and
 //     RequireBinary is false), the pure-Go fallback scrubber runs and verifies
 //     convergence so high-confidence secret patterns can never slip through.
-//   - What the fallback takes out can uncover a secret that only `dcredact`
-//     knows, so both run again until that changes nothing. A pass in which the
-//     fallback changed nothing is the last one, because `dcredact` refuses to
-//     return text in which it still finds a secret. Each can also rewrite the
-//     other's marker, so a pass that gives back its input is the last one too.
-//     Text that is still changing after maxScrubPasses fails closed. All the runs
-//     of `dcredact` together get the time that one may take.
-//   - text may be at most MaxTextBytes. If a pass makes it longer than that, the
-//     next one gives it to `dcredact` in pieces.
 func (s *Scrubber) Scrub(ctx context.Context, text string) (string, error) {
-	if s == nil || s.Client == nil {
-		if s != nil && s.RequireBinary {
-			return "", fmt.Errorf("egress redaction failed: %w", ErrNoBinary)
-		}
-		return scrubFallbackPass(text)
-	}
-	current, left := text, s.Client.effectiveTimeout()
-	for pass := range maxScrubPasses {
-		redact := s.Client.redactText
-		if pass > 0 {
-			redact = s.Client.redactPieces
-		}
-		started := time.Now()
-		runCtx, cancel := context.WithTimeout(ctx, left)
-		redacted, err := redact(runCtx, current)
-		cancel()
+	current := text
+	if s != nil && s.Client != nil {
+		res, err := s.Client.Redact(ctx, current)
 		if err != nil {
 			return "", fmt.Errorf("egress redaction via dcredact failed: %w", err)
 		}
-		left -= time.Since(started)
-		if pass > 0 && redacted == current {
-			return current, nil // the fallback has already seen it
-		}
-		next, err := scrubFallbackPass(redacted)
-		if err != nil {
-			return "", err
-		}
-		if next == redacted || next == current {
-			return next, nil
-		}
-		current = next
+		current = res.Text
+	} else if s != nil && s.RequireBinary {
+		return "", fmt.Errorf("egress redaction failed: %w", ErrNoBinary)
 	}
-	return "", fmt.Errorf("egress redaction failed: the text was still changing after %d passes", maxScrubPasses)
-}
 
-func (c *Client) redactText(ctx context.Context, text string) (string, error) {
-	res, err := c.Redact(ctx, text)
-	if err != nil {
-		return "", err
-	}
-	return res.Text, nil
-}
-
-// redactPieces is redactText for a text of any length. Every piece but the last
-// is at least half as long as the limit, so their number stays small. The text
-// around each cut is redacted once more, for a secret that the cut went through.
-func (c *Client) redactPieces(ctx context.Context, text string) (string, error) {
-	var joined string
-	var seams []int
-	for {
-		n := cutBefore(text, MaxTextBytes)
-		redacted, err := c.redactText(ctx, text[:n])
-		if err != nil {
-			return "", err
-		}
-		joined += redacted
-		if text = text[n:]; text == "" {
-			break
-		}
-		seams = append(seams, len(joined))
-	}
-	// From the last one, so that the positions before it stay right.
-	for _, seam := range slices.Backward(seams) {
-		from := cutBefore(joined[:seam], max(seam-seamBytes, 0))
-		to := seam + cutBefore(joined[seam:], seamBytes)
-		redacted, err := c.redactText(ctx, joined[from:to])
-		if err != nil {
-			return "", err
-		}
-		joined = joined[:from] + redacted + joined[to:]
-	}
-	return joined, nil
-}
-
-// cutBefore returns where to cut text so that at most limit bytes come before:
-// after a line break if there is one near, or else after a gap, and never inside
-// a character.
-func cutBefore(text string, limit int) int {
-	if len(text) <= limit {
-		return len(text)
-	}
-	start := max(limit/2, limit-cutSearchBytes)
-	for _, gap := range []string{"\n", " ", ","} {
-		if i := strings.LastIndex(text[start:limit], gap); i >= 0 {
-			return start + i + 1
-		}
-	}
-	for cut := limit; cut > max(limit-utf8.UTFMax, 0); cut-- {
-		if utf8.RuneStart(text[cut]) {
-			return cut
-		}
-	}
-	return limit
-}
-
-func scrubFallbackPass(text string) (string, error) {
-	scrubbed, err := ScrubFallback(text)
+	scrubbed, err := ScrubFallback(current)
 	if err != nil {
 		return "", fmt.Errorf("egress fallback redaction failed: %w", err)
 	}
@@ -522,8 +415,7 @@ func ResolveStrict(opts StrictOptions) (*Scrubber, error) {
 type StructuredOptions struct {
 	// AllowFields specifies exact JSON object field names whose string values
 	// are preserved untouched (for example cryptographic signatures, commit
-	// SHAs, and schema version identifiers). A name in digestFields is
-	// preserved only while it holds a digest. When nil, DefaultAllowFields() is
+	// SHAs, and schema version identifiers). When nil, DefaultAllowFields() is
 	// used.
 	AllowFields map[string]struct{}
 	// ExtraAllowFields adds additional JSON field names on top of AllowFields
@@ -533,68 +425,31 @@ type StructuredOptions struct {
 
 // DefaultAllowFields returns a fresh copy of the structural and cryptographic
 // JSON field names preserved by ScrubStructured so signatures, hashes, commit
-// SHAs, and schema identifiers are not corrupted during egress scrubbing. The
-// names in digestFields are preserved only while they hold a digest.
+// SHAs, and schema identifiers are not corrupted during egress scrubbing.
 func DefaultAllowFields() map[string]struct{} {
 	return map[string]struct{}{
-		"schema":                  {},
-		"schema_version":          {},
-		"version":                 {},
-		"base_sha":                {},
-		"head_sha":                {},
-		"merge_base_sha":          {},
-		"reviewed_head_sha":       {},
-		"incremental_from_sha":    {},
-		"commit_sha":              {},
-		"commit":                  {},
-		"subject_hash":            {},
-		"criterion_sha256":        {},
-		"pr_gate_sha256":          {},
-		"lappi_first_pass_sha256": {},
-		"learnings_sha256":        {},
-		"rubric_sha256":           {},
-		"sha256":                  {},
-		"signature":               {},
-		"record_signature":        {},
-		"signing_public_key":      {},
-		"public_key":              {},
-		"key_id":                  {},
+		"schema":               {},
+		"schema_version":       {},
+		"version":              {},
+		"base_sha":             {},
+		"head_sha":             {},
+		"merge_base_sha":       {},
+		"reviewed_head_sha":    {},
+		"incremental_from_sha": {},
+		"commit_sha":           {},
+		"commit":               {},
+		"subject_hash":         {},
+		"criterion_sha256":     {},
+		"pr_gate_sha256":       {},
+		"learnings_sha256":     {},
+		"rubric_sha256":        {},
+		"sha256":               {},
+		"signature":            {},
+		"record_signature":     {},
+		"signing_public_key":   {},
+		"public_key":           {},
+		"key_id":               {},
 	}
-}
-
-// digestFields are the allowlisted names that only ever hold a digest: a commit id
-// (40 or 64 hex digits), or a SHA-256 (64, after an optional "sha256:"). Whoever
-// writes the document chooses its values, so any other text there is scrubbed.
-var digestFields = map[string]func(string) bool{
-	"base_sha":                isCommitID,
-	"head_sha":                isCommitID,
-	"merge_base_sha":          isCommitID,
-	"reviewed_head_sha":       isCommitID,
-	"incremental_from_sha":    isCommitID,
-	"commit_sha":              isCommitID,
-	"criterion_sha256":        isSHA256,
-	"pr_gate_sha256":          isSHA256,
-	"lappi_first_pass_sha256": isSHA256,
-	"learnings_sha256":        isSHA256,
-	"rubric_sha256":           isSHA256,
-	"sha256":                  isSHA256,
-}
-
-func isCommitID(s string) bool { return isHex(s, 40) || isHex(s, 64) }
-
-func isSHA256(s string) bool { return isHex(strings.TrimPrefix(s, "sha256:"), 64) }
-
-func isHex(s string, digits int) bool {
-	return len(s) == digits && strings.Trim(s, "0123456789abcdefABCDEF") == ""
-}
-
-// preserved reports whether value is left as it is under the field name.
-func preserved(name, value string, allow map[string]struct{}) bool {
-	if _, ok := allow[name]; !ok || name == "" {
-		return false
-	}
-	isDigest, ok := digestFields[name]
-	return !ok || isDigest(value)
 }
 
 type structuredLeaf struct {
@@ -605,8 +460,7 @@ type structuredLeaf struct {
 // ScrubStructured recursively scrubs all non-allowlisted string fields inside
 // target (a non-nil pointer to a JSON-serializable value) using s.Scrub.
 //
-// Strings are batched into bounded chunks (<= maxBatchBytes, or one longer
-// string of up to MaxTextBytes) separated by a
+// Strings are batched into bounded chunks (<= MaxTextBytes) separated by a
 // collision-free multi-line boundary sentinel so dcredact subprocess overhead
 // stays bounded (typically one invocation per payload). Any scrubbing error,
 // missing required binary, or boundary mismatch fails closed without mutating
@@ -663,7 +517,7 @@ func (s *Scrubber) ScrubStructured(ctx context.Context, target any, opts Structu
 		batchBytes := len(leaves[start].value)
 		for end < len(leaves) {
 			nextBytes := batchBytes + len(sentinel) + len(leaves[end].value)
-			if nextBytes > maxBatchBytes {
+			if nextBytes > MaxTextBytes {
 				break
 			}
 			batchBytes = nextBytes
@@ -727,8 +581,10 @@ func collectStructuredLeaves(node *any, fieldName string, allow map[string]struc
 		if v == "" {
 			return
 		}
-		if preserved(fieldName, v, allow) {
-			return
+		if fieldName != "" {
+			if _, ok := allow[fieldName]; ok {
+				return
+			}
 		}
 		ptr := node
 		*leaves = append(*leaves, structuredLeaf{
@@ -745,6 +601,11 @@ func collectStructuredLeaves(node *any, fieldName string, allow map[string]struc
 		}
 		sortStrings(keys)
 		for _, k := range keys {
+			if _, ok := allow[k]; ok {
+				if _, isStr := v[k].(string); isStr {
+					continue
+				}
+			}
 			child := v[k]
 			key := k
 			parent := v
@@ -754,8 +615,7 @@ func collectStructuredLeaves(node *any, fieldName string, allow map[string]struc
 		}
 	case []any:
 		if fieldName != "" {
-			// A list of digests is checked one by one.
-			if _, ok := allow[fieldName]; ok && digestFields[fieldName] == nil {
+			if _, ok := allow[fieldName]; ok {
 				return
 			}
 		}
@@ -776,8 +636,10 @@ func collectStructuredChild(child *any, fieldName string, allow map[string]struc
 		if val == "" {
 			return
 		}
-		if preserved(fieldName, val, allow) {
-			return
+		if fieldName != "" {
+			if _, ok := allow[fieldName]; ok {
+				return
+			}
 		}
 		*leaves = append(*leaves, structuredLeaf{
 			value: val,

@@ -105,41 +105,6 @@ func TestDecodeMergeQueuePlan(t *testing.T) {
 	}
 }
 
-// A target left out of every batch carries batch_index == len(compatible_batches),
-// which is not a batch: dropping why it was left out made it read as one.
-func TestDecodeMergeQueuePlanKeepsWhyATargetIsExcluded(t *testing.T) {
-	raw := []byte(`{
-		"status": "degraded", "verified": false, "has_conflicts": null,
-		"targets_requested": 3, "targets_analyzed": 3,
-		"targets": [
-			{"target": "ok", "batch_index": 0, "rank": 1},
-			{"target": "stale", "batch_index": 1, "rank": 2, "conflicts_with_base": true, "base_conflict_paths": ["Cargo.toml"]},
-			{"target": "/wt", "batch_index": 1, "rank": 3, "merge_unverified": true}
-		],
-		"base_conflicts": [{"target": "stale", "paths": ["Cargo.toml"]}],
-		"unverified_targets": [{"target": "/wt", "reason": "worktree snapshot timed out"}],
-		"compatible_batches": [{"batch_index": 0, "targets": ["ok"]}]
-	}`)
-	rep, err := DecodeMergeQueuePlan(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := json.Marshal(rep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		`"conflicts_with_base":true,"base_conflict_paths":["Cargo.toml"]`,
-		`"merge_unverified":true`,
-		`"base_conflicts":[{"target":"stale","paths":["Cargo.toml"]}]`,
-		`"unverified_targets":[{"target":"/wt"}]`,
-	} {
-		if !strings.Contains(string(out), want) {
-			t.Errorf("decoding dropped %s:\n%s", want, out)
-		}
-	}
-}
-
 func TestMergeQueuePlanExternalConflictsTempFileAndCleanup(t *testing.T) {
 	repoDir := t.TempDir()
 	binDir := t.TempDir()

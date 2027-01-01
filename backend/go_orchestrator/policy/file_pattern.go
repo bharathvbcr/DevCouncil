@@ -1,201 +1,22 @@
 package policy
 
 import (
-	"slices"
 	"strings"
 	"unicode"
 )
 
-// runsForFiles reports whether runes, which follow a bracket behind before, are
-// the qualifiers of a file pattern with a command among them: zsh runs what
-// `e:…:` holds, or the one word behind `+`, for every file.
+// runsForFiles reports whether runes, which follow a bracket at the end of a
+// word, are the qualifiers of a file pattern with a command among them: zsh
+// runs what `e:…:` holds, or the one word behind `+`, for every file.
 //
-// Two readings answer. By its looks (looksRun) a command is known from the signs
-// around it, wherever the bracket stands. atEnd is what qualifiersRun says, which
-// reads the list as zsh does, letter by letter, and counts only for a bracket that
-// ends its word (endsWord).
-func runsForFiles(before rune, runes []rune) (looks, atEnd bool) {
-	text, special, spaced, ok := patternQualifiers(runes)
+// The same brackets are an everyday choice of names in bash
+// (`!(node_modules|dist)`), so a letter and a sign alone say little. zsh wants
+// the sign behind `e` a second time, and no `|` outside quotes.
+func runsForFiles(runes []rune) bool {
+	text, special, ok := patternQualifiers(runes)
 	if !ok {
-		return false, false
+		return false
 	}
-	looks = !spaced && looksRun(text, special)
-	// In bash these begin a choice of names, and `!(tests)` or `!(.eslintrc.js)`
-	// is an everyday one, though zsh finds a command in both. It runs that only
-	// for a file whose own name ends in the sign.
-	if strings.ContainsRune("!@+", before) && onlyNames(text) {
-		return looks, false
-	}
-	return looks, qualifiersRun(text)
-}
-
-// onlyNames is whether text holds nothing that names and patterns seldom hold.
-func onlyNames(text []rune) bool {
-	if text[len(text)-1] == '`' { // what a substitution leaves
-		text = text[:len(text)-1]
-	}
-	return !slices.ContainsFunc(text, func(r rune) bool { return !isNameRune(r) && !strings.ContainsRune("._-/*?[]{}=,@~%+^$", r) })
-}
-
-// endsWord reports whether the word of a pattern can end at i, behind the
-// bracket of its qualifiers. A quote, a variable or braces may come to nothing.
-// Behind `(#q…)` more qualifiers can follow.
-func endsWord(runes []rune, i int, explicit bool) bool {
-	return i >= len(runes) || explicit && runes[i] == '(' || !isNameRune(runes[i]) && !strings.ContainsRune("._-/*?[(~^#%+=:@!", runes[i])
-}
-
-// qualifiersRun reads text as zsh reads the qualifiers of a pattern (zglob in its
-// Src/glob.c, 5.9) and reports whether one of them runs a command. Zsh reads the
-// whole list before it runs any, so a list with a mistake in it runs none.
-//
-// What a substitution leaves is not known. Where a qualifier could begin it may
-// be one that runs a command, and where a number or a name belongs it is taken
-// for that. A variable in the place of a qualifier is not refused.
-func qualifiersRun(text []rune) bool {
-	if explicitQualifiers(text) {
-		text = text[2:]
-	}
-	cut := len(text) > 0 && text[len(text)-1] == '`'
-	if cut {
-		text = text[:len(text)-1]
-	}
-	runs, negated := false, false
-	for i := 0; i < len(text); {
-		r := text[i]
-		i++
-		read := true
-		switch r {
-		case ':', '$': // modifiers follow, and run nothing
-			return runs
-		case '^':
-			negated = !negated
-		case ',':
-			negated = false
-		case '-', '@', '=', 'p', '/', '.', '*', 'R', 'W', 'X', 'A', 'I', 'E', 'r', 'w', 'x', 's', 'S', 't', 'U', 'G', 'F', 'M', 'T', 'N', 'D', 'n':
-		case '%':
-			if i < len(text) && (text[i] == 'b' || text[i] == 'c') {
-				i++
-			}
-		case 'd', 'l':
-			i, read = afterNumber(text, i, "")
-		case 'Y':
-			if !negated {
-				i, read = afterNumber(text, i, "")
-			}
-		case 'L':
-			i, read = afterNumber(text, i, "pPkKmMgGtT")
-		case 'a', 'm', 'c':
-			i, read = afterNumber(text, i, "hmwMsd")
-		case 'u', 'g':
-			if i < len(text) && (text[i] == '$' || unicode.IsDigit(text[i])) {
-				i, read = afterNumber(text, i, "")
-			} else {
-				i, _, read = afterArgument(text, i)
-			}
-		case 'f':
-			if i < len(text) && strings.ContainsRune("=+-?$01234567", text[i]) {
-				for i++; i < len(text) && strings.ContainsRune("?$01234567", text[i]); i++ {
-				}
-			} else {
-				i, _, read = afterArgument(text, i)
-			}
-		case 'P':
-			i, _, read = afterArgument(text, i)
-		case '[':
-			end := slices.Index(text[i:], ']')
-			if end < 0 {
-				read = false
-				break
-			}
-			// Zsh calculates what is in here, and looks into its quotes for it.
-			if index := string(text[i : i+end]); strings.Contains(index, "$(") || strings.Contains(index, "`") {
-				return true
-			}
-			i += end + 1
-		case 'o', 'O', 'e', '+':
-			if r == 'o' || r == 'O' {
-				if i == len(text) {
-					return cut
-				}
-				r = text[i]
-				i++
-			}
-			switch {
-			case r == 'e':
-				if i == len(text) {
-					return cut
-				}
-				end, empty, closed := afterArgument(text, i)
-				if !closed || text[i] == '$' {
-					// A value that is not known can hold the other sign.
-					return cut || slices.Contains(text[i:], '$')
-				}
-				runs, i = runs || !empty, end
-			case r == '+':
-				if i == len(text) {
-					return cut
-				}
-				if text[i] == '$' {
-					return true
-				}
-				from := i
-				for i < len(text) && isNameRune(text[i]) {
-					i++
-				}
-				if i == from {
-					return false
-				}
-				runs = true
-			case !strings.ContainsRune("nLlamcdN", r):
-				return false
-			}
-		default:
-			return false
-		}
-		if !read {
-			return cut && runs
-		}
-	}
-	return runs || cut
-}
-
-// explicitQualifiers is whether text is behind `(` in `(#q…)`.
-func explicitQualifiers(text []rune) bool {
-	return len(text) > 1 && text[0] == '#' && text[1] == 'q'
-}
-
-// afterNumber returns the end of a number at i, which one of units and a sign may
-// begin. A variable counts as a digit.
-func afterNumber(text []rune, i int, units string) (end int, ok bool) {
-	if i < len(text) && strings.ContainsRune(units, text[i]) {
-		i++
-	}
-	if i < len(text) && (text[i] == '+' || text[i] == '-') {
-		i++
-	}
-	for end = i; end < len(text) && (text[end] == '$' || text[end] >= '0' && text[end] <= '9'); end++ {
-	}
-	return end, end > i
-}
-
-// afterArgument returns the end of an argument that stands between the sign at i
-// and the same sign, or the bracket that closes it. Any character is such a sign.
-func afterArgument(text []rune, i int) (end int, empty, ok bool) {
-	if i >= len(text) {
-		return i, false, false
-	}
-	closing := text[i]
-	if at := strings.IndexRune("([{<", closing); at >= 0 {
-		closing = rune(")]}>"[at])
-	}
-	length := slices.Index(text[i+1:], closing)
-	return i + length + 2, length == 0, length >= 0
-}
-
-// looksRun is whether text holds a command by its signs. The same brackets are an
-// everyday choice of names in bash (`!(node_modules|dist)`), so a letter and a
-// sign alone say little. zsh wants the sign behind `e` a second time.
-func looksRun(text []rune, special int) bool {
 	// Where each sign stands last, and where it last ends a qualifier.
 	last, lastEnd := map[rune]int{}, map[rune]int{}
 	for i, r := range text {
@@ -269,14 +90,9 @@ func isDigitRange(sign, next rune) bool {
 // special is where the last sign stands that names seldom hold: a quote that
 // opens, a space, a variable, or what the shell would read.
 //
-// spaced is whether a space stands in them outside quotes. To zsh it is one more
-// character there. Of a list written with one the signs say nothing.
-//
-// ok is false when runes cannot be qualifiers: with a `|` or a bracket outside
-// quotes they are a pattern, unless `#q` says otherwise. One bracket in another
-// is read then, and no deeper, so a line of brackets is not read again for each.
-func patternQualifiers(runes []rune) (text []rune, special int, spaced, ok bool) {
-	quote, choice, inner := rune(0), false, false
+// ok is false when runes cannot be qualifiers.
+func patternQualifiers(runes []rune) (text []rune, special int, ok bool) {
+	quote, choice := rune(0), false
 	for i := 0; i < len(runes); {
 		next, now, handled := shellQuoteStep(runes, i, quote)
 		if handled {
@@ -297,33 +113,30 @@ func patternQualifiers(runes []rune) (text []rune, special int, spaced, ok bool)
 		i++
 		switch {
 		case r == '`' || r == '$' && i < len(runes) && runes[i] == '(':
-			return append(text, '`'), special, spaced, true
+			return append(text, '`'), special, true
 		case r == '$':
 			special, text = len(text), append(text, '$')
 			end, ends := afterVariable(runes, i)
 			if !ends {
-				return append(text, '`'), special, spaced, true
+				return append(text, '`'), special, true
 			}
 			i = end
-		case quote == 0 && r == ')' && inner, quote == 0 && r == '(' && !inner && explicitQualifiers(text):
-			inner, text = !inner, append(text, r)
 		case quote == 0 && r == ')':
-			if choice && !explicitQualifiers(text) {
-				return nil, 0, false, false
+			if choice && !strings.HasPrefix(string(text), "#q") {
+				return nil, 0, false
 			}
-			return text, special, spaced, len(text) > 0
-		case quote == 0 && r == '(':
-			return nil, 0, false, false
+			return text, special, len(text) > 0
+		case quote == 0 && (r == '(' || unicode.IsSpace(r)):
+			return nil, 0, false
 		default:
 			choice = choice || quote == 0 && r == '|'
-			spaced = spaced || quote == 0 && unicode.IsSpace(r)
 			if strings.ContainsRune(" \t\n;&|<>", r) {
 				special = len(text)
 			}
 			text = append(text, r)
 		}
 	}
-	return nil, 0, false, false
+	return nil, 0, false
 }
 
 // afterVariable returns the end of the variable whose `$` stands before i. ends

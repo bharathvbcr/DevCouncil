@@ -338,7 +338,9 @@ func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, o
 	if !gitrev.IsSHA40(review.CommitID) {
 		return nil, fmt.Errorf("invalid commit_id: %q (expected 40-char lowercase hex SHA)", review.CommitID)
 	}
-	review.Event = "COMMENT" // see prgate.ScrubPullRequestReviewRequest
+	if strings.TrimSpace(review.Event) == "" {
+		review.Event = "COMMENT"
+	}
 	if len(review.Comments) > MaxPullRequestReviewComments {
 		review.Comments = review.Comments[:MaxPullRequestReviewComments]
 	}

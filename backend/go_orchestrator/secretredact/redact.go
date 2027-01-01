@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
-	"regexp/syntax"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,75 +26,6 @@ type fallbackRule struct {
 	contains    func(string) bool
 	apply       func(string) string
 	findSpans   func(string) []fallbackSpan
-	needs       [][]string // see literalsOf
-}
-
-// possible reports whether the rule can match a text, given that text as folded
-// returns it. Go's regexp steps through a long text for every rule, which takes
-// far longer than looking for a few words, and most texts hold none of them.
-func (r fallbackRule) possible(foldedText string) bool {
-	for _, choices := range r.needs {
-		if !slices.ContainsFunc(choices, func(word string) bool { return strings.Contains(foldedText, word) }) {
-			return false
-		}
-	}
-	return true
-}
-
-// folded is text with each letter that (?i) takes for an ASCII one in lower case:
-// that includes the Kelvin sign, which ToLower knows, and the long s.
-func folded(text string) string {
-	return strings.ReplaceAll(strings.ToLower(text), "\u017f", "s")
-}
-
-// neededLiterals is literalsOf for a compiled expression.
-func neededLiterals(re *regexp.Regexp) [][]string {
-	parsed, err := syntax.Parse(re.String(), syntax.Perl)
-	if err != nil {
-		return nil
-	}
-	return literalsOf(parsed)
-}
-
-// literalsOf returns lists of folded words such that every match of re holds at
-// least one word of each list. It leaves out what it cannot tell.
-func literalsOf(re *syntax.Regexp) [][]string {
-	switch re.Op {
-	case syntax.OpLiteral:
-		return [][]string{{folded(string(re.Rune))}}
-	case syntax.OpCapture, syntax.OpPlus:
-		return literalsOf(re.Sub[0])
-	case syntax.OpRepeat:
-		if re.Min > 0 {
-			return literalsOf(re.Sub[0])
-		}
-	case syntax.OpConcat:
-		var all [][]string
-		for _, sub := range re.Sub {
-			all = append(all, literalsOf(sub)...)
-		}
-		return all
-	case syntax.OpAlternate:
-		// Of each branch the list whose shortest word is longest: it is the rarest.
-		var any []string
-		for _, sub := range re.Sub {
-			lists := literalsOf(sub)
-			if len(lists) == 0 {
-				return nil
-			}
-			any = append(any, slices.MaxFunc(lists, func(a, b []string) int { return shortest(a) - shortest(b) })...)
-		}
-		return [][]string{any}
-	}
-	return nil
-}
-
-func shortest(words []string) int {
-	n := len(words[0])
-	for _, word := range words {
-		n = min(n, len(word))
-	}
-	return n
 }
 
 // AuthParams matches the name=value parameters an Authorization scheme can take
@@ -149,7 +78,7 @@ func newFallbackRules(authValue string) []fallbackRule {
 	assignUnquotedRe := regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|passphrase|client_secret|api_key|apikey|access_token|refresh_token|auth_token|oauth_token|secret_key|signing_key|encryption_key|master_key|jwt_key|private_key)\s*[:=]\s*)([^\s"'` + "`" + `\\;,)\r\n}]+)`)
 	azureAccountKeyRe := regexp.MustCompile(`(?i)(AccountKey\s*=\s*["']?)([A-Za-z0-9+/]{24,}={0,2})`)
 
-	rules := []fallbackRule{
+	return []fallbackRule{
 		{
 			name:        "pem_private_key_block",
 			re:          regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`),
@@ -316,12 +245,6 @@ func newFallbackRules(authValue string) []fallbackRule {
 		makeSubmatchRule("secret_assignment_quoted", assignQuotedRe, 2, "[REDACTED:credential]", isInertAssignmentValue),
 		makeSubmatchRule("secret_assignment_unquoted", assignUnquotedRe, 2, "[REDACTED:credential]", isInertAssignmentValue),
 	}
-	for i := range rules {
-		if rules[i].re != nil {
-			rules[i].needs = neededLiterals(rules[i].re)
-		}
-	}
-	return rules
 }
 
 func makeSpanRule(name string, finder func(string) [][2]int, marker string) fallbackRule {
@@ -365,8 +288,7 @@ func makeSpanRule(name string, finder func(string) [][2]int, marker string) fall
 
 func makeSubmatchRule(name string, re *regexp.Regexp, valueGroup int, marker string, skip func(string) bool) fallbackRule {
 	return fallbackRule{
-		name:  name,
-		needs: neededLiterals(re),
+		name: name,
 		contains: func(text string) bool {
 			for _, idx := range re.FindAllStringSubmatchIndex(text, -1) {
 				start, end := idx[2*valueGroup], idx[2*valueGroup+1]
@@ -1026,21 +948,14 @@ func ruleSpans(rule fallbackRule, text string) []fallbackSpan {
 
 func findAllFallbackSpans(text string, rules []fallbackRule) []fallbackSpan {
 	var spans []fallbackSpan
-	lower := folded(text)
 	for _, rule := range rules {
-		if rule.possible(lower) {
-			spans = append(spans, ruleSpans(rule, text)...)
-		}
+		spans = append(spans, ruleSpans(rule, text)...)
 	}
 	return spans
 }
 
 func containsRawFallbackSecret(text string, rules []fallbackRule) bool {
-	lower := folded(text)
 	for _, rule := range rules {
-		if !rule.possible(lower) {
-			continue
-		}
 		if rule.contains != nil {
 			if rule.contains(text) {
 				return true
@@ -1168,19 +1083,12 @@ func scrub(text string, rules []fallbackRule) (string, error) {
 	}
 	cur := text
 	for pass := 0; pass < maxFallbackPasses; pass++ {
-		next, lower := cur, folded(cur)
+		next := cur
 		for _, rule := range rules {
-			if !rule.possible(lower) {
-				continue
-			}
-			before := next
 			if rule.apply != nil {
 				next = rule.apply(next)
 			} else {
 				next = rule.re.ReplaceAllString(next, rule.replacement)
-			}
-			if next != before {
-				lower = folded(next)
 			}
 		}
 		var err error
