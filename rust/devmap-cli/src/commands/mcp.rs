@@ -123,9 +123,11 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         //
         // Global registration: no `--db` or `--root`. The server resolves the
         // store from MCP roots/list, then cwd. Forward `--db` (taking
-        // precedence over `--root`) or `--root` when explicit, and append
-        // `--workspace-tools` for stdio configs so `--print-config` matches
-        // live `devmap mcp` startup.
+        // precedence over `--root`) or `--root` when explicit, append
+        // `--workspace-tools`, and forward `DEVMAP_MCP_TOOLS` (and
+        // `DEVMAP_MCP_ANSWERS=full` when full answers mode is selected) via
+        // `env` for stdio configs so `--print-config` matches live
+        // `devmap mcp` startup.
         let mut entry = match (http.as_deref(), cli.db.as_deref(), cli.root.as_deref()) {
             (None, None, Some(root)) => claude::mcp_entry_with_root(&executable, root, None)?,
             _ => claude::mcp_entry(&executable, cli.db.as_deref(), http.as_deref())?,
@@ -144,10 +146,18 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     Tools::Core => "core",
                     Tools::All => "all",
                 };
-                object.insert(
-                    "env".to_string(),
-                    serde_json::json!({"DEVMAP_MCP_TOOLS": tools_env}),
+                let mut env = serde_json::Map::new();
+                env.insert(
+                    "DEVMAP_MCP_TOOLS".to_string(),
+                    serde_json::Value::String(tools_env.to_string()),
                 );
+                if *answers == Answers::Full {
+                    env.insert(
+                        "DEVMAP_MCP_ANSWERS".to_string(),
+                        serde_json::Value::String("full".to_string()),
+                    );
+                }
+                object.insert("env".to_string(), serde_json::Value::Object(env));
             }
         }
         emit_json(
