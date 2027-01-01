@@ -352,28 +352,34 @@ func TestRedactingALongTextIsBounded(t *testing.T) {
 		"slashes":  func(n int) string { return strings.Repeat("a/ ", n/3) },
 		"colons":   func(n int) string { return strings.Repeat("a:", n/2-1) + "/x" },
 	} {
-		// The least of three runs, because other work on the machine only adds.
-		cost := func(n int) (time.Duration, float64) {
-			in := text(n)
-			least := ceiling
-			for range 3 {
-				start := time.Now()
-				got := redactPathsInText(in)
-				least = min(least, time.Since(start))
-				if strings.Contains(got, "secrets/") {
-					t.Errorf("%s: a secret path is left", name)
+		// What one reading of in takes, out of as many as asked.
+		cost := func(in string, times int) time.Duration {
+			start := time.Now()
+			for range times {
+				if strings.Contains(redactPathsInText(in), "secrets/") {
+					t.Fatalf("%s: a secret path is left", name)
 				}
 			}
-			return least, float64(least) / float64(len(in))
+			return time.Since(start) / time.Duration(times)
 		}
-		shorter := maxRedactedText / (step * step)
-		_, short := cost(shorter)
-		for longer := shorter * step; longer <= maxRedactedText; longer *= step {
-			took, long := cost(longer)
-			if took >= ceiling || took > measurable && long > maxGrowth*short {
-				t.Errorf("%s: %d bytes took %v, %.1f times as much per byte as %d bytes", name, longer, took, long/short, shorter)
+		for longer := maxRedactedText / step; longer <= maxRedactedText; longer *= step {
+			short, long := text(longer/step), text(longer)
+			// The least of some attempts, because other work on the machine only
+			// adds. It interrupts a long run more often than a short one, so both
+			// read as many bytes.
+			tookShort, tookLong := ceiling, ceiling
+			var growth float64
+			for range 6 {
+				tookShort = min(tookShort, cost(short, step))
+				tookLong = min(tookLong, cost(long, 1))
+				growth = float64(tookLong) / float64(len(long)) * float64(len(short)) / float64(tookShort)
+				if tookLong >= ceiling || tookLong <= measurable || growth <= maxGrowth {
+					break
+				}
 			}
-			shorter, short = longer, long
+			if tookLong >= ceiling || tookLong > measurable && growth > maxGrowth {
+				t.Errorf("%s: %d bytes took %v, %.1f times as much per byte as %d bytes", name, len(long), tookLong, growth, len(short))
+			}
 		}
 	}
 	if got := redactPathsInText(strings.Repeat("a ", maxRedactedText)); got != withheldText {
