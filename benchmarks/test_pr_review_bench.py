@@ -1727,4 +1727,331 @@ def test_live_manvi_and_prgate_preserve_rejection_and_degradation_diagnostics(
     assert "missing or invalid line number" in prec["rejected_finding_details"][0]["reason"]
 
 
+def _import_comparator():
+    import importlib.util
+
+    comp_path = Path(__file__).resolve().parent / "compare_pr_review_runs.py"
+    spec = importlib.util.spec_from_file_location("compare_pr_review_runs", comp_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_attested_summary(
+    *,
+    schema_version: int = 3,
+    corpus_version: str = "3.0.0",
+    execution_mode: str = "live",
+    provider: str = "local",
+    endpoint_class: str = "loopback",
+    resolved_endpoint: str = "http://127.0.0.1:8000/v1",
+    models_used: list[str] | None = None,
+    manvi_version: str = "v0.9.0",
+    manvi_commit: str = "1111111111111111111111111111111111111111",
+    attested: bool = True,
+    recall_per_rep: tuple[float, float, float] = (0.4, 0.4, 0.4),
+) -> dict:
+    models = ["qwen2.5-coder:32b"] if models_used is None else models_used
+    per_repeat = {
+        str(i): {
+            "usable_prs": 15,
+            "tp": int(round(r * 10)),
+            "fp": 0,
+            "fn": 10 - int(round(r * 10)),
+            "rejected_findings": 0,
+            "precision": 1.0,
+            "recall": r,
+            "fp_per_pr": 0.0,
+            "severity_accuracy": 1.0,
+            "wall_clock_latency_s": 1.0,
+            "cost_usd_per_review": 0.0,
+        }
+        for i, r in enumerate(recall_per_rep)
+    }
+    return {
+        "schema_version": schema_version,
+        "generated_at": "2027-01-01T00:00:00+00:00",
+        "corpus_version": corpus_version,
+        "corpus_cases": 15,
+        "languages": ["go", "python", "rust", "swift", "typescript"],
+        "repeats": 3,
+        "seed": 20261215,
+        "n_boot": 200,
+        "execution_mode": execution_mode,
+        "provenance": {
+            "provenance_schema_version": 1,
+            "execution_mode": execution_mode,
+            "manvi": {
+                "provider": provider,
+                "endpoint_class": endpoint_class,
+                "resolved_endpoint": resolved_endpoint,
+                "models_used": models,
+                "manvi_version": manvi_version,
+                "manvi_commit": manvi_commit,
+                "attested": attested,
+                "attested_records": 45 if attested else 0,
+                "unattested_records": 0 if attested else 45,
+                "mixed_endpoints": False,
+                "mixed_models": False,
+                "mixed_commits": False,
+            },
+            "binaries": {
+                "manvi": {
+                    "version": manvi_version,
+                    "commit": manvi_commit,
+                    "source": "attestation" if attested else "probe",
+                },
+                "devcouncil": {"version": "devcouncil 0.4.0", "commit": "aaaaaaa"},
+                "devmap": {"version": "devmap 0.4.0", "commit": "bbbbbbb"},
+                "dcverify": {"version": "dcverify 0.4.0", "commit": "ccccccc"},
+                "lappi_pr": {"socket": None, "version": None, "commit": None, "backend": None},
+            },
+        },
+        "arms": {
+            "manvi_work_review_pr": {
+                "arm": "manvi_work_review_pr",
+                "status": "verified",
+                "execution_modes": [execution_mode],
+                "requested_repeats": 3,
+                "completed_repeats": 3,
+                "total_records": 45,
+                "usable_runs": 45,
+                "per_repeat": per_repeat,
+            }
+        },
+        "ablation_lifts": {},
+        "paired_deltas_vs_baseline": {},
+    }
+
+
+def test_live_manvi_record_captures_attested_provenance(monkeypatch, tmp_path: Path) -> None:
+    bench = _import_harness()
+    case = {
+        "id": "prov-case-1",
+        "language": "go",
+        "category": "logic",
+        "base_sha": "a" * 40,
+        "head_sha": "b" * 40,
+        "ground_truth_defects": [],
+    }
+    manvi_payload = {
+        "ok": True,
+        "manvi_version": "v0.9.2",
+        "manvi_commit": "0123456789abcdef0123456789abcdef01234567",
+        "provider": {
+            "name": "local",
+            "endpoint_class": "loopback",
+            "resolved_endpoint": "http://127.0.0.1:11434/v1",
+            "models_used": ["qwen2.5-coder:32b"],
+        },
+        "attestation": {
+            "schema": "manvi.pr_review_attestation/v1",
+            "key_id": "pinned-bench-key",
+            "signature": "c2lnbmF0dXJl",
+            "manvi_version": "v0.9.2",
+            "manvi_commit": "0123456789abcdef0123456789abcdef01234567",
+            "provider_name": "local",
+            "endpoint_class": "loopback",
+            "resolved_endpoint": "http://127.0.0.1:11434/v1",
+            "models_used": ["qwen2.5-coder:32b"],
+        },
+        "budget": {"input_tokens": 200, "output_tokens": 50, "unpriced": True},
+        "comments": [],
+        "review_record": {"findings": []},
+        "degraded": [],
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=json.dumps(manvi_payload), stderr=""),
+    )
+    rec = bench._run_live_manvi(
+        arm="manvi_work_review_pr",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=42,
+        timeout_s=10.0,
+        sandbox_home=tmp_path / "manvi_home",
+        manvi_provider="local",
+        manvi_local_base_url="http://127.0.0.1:11434/v1",
+        manvi_local_model="qwen2.5-coder:32b",
+        binary_versions={
+            "devcouncil": {"version": "devcouncil 0.4.0", "commit": "abc1234"},
+            "devmap": {"version": "devmap 0.4.0", "commit": "def5678"},
+            "dcverify": {"version": "dcverify 0.4.0", "commit": "fed9876"},
+        },
+    )
+    prov = rec["provenance"]
+    assert prov["attested"] is True
+    assert prov["manvi_version"] == "v0.9.2"
+    assert prov["manvi_commit"] == "0123456789abcdef0123456789abcdef01234567"
+    assert prov["provider"] == "local"
+    assert prov["endpoint_class"] == "loopback"
+    assert prov["resolved_endpoint"] == "http://127.0.0.1:11434/v1"
+    assert prov["models_used"] == ["qwen2.5-coder:32b"]
+    assert prov["devcouncil_version"] == "devcouncil 0.4.0"
+    assert prov["devmap_version"] == "devmap 0.4.0"
+    assert prov["dcverify_version"] == "dcverify 0.4.0"
+
+
+def test_comparator_fails_closed_on_mismatches_and_legacy_baseline(tmp_path: Path) -> None:
+    comp = _import_comparator()
+    base = _make_attested_summary(
+        manvi_version="v0.9.0",
+        manvi_commit="1111111111111111111111111111111111111111",
+        recall_per_rep=(0.3, 0.4, 0.5),
+    )
+    cand = _make_attested_summary(
+        manvi_version="v0.9.1",
+        manvi_commit="2222222222222222222222222222222222222222",
+        recall_per_rep=(0.6, 0.7, 0.8),
+    )
+
+    # Compatible attested runs with different Manvi commits succeed and report binary version diffs.
+    report = comp.compare_summaries(base, cand, n_boot=200, rng_seed=7)
+    assert report["compatible"] is True
+    assert report["binary_version_diffs"]["manvi"]["changed"] is True
+    assert report["binary_version_diffs"]["manvi"]["baseline"]["commit"] == "1111111111111111111111111111111111111111"
+    assert report["binary_version_diffs"]["manvi"]["candidate"]["commit"] == "2222222222222222222222222222222222222222"
+    assert report["arms"]["manvi_work_review_pr"]["recall"]["median"] == pytest.approx(0.3, abs=1e-6)
+
+    # Each incompatibility must fail closed.
+    bad_cases = [
+        ("schema", _make_attested_summary(schema_version=2), "schema_version_mismatch"),
+        ("corpus", _make_attested_summary(corpus_version="2.0.0"), "corpus_version_mismatch"),
+        ("mode", _make_attested_summary(execution_mode="fixture-replay"), "execution_mode_mismatch"),
+        ("provider", _make_attested_summary(provider="anthropic"), "provider_mismatch"),
+        ("endpoint_class", _make_attested_summary(endpoint_class="anthropic_api"), "endpoint_class_mismatch"),
+        ("endpoint", _make_attested_summary(resolved_endpoint="http://127.0.0.1:9999/v1"), "endpoint_mismatch"),
+        ("model", _make_attested_summary(models_used=["deepseek-coder:33b"]), "model_mismatch"),
+        ("unattested", _make_attested_summary(attested=False), "candidate_manvi_unattested"),
+    ]
+    for label, bad_cand, expected_code in bad_cases:
+        with pytest.raises(comp.ProvenanceCompatibilityError) as exc_info:
+            comp.compare_summaries(base, bad_cand, n_boot=100, rng_seed=7)
+        assert any(expected_code in r for r in exc_info.value.reasons), f"{label}: {exc_info.value.reasons}"
+
+    # Committed legacy summary lacking provenance must be rejected by default and accepted with override.
+    legacy_path = Path(__file__).resolve().parent / "results" / "pr-review-2026-12-21-v3" / "summary.json"
+    cand_path = tmp_path / "candidate_summary.json"
+    cand_path.write_text(json.dumps(cand, indent=2) + "\n", encoding="utf-8")
+
+    rc_blocked = comp.main(["--baseline", str(legacy_path), "--candidate", str(cand_path), "--n-boot", "100"])
+    assert rc_blocked == 2
+
+    out_json = tmp_path / "comparison.json"
+    rc_override = comp.main(
+        [
+            "--baseline",
+            str(legacy_path),
+            "--candidate",
+            str(cand_path),
+            "--allow-legacy-baseline",
+            "--n-boot",
+            "100",
+            "--out",
+            str(out_json),
+        ]
+    )
+    assert rc_override == 0
+    written = json.loads(out_json.read_text(encoding="utf-8"))
+    assert written["compatible"] is True
+    assert "allow_legacy_baseline" in written["overrides_applied"]
+    assert "manvi_work_review_pr" in written["arms"]
+
+
+def test_pr_review_bench_baseline_delegates_to_comparator(tmp_path: Path) -> None:
+    bench = _import_harness()
+    base_dir = tmp_path / "baseline"
+    rc = bench.main(
+        [
+            "--mode",
+            "fixture-replay",
+            "--arms",
+            "manvi_work_review_pr",
+            "--repeats",
+            "3",
+            "--n-boot",
+            "100",
+            "--out",
+            str(base_dir),
+        ]
+    )
+    assert rc == 0
+    base_summary_path = base_dir / "summary.json"
+    base_summary = json.loads(base_summary_path.read_text(encoding="utf-8"))
+    assert "provenance" in base_summary
+    assert base_summary["provenance"]["execution_mode"] == "fixture-replay"
+
+    # Compatible inline --baseline succeeds and writes paired_deltas_vs_baseline + baseline_comparison.
+    cand_dir = tmp_path / "candidate"
+    rc_ok = bench.main(
+        [
+            "--mode",
+            "fixture-replay",
+            "--arms",
+            "manvi_work_review_pr",
+            "--repeats",
+            "3",
+            "--n-boot",
+            "100",
+            "--baseline",
+            str(base_summary_path),
+            "--out",
+            str(cand_dir),
+        ]
+    )
+    assert rc_ok == 0
+    cand_summary = json.loads((cand_dir / "summary.json").read_text(encoding="utf-8"))
+    assert cand_summary["baseline_comparison"]["compatible"] is True
+    assert "manvi_work_review_pr" in cand_summary["paired_deltas_vs_baseline"]
+
+    # Legacy baseline without provenance fails closed (exit code 2) unless --allow-legacy-baseline is passed.
+    legacy_summary = dict(base_summary)
+    legacy_summary.pop("provenance", None)
+    legacy_path = tmp_path / "legacy_summary.json"
+    legacy_path.write_text(json.dumps(legacy_summary, indent=2) + "\n", encoding="utf-8")
+
+    rc_fail = bench.main(
+        [
+            "--mode",
+            "fixture-replay",
+            "--arms",
+            "manvi_work_review_pr",
+            "--repeats",
+            "3",
+            "--n-boot",
+            "100",
+            "--baseline",
+            str(legacy_path),
+            "--out",
+            str(tmp_path / "blocked"),
+        ]
+    )
+    assert rc_fail == 2
+
+    rc_allow = bench.main(
+        [
+            "--mode",
+            "fixture-replay",
+            "--arms",
+            "manvi_work_review_pr",
+            "--repeats",
+            "3",
+            "--n-boot",
+            "100",
+            "--baseline",
+            str(legacy_path),
+            "--allow-legacy-baseline",
+            "--out",
+            str(tmp_path / "allowed"),
+        ]
+    )
+    assert rc_allow == 0
+
+
+
 
