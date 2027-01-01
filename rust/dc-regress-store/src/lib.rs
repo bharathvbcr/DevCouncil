@@ -107,7 +107,7 @@ fn deep_walk_tests(
         if engine.cancel().is_cancelled() {
             break;
         }
-        let chunks = || seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS);
+        let chunks = || seeds.chunks(devmap_query::MAX_AFFECTED_TARGETS);
         let found = alone_found_tests.unwrap_or_else(|| {
             chunks().any(|chunk| ask(chunk, depth).is_ok_and(|r| r.tests.total > 0))
         });
@@ -1219,13 +1219,14 @@ impl CodeGraph for StoreGraph<'_> {
         if seeds.is_empty() && changed_rust.is_empty() {
             return (Vec::new(), WalkCompleteness::Complete);
         }
-        // `affected_tests` refuses more than `MAX_NEIGHBOR_TARGETS` targets
-        // outright rather than trimming, so a change touching more symbols
-        // than that is asked in chunks and the answers unioned. Chunking
-        // keeps the answer complete: each chunk is a full walk from its own
-        // seeds, and a test's distance is the shortest any chunk reported.
-        // Trimming to the cap instead would drop tests reachable only from the
-        // seeds that did not fit, with nothing in the report to say so.
+        // `affected_tests` refuses more than `MAX_AFFECTED_TARGETS` targets
+        // outright rather than trimming, so normal batches run in one walk
+        // while changes touching more than `MAX_AFFECTED_TARGETS` symbols are
+        // still asked in chunks and the answers unioned. Chunking keeps the
+        // answer complete: each chunk is a full walk from its own seeds, and a
+        // test's distance is the shortest any chunk reported. Trimming to the
+        // cap instead would drop tests reachable only from the seeds that did
+        // not fit, with nothing in the report to say so.
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, u32> = HashMap::new();
         let mut collector = WalkReasonCollector::default();
@@ -1245,7 +1246,7 @@ impl CodeGraph for StoreGraph<'_> {
             }
         };
 
-        for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
+        for chunk in seeds.chunks(devmap_query::MAX_AFFECTED_TARGETS) {
             let chunk_all_known = chunk.iter().all(|s| self.is_known_call_indexed_symbol(s));
             let report = match preloaded_test_symbols.as_ref() {
                 Some(symbols) => engine.affected_tests_with_symbols(

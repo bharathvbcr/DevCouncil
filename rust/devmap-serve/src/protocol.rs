@@ -2086,10 +2086,10 @@ trace or pass a symbol name, file path, or `file::symbol`"
             min_confidence,
             ..
         } => {
-            if targets.len() > devmap_query::MAX_NEIGHBOR_TARGETS {
+            if targets.len() > devmap_query::MAX_AFFECTED_TARGETS {
                 return Err(format!(
                     "affected accepts at most {} targets, got {}",
-                    devmap_query::MAX_NEIGHBOR_TARGETS,
+                    devmap_query::MAX_AFFECTED_TARGETS,
                     targets.len()
                 ));
             }
@@ -6489,8 +6489,8 @@ mod tests {
                 cursor: None,
             },
         };
-        assert!(validate_request(&affected(devmap_query::MAX_NEIGHBOR_TARGETS)).is_ok());
-        assert!(validate_request(&affected(devmap_query::MAX_NEIGHBOR_TARGETS + 1)).is_err());
+        assert!(validate_request(&affected(devmap_query::MAX_AFFECTED_TARGETS)).is_ok());
+        assert!(validate_request(&affected(devmap_query::MAX_AFFECTED_TARGETS + 1)).is_err());
 
         // An over-long entry buried in the list must not ride in because the
         // first entry was short.
