@@ -449,5 +449,150 @@ fn a_build_whose_root_is_a_regular_file_is_refused_and_writes_nothing() {
     );
 }
 
+/// An oversized import-capable Rust parent (`src/mcp/mod.rs`) skipped at
+/// discovery must fold into `unwired.excluded_coverage_loss` and degrade child
+/// module `src/mcp/threads.rs` below the 0.90 confident tier (to <= 0.75).
+#[test]
+fn an_oversized_rust_parent_degrades_child_module_unwired_confidence() {
+    let root = fixture("oversized-rust-unwired");
+    std::fs::create_dir_all(root.join("src/mcp")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub mod mcp;\n").unwrap();
+    std::fs::write(
+        root.join("src/mcp/threads.rs"),
+        "pub fn tool_definitions() -> usize { 5 }\n",
+    )
+    .unwrap();
+
+    let head =
+        "pub(crate) mod threads;\n\npub fn dispatch() -> usize { threads::tool_definitions() }\n";
+    let pad = format!("// {}\n", "x".repeat(78));
+    let mut mod_body = String::from(head);
+    while mod_body.len() as u64 <= devmap_extract::MAX_SOURCE_BYTES {
+        mod_body.push_str(&pad);
+    }
+    assert!(mod_body.len() as u64 > devmap_extract::MAX_SOURCE_BYTES);
+    std::fs::write(root.join("src/mcp/mod.rs"), mod_body).unwrap();
+
+    let build = json(&root, &["--json", "build", "."]);
+    assert_eq!(build["discovery_refused_files"], 0, "{build}");
+
+    let diag = json(&root, &["--json", "diagnostics"]);
+    let loss = diag["unwired"]["excluded_coverage_loss"]
+        .as_u64()
+        .expect("unwired.excluded_coverage_loss");
+    assert!(
+        loss >= 1,
+        "oversized src/mcp/mod.rs must increment unwired.excluded_coverage_loss: {diag}"
+    );
+    let threads = diag["unwired"]["candidates"]
+        .as_array()
+        .expect("unwired.candidates")
+        .iter()
+        .find(|c| c["path"] == "src/mcp/threads.rs")
+        .unwrap_or_else(|| panic!("expected src/mcp/threads.rs in unwired candidates: {diag}"));
+    let conf = threads["confidence"].as_f64().expect("confidence");
+    assert!(
+        conf <= 0.75 + 1e-6,
+        "child module confidence must degrade to <= 0.75 when parent is over-limit, got {conf}: {diag}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A discovery-refused (unreadable) file must also increment
+/// `unwired.excluded_coverage_loss` and degrade candidate confidence to <= 0.75.
+#[test]
+#[cfg(unix)]
+fn a_refused_file_degrades_unwired_confidence_in_diagnostics() {
+    let root = fixture("refused-unwired");
+    if !write_unreadable_caller(&root) {
+        return;
+    }
+
+    let _build = json(&root, &["--json", "build", "."]);
+    let diag = json(&root, &["--json", "diagnostics"]);
+    let loss = diag["unwired"]["excluded_coverage_loss"]
+        .as_u64()
+        .expect("unwired.excluded_coverage_loss");
+    assert!(
+        loss >= 1,
+        "discovery-refused app.py must increment unwired.excluded_coverage_loss: {diag}"
+    );
+    let lib = diag["unwired"]["candidates"]
+        .as_array()
+        .expect("unwired.candidates")
+        .iter()
+        .find(|c| c["path"] == "lib.py")
+        .unwrap_or_else(|| panic!("expected lib.py in unwired candidates: {diag}"));
+    let conf = lib["confidence"].as_f64().expect("confidence");
+    assert!(
+        conf <= 0.75 + 1e-6,
+        "lib.py confidence must degrade to <= 0.75 when caller is refused, got {conf}: {diag}"
+    );
+
+    make_readable(&root.join("app.py"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Oversized non-code blobs (JSON) or vendored bundles cannot hold production
+/// imports and must not increment `unwired.excluded_coverage_loss` or degrade
+/// genuine unwired findings below 0.90.
+#[test]
+fn oversized_non_code_and_vendored_files_do_not_degrade_unwired_confidence() {
+    let root = fixture("oversized-non-import");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("vendor")).unwrap();
+    std::fs::write(
+        root.join("src/orphan.py"),
+        "def unused_helper():\n    return 1\n",
+    )
+    .unwrap();
+
+    let mut big_json = String::from("{\"data\":\"");
+    while big_json.len() as u64 <= devmap_extract::MAX_SOURCE_BYTES {
+        big_json.push_str(&"a".repeat(1024));
+    }
+    big_json.push_str("\"}\n");
+    std::fs::write(root.join("big.json"), big_json).unwrap();
+
+    let mut big_vendor = String::from("// vendored bundle\n");
+    while big_vendor.len() as u64 <= devmap_extract::MAX_SOURCE_BYTES {
+        big_vendor.push_str(&format!("// {}\n", "v".repeat(78)));
+    }
+    std::fs::write(root.join("vendor/bundle.js"), big_vendor).unwrap();
+
+    let _build = json(&root, &["--json", "build", "."]);
+    let diag = json(&root, &["--json", "diagnostics"]);
+    assert_eq!(
+        diag["unwired"]["excluded_coverage_loss"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "non-code and vendored oversized files must not increment unwired.excluded_coverage_loss: {diag}"
+    );
+    assert_eq!(
+        diag["dead"]["unwired_excluded"]["excluded_coverage_loss"], 0,
+        "non-code and vendored oversized files must not increment dead.unwired_excluded.excluded_coverage_loss: {diag}"
+    );
+    let orphan = diag["unwired"]["candidates"]
+        .as_array()
+        .expect("unwired.candidates")
+        .iter()
+        .find(|c| c["path"] == "src/orphan.py")
+        .unwrap_or_else(|| panic!("expected src/orphan.py in unwired candidates: {diag}"));
+    let conf = orphan["confidence"].as_f64().expect("confidence");
+    assert!(
+        (conf - 0.90).abs() < 1e-6,
+        "genuine unwired confidence must remain 0.90, got {conf}: {diag}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[cfg(unix)]
 include!("../../testsupport/restriction.rs");

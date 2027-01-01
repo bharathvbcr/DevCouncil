@@ -1091,7 +1091,11 @@ fn code_graph_document<'a>(
         }));
     }
 
-    let unwired = devmap_analyze::unwired_candidates(extractions, edges);
+    let unwired = devmap_analyze::unwired_candidates_with_coverage_loss(
+        extractions,
+        edges,
+        analysis.discovery_unwired_coverage_loss(),
+    );
     let unwired_detailed = unwired.resolved_candidates();
     provenance.unwired_excluded_coverage_loss = unwired.excluded_coverage_loss;
     provenance.unwired_excluded_import_blind = unwired.excluded_import_blind;

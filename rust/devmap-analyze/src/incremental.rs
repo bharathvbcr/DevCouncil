@@ -1298,6 +1298,7 @@ pub fn analyze_incremental_view<R: ResolutionView>(
     if !matches!(input.prev_analysis.status, AnalysisStatus::Ok)
         || input.discovery.charged() > 0
         || input.discovery.charged_over_limit().next().is_some()
+        || input.discovery.unwired_coverage_loss() > 0
     {
         return fallback_full(
             &input,

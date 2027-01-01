@@ -622,6 +622,30 @@ impl DiscoveryCoverage {
         })
     }
 
+    /// The over-limit files that can hide an import edge, with their language.
+    ///
+    /// Mirrors [`Self::charged_over_limit`] for file-level unwiredness: filters
+    /// to languages supporting `Capability::Imports` and skips vendored paths,
+    /// so oversized non-code blobs or vendored bundles never degrade unwired
+    /// findings.
+    pub fn charged_over_limit_imports(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.over_limit.iter().filter_map(|file| {
+            let language = devmap_extract::detect_language(std::path::Path::new(&file.path));
+            let imports = devmap_extract::languages::capabilities_for_language(language)
+                .contains(Capability::Imports);
+            (imports && !devmap_extract::wiring::is_vendored_path(&file.path))
+                .then_some((file.path.as_str(), language))
+        })
+    }
+
+    /// Discovery-level coverage loss relevant to unwired-file scanning:
+    /// discovery-refused files plus non-vendored import-capable over-limit
+    /// files.
+    pub fn unwired_coverage_loss(&self) -> usize {
+        self.charged()
+            .saturating_add(self.charged_over_limit_imports().count())
+    }
+
     /// The measurement, or `None` when none was taken. Persisted verbatim so a
     /// later generation can tell "measured, nothing refused" from "never
     /// measured" instead of rounding both to zero.

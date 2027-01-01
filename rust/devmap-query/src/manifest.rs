@@ -1244,7 +1244,11 @@ fn consumer_manifest_json(
         serde_json::json!({})
     };
 
-    let all_unwired = devmap_analyze::unwired_candidates(extractions, edges);
+    let all_unwired = devmap_analyze::unwired_candidates_with_coverage_loss(
+        extractions,
+        edges,
+        analysis.discovery_unwired_coverage_loss(),
+    );
     let unwired_excluded = all_unwired.excluded_coverage_loss;
     let unwired_excluded_import_blind = all_unwired.excluded_import_blind;
     let unwired_excluded_not_code = all_unwired.excluded_not_code;
