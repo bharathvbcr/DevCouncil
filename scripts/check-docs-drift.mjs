@@ -78,7 +78,7 @@ export function countMcpTools(repoRoot = DEFAULT_REPO_ROOT) {
  */
 export function countCoreMcpTools(repoRoot = DEFAULT_REPO_ROOT) {
   const file = path.join(repoRoot, "protocols", "devmap", "tools.v1.json");
-  const { tools } = JSON.parse(fs.readFileSync(file, "utf8"));
+  const { tools } = JSON.parse(readFileSync(file, "utf8"));
   const core = tools.filter((/** @type {{ profiles?: string[] }} */ t) => t.profiles?.includes("core"));
   if (core.length === 0) throw new Error(`${file}: no tool is in the "core" profile`);
   return core.length;

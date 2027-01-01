@@ -7,6 +7,7 @@ import {
   DEFAULT_REPO_ROOT,
   checkDocsDrift,
   checkDocumentClaims,
+  countCoreMcpTools,
   countMcpTools,
   findBrokenLocalLinksInDoc,
   readSchemaVersions,
@@ -139,5 +140,13 @@ describe("check-docs-drift", () => {
       failures.some((f) => f.includes("docs/parity/devmap.json") && f.includes("schema")),
       `expected store schema drift failure, got: ${failures.join("; ")}`,
     );
+  });
+
+  it("counts the tools served by default as the generated reference does", () => {
+    const reference = readFileSync(path.join(DEFAULT_REPO_ROOT, "docs", "cli-reference.md"), "utf8");
+    const counts = /\*\*(\d+)\*\* tools total; \*\*(\d+)\*\* in `DEVMAP_MCP_TOOLS=core`/.exec(reference);
+    assert.ok(counts, "docs/cli-reference.md names both counts");
+    assert.equal(countMcpTools(DEFAULT_REPO_ROOT), Number(counts[1]));
+    assert.equal(countCoreMcpTools(DEFAULT_REPO_ROOT), Number(counts[2]));
   });
 });
