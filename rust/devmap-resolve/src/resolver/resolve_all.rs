@@ -336,7 +336,12 @@ use devmap_extract::par_try_map_largest_first;
 /// or poisoned type is read by its file, scope and name instead of by one string
 /// joined from them, so the dependency buckets recorded for those tables name
 /// something else.
-pub const RESOLUTION_REUSE_EPOCH: &str = "53";
+/// 54 extends Go build-variant resolution to package-level `const`/`var`
+/// (`SymbolKind::Variable`) declarations and emits `References` dispatch edges
+/// for bare Go `ReferenceKind::Name` references that fall back to
+/// `go_build_variants`, so stored Go reference edges and dead verdicts are
+/// stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "54";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -5034,6 +5039,44 @@ impl Resolver {
             ) {
                 edges.push(edge);
                 continue;
+            }
+            if family == LangFamily::Go
+                && reference.kind == ReferenceKind::Name
+                && reference.receiver_expr.is_none()
+            {
+                if let Some(variants) = self.go_build_variants(
+                    &Self::parent_dir(&ext.file_path),
+                    self.go_package_by_file.get(&ext.file_path),
+                    &reference.name,
+                    ext.file_path.ends_with("_test.go"),
+                ) {
+                    if let Resolution::Dispatch {
+                        candidates,
+                        via_symbol,
+                        ..
+                    } = variants.as_ref()
+                    {
+                        if candidates.len() <= DISPATCH_FANOUT_CAP {
+                            let source_symbol = reference
+                                .enclosing_symbol
+                                .clone()
+                                .unwrap_or_else(|| ext.file_path.clone());
+                            let via = via_symbol.rsplit("::").next().unwrap_or(via_symbol);
+                            for (target_f, target_sym) in candidates.iter() {
+                                edges.push(ResolvedEdge::resolved(
+                                    ext.file_path.clone(),
+                                    target_f.clone(),
+                                    source_symbol.clone(),
+                                    self.qualified_for(target_f, target_sym),
+                                    EdgeKind::References,
+                                    Arc::clone(&variants),
+                                    Some(format!("via {via}")),
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
             // A Java package-prefix segment of a written type (`p` of `p.Repo`,
             // `java`/`util` of `java.util.Map`) names no declaration, so

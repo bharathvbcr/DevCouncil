@@ -296,3 +296,65 @@ fn a_call_from_inside_a_variant_stays_on_its_own_variant() {
         ["proc/procgroup_unix.go"]
     );
 }
+
+fn references_from<'a>(result: &'a ResolutionResult, caller: &str) -> Vec<&'a ResolvedEdge> {
+    result
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.edge_kind == EdgeKind::References
+                && edge.source_symbol.rsplit("::").next() == Some(caller)
+        })
+        .collect()
+}
+
+/// A bare name reference to a build-variant `const` (or `var`) from a shared
+/// package file reaches every build variant via `EdgeKind::References`.
+#[test]
+fn a_bare_name_reference_to_build_variant_const_reaches_every_variant() {
+    let unix = "//go:build unix\n\npackage safefile\n\nconst noFollowFlags = 1\n";
+    let win = "//go:build windows\n\npackage safefile\n\nconst noFollowFlags = 0\n";
+    let shared = "package safefile\n\nfunc Open(flag int) int { return flag | noFollowFlags }\n";
+    let result = resolve(&[
+        ("safefile/platform_unix.go", unix),
+        ("safefile/platform_windows.go", win),
+        ("safefile/safefile.go", shared),
+    ]);
+    let edges = references_from(&result, "Open");
+    assert_eq!(
+        targets(&edges),
+        ["safefile/platform_unix.go", "safefile/platform_windows.go"],
+        "one References edge per build variant const: {edges:?}"
+    );
+    for edge in &edges {
+        assert_eq!(
+            edge.resolution.as_ref().unwrap().kind(),
+            ResolutionKind::Dispatch
+        );
+        assert_eq!(edge.confidence, ResolutionKind::Dispatch.confidence());
+        let details = edge.details.as_deref().unwrap_or("");
+        assert!(
+            details.contains("build variants") && details.contains("noFollowFlags"),
+            "the edge must say why it fans out: {details:?}"
+        );
+    }
+}
+
+/// A constrained `const` beside an unconstrained `const` is not a variant set
+/// and must receive no build-variant reference edges.
+#[test]
+fn a_constrained_const_beside_an_unconstrained_const_is_not_a_variant_set() {
+    let unix = "//go:build unix\n\npackage safefile\n\nconst noFollowFlags = 1\n";
+    let plain = "package safefile\n\nconst noFollowFlags = 0\n";
+    let shared = "package safefile\n\nfunc Open(flag int) int { return flag | noFollowFlags }\n";
+    let result = resolve(&[
+        ("safefile/platform_unix.go", unix),
+        ("safefile/plain.go", plain),
+        ("safefile/safefile.go", shared),
+    ]);
+    assert!(
+        references_from(&result, "Open").is_empty(),
+        "unconstrained + constrained consts must not form a variant set: {:?}",
+        references_from(&result, "Open")
+    );
+}

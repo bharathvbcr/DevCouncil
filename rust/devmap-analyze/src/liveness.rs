@@ -375,8 +375,16 @@ fn go_exported_interface_specs(extractions: &[Extraction]) -> HashMap<(&str, usi
 /// keeps this honest. Two unconstrained files declaring one name is not a build
 /// variant — it is a package that does not compile, or an extraction bug, and
 /// either way it is not evidence that the symbol is alive.
-fn go_build_variant_identities(extractions: &[Extraction]) -> HashSet<(&str, &str, String)> {
-    let mut seen: HashMap<(&str, &str, String), GoVariantDeclarations<'_>> = HashMap::new();
+type GoBuildVariantKey<'a> = (&'a str, &'a str, String);
+type GoBuildVariantEntry<'a> = (&'a str, &'a ExtractedSymbol);
+
+fn go_build_variant_identities<'a>(
+    extractions: &'a [Extraction],
+) -> HashMap<GoBuildVariantKey<'a>, Vec<GoBuildVariantEntry<'a>>> {
+    let mut seen: HashMap<
+        GoBuildVariantKey<'a>,
+        (GoVariantDeclarations<'a>, Vec<GoBuildVariantEntry<'a>>),
+    > = HashMap::new();
     for ext in extractions {
         let Some((dir, package)) = go_package_key(ext) else {
             continue;
@@ -392,14 +400,14 @@ fn go_build_variant_identities(extractions: &[Extraction]) -> HashSet<(&str, &st
             if !in_this_file.insert(identity.clone()) {
                 continue;
             }
-            seen.entry((dir, package, identity))
-                .or_default()
-                .declare(&ext.file_path, ext.go_build_constrained);
+            let (declared, entries) = seen.entry((dir, package, identity)).or_default();
+            declared.declare(&ext.file_path, ext.go_build_constrained);
+            entries.push((&ext.file_path, sym));
         }
     }
     seen.into_iter()
-        .filter(|(_, declared)| declared.are_variants())
-        .map(|(key, _)| key)
+        .filter(|(_, (declared, _))| declared.are_variants())
+        .map(|(key, (_, entries))| (key, entries))
         .collect()
 }
 
@@ -4596,36 +4604,43 @@ fn symbol_exemption_index<'a, R: ResolutionView>(
                         .filter(|parent| exported_owners.contains(parent))
                         .map(|_| "Member of an exported type — public interface".to_string())
                 })
-                // A spurious ambiguity, not a real one: the candidates the
-                // resolver could not choose between are one identity compiled
-                // for different platforms, so the call reached whichever one
-                // this build selected.
+                // A spurious ambiguity or sibling-only reachability: the
+                // declarations are one identity compiled for different
+                // platforms, so an ambiguous call or a live sibling variant in
+                // another build-constrained file means this platform's variant
+                // is part of a live variant set.
                 //
-                // Gated on `is_ambiguously_called` deliberately. If *nothing*
-                // calls the identity it is dead in every variant, and the
-                // confident branch must keep saying so — a build constraint
-                // explains an ambiguity, never an absence of callers.
+                // Gated on `is_ambiguously_called` or a live sibling variant in
+                // `called` deliberately. If *nothing* calls or references any
+                // variant of the identity it is dead on every platform, and the
+                // confident branch must keep saying so.
                 .or_else(|| {
-                    (is_ambiguously_called
-                        && go_package_key(ext)
-                            .map(|(dir, package)| {
-                                go_build_variants.contains(&(dir, package, identity.clone()))
-                            })
-                            .unwrap_or(false))
-                    .then(|| GO_BUILD_VARIANT_REASON.to_string())
+                    go_package_key(ext)
+                        .and_then(|(dir, package)| {
+                            go_build_variants.get(&(dir, package, identity.clone()))
+                        })
+                        .is_some_and(|variants| {
+                            is_ambiguously_called
+                                || variants.iter().any(|(file, variant_sym)| {
+                                    *file != ext.file_path.as_str()
+                                        && called.has_symbol(file, variant_sym)
+                                })
+                        })
+                        .then(|| GO_BUILD_VARIANT_REASON.to_string())
                 })
-                // A Go function used as a value rather than called. Appended
-                // last, so no reason string above it changes: the arms are
-                // machine tokens in the tests that pin them.
+                // A Go function or value (`const`/`var`) used as a value rather
+                // than called. Appended last, so no reason string above it
+                // changes: the arms are machine tokens in the tests that pin
+                // them.
                 //
-                // `SymbolKind::Function` only. A method is reported under
-                // `Type.Method`, so matching a bare mention against it would mean
-                // deliberately stripping the type — and that over-exempts every
-                // same-named method of every type in the package. The
-                // `identity == name` check says the same thing structurally for
-                // any other nested shape.
+                // `SymbolKind::Function | SymbolKind::Variable` only. A method
+                // is reported under `Type.Method`, so matching a bare mention
+                // against it would mean deliberately stripping the type — and
+                // that over-exempts every same-named method of every type in
+                // the package. The `identity == name` check says the same thing
+                // structurally for any other nested shape.
                 .or_else(|| {
-                    (sym.kind == SymbolKind::Function
+                    (matches!(sym.kind, SymbolKind::Function | SymbolKind::Variable)
                         && identity == sym.name
                         && go_package_key(ext)
                             .and_then(|(dir, package)| {
