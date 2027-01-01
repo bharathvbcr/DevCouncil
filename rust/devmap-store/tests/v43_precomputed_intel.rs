@@ -68,7 +68,7 @@ fn run_pipeline(
 
 #[test]
 fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 49);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 50);
     assert!(SCHEMA_READER_FLOORS.contains(&(44, 30)));
 
     let dir = tmp_dir("populate");
@@ -92,7 +92,7 @@ fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 49);
+    assert_eq!(user_ver, 50);
 
     let reader_floor: i32 = conn
         .query_row(
@@ -248,13 +248,13 @@ fn v42_store_migrates_cleanly_to_v43() {
         )
         .unwrap();
     }
-    // Re-open as writer: migrates v43 -> ... -> v49 cleanly.
+    // Re-open as writer: migrates v43 -> ... -> v50 cleanly.
     let _store = Store::open(&db).unwrap();
     let conn = Connection::open(&db).unwrap();
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 49);
+    assert_eq!(user_ver, 50);
     for (kind, name) in [
         ("table", "generation_intel_meta"),
         ("table", "god_node_lists"),

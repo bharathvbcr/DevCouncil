@@ -238,7 +238,7 @@ fn reduce_to_v28(db: &Path) {
 #[test]
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 49);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 50);
     assert!(SCHEMA_READER_FLOORS.contains(&(29, 29)));
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),

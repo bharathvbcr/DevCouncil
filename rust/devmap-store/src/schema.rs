@@ -2838,7 +2838,7 @@ ALTER TABLE payload_nodes ADD COLUMN is_test_scoped INTEGER NOT NULL DEFAULT 0;
 /// into views. Excluded from index replay alongside [`RELATIONS_MOVED_BY_V47`].
 pub const RELATIONS_MOVED_BY_V49: &[&str] = &["generation_god_nodes"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 49;
+pub const CURRENT_SCHEMA_VERSION: i32 = 50;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2877,10 +2877,14 @@ pub const SKIPPED_SCHEMA_VERSIONS: &[i32] = &[46];
 ///   too: it empties `generation_scoped_attribution_buckets`, which a v43 to
 ///   v47 reader takes for a store that never had buckets. It then answers by
 ///   name alone and leaves out caveats it would have given, without an error.
+///   v50 is this as well: it omits `dead_symbols` from `generations.analysis_json`
+///   and hydrates it from `generation_dead_symbols`, which older v48 and v49
+///   readers cannot deserialize because `AnalysisSummary::dead_symbols` lacked
+///   `#[serde(default)]`.
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 48;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 50;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2910,6 +2914,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (47, 30),
     (48, 48),
     (49, 48),
+    (50, 50),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].

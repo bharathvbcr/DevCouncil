@@ -1780,10 +1780,21 @@ fn an_analysis_that_is_not_text_does_not_stop_the_stamp() {
 fn fts_watermark_refresh_summarises_only_a_document_the_excerpt_can_cut() {
     let first = r#""status":{"Partial":{"reason":"first"}}"#;
     for (label, order, kept) in [
+        ("written_v50", vec!["communities", "status"], true),
         (
-            "written",
+            "written_legacy",
             vec!["dead_symbols", "communities", "status"],
             true,
+        ),
+        (
+            "before status v50",
+            vec!["communities", "unwired", "status"],
+            false,
+        ),
+        (
+            "dead_symbols after status",
+            vec!["communities", "status", "dead_symbols"],
+            false,
         ),
         (
             "before status",
@@ -1844,6 +1855,7 @@ fn fts_watermark_refresh_summarises_only_a_document_the_excerpt_can_cut() {
             .chain(rest)
             .map(|key| match document.get(key) {
                 Some(value) => format!("\"{key}\":{value}"),
+                None if key == "dead_symbols" => r#""dead_symbols":[]"#.to_string(),
                 None => key.to_string(),
             })
             .collect();

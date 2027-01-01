@@ -31,8 +31,9 @@ pub(super) fn analysis_excerpt(status_json: &str, head: &[u8], tail: &[u8]) -> O
             .windows(needle.len())
             .position(|window| window == needle)
     };
-    // Up to and including the comma before the first array.
-    let cut = find(head, b"\"dead_symbols\":[")?;
+    // Up to and including the comma before the first array (`dead_symbols` on
+    // legacy rows, `communities` from schema 50 onward).
+    let cut = find(head, b"\"dead_symbols\":[").or_else(|| find(head, b"\"communities\":["))?;
     let head = std::str::from_utf8(&head[..cut]).ok()?;
     if !head.starts_with('{') || head[1..].contains(['{', '[', '\\']) || !head.ends_with(',') {
         return None;
@@ -4194,6 +4195,44 @@ impl Store {
             }
         }
         Ok(Some(false))
+    }
+
+    /// Every dead-symbol row of a generation in its original analyzer ordinal
+    /// order, exempt ones included.
+    ///
+    /// Used by [`Store::latest_analysis`] to hydrate `AnalysisSummary::dead_symbols`
+    /// from the normalized `generation_dead_symbols` view when `dead_symbols` is
+    /// omitted from `generations.analysis_json` (schema 50+).
+    pub(super) fn dead_symbols_by_ordinal_in(
+        snapshot: &Connection,
+        gen: u32,
+    ) -> Result<Vec<DeadSymbolReport>> {
+        let mut stmt = snapshot.prepare(
+            "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
+                    evidence_sites, evidence_path, evidence_byte,
+                    test_reachability, test_caller_count
+             FROM generation_dead_symbols
+             WHERE generation_id = ?1
+             ORDER BY ordinal",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            let reach: Option<String> = row.get(8)?;
+            let callers: Option<i64> = row.get(9)?;
+            Ok(DeadSymbolReport {
+                symbol_name: row.get(0)?,
+                file_path: row.get(1)?,
+                confidence: row.get(2)?,
+                is_exempt: row.get::<_, i64>(3)? != 0,
+                exemption_reason: row.get(4)?,
+                evidence: dead_evidence_from(row, 5)?,
+                delta_status: None,
+                test_reachability: reach
+                    .as_deref()
+                    .and_then(devmap_analyze::TestReachability::from_str_opt),
+                test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
+            })
+        })?;
+        rows.collect()
     }
 
     /// Every dead-symbol row of a generation, exempt ones included.

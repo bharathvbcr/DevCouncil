@@ -149,6 +149,11 @@ fn answers(db: &Path) -> Answers {
 /// analysis document.
 fn reduce_to_v47(db: &Path) {
     let held: Vec<(u32, Buckets)> = answers(db).buckets;
+    let dead_json = {
+        let store = Store::open(db).unwrap();
+        let analysis = store.latest_analysis().unwrap().unwrap();
+        serde_json::to_string(&analysis.dead_symbols).unwrap()
+    };
     let conn = Connection::open(db).unwrap();
     conn.execute_batch(v45_shape::REDUCE_V48_TO_V47).unwrap();
     let mut insert = conn
@@ -171,13 +176,12 @@ fn reduce_to_v47(db: &Path) {
                 .unwrap();
         }
     }
-    conn.execute_batch(
-        "UPDATE generations SET analysis_json = json_set(analysis_json, '$.dead_symbols',
-             json((SELECT json_extract(analysis_json, '$.dead_symbols') FROM generations
-                    ORDER BY id DESC LIMIT 1)));
-         COMMIT;",
+    conn.execute(
+        "UPDATE generations SET analysis_json = json_set(analysis_json, '$.dead_symbols', json(?1))",
+        params![dead_json],
     )
     .unwrap();
+    conn.execute_batch("COMMIT;").unwrap();
     assert_eq!(version(db), 47);
 }
 
@@ -213,8 +217,8 @@ fn a_v47_store_migrates_to_the_store_a_fresh_build_writes() {
             &conn,
             "SELECT id, json_type(analysis_json, '$.dead_symbols') IS NULL FROM generations"
         ),
-        ["Integer(1)|Integer(1)", "Integer(2)|Integer(0)"],
-        "only the newest document keeps the list"
+        ["Integer(1)|Integer(1)", "Integer(2)|Integer(1)"],
+        "schema 50 strips dead_symbols from every generation including the newest"
     );
     drop(conn);
 
@@ -613,5 +617,174 @@ fn a_generation_with_an_unreadable_bucket_migrates_without_buckets() {
     let store = Store::open(&db).unwrap();
     assert!(store.scoped_attribution_index(1).unwrap().is_none());
     assert_eq!(buckets(&store, 2), second);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Schema 50 omits `dead_symbols` from `generations.analysis_json` for every
+/// generation (including the latest), hydrates `latest_analysis().dead_symbols`
+/// in ordinal order from `generation_dead_symbols`, handles empty dead-symbol
+/// generations, preserves legacy inline `dead_symbols` when present, and strips
+/// existing schema 49 rows on upgrade.
+#[test]
+fn v50_omits_dead_symbols_from_analysis_json_and_hydrates_latest_analysis_with_parity() {
+    let dir = scratch("v50-dead-parity");
+    let db = dir.join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    // 1. Fresh schema 50 build with dead symbols: `analysis_json` must omit
+    //    `$.dead_symbols` even for the latest generation.
+    let files = tree(6, 3, 5);
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&files);
+    let resolution = resolver.resolve_all(&files).unwrap();
+    let original_analysis = analyze(&files, &resolution);
+    assert!(
+        !original_analysis.dead_symbols.is_empty(),
+        "fixture must produce dead symbols"
+    );
+    let gen_id = store
+        .save_generation(&files, &resolution, &original_analysis)
+        .unwrap();
+
+    let conn = Connection::open(&db).unwrap();
+    let dead_type: Option<String> = conn
+        .query_row(
+            "SELECT json_type(analysis_json, '$.dead_symbols') FROM generations WHERE id = ?1",
+            params![gen_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        dead_type.is_none(),
+        "latest generation analysis_json must omit $.dead_symbols, got {dead_type:?}"
+    );
+
+    // 2. `latest_analysis().dead_symbols` preserves original analyzer ordinal
+    //    order and matches `latest_dead_symbols()` as a multiset.
+    let hydrated = store.latest_analysis().unwrap().unwrap();
+    assert_eq!(
+        hydrated.dead_symbols.len(),
+        original_analysis.dead_symbols.len()
+    );
+    let key = |d: &devmap_analyze::DeadSymbolReport| {
+        (
+            d.file_path.clone(),
+            d.symbol_name.clone(),
+            (d.confidence * 1000.0).round() as i64,
+            d.is_exempt,
+            d.exemption_reason.clone(),
+            d.evidence
+                .as_ref()
+                .map(|e| (e.sites, e.first_path.clone(), e.first_byte)),
+            d.test_reachability.map(|r| r.as_str().to_string()),
+            d.test_caller_count,
+        )
+    };
+    let original_order: Vec<_> = original_analysis.dead_symbols.iter().map(key).collect();
+    let hydrated_order: Vec<_> = hydrated.dead_symbols.iter().map(key).collect();
+    assert_eq!(
+        hydrated_order, original_order,
+        "hydrated dead_symbols must preserve original analyzer ordinal order"
+    );
+
+    let mut from_analysis = hydrated_order.clone();
+    let mut from_table: Vec<_> = store
+        .latest_dead_symbols()
+        .unwrap()
+        .iter()
+        .map(key)
+        .collect();
+    from_analysis.sort();
+    from_table.sort();
+    assert_eq!(
+        from_analysis, from_table,
+        "latest_analysis().dead_symbols must match latest_dead_symbols()"
+    );
+
+    // 3. Schema 49 store with inline `dead_symbols` upgrades to schema 50,
+    //    reclaiming `$.dead_symbols` while preserving `latest_analysis()`.
+    let v49_db = dir.join("v49.sqlite");
+    fs::copy(&db, &v49_db).unwrap();
+    {
+        let v49_conn = Connection::open(&v49_db).unwrap();
+        let inline_json = serde_json::to_string(&original_analysis.dead_symbols).unwrap();
+        v49_conn
+            .execute(
+                "UPDATE generations SET analysis_json = json_set(analysis_json, '$.dead_symbols', json(?1))",
+                params![inline_json],
+            )
+            .unwrap();
+        v49_conn
+            .execute_batch(
+                "UPDATE reader_compat SET min_reader_schema = 48;
+                 PRAGMA user_version = 49;",
+            )
+            .unwrap();
+    }
+    {
+        let upgraded = Store::open(&v49_db).unwrap();
+        assert_eq!(version(&v49_db), CURRENT_SCHEMA_VERSION);
+        let v49_conn = Connection::open(&v49_db).unwrap();
+        let after_type: Option<String> = v49_conn
+            .query_row(
+                "SELECT json_type(analysis_json, '$.dead_symbols') FROM generations WHERE id = ?1",
+                params![gen_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            after_type.is_none(),
+            "migrate_to_v50 must strip $.dead_symbols from latest generation"
+        );
+        let floor: i32 = v49_conn
+            .query_row("SELECT min_reader_schema FROM reader_compat", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(floor, 50);
+        let upgraded_order: Vec<_> = upgraded
+            .latest_analysis()
+            .unwrap()
+            .unwrap()
+            .dead_symbols
+            .iter()
+            .map(key)
+            .collect();
+        assert_eq!(upgraded_order, original_order);
+    }
+
+    // 4. Legacy inline `dead_symbols` in `analysis_json` is preserved when present.
+    {
+        let legacy_db = dir.join("legacy-inline.sqlite");
+        fs::copy(&db, &legacy_db).unwrap();
+        let legacy_conn = Connection::open(&legacy_db).unwrap();
+        let inline_one = vec![original_analysis.dead_symbols[0].clone()];
+        let inline_json = serde_json::to_string(&inline_one).unwrap();
+        legacy_conn
+            .execute(
+                "UPDATE generations SET analysis_json = json_set(analysis_json, '$.dead_symbols', json(?1))
+                  WHERE id = ?2",
+                params![inline_json, gen_id],
+            )
+            .unwrap();
+        drop(legacy_conn);
+        let ro = Store::open_read_only(&legacy_db).unwrap();
+        let read_back = ro.latest_analysis().unwrap().unwrap();
+        assert_eq!(read_back.dead_symbols.len(), 1);
+        assert_eq!(key(&read_back.dead_symbols[0]), original_order[0]);
+    }
+
+    // 5. Zero-dead-symbol generation (no `dead_lists` row) hydrates an empty Vec.
+    let empty_gen = commit(&store, &[]);
+    assert_eq!(
+        count(
+            &conn,
+            &format!("SELECT COUNT(*) FROM dead_lists WHERE generation_id = {empty_gen}")
+        ),
+        0
+    );
+    let empty_analysis = store.latest_analysis().unwrap().unwrap();
+    assert!(empty_analysis.dead_symbols.is_empty());
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -62,8 +62,8 @@ fn pipeline(
 
 #[test]
 fn unchanged_incremental_build_shares_god_node_list_and_prunes_cleanly() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 49);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 48);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 50);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 50);
 
     let dir = scratch("carry-forward");
     let db = dir.join("devmap.sqlite");
@@ -321,13 +321,13 @@ fn v48_migrates_to_v49_with_exact_rank_and_view_parity() {
         .unwrap();
     }
 
-    // Re-open as writer: runs v48 -> v49 migration.
+    // Re-open as writer: runs v48 -> v49 -> v50 migration.
     let store = Store::open(&db).unwrap();
     let conn = Connection::open(&db).unwrap();
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 49);
+    assert_eq!(user_ver, 50);
     let floor: i32 = conn
         .query_row(
             "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
@@ -335,7 +335,7 @@ fn v48_migrates_to_v49_with_exact_rank_and_view_parity() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(floor, 48);
+    assert_eq!(floor, 50);
 
     let (migrated_all, migrated_all_total) =
         store.precomputed_god_nodes(gen1, None, None, true).unwrap();
