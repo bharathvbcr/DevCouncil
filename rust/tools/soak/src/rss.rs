@@ -282,22 +282,28 @@ mod tests {
     /// commands here end 5 ms apart across one interval: a poll adds at least
     /// 0 + 5 + 10 + 15 ms over the four, whatever the machine. Each is compared
     /// with the same command timed by a plain blocking wait, because starting a
-    /// process alone can take over 15 ms on a loaded CI machine. Min-of-N,
-    /// because one run can land on a loaded scheduler slice.
+    /// process alone can take over 15 ms on a loaded CI machine. The two take
+    /// turns and their medians are compared, so that load falls on both alike.
+    /// The fastest run of each says less: a poll that happens to be in step
+    /// with one run of many adds nothing to it.
     #[cfg(unix)]
     #[test]
     fn wall_time_is_not_rounded_up_to_the_poll_interval() {
         let flag = time_flag().expect("/usr/bin/time with -l or -v is required by the soak");
         let log = std::env::temp_dir().join(format!("soak-rss-wall-{}.log", std::process::id()));
         let sleep = Path::new("/bin/sleep");
-        let added: Vec<Duration> = ["0.005", "0.010", "0.015", "0.020"]
+        let median = |mut runs: Vec<Duration>| {
+            runs.sort_unstable();
+            runs[runs.len() / 2].as_secs_f64() * 1000.0
+        };
+        let added: Vec<f64> = ["0.005", "0.010", "0.015", "0.020"]
             .iter()
             .map(|seconds| {
-                let mut measured = Duration::MAX;
-                let mut plain = Duration::MAX;
-                for _ in 0..15 {
+                let mut measured = Vec::new();
+                let mut plain = Vec::new();
+                for _ in 0..25 {
                     let run = measure_timed(flag, &log, sleep, &[seconds]).expect("measured");
-                    measured = measured.min(run.wall);
+                    measured.push(run.wall);
                     let started = Instant::now();
                     let status = Command::new(TIME)
                         .arg(flag)
@@ -308,16 +314,16 @@ mod tests {
                         .stderr(File::create(&log).expect("log"))
                         .status()
                         .expect("ran");
-                    plain = plain.min(started.elapsed());
+                    plain.push(started.elapsed());
                     assert!(status.success());
                 }
-                measured.saturating_sub(plain)
+                median(measured) - median(plain)
             })
             .collect();
-        let total: Duration = added.iter().sum();
+        let total: f64 = added.iter().sum();
         assert!(
-            total < Duration::from_millis(20),
-            "measuring added {total:?} over four commands: {added:?}"
+            total < 20.0,
+            "measuring added {total:.1} ms over four commands: {added:.1?}"
         );
         let _ = std::fs::remove_file(&log);
     }

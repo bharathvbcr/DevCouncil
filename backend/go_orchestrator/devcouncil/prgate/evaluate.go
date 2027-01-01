@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -1074,11 +1076,80 @@ func redactBlast(q BlastQualification) BlastQualification {
 	return q
 }
 
-var pathInText = lazyRegexp("[^\\s,;'\"`]+")
+var (
+	quotedInText = lazyRegexp(`"(?:[^"\\]|\\.)*"`)
+	// afterListedPath is what the planner writes after a path: the next one, how
+	// many more there are, or the end of the clause.
+	afterListedPath = lazyRegexp(`^(?:$|, "|[;:] | and [0-9]+ more)`)
+)
 
-// redactPathsInText withholds the secret-spelled paths a message names.
+const (
+	// withheldText stands for a whole message.
+	withheldText = "the cause names a " + policy.WithheldSecretPath + " and is withheld"
+	// A message of more bytes is withheld unread.
+	maxRedactedText = 64 << 10
+	// A word of more bytes is no path to judge, and counts as a secret one.
+	maxPathBytes = 4096
+)
+
+// redactPathsInText withholds the secret-spelled paths a message names. The
+// planner writes a path as a JSON string, which is replaced by itself. Nothing
+// says where a path in any other text starts or ends, over a line break too, so
+// a message that names one there is withheld as a whole. So is one whose quotes
+// do not pair up.
 func redactPathsInText(text string) string {
-	return pathInText().ReplaceAllStringFunc(text, redactSecretPath)
+	if len(text) > maxRedactedText {
+		return withheldText
+	}
+	var b strings.Builder
+	at := 0
+	for _, span := range quotedInText().FindAllStringIndex(text, -1) {
+		between, quoted := text[at:span[0]], text[span[0]:span[1]]
+		name, err := strconv.Unquote(quoted)
+		if err != nil || namesSecretPath(between) {
+			return withheldText
+		}
+		switch {
+		case name != "" && policy.SecretPathSpelling(name):
+			if !strings.HasSuffix(between, " ") || !afterListedPath().MatchString(text[span[1]:]) {
+				return withheldText
+			}
+			quoted = strconv.Quote(policy.WithheldSecretPath)
+		case namesSecretPath(name):
+			return withheldText
+		}
+		b.WriteString(between + quoted)
+		at = span[1]
+	}
+	rest := text[at:]
+	if strings.Contains(rest, `"`) || namesSecretPath(rest) {
+		return withheldText
+	}
+	return b.String() + rest
+}
+
+// namesSecretPath reports whether a word of text is spelled like a secret path,
+// or like the end or the start of one. Every pattern of such a path is made of
+// the characters of a word, so no other one can hide it.
+func namesSecretPath(text string) bool {
+	isSecret := func(word string) bool {
+		if strings.HasSuffix(word, "/") || strings.HasSuffix(word, `\`) {
+			word += "x"
+		}
+		word = strings.TrimRight(word, ".")
+		return word != "" && (len(word) > maxPathBytes || policy.SecretPathSpelling(word))
+	}
+	return slices.ContainsFunc(strings.FieldsFunc(text, func(r rune) bool {
+		return !isASCIIPathRune(r) && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}), func(word string) bool {
+		return isSecret(word) ||
+			// A script without spaces can stand right before a path.
+			slices.ContainsFunc(strings.FieldsFunc(word, func(r rune) bool { return !isASCIIPathRune(r) }), isSecret)
+	})
+}
+
+func isASCIIPathRune(r rune) bool {
+	return r < utf8.RuneSelf && (strings.ContainsRune(`/\._-`, r) || unicode.IsLetter(r) || unicode.IsDigit(r))
 }
 
 // RedactMergeQueuePlan is redactMergeTree for the merge-queue plan, whose

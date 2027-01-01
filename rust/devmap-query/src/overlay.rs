@@ -8,7 +8,7 @@ use crate::model::{IndexState, RecoveryAction, SourceFreshness};
 use devmap_extract::model::Extraction;
 use devmap_store::{CsrGraphReader, IncrementalDigestEngine, StoredSymbol};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const CAS_TOMBSTONE: &str = "CAS_TOMBSTONE";
@@ -123,13 +123,72 @@ pub struct ConflictDeltaCallEdge {
     pub callee_target: String,
 }
 
+/// What a target leaves at a path it changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathEnd {
+    /// A submodule at this commit, or at one git could not name.
+    Submodule(Option<String>),
+    File,
+    Nothing,
+}
+
+/// A changed path, and whether the target found a submodule there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedPathEnd {
+    pub end: PathEnd,
+    pub was_submodule: bool,
+}
+
 /// Target-side overlay delta collected from added and modified files absent from (or
 /// updated relative to) the base CSR graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetConflictDelta {
+    /// The files the target deletes, moves or adds as the base does, and its
+    /// submodules that are named like source. Such a change is no conflict by
+    /// itself.
+    pub repeated_from_base: BTreeSet<String>,
+    /// Every path the target changed since its merge base.
+    pub changed_paths: BTreeSet<String>,
+    /// The names the target's own files declare that they did not before.
+    pub newly_declared: BTreeSet<String>,
+    /// Every path the target changed and the base has not changed alike.
+    pub path_ends: BTreeMap<String, ChangedPathEnd>,
     pub added_files: BTreeSet<String>,
     pub delta_symbols: BTreeSet<SemanticSymbolRef>,
     pub delta_call_edges: Vec<ConflictDeltaCallEdge>,
+}
+
+impl TargetConflictDelta {
+    /// The paths with a submodule, before or after, where the two targets leave
+    /// different things: another commit, a file, or nothing. Also those where one
+    /// has a submodule or a file, and the other something below it, of which one is
+    /// a submodule.
+    pub(crate) fn submodule_collisions(&self, other: &Self) -> BTreeSet<String> {
+        let is_submodule = |end: &ChangedPathEnd| matches!(end.end, PathEnd::Submodule(_));
+        let mut collisions = BTreeSet::new();
+        for (ours, theirs) in [(self, other), (other, self)] {
+            for (path, our) in &ours.path_ends {
+                let differs = (is_submodule(our) || our.was_submodule)
+                    && theirs.path_ends.get(path).is_some_and(|their| {
+                        their.end != our.end || our.end == PathEnd::Submodule(None)
+                    });
+                let below = format!("{path}/");
+                let has_more_below = our.end != PathEnd::Nothing
+                    && theirs
+                        .path_ends
+                        .range(below.clone()..)
+                        .take_while(|(path, _)| path.starts_with(&below))
+                        .any(|(_, their)| {
+                            their.end != PathEnd::Nothing
+                                && (is_submodule(our) || is_submodule(their))
+                        });
+                if differs || has_more_below {
+                    collisions.insert(path.clone());
+                }
+            }
+        }
+        collisions
+    }
 }
 
 /// Inclusive 1-based line range on the old (base) side of a `--unified=0` diff.
@@ -920,8 +979,14 @@ pub fn compare_dirty_bitmaps_with_csr_and_deltas(
         }
     }
 
-    // Path-level add/add collisions between targets.
-    for path in delta_a.added_files.intersection(&delta_b.added_files) {
+    // Path-level add/add collisions between targets, and different commits of one
+    // submodule.
+    let submodules = delta_a.submodule_collisions(delta_b);
+    for path in delta_a
+        .added_files
+        .intersection(&delta_b.added_files)
+        .chain(&submodules)
+    {
         if direct_set.insert(SemanticSymbolRef {
             file_path: path.clone(),
             qualified_name: path.clone(),
@@ -934,6 +999,28 @@ pub fn compare_dirty_bitmaps_with_csr_and_deltas(
     for sym in delta_a.delta_symbols.intersection(&delta_b.delta_symbols) {
         if direct_set.insert(sym.clone()) {
             direct_overlap += 1;
+        }
+    }
+
+    // Both changed a file that one of them changed as the base did, and both declare
+    // one new name somewhere: merged, it is declared twice.
+    if let Some(repeated) = delta_a
+        .repeated_from_base
+        .intersection(&delta_b.changed_paths)
+        .chain(
+            delta_b
+                .repeated_from_base
+                .intersection(&delta_a.changed_paths),
+        )
+        .next()
+    {
+        for name in delta_a.newly_declared.intersection(&delta_b.newly_declared) {
+            if direct_set.insert(SemanticSymbolRef {
+                file_path: repeated.clone(),
+                qualified_name: name.clone(),
+            }) {
+                direct_overlap += 1;
+            }
         }
     }
 
@@ -1540,6 +1627,81 @@ impl WorktreeOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submodule_collides_with_what_is_above_and_below_it() {
+        let sub = |commit: &str| PathEnd::Submodule(Some(commit.to_string()));
+        let delta = |ends: &[(&str, PathEnd, bool)]| TargetConflictDelta {
+            path_ends: ends
+                .iter()
+                .map(|(path, end, was_submodule)| {
+                    let end = ChangedPathEnd {
+                        end: end.clone(),
+                        was_submodule: *was_submodule,
+                    };
+                    (path.to_string(), end)
+                })
+                .collect(),
+            ..TargetConflictDelta::default()
+        };
+        use PathEnd::{File, Nothing};
+        let gone = ("vendor", Nothing, true);
+        for (a, b, collides) in [
+            (
+                vec![("vendor", sub("a"), false)],
+                vec![("vendor/lib", sub("a"), false)],
+                true,
+            ),
+            (
+                vec![("vendor", File, false)],
+                vec![("vendor/lib", sub("a"), false)],
+                true,
+            ),
+            (
+                vec![("vendor", sub("a"), false)],
+                vec![("vendor/x.go", File, false)],
+                true,
+            ),
+            (
+                vec![("vendor", File, true)],
+                vec![gone.clone(), ("vendor/x.go", File, false)],
+                true,
+            ),
+            (
+                vec![("vendor", sub("b"), true)],
+                vec![gone.clone(), ("vendor/lib", sub("a"), false)],
+                true,
+            ),
+            (vec![gone.clone()], vec![("vendor", sub("b"), true)], true),
+            // Git merges these: both took the submodule away.
+            (
+                vec![gone.clone()],
+                vec![gone.clone(), ("vendor/x.go", File, false)],
+                false,
+            ),
+            (
+                vec![gone.clone()],
+                vec![gone.clone(), ("vendor/lib", sub("a"), false)],
+                false,
+            ),
+            (
+                vec![("vendor", sub("a"), false)],
+                vec![("vendor-lib", File, false)],
+                false,
+            ),
+            (
+                vec![("vendor", sub("a"), false)],
+                vec![("vendor/x.go", Nothing, false)],
+                false,
+            ),
+        ] {
+            let (left, right) = (delta(&a), delta(&b));
+            for (left, right) in [(&left, &right), (&right, &left)] {
+                let collisions = left.submodule_collisions(right);
+                assert_eq!(!collisions.is_empty(), collides, "{a:?} and {b:?}");
+            }
+        }
+    }
 
     /// The previous `CsrDigestLookup`, which hashed every node into three maps,
     /// kept as the oracle the table-backed lookup must agree with.

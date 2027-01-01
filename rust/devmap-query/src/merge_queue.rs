@@ -19,8 +19,8 @@ use crate::overlay::{
     DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
 use crate::stacked::{
-    collect_target_dirty_nodes, name_some_files, run_git_checked, unindexed_reason,
-    verify_store_matches_base_sha,
+    collect_target_dirty_nodes, name_some_files, run_git_checked, unverified_reason,
+    verify_store_matches_base_sha, BaseHistory, Unlocated,
 };
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
@@ -156,7 +156,8 @@ impl Default for MergeQueuePlanOptions {
 pub struct MergeQueueConflictEdge {
     pub target_a: String,
     pub target_b: String,
-    /// Primary relation: `"same_csr_node"`, `"path_add_add_collision"`,
+    /// Primary relation: `"same_csr_node"`, `"path_add_add_collision"` (two
+    /// targets put different things at one path, submodules included),
     /// `"caller_callee_1hop"`, or `"git_merge_tree"`.
     pub relation: String,
     pub direct_symbol_overlap: usize,
@@ -548,7 +549,15 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     let lookup = CsrDigestLookup::from_reader(&csr_reader);
     let mut precollected: Vec<PrecollectedMergeTarget> = Vec::with_capacity(unique_targets.len());
     let mut resolved_commits: Vec<Option<String>> = Vec::with_capacity(unique_targets.len());
-    let mut unindexed_by_target: Vec<(String, BTreeMap<String, BTreeSet<String>>)> = Vec::new();
+    type Gaps = (BTreeMap<String, BTreeSet<String>>, Vec<Unlocated>);
+    let mut gaps_by_target: Vec<(String, Gaps)> = Vec::new();
+    let mut history = BaseHistory::new(
+        merge_tree_git_program,
+        repo_root,
+        &base_sha,
+        Some(deadline),
+        engine.cancel(),
+    );
     let mut excluded: BTreeSet<String> = BTreeSet::new();
 
     for target in &unique_targets {
@@ -556,14 +565,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             truncated = true;
             break;
         }
-        let col = match collect_target_dirty_nodes(
-            repo_root,
-            store,
-            &lookup,
-            &base_sha,
-            target,
-            engine.cancel(),
-        ) {
+        let col = match collect_target_dirty_nodes(store, &lookup, target, &mut history) {
             Ok(col) => col,
             // A caller that stopped waiting is not a degraded plan.
             Err(err)
@@ -604,7 +606,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             truncated = true;
         }
         resolved_commits.push(col.commit_sha);
-        unindexed_by_target.push((target.clone(), col.unindexed));
+        gaps_by_target.push((target.clone(), (col.unindexed, col.unlocated)));
         excluded.extend(col.excluded);
         precollected.push(PrecollectedMergeTarget {
             target: target.clone(),
@@ -675,18 +677,18 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     }
 
     // A changed symbol without a node was compared by name only: nobody looked at
-    // its callers. Where the file conflicts with the base that is the answer.
-    for (target, mut unindexed) in unindexed_by_target {
+    // its callers. Where the file conflicts with the base that is the answer. A
+    // file git did not find in the base can hold any such symbol.
+    for (target, (mut unindexed, unlocated)) in gaps_by_target {
         for conflict in &merged_opts.base_conflicts {
             if conflict.target == target {
                 unindexed.retain(|path, _| !conflict.paths.contains(path));
             }
         }
-        if !unindexed.is_empty() {
-            merged_opts.unverified_targets.push(UnverifiedMergeTarget {
-                reason: unindexed_reason(&unindexed),
-                target,
-            });
+        if let Some(reason) = unverified_reason(&unindexed, &unlocated) {
+            merged_opts
+                .unverified_targets
+                .push(UnverifiedMergeTarget { target, reason });
         }
     }
 
@@ -1478,12 +1480,14 @@ pub fn plan_merge_queue_from_targets(
                 None,
             );
 
-            let added_collisions: Vec<String> = a
-                .delta
-                .added_files
-                .intersection(&b.delta.added_files)
-                .cloned()
-                .collect();
+            let mut added_collisions = a.delta.submodule_collisions(&b.delta);
+            added_collisions.extend(
+                a.delta
+                    .added_files
+                    .intersection(&b.delta.added_files)
+                    .cloned(),
+            );
+            let added_collisions: Vec<String> = added_collisions.into_iter().collect();
             let path_add_add_count = added_collisions.len();
             let direct_symbol_count = pair_report
                 .direct_dirty_node_overlap
@@ -3697,6 +3701,1113 @@ pub fn beta() -> i32 {
             &[],
             true,
         ));
+    }
+
+    /// Points the submodule `path` at `commit`. The empty directory is a
+    /// submodule nobody checked out.
+    #[cfg(feature = "parse")]
+    fn submodule_at(path: &'static str, commit: char) -> impl Fn(&Path) {
+        move |repo: &Path| {
+            std::fs::create_dir_all(repo.join(path)).unwrap();
+            let entry = format!("160000,{},{path}", String::from(commit).repeat(40));
+            run_git_ok(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        }
+    }
+
+    /// A submodule holds no symbols, so a name that ends like source makes it no
+    /// file the index missed.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_submodule_named_like_source_is_no_source() {
+        let nothing = |_: &Path| {};
+        let remove = |repo: &Path| {
+            run_git_ok(repo, &["rm", "-q", "--cached", "three.js"]);
+            std::fs::remove_dir_all(repo.join("three.js")).unwrap();
+        };
+        for change in [&submodule_at("three.js", 'b') as Change<'_>, &remove] {
+            for merge_tree in [true, false] {
+                assert_clean(&plan_from_fork_point(
+                    "submodule",
+                    &submodule_at("three.js", 'a'),
+                    &nothing,
+                    change,
+                    &write_go("app.go", two_functions(1, 60, 1)),
+                    false,
+                    &[],
+                    merge_tree,
+                ));
+            }
+        }
+
+        // Two pull requests that point it at different commits do conflict.
+        let both = plan_from_fork_point(
+            "submodule-both",
+            &submodule_at("three.js", 'a'),
+            &nothing,
+            &submodule_at("three.js", 'b'),
+            &submodule_at("three.js", 'c'),
+            false,
+            &[],
+            true,
+        );
+        assert_eq!(both.status, "conflicts", "report={both:?}");
+        assert!(both.verified, "report={both:?}");
+        assert_eq!(both.conflict_matrix[0].relation, "path_add_add_collision");
+        assert!(both.conflict_matrix[0].git_merge_tree_conflict);
+    }
+
+    /// Two targets that leave different things at the path of a submodule conflict
+    /// in every mode, whatever the submodule is called, and also when the
+    /// repository tells git not to show its changes.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn targets_that_disagree_about_a_submodule_conflict_in_every_mode() {
+        for path in ["three.js", "vendor/lib"] {
+            let repo = scratch_path("submodule-pairs");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::write(repo.join("app.go"), two_functions(1, 6, 1)).unwrap();
+            std::fs::write(
+                repo.join(".gitmodules"),
+                format!("[submodule \"lib\"]\n\tpath = {path}\n\turl = ./lib\n\tignore = all\n"),
+            )
+            .unwrap();
+            run_git_ok(&repo, &["init", "-b", "main"]);
+            std::fs::write(repo.join(".git/info/exclude"), ".devmap/\n").unwrap();
+            run_git_ok(&repo, &["add", "-A"]);
+            run_git_ok(&repo, &["commit", "-m", "before"]);
+            let before = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+            let point = |commit: char| {
+                let entry = format!("160000,{},{path}", String::from(commit).repeat(40));
+                run_git_ok(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
+            };
+            let put = |name: &str| {
+                std::fs::write(repo.join("blob"), name).unwrap();
+                let blob = run_git_ok(&repo, &["hash-object", "-w", "blob"]);
+                std::fs::remove_file(repo.join("blob")).unwrap();
+                let entry = format!("100644,{blob},{name}");
+                run_git_ok(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
+            };
+            let remove = || run_git_ok(&repo, &["rm", "-q", "--cached", path]);
+            // Only the index is used, so no checkout has to hold the submodule.
+            let branch = |name: &str, from: &str, change: &dyn Fn()| {
+                run_git_ok(
+                    &repo,
+                    &["symbolic-ref", "HEAD", &format!("refs/heads/{name}")],
+                );
+                run_git_ok(&repo, &["update-ref", "HEAD", from]);
+                run_git_ok(&repo, &["read-tree", "HEAD"]);
+                change();
+                run_git_ok(&repo, &["commit", "--allow-empty", "-m", name]);
+            };
+            let inside = format!("{path}/index.txt");
+            branch("new-b", &before, &|| point('b'));
+            branch("new-b-too", &before, &|| point('b'));
+            branch("new-c", &before, &|| point('c'));
+            branch("new-file", &before, &|| put(path));
+            branch("new-inside", &before, &|| put(&inside));
+            branch("main", &before, &|| point('a'));
+            let fork = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+            branch("b", &fork, &|| point('b'));
+            branch("b-too", &fork, &|| point('b'));
+            branch("c", &fork, &|| point('c'));
+            branch("in-base", &fork, &|| point('d'));
+            branch("gone", &fork, &|| {
+                remove();
+            });
+            branch("gone-too", &fork, &|| {
+                remove();
+            });
+            branch("file", &fork, &|| {
+                remove();
+                put(path);
+            });
+            branch("inside", &fork, &|| {
+                remove();
+                put(&inside);
+            });
+            run_git_ok(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+            run_git_ok(&repo, &["read-tree", "HEAD"]);
+
+            let plan = |db: &Path, base: &str, a: &str, b: &str, include_merge_tree: bool| {
+                plan_merge_queue(
+                    &repo,
+                    &Store::open(db).expect("open store"),
+                    &[a.to_string(), b.to_string()],
+                    &MergeQueuePlanOptions {
+                        base_ref: Some(base.to_string()),
+                        include_merge_tree,
+                        ..Default::default()
+                    },
+                )
+                .expect("plan_merge_queue")
+            };
+            let semantic = |db: &Path, base: &str, a: &str, b: &str| {
+                let store = Store::open(db).expect("open store");
+                crate::stacked::query_semantic_conflicts(&repo, &store, a, b, Some(base), 16)
+                    .expect("semantic conflicts")
+            };
+            let (db, base) = index_git_tree_at_head(&repo, &["app.go"]);
+            for (a, b, conflict) in [
+                ("b", "c", true),
+                ("b", "gone", true),
+                ("b", "file", true),
+                ("b", "inside", true),
+                ("gone", "file", true),
+                ("b", "b-too", false),
+                ("gone", "gone-too", false),
+                ("new-b", "new-c", true),
+                ("new-b", "new-file", true),
+                ("new-b", "new-inside", true),
+                ("new-b", "new-b-too", false),
+            ] {
+                for (a, b) in [(a, b), (b, a)] {
+                    let report = plan(&db, &base, a, b, false);
+                    let note = format!("{path}: {a} and {b}: {report:?}");
+                    assert!(report.verified, "{note}");
+                    assert_eq!(report.has_conflicts, Some(conflict), "{note}");
+                    let report = semantic(&db, &base, a, b);
+                    let note = format!("{path}: {a} and {b}: {report:?}");
+                    assert!(report.verified, "{note}");
+                    assert_eq!(report.has_conflicts, Some(conflict), "{note}");
+                }
+            }
+            let report = plan(&db, &base, "b", "c", true);
+            let edge = &report.conflict_matrix[0];
+            assert_eq!(edge.relation, "path_add_add_collision", "{report:?}");
+            assert_eq!(edge.path_add_add_collisions, 1, "{report:?}");
+            assert_eq!(edge.added_path_collisions, [path], "{report:?}");
+            assert!(edge.git_merge_tree_conflict, "{report:?}");
+
+            // The base has moved on to the commit that one target points at.
+            point('d');
+            run_git_ok(&repo, &["commit", "--allow-empty", "-m", "base moves on"]);
+            let (db, base) = index_git_tree_at_head(&repo, &["app.go"]);
+            for (a, b, conflict) in [("in-base", "b", false), ("b", "c", true)] {
+                let report = plan(&db, &base, a, b, false);
+                assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
+                let report = semantic(&db, &base, a, b);
+                assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
+            }
+
+            // The base put files below the path, and one target did the same.
+            branch("main", &fork, &|| {
+                remove();
+                put(&inside);
+            });
+            let (db, base) = index_git_tree_at_head(&repo, &["app.go"]);
+            for (a, b, conflict) in [("inside", "b", false), ("b", "c", true)] {
+                let report = plan(&db, &base, a, b, false);
+                assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
+                let report = semantic(&db, &base, a, b);
+                assert_eq!(report.has_conflicts, Some(conflict), "{report:?}");
+            }
+            let _ = std::fs::remove_dir_all(&repo);
+        }
+    }
+
+    /// Worktrees hold submodules that are checked out, with commits that are in no
+    /// index yet and edits that are in no commit.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn uncommitted_submodule_commits_of_two_worktrees_are_compared() {
+        let repo = scratch_path("submodule-worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("app.go"), two_functions(1, 6, 1)).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join(".git/info/exclude"), ".devmap/\nlane-*/\nseed/\n").unwrap();
+        // One submodule repository that every lane copies, with three commits.
+        let seed = repo.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git_ok(&seed, &["init", "-b", "main"]);
+        let commits: Vec<String> = ["1", "2", "3"]
+            .iter()
+            .map(|n| {
+                run_git_ok(&seed, &["commit", "--allow-empty", "-m", n]);
+                run_git_ok(&seed, &["rev-parse", "HEAD"])
+            })
+            .collect();
+        run_git_ok(&repo, &["add", "app.go"]);
+        let entry = format!("160000,{},lib", commits[0]);
+        run_git_ok(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        run_git_ok(&repo, &["commit", "-m", "fork point"]);
+        let lane = |name: &str, commit: &str, dirty: bool| {
+            let lane = repo.join(format!("lane-{name}"));
+            let path = lane.to_str().unwrap().to_string();
+            run_git_ok(&repo, &["worktree", "add", "--detach", &path]);
+            let lib = lane.join("lib");
+            let seed = seed.to_str().unwrap();
+            run_git_ok(&repo, &["clone", "-q", seed, lib.to_str().unwrap()]);
+            run_git_ok(&lib, &["checkout", "-q", commit]);
+            if dirty {
+                std::fs::write(lib.join("note.txt"), "note\n").unwrap();
+            }
+            path
+        };
+        let second = lane("second", &commits[1], false);
+        let second_dirty = lane("second-dirty", &commits[1], true);
+        let third = lane("third", &commits[2], false);
+        let only_dirty = lane("only-dirty", &commits[0], true);
+        let (db, base) = index_git_tree_at_head(&repo, &["app.go"]);
+        let store = Store::open(&db).expect("open store");
+        let conflicts = |a: &str, b: &str| {
+            crate::stacked::query_semantic_conflicts(&repo, &store, a, b, Some(&base), 16)
+                .expect("semantic conflicts")
+                .has_conflicts
+        };
+        assert_eq!(conflicts(&second, &third), Some(true));
+        assert_eq!(conflicts(&second_dirty, &third), Some(true));
+        assert_eq!(conflicts(&second, &second_dirty), Some(false));
+        assert_eq!(conflicts(&only_dirty, &third), Some(false));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A source file that becomes a submodule is deleted as source.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_source_file_replaced_by_a_submodule_still_conflicts_with_an_edit_of_it() {
+        let replace = |repo: &Path| {
+            std::fs::remove_file(repo.join("app.go")).unwrap();
+            submodule_at("app.go", 'a')(repo);
+        };
+        let report = plan_after_base_moved_on(
+            "source-to-submodule",
+            &|_: &Path| {},
+            &replace,
+            &write_go("app.go", two_functions(1, 60, 1)),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+    }
+
+    /// The base gave a file without a source name one, so an edit of it is
+    /// followed there like any other.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_file_the_base_renamed_to_source_is_followed() {
+        let tool = |first: u32, last: u32| {
+            move |repo: &Path| {
+                std::fs::write(repo.join("tool"), two_functions(first, last, 1)).unwrap()
+            }
+        };
+        let report = plan_from_fork_point(
+            "renamed-to-source",
+            &tool(1, 6),
+            &|repo: &Path| std::fs::rename(repo.join("tool"), repo.join("tool.go")).unwrap(),
+            &tool(10, 6),
+            &tool(1, 60),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(
+            shared_symbols(&report),
+            [("tool.go".to_string(), "alpha".to_string())]
+        );
+    }
+
+    /// The base deleted the file already, so a pull request that repeats it
+    /// changes nothing there.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_deletion_the_base_already_holds_conflicts_with_nobody() {
+        let delete = |repo: &Path| std::fs::remove_file(repo.join("app.go")).unwrap();
+        for merge_tree in [true, false] {
+            assert_clean(&plan_after_base_moved_on(
+                "deletion-in-base",
+                &delete,
+                &delete,
+                &delete,
+                false,
+                &[],
+                merge_tree,
+            ));
+        }
+
+        // What it changes elsewhere still counts.
+        let and_add = |body: &'static str| {
+            move |repo: &Path| {
+                delete(repo);
+                std::fs::write(repo.join("new.go"), body).unwrap();
+            }
+        };
+        let report = plan_after_base_moved_on(
+            "deletion-in-base-and-more",
+            &delete,
+            &and_add("package app\n\nfunc one() int { return 1 }\n"),
+            &and_add("package app\n\nfunc two() int { return 2 }\n"),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert_eq!(report.conflict_matrix[0].relation, "path_add_add_collision");
+        assert_eq!(report.conflict_matrix[0].added_path_collisions, ["new.go"]);
+
+        // An edit of the deleted file conflicts with the base, not with the pull
+        // request that repeats the deletion, and is not clean without git.
+        let edit = write_go("app.go", two_functions(1, 60, 1));
+        let stale = plan_after_base_moved_on(
+            "deletion-in-base-edited",
+            &delete,
+            &delete,
+            &edit,
+            false,
+            &[],
+            true,
+        );
+        assert_eq!(stale.status, "conflicts", "report={stale:?}");
+        assert_eq!(stale.base_conflicts.len(), 1, "report={stale:?}");
+        assert_eq!(stale.base_conflicts[0].target, "sibling");
+        let no_git = plan_after_base_moved_on(
+            "deletion-in-base-edited-no-git",
+            &delete,
+            &delete,
+            &edit,
+            false,
+            &[],
+            false,
+        );
+        assert!(!no_git.verified, "report={no_git:?}");
+        assert!(no_git.conflict_matrix.is_empty(), "report={no_git:?}");
+        assert_eq!(no_git.unverified_targets.len(), 1, "report={no_git:?}");
+        assert_eq!(no_git.unverified_targets[0].target, "sibling");
+    }
+
+    /// The base only moved the file, so its deletion is a change.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_deletion_of_a_file_the_base_moved_is_a_change() {
+        let report = plan_after_base_moved_on(
+            "deletion-of-moved",
+            &move_app("moved.go"),
+            &|repo: &Path| std::fs::remove_file(repo.join("app.go")).unwrap(),
+            &write_go("app.go", two_functions(1, 60, 1)),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(
+            shared_symbols(&report),
+            [("moved.go".to_string(), "alpha".to_string())]
+        );
+    }
+
+    /// Moves app.go to moved.go and gives it `source`.
+    #[cfg(feature = "parse")]
+    fn move_and_write(source: String) -> impl Fn(&Path) {
+        move |repo: &Path| {
+            std::fs::remove_file(repo.join("app.go")).unwrap();
+            std::fs::write(repo.join("moved.go"), &source).unwrap();
+        }
+    }
+
+    /// The base made the same move already: a pull request that repeats it
+    /// changes no function of the file.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_move_the_base_already_holds_conflicts_with_nobody() {
+        let edited = two_functions(1, 6, 7);
+        for (base, repeated) in [
+            (two_functions(1, 6, 1), two_functions(1, 6, 1)),
+            // The move and an edit, both in the base.
+            (edited.clone(), edited),
+        ] {
+            let base = move_and_write(base);
+            let repeat = move_and_write(repeated);
+            for merge_tree in [true, false] {
+                assert_clean(&plan_after_base_moved_on(
+                    "move-in-base-both",
+                    &base,
+                    &repeat,
+                    &repeat,
+                    false,
+                    &[],
+                    merge_tree,
+                ));
+                assert_clean(&plan_after_base_moved_on(
+                    "move-in-base-old-name",
+                    &base,
+                    &repeat,
+                    &write_go("app.go", two_functions(1, 60, 1)),
+                    false,
+                    &[],
+                    merge_tree,
+                ));
+                assert_clean(&plan_after_base_moved_on(
+                    "move-in-base-new-name",
+                    &base,
+                    &repeat,
+                    &write_go("moved.go", two_functions(1, 60, 1)),
+                    true,
+                    &[],
+                    merge_tree,
+                ));
+            }
+        }
+    }
+
+    /// With the move out of the way, what a pull request edits in the moved file
+    /// is compared function by function.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn an_edit_on_top_of_a_move_the_base_holds_is_compared_by_function() {
+        let base = move_app("moved.go");
+        let head = move_and_write(two_functions(10, 6, 1));
+        let alpha = [("moved.go".to_string(), "alpha".to_string())];
+        for (sibling, sibling_is_current, same) in [
+            (
+                &write_go("app.go", two_functions(1, 60, 1)) as Change<'_>,
+                false,
+                true,
+            ),
+            (&move_and_write(two_functions(1, 60, 1)), false, true),
+            (&write_go("moved.go", two_functions(1, 60, 1)), true, true),
+            (&write_go("app.go", two_functions(1, 6, 5)), false, false),
+            (&move_and_write(two_functions(1, 6, 5)), false, false),
+            (&write_go("moved.go", two_functions(1, 6, 5)), true, false),
+        ] {
+            for merge_tree in [true, false] {
+                let report = plan_after_base_moved_on(
+                    "edit-on-move",
+                    &base,
+                    &head,
+                    sibling,
+                    sibling_is_current,
+                    &[],
+                    merge_tree,
+                );
+                if same {
+                    assert_eq!(shared_symbols(&report), alpha);
+                } else {
+                    assert_clean(&report);
+                }
+            }
+        }
+    }
+
+    /// The sibling adds a file of its own at the path the base moved app.go to.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_file_added_where_the_base_moved_one_conflicts_with_an_edit_of_it() {
+        let report = plan_after_base_moved_on(
+            "added-at-moved-path",
+            &move_app("moved.go"),
+            &move_and_write(two_functions(10, 6, 1)),
+            &write_go("moved.go", two_functions(1, 60, 1)),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+    }
+
+    /// A worktree has the move in its files only, untracked under the new name.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn an_uncommitted_move_the_base_holds_is_no_change_and_an_edit_of_it_is() {
+        for (first, expected) in [(1, "clean"), (10, "conflicts")] {
+            let repo = scratch_path("worktree-move");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::write(repo.join("app.go"), two_functions(1, 6, 1)).unwrap();
+            run_git_ok(&repo, &["init", "-b", "main"]);
+            std::fs::write(repo.join(".git/info/exclude"), ".devmap/\nlane/\n").unwrap();
+            run_git_ok(&repo, &["add", "-A"]);
+            run_git_ok(&repo, &["commit", "-m", "fork point"]);
+            let lane = repo.join("lane");
+            run_git_ok(
+                &repo,
+                &["worktree", "add", "-b", "lane", lane.to_str().unwrap()],
+            );
+            move_and_write(two_functions(first, 6, 1))(&lane);
+            run_git_ok(&repo, &["checkout", "-b", "sibling"]);
+            std::fs::write(repo.join("app.go"), two_functions(1, 60, 1)).unwrap();
+            run_git_ok(&repo, &["commit", "-am", "sibling"]);
+            run_git_ok(&repo, &["checkout", "main"]);
+            run_git_ok(&repo, &["mv", "app.go", "moved.go"]);
+            run_git_ok(&repo, &["commit", "-m", "move"]);
+            let (db_path, base_sha) = index_git_tree_at_head(&repo, &["moved.go"]);
+            let report = plan_merge_queue(
+                &repo,
+                &Store::open(&db_path).expect("open store"),
+                &[lane.to_str().unwrap().to_string(), "sibling".to_string()],
+                &MergeQueuePlanOptions {
+                    base_ref: Some(base_sha),
+                    ..Default::default()
+                },
+            )
+            .expect("plan_merge_queue");
+            let _ = std::fs::remove_dir_all(&repo);
+            assert_eq!(report.status, expected, "report={report:?}");
+            assert!(report.verified, "report={report:?}");
+        }
+    }
+
+    /// Two pull requests that each keep the deleted file under a name of their own
+    /// do not repeat the deletion.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn two_moves_of_a_file_the_base_deleted_still_conflict() {
+        let report = plan_after_base_moved_on(
+            "moves-of-deleted",
+            &|repo: &Path| std::fs::remove_file(repo.join("app.go")).unwrap(),
+            &move_app("one.go"),
+            &move_app("two.go"),
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.status, "conflicts", "report={report:?}");
+        assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+    }
+
+    /// A fork point with app.go (alpha, beta, zeta), o.go and p.go, all with room
+    /// for an edit.
+    #[cfg(feature = "parse")]
+    fn three_go_files(repo: &Path) {
+        std::fs::write(
+            repo.join("app.go"),
+            go_functions(&[("alpha", 1), ("beta", 1), ("zeta", 1)]),
+        )
+        .unwrap();
+        std::fs::write(repo.join("o.go"), go_functions(&[("omega", 1)])).unwrap();
+        std::fs::write(repo.join("p.go"), go_functions(&[("psi", 1)])).unwrap();
+    }
+
+    #[cfg(feature = "parse")]
+    fn go_functions(functions: &[(&str, u32)]) -> String {
+        let mut source = "package app\n".to_string();
+        for (name, value) in functions {
+            source.push_str(&format!("\nfunc {name}() int {{\n\ta := {value}\n\tb := 2\n\tc := 3\n\td := 4\n\treturn a + b + c + d\n}}\n"));
+        }
+        source
+    }
+
+    /// Deletes app.go and writes these files instead.
+    #[cfg(feature = "parse")]
+    fn instead_of_app(
+        files: &'static [(&'static str, &'static [(&'static str, u32)])],
+    ) -> impl Fn(&Path) {
+        move |repo: &Path| {
+            std::fs::remove_file(repo.join("app.go")).unwrap();
+            for (path, functions) in files {
+                std::fs::write(repo.join(path), go_functions(functions)).unwrap();
+            }
+        }
+    }
+
+    /// A target that puts functions of a deleted file elsewhere does not only
+    /// repeat the deletion. Merged, two of them declare the functions twice.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn functions_moved_out_of_a_file_the_base_deleted_still_conflict() {
+        let delete = instead_of_app(&[]);
+        let into_o = instead_of_app(&[("o.go", &[("omega", 1), ("alpha", 10)])]);
+        let into_p = instead_of_app(&[("p.go", &[("psi", 1), ("alpha", 20)])]);
+        let split = instead_of_app(&[
+            ("x1.go", &[("alpha", 10)]),
+            ("x2.go", &[("beta", 1)]),
+            ("x3.go", &[("zeta", 1)]),
+        ]);
+        let other_split = instead_of_app(&[
+            ("y1.go", &[("alpha", 20)]),
+            ("y2.go", &[("beta", 1)]),
+            ("y3.go", &[("zeta", 1)]),
+        ]);
+        let rewritten = |path: &'static str, line: &'static str| {
+            move |repo: &Path| {
+                std::fs::remove_file(repo.join("app.go")).unwrap();
+                let body = format!("\t{line}\n").repeat(60);
+                let source = format!("package app\n\nfunc alpha() int {{\n{body}\treturn 1\n}}\n");
+                std::fs::write(repo.join(path), source).unwrap();
+            }
+        };
+        let (one, two) = (
+            rewritten("one.go", "print(1)"),
+            rewritten("two.go", "println(2)"),
+        );
+        let whole = instead_of_app(&[("two.go", &[("alpha", 1), ("beta", 1), ("zeta", 2)])]);
+        let text = instead_of_app(&[("app.txt", &[("alpha", 1), ("beta", 1), ("zeta", 2)])]);
+        let prose = instead_of_app(&[("app.md", &[("alpha", 9), ("beta", 8), ("zeta", 7)])]);
+        for (name, head, sibling) in [
+            (
+                "into other files",
+                &into_o as Change<'_>,
+                &into_p as Change<'_>,
+            ),
+            ("split", &split, &other_split),
+            ("rewritten", &one, &two),
+            ("into a file and as a file", &into_o, &whole),
+            ("text", &text, &into_p),
+            ("prose", &prose, &text),
+        ] {
+            for merge_tree in [true, false] {
+                let report = plan_from_fork_point(
+                    "moved-out",
+                    &three_go_files,
+                    &delete,
+                    head,
+                    sibling,
+                    false,
+                    &[],
+                    merge_tree,
+                );
+                assert_eq!(report.has_conflicts, Some(true), "{name}: {report:?}");
+                let pair = &report.conflict_matrix;
+                assert_eq!(pair.len(), 1, "{name}: {report:?}");
+                assert_eq!(pair[0].relation, "same_csr_node", "{name}: {report:?}");
+            }
+        }
+
+        // The repeated deletion next to work that has nothing to do with it.
+        let own = |path: &'static str, name: &'static str| {
+            move |repo: &Path| {
+                std::fs::remove_file(repo.join("app.go")).unwrap();
+                std::fs::write(repo.join(path), go_functions(&[(name, 1)])).unwrap();
+            }
+        };
+        assert_clean(&plan_from_fork_point(
+            "deletion-and-own",
+            &three_go_files,
+            &delete,
+            &own("x.go", "xi"),
+            &own("y.go", "ypsilon"),
+            false,
+            &[],
+            false,
+        ));
+    }
+
+    /// The base moved app.go and left beta out, or split it. A target that holds
+    /// the same moved file and has beta elsewhere changed beta.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_function_taken_elsewhere_on_top_of_a_held_move_still_conflicts() {
+        const KEPT: &[(&str, u32)] = &[("alpha", 1), ("zeta", 1)];
+        let base = instead_of_app(&[("moved.go", KEPT)]);
+        let base_split = instead_of_app(&[("moved.go", KEPT), ("rest.go", &[("beta", 1)])]);
+        let into_o = instead_of_app(&[("moved.go", KEPT), ("o.go", &[("omega", 1), ("beta", 10)])]);
+        let into_p = instead_of_app(&[("moved.go", KEPT), ("p.go", &[("psi", 1), ("beta", 20)])]);
+        let in_rest = instead_of_app(&[("moved.go", KEPT), ("rest.go", &[("beta", 10)])]);
+        let edits_beta = |repo: &Path| {
+            let source = go_functions(&[("alpha", 1), ("beta", 20), ("zeta", 1)]);
+            std::fs::write(repo.join("app.go"), source).unwrap();
+        };
+        for (name, base, head, sibling) in [
+            (
+                "into other files",
+                &base as Change<'_>,
+                &into_o as Change<'_>,
+                &into_p as Change<'_>,
+            ),
+            ("edited in the split", &base_split, &in_rest, &edits_beta),
+        ] {
+            for merge_tree in [true, false] {
+                let report = plan_from_fork_point(
+                    "held-move-and-more",
+                    &three_go_files,
+                    base,
+                    head,
+                    sibling,
+                    false,
+                    &[],
+                    merge_tree,
+                );
+                assert_eq!(report.has_conflicts, Some(true), "{name}: {report:?}");
+                assert_eq!(report.conflict_matrix.len(), 1, "{name}: {report:?}");
+            }
+        }
+        // All of it held: nothing is changed.
+        assert_clean(&plan_from_fork_point(
+            "held-split",
+            &three_go_files,
+            &base_split,
+            &base_split,
+            &edits_beta,
+            false,
+            &[],
+            false,
+        ));
+    }
+
+    /// Git stores the path a link holds, not the file it leads to.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a_link_in_a_worktree_is_not_the_file_it_leads_to() {
+        let repo = scratch_path("worktree-link");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("app.go"), two_functions(1, 6, 1)).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            ".devmap/\nlane/\nsaved.go\n",
+        )
+        .unwrap();
+        run_git_ok(&repo, &["add", "-A"]);
+        run_git_ok(&repo, &["commit", "-m", "fork point"]);
+        let lane = repo.join("lane");
+        run_git_ok(
+            &repo,
+            &["worktree", "add", "-b", "lane", lane.to_str().unwrap()],
+        );
+        std::fs::rename(lane.join("app.go"), repo.join("saved.go")).unwrap();
+        std::os::unix::fs::symlink(repo.join("saved.go"), lane.join("moved.go")).unwrap();
+        run_git_ok(&repo, &["checkout", "-b", "sibling"]);
+        std::fs::write(repo.join("app.go"), two_functions(1, 60, 1)).unwrap();
+        run_git_ok(&repo, &["commit", "-am", "sibling"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+        run_git_ok(&repo, &["mv", "app.go", "moved.go"]);
+        run_git_ok(&repo, &["commit", "-m", "move"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["moved.go"]);
+        let report = plan_merge_queue(
+            &repo,
+            &Store::open(&db_path).expect("open store"),
+            &[lane.to_str().unwrap().to_string(), "sibling".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                include_merge_tree: false,
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+        assert_eq!(report.has_conflicts, Some(true), "report={report:?}");
+    }
+
+    /// Deletes `deleted` and writes `path`.
+    #[cfg(feature = "parse")]
+    fn instead_of(
+        deleted: &'static str,
+        path: &'static str,
+        source: impl Into<String>,
+    ) -> impl Fn(&Path) {
+        let source = source.into();
+        move |repo: &Path| {
+            std::fs::remove_file(repo.join(deleted)).unwrap();
+            if !path.is_empty() {
+                std::fs::write(repo.join(path), &source).unwrap();
+            }
+        }
+    }
+
+    /// A Terraform block, a Ruby module and a TypeScript namespace are declared by
+    /// the file, unlike the package it says it belongs to.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_module_taken_out_of_a_file_the_base_deleted_still_conflicts() {
+        for (deleted, head_path, sibling_path, source) in [
+            (
+                "app.tf",
+                "h.tf",
+                "g.tf",
+                "resource \"x\" \"alpha\" {\n  size = 1\n}\n",
+            ),
+            (
+                "app.tf",
+                "h.tf",
+                "g.tf",
+                "module \"alpha\" {\n  source = \"./n\"\n  size = 1\n}\n",
+            ),
+            ("app.rb", "h.rb", "g.rb", "module Alpha\n  SIZE = 1\nend\n"),
+            (
+                "app.ts",
+                "h.ts",
+                "g.ts",
+                "namespace Alpha {\n  export const size = 1;\n}\n",
+            ),
+        ] {
+            let before = |repo: &Path| std::fs::write(repo.join(deleted), source).unwrap();
+            for merge_tree in [true, false] {
+                let report = plan_from_fork_point(
+                    "module-moved",
+                    &before,
+                    &instead_of(deleted, "", ""),
+                    &instead_of(deleted, head_path, source.replace('1', &"2".repeat(200))),
+                    &instead_of(deleted, sibling_path, source.replace('1', &"3".repeat(200))),
+                    false,
+                    &[],
+                    merge_tree,
+                );
+                assert_eq!(report.has_conflicts, Some(true), "{deleted}: {report:?}");
+                assert_eq!(report.conflict_matrix[0].relation, "same_csr_node");
+            }
+        }
+
+        let class = |name: &str| {
+            let fields = format!("    int {name}Count;\n").repeat(20);
+            format!("namespace App.Core {{\n  class {name} {{\n{fields}  }}\n}}\n")
+        };
+        assert_clean(&plan_from_fork_point(
+            "same-namespace",
+            &|repo: &Path| std::fs::write(repo.join("app.cs"), class("Old")).unwrap(),
+            &instead_of("app.cs", "", ""),
+            &instead_of("app.cs", "h.cs", class("Head")),
+            &instead_of("app.cs", "g.cs", class("Sibling")),
+            false,
+            &[],
+            false,
+        ));
+    }
+
+    /// Two targets that repeat a deletion, or a move, of the base and declare one
+    /// new name in different files declare it twice once both are merged.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn one_new_name_next_to_a_repeated_deletion_or_move_conflicts() {
+        const ALL: &[(&str, u32)] = &[("alpha", 1), ("beta", 1), ("zeta", 1)];
+        for (name, base) in [
+            ("deletion", &instead_of_app(&[]) as Change<'_>),
+            ("move", &instead_of_app(&[("moved.go", ALL)])),
+        ] {
+            let with = |path: &'static str, new_name: &'static str, value: u32| {
+                move |repo: &Path| {
+                    base(repo);
+                    let own = std::fs::read_to_string(repo.join(path)).unwrap();
+                    let added = go_functions(&[(new_name, value)]).replace("package app\n", "");
+                    std::fs::write(repo.join(path), own + &added).unwrap();
+                }
+            };
+            for merge_tree in [true, false] {
+                let plan = |sibling: Change<'_>| {
+                    plan_from_fork_point(
+                        "one-new-name",
+                        &three_go_files,
+                        base,
+                        &with("o.go", "alpha2", 10),
+                        sibling,
+                        false,
+                        &[],
+                        merge_tree,
+                    )
+                };
+                let report = plan(&with("p.go", "alpha2", 20));
+                assert_eq!(report.has_conflicts, Some(true), "{name}: {report:?}");
+                let edge = &report.conflict_matrix[0];
+                assert_eq!(edge.relation, "same_csr_node", "{name}: {report:?}");
+                assert_eq!(edge.direct_symbols.len(), 1, "{name}: {report:?}");
+                assert_eq!(edge.direct_symbols[0].qualified_name, "alpha2");
+                assert_clean(&plan(&with("p.go", "other", 20)));
+                // Only one of them repeats the change of the base.
+                let drops_it = |repo: &Path| {
+                    instead_of_app(&[("p.go", &[("alpha2", 20)])])(repo);
+                };
+                let report = plan(&drops_it);
+                assert_eq!(report.has_conflicts, Some(true), "{name}: {report:?}");
+            }
+        }
+    }
+
+    /// A file that the base and both targets added alike is in the base. Nobody
+    /// changes it, whatever it declares or calls.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_file_the_base_added_alike_conflicts_with_nobody() {
+        let source = "package app\n\nfunc gamma() int {\n\treturn alpha()\n}\n";
+        let add = write_go("new.go", source.to_string());
+        let add_and_edit = |repo: &Path| {
+            add(repo);
+            write_go("app.go", two_functions(10, 6, 1))(repo);
+        };
+        for merge_tree in [true, false] {
+            let plan = |sibling: Change<'_>| {
+                plan_after_base_moved_on("held-file", &add, &add, sibling, false, &[], merge_tree)
+            };
+            assert_clean(&plan(&add));
+            assert_clean(&plan(&add_and_edit));
+            let other = write_go("new.go", source.replace("alpha", "beta"));
+            let report = plan_after_base_moved_on(
+                "changed-held-file",
+                &add,
+                &other,
+                &write_go("new.go", source.replace("alpha", "alpha() + beta")),
+                false,
+                &[],
+                merge_tree,
+            );
+            assert_eq!(report.has_conflicts, Some(true), "{report:?}");
+        }
+    }
+
+    /// The base renamed `app.go` to a name that is no source, so the index has no
+    /// symbols of it. Its functions are compared all the same.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_source_file_the_base_moved_out_of_the_index_is_still_compared() {
+        fn write(path: &'static str, source: String) -> impl Fn(&Path) {
+            move |repo: &Path| {
+                std::fs::remove_file(repo.join("app.go")).unwrap();
+                std::fs::write(repo.join(path), &source).unwrap();
+            }
+        }
+        for path in ["app.txt", "app.go.orig", "app.md", "vendor.min.js"] {
+            let base = write(path, two_functions(1, 6, 1));
+            let plan = |head: Change<'_>, sibling: Change<'_>| {
+                plan_after_base_moved_on("moved-out", &base, head, sibling, false, &[], false)
+            };
+            let moved = write(path, two_functions(10, 6, 1));
+            for sibling in [
+                &write(path, two_functions(20, 6, 1)) as Change<'_>,
+                &write_go("app.go", two_functions(20, 6, 1)),
+            ] {
+                let report = plan(&moved, sibling);
+                assert_eq!(report.has_conflicts, Some(true), "{path}: {report:?}");
+            }
+            assert_clean(&plan(&moved, &write(path, two_functions(1, 6, 9))));
+            assert_clean(&plan(&base, &moved));
+            // One of them took a function out of it again.
+            let taken = |repo: &Path| {
+                base(repo);
+                std::fs::write(repo.join("own.go"), two_functions(30, 6, 1)).unwrap();
+            };
+            let report = plan(&taken, &write_go("app.go", two_functions(20, 6, 1)));
+            assert_eq!(report.has_conflicts, Some(true), "{path}: {report:?}");
+        }
+    }
+
+    /// Two deleted files with one content, of which the base renamed one to source.
+    /// That the other has the exact copy does not say which is which.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_twin_of_a_renamed_file_can_have_become_source() {
+        const TOOLS: [&str; 2] = ["tool_a", "tool_b"];
+        let before = |repo: &Path| {
+            for tool in TOOLS {
+                std::fs::write(repo.join(tool), two_functions(1, 6, 1)).unwrap();
+            }
+        };
+        let base = |repo: &Path| {
+            for tool in TOOLS {
+                std::fs::remove_file(repo.join(tool)).unwrap();
+            }
+            std::fs::write(repo.join("tool_a.txt"), two_functions(1, 6, 1)).unwrap();
+            std::fs::write(repo.join("tool_b.go"), two_functions(1, 6, 9)).unwrap();
+        };
+        let edit = |alpha: u32| {
+            move |repo: &Path| {
+                for tool in TOOLS {
+                    std::fs::write(repo.join(tool), two_functions(alpha, 6, 1)).unwrap();
+                }
+            }
+        };
+        let report = plan_from_fork_point(
+            "twin-blobs",
+            &before,
+            &base,
+            &edit(10),
+            &edit(20),
+            false,
+            &[],
+            false,
+        );
+        assert_ne!(
+            (report.status.as_str(), report.verified),
+            ("clean", true),
+            "{report:?}"
+        );
+    }
+
+    /// One commit of a submodule in both targets does not hide that both declare the
+    /// same new function.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn one_new_name_next_to_one_submodule_commit_conflicts() {
+        let bump_and_add = |path: &'static str, name: &'static str, value: u32| {
+            move |repo: &Path| {
+                submodule_at("three.js", 'b')(repo);
+                std::fs::write(repo.join(path), go_functions(&[(name, value)])).unwrap();
+            }
+        };
+        let plan = |sibling: Change<'_>| {
+            plan_from_fork_point(
+                "submodule-new-name",
+                &submodule_at("three.js", 'a'),
+                &|_: &Path| {},
+                &bump_and_add("o.go", "twin", 1),
+                sibling,
+                false,
+                &[],
+                true,
+            )
+        };
+        let report = plan(&bump_and_add("p.go", "twin", 2));
+        assert_eq!(report.has_conflicts, Some(true), "{report:?}");
+        assert_clean(&plan(&bump_and_add("p.go", "other", 2)));
+    }
+
+    /// The base moved a submodule, and a target put a file where it went.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_moved_submodule_is_no_moved_file() {
+        let remove = |repo: &Path| {
+            std::fs::remove_dir_all(repo.join("old.js")).unwrap();
+            run_git_ok(repo, &["rm", "-q", "--cached", "old.js"]);
+        };
+        let base = |repo: &Path| {
+            remove(repo);
+            submodule_at("new.js", 'a')(repo);
+        };
+        let file = |repo: &Path| {
+            remove(repo);
+            std::fs::write(repo.join("new.js"), "export const a = 1;\n").unwrap();
+        };
+        let bump = |repo: &Path| {
+            remove(repo);
+            submodule_at("new.js", 'b')(repo);
+        };
+        let report = plan_from_fork_point(
+            "moved-submodule",
+            &submodule_at("old.js", 'a'),
+            &base,
+            &file,
+            &bump,
+            false,
+            &[],
+            false,
+        );
+        assert_eq!(report.has_conflicts, Some(true), "{report:?}");
+    }
+
+    /// A function can go to a file of any name, so one that is too large to read
+    /// leaves open whether a repeated deletion is all there is. A picture does not.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn a_file_that_cannot_be_read_leaves_a_repeated_deletion_open() {
+        let delete = instead_of_app(&[]);
+        let into = |path: &'static str, filler: &'static str, size: usize| {
+            move |repo: &Path| {
+                instead_of_app(&[])(repo);
+                let kept = go_functions(&[("alpha", size as u32)]);
+                std::fs::write(repo.join(path), kept + &filler.repeat(size)).unwrap();
+            }
+        };
+        for merge_tree in [true, false] {
+            let plan = |head: Change<'_>, sibling: Change<'_>| {
+                plan_from_fork_point(
+                    "unreadable",
+                    &three_go_files,
+                    &delete,
+                    head,
+                    sibling,
+                    false,
+                    &[],
+                    merge_tree,
+                )
+            };
+            let report = plan(
+                &into("o.txt", "// filler\n", 300_000),
+                &into("p.txt", "// filler\n", 300_001),
+            );
+            assert!(!report.verified, "{report:?}");
+            assert_eq!(report.unverified_targets.len(), 2, "{report:?}");
+            assert!(
+                report.unverified_targets[0].reason.contains("app.go"),
+                "{report:?}"
+            );
+            assert_clean(&plan(&into("o.png", "\0", 9), &into("p.png", "\0", 8)));
+        }
     }
 
     #[cfg(feature = "parse")]

@@ -130,9 +130,8 @@ type MergeQueueBaseConflict struct {
 }
 
 // MergeQueueUnverifiedTarget is a target whose merge the planner could not
-// check. The producer's `reason` is git's own text, which can spell a file
-// name, so it is not decoded: the reports built from this type redact paths,
-// not prose.
+// check. The producer's `reason` is not decoded: it can name files, and the
+// plan's degraded reason, which is redacted in every report, holds it as well.
 type MergeQueueUnverifiedTarget struct {
 	Target string `json:"target"`
 }
