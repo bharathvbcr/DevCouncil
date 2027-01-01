@@ -94,6 +94,7 @@ pub(super) fn unparsed_extraction(
         go_binary_hints: Vec::new(),
         embedded_assets: Vec::new(),
         http_client_calls: Vec::new(),
+        calls_truncated: None,
     }
 }
 
@@ -389,6 +390,7 @@ pub(super) fn unavailable_extraction(
         go_binary_hints: Vec::new(),
         embedded_assets: Vec::new(),
         http_client_calls: Vec::new(),
+        calls_truncated: None,
     };
     if lang == "html" {
         crate::embedded::merge_embedded_scripts_from_text(&mut extraction, source, lang, deadline);

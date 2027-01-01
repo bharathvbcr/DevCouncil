@@ -1355,7 +1355,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// or axios has itself are none, the fields under the `data` of axios are, and a
 /// call with type arguments or with its URL on the next line is found. An earlier
 /// payload has the old keys, by which breaking-check blocks a correct client.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "161";
+///
+/// 162 raises `MAX_FILE_CALLS` from 30,000 to 100,000 and persists call-cap
+/// truncation in `Extraction::calls_truncated` instead of folding it into
+/// `ParseOutcome::Partial`. An earlier payload for a valid file with more than
+/// 30,000 calls dropped tail calls and stored a synthetic `Partial` error range
+/// that marked the file opaque and logged false `ERROR/MISSING` syntax errors.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "162";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

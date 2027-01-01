@@ -2944,13 +2944,26 @@ pub fn extraction_gaps(extractions: &[Extraction]) -> Vec<ExtractionGapEntry> {
                     gap: ExtractionGap::CallBlind,
                     reason,
                 });
+            } else if let Some(trunc) = &ext.calls_truncated {
+                // Durable call-cap truncation stored separately from
+                // `parse_outcome`: the file parsed cleanly (or carries its own
+                // real syntax errors in `PartialParse`), while dropped tail
+                // calls are reported as a call-cap gap and keep dead-code
+                // confidence capping active even after `for_durable_store`
+                // clears `diagnostics`.
+                gaps.push(ExtractionGapEntry {
+                    path: ext.file_path.clone(),
+                    gap: ExtractionGap::CallBlind,
+                    reason: format!(
+                        "{}{} call site(s) were dropped at the single-file ceiling of {} \
+                         (truncated from byte {}) — calls past the cap are absent from the graph",
+                        CALLS_DROPPED_PREFIX,
+                        trunc.dropped_calls,
+                        trunc.limit,
+                        trunc.truncated_from_byte,
+                    ),
+                });
             }
-            // A language WITH a call extractor that was cut at the single-file
-            // call or reference ceiling is a `Partial` parse over the unread tail
-            // (devmap-extract carries the cut on `parse_outcome`, which is
-            // stored), and is charged by the `PartialParse` arm above. It is not
-            // read from `diagnostics` here: they are cleared before storage, so
-            // a gap built from them vanishes on a re-resolve from cached payloads.
             if !capabilities.contains(Capability::Imports) {
                 gaps.push(ExtractionGapEntry {
                     path: ext.file_path.clone(),
@@ -3333,6 +3346,15 @@ pub fn extraction_coverage(extractions: &[Extraction]) -> ExtractionCoverage {
         .filter(|ext| partial_parse_charged(ext))
         .map(|ext| ext.file_path.as_str())
         .collect();
+    let call_capped: HashSet<&str> = extractions
+        .iter()
+        .filter(|ext| {
+            a_grammar_read_this_file(ext)
+                && ext.capabilities().contains(Capability::Calls)
+                && ext.calls_truncated.is_some()
+        })
+        .map(|ext| ext.file_path.as_str())
+        .collect();
     for entry in extraction_gaps(extractions) {
         match entry.gap {
             ExtractionGap::ParseFailed => {
@@ -3362,10 +3384,12 @@ pub fn extraction_coverage(extractions: &[Extraction]) -> ExtractionCoverage {
         // policy as `blind_files` before language scoping. The rest feed the
         // per-language map that `cap_for` reads.
         // A partial parse is charged where its language extracts calls: a
-        // call-blind language is already charged as `CallBlind`, and charging
-        // the same file twice would double its weight in the share.
+        // call-blind language or call-capped file is already charged as
+        // `CallBlind`, and charging the same file twice would double its weight
+        // in the share.
         let charged_partial = entry.gap == ExtractionGap::PartialParse
-            && partial_with_calls.contains(entry.path.as_str());
+            && partial_with_calls.contains(entry.path.as_str())
+            && !call_capped.contains(entry.path.as_str());
         if charged_partial
             || matches!(
                 entry.gap,
@@ -3393,6 +3417,7 @@ pub fn extraction_coverage(extractions: &[Extraction]) -> ExtractionCoverage {
         if a_grammar_read_this_file(ext)
             && ext.capabilities().contains(Capability::Calls)
             && !partial_with_calls.contains(ext.file_path.as_str())
+            && !call_capped.contains(ext.file_path.as_str())
         {
             coverage.files_with_call_extraction += 1;
             *coverage

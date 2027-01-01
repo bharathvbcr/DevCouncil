@@ -9,8 +9,8 @@
 use anyhow::Context;
 use devmap_analyze::model::AnalysisSummary;
 use devmap_extract::model::{
-    ExtractedExport, ExtractedRoute, ExtractedSymbol, Extraction, ExtractionEngine, ParseOutcome,
-    TextRange, WiringAnnotation,
+    CallTruncation, ExtractedExport, ExtractedRoute, ExtractedSymbol, Extraction, ExtractionEngine,
+    ParseOutcome, TextRange, WiringAnnotation,
 };
 use devmap_resolve::ResolvedEdge;
 use serde::Deserialize;
@@ -36,6 +36,8 @@ struct ArtifactExtraction {
     wiring: Vec<WiringAnnotation>,
     #[serde(default)]
     decl_gaps: Vec<TextRange>,
+    #[serde(default)]
+    calls_truncated: Option<CallTruncation>,
 }
 
 /// `Extraction::engine`'s own default, for a document that predates the field.
@@ -114,6 +116,7 @@ impl From<ArtifactExtraction> for Extraction {
             go_binary_hints: Vec::new(),
             embedded_assets: Vec::new(),
             http_client_calls: Vec::new(),
+            calls_truncated: file.calls_truncated,
         }
     }
 }
