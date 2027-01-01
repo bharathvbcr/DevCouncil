@@ -438,3 +438,184 @@ impl State {
         "ambiguous same-crate State declarations must abstain, got {tick_edges:?}"
     );
 }
+
+#[test]
+fn tuple_destructured_let_bindings_project_callee_return_types_and_chains() {
+    let source = "\
+pub struct Store;
+impl Store {
+    pub fn enqueue_pending_paths(&self) {}
+}
+
+pub struct Daemon {
+    pub store: Store,
+}
+impl Daemon {
+    pub fn drain_pending_batch(&self) -> Result<usize, ()> { Ok(1) }
+    pub fn make_pair() -> (usize, Self) { (0, Daemon { store: Store }) }
+}
+
+fn budget_refused_daemon(_tag: &str) -> (std::path::PathBuf, Daemon) {
+    (std::path::PathBuf::new(), Daemon { store: Store })
+}
+
+fn fallible_daemon() -> Result<(std::path::PathBuf, Daemon), ()> {
+    Ok((std::path::PathBuf::new(), Daemon { store: Store }))
+}
+
+fn option_daemon() -> Option<(usize, Daemon)> {
+    Some((1, Daemon { store: Store }))
+}
+
+pub fn direct_tuple_destructuring() {
+    let (_root, daemon) = budget_refused_daemon(\"refusal-batch\");
+    daemon.store.enqueue_pending_paths();
+    let _ = daemon.drain_pending_batch();
+}
+
+pub fn unwrapped_result_tuple_destructuring() -> Result<(), ()> {
+    let (_, mut daemon) = fallible_daemon()?;
+    daemon.store.enqueue_pending_paths();
+    let _ = daemon.drain_pending_batch();
+    Ok(())
+}
+
+pub fn unwrapped_option_and_mut_wildcard_destructuring() {
+    let (_, _daemon) = option_daemon().unwrap();
+    let _ = _daemon.drain_pending_batch();
+}
+
+pub fn associated_function_tuple_destructuring() {
+    let (mut _idx, daemon) = Daemon::make_pair();
+    let _ = daemon.drain_pending_batch();
+}
+
+pub fn explicit_tuple_type_annotation() {
+    let (mut _root, daemon): (usize, Daemon) = opaque_value();
+    daemon.store.enqueue_pending_paths();
+    let _ = daemon.drain_pending_batch();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper_in_mod_tests(_tag: &str) -> (std::path::PathBuf, Daemon) {
+        (std::path::PathBuf::new(), Daemon { store: Store })
+    }
+
+    #[test]
+    fn inside_mod_tests_tuple_destructuring() {
+        let (_root, daemon) = helper_in_mod_tests(\"refusal-batch\");
+        daemon.store.enqueue_pending_paths();
+        let _ = daemon.drain_pending_batch();
+    }
+}
+";
+    let result = resolve(&[("src/daemon.rs", source)]);
+    let has_edge = |from: &str, to: &str| {
+        result
+            .edges
+            .iter()
+            .any(|e| e.source_symbol == from && e.target_symbol == to)
+    };
+
+    for caller in [
+        "src/daemon.rs::direct_tuple_destructuring",
+        "src/daemon.rs::unwrapped_result_tuple_destructuring",
+        "src/daemon.rs::explicit_tuple_type_annotation",
+        "src/daemon.rs::inside_mod_tests_tuple_destructuring",
+    ] {
+        assert!(
+            has_edge(caller, "src/daemon.rs::Store.enqueue_pending_paths"),
+            "{caller} should resolve daemon.store.enqueue_pending_paths; unresolved={:?}",
+            result.unresolved
+        );
+        assert!(
+            has_edge(caller, "src/daemon.rs::Daemon.drain_pending_batch"),
+            "{caller} should resolve daemon.drain_pending_batch; unresolved={:?}",
+            result.unresolved
+        );
+    }
+
+    for caller in [
+        "src/daemon.rs::unwrapped_option_and_mut_wildcard_destructuring",
+        "src/daemon.rs::associated_function_tuple_destructuring",
+    ] {
+        assert!(
+            has_edge(caller, "src/daemon.rs::Daemon.drain_pending_batch"),
+            "{caller} should resolve daemon.drain_pending_batch; unresolved={:?}",
+            result.unresolved
+        );
+    }
+}
+
+#[test]
+fn tuple_destructured_fallbacks_and_edge_cases_safely_abstain() {
+    let source = "\
+pub struct Daemon;
+impl Daemon {
+    pub fn drain_pending_batch(&self) {}
+}
+
+type OpaquePair = (usize, Daemon);
+
+fn returns_non_tuple() -> Daemon { Daemon }
+fn returns_result_tuple() -> Result<(usize, Daemon), ()> { Ok((0, Daemon)) }
+fn returns_opaque_alias() -> OpaquePair { (0, Daemon) }
+fn returns_nested_tuple() -> ((usize, Daemon), Daemon) { ((0, Daemon), Daemon) }
+fn returns_short_tuple() -> (usize,) { (0,) }
+
+pub fn ununwrapped_result_abstains(daemon: Daemon) {
+    let (_a, daemon) = returns_result_tuple();
+    daemon.drain_pending_batch();
+}
+
+pub fn non_tuple_return_abstains(daemon: Daemon) {
+    let (_a, daemon) = returns_non_tuple();
+    daemon.drain_pending_batch();
+}
+
+pub fn opaque_alias_abstains(daemon: Daemon) {
+    let (_a, daemon) = returns_opaque_alias();
+    daemon.drain_pending_batch();
+}
+
+pub fn nested_tuple_pattern_abstains_for_inner_binding(daemon: Daemon) {
+    let ((_a, daemon), _outer) = returns_nested_tuple();
+    daemon.drain_pending_batch();
+}
+
+pub fn out_of_bounds_tuple_slot_abstains(daemon: Daemon) {
+    let (_a, daemon) = returns_short_tuple();
+    daemon.drain_pending_batch();
+}
+
+pub fn out_of_bounds_explicit_annotation_abstains(daemon: Daemon) {
+    let (_a, daemon): (usize,) = opaque_value();
+    daemon.drain_pending_batch();
+}
+";
+    let result = resolve(&[("src/fallback.rs", source)]);
+    for caller in [
+        "src/fallback.rs::ununwrapped_result_abstains",
+        "src/fallback.rs::non_tuple_return_abstains",
+        "src/fallback.rs::opaque_alias_abstains",
+        "src/fallback.rs::nested_tuple_pattern_abstains_for_inner_binding",
+        "src/fallback.rs::out_of_bounds_tuple_slot_abstains",
+        "src/fallback.rs::out_of_bounds_explicit_annotation_abstains",
+    ] {
+        let hits: Vec<_> = result
+            .edges
+            .iter()
+            .filter(|e| {
+                e.source_symbol == caller
+                    && e.target_symbol == "src/fallback.rs::Daemon.drain_pending_batch"
+            })
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "{caller} must abstain (and shadow outer parameter), got {hits:?}"
+        );
+    }
+}

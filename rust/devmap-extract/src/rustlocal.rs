@@ -214,6 +214,11 @@ impl<'tree, 'src> Binders<'tree, 'src> {
                     .flatten()
             }
             Binder::ClosureParam(closure, index) => closure_argument_hint(closure, index, source),
+            Binder::TupleElement(value, index) => {
+                let (inner, unwrapped) = strip_unwrap(value, source);
+                let call = associated_call_hint(inner, unwrapped, source)?;
+                Some(crate::model::encode_rust_tuple_hint(&call, index))
+            }
             Binder::Typed(_) | Binder::Loop(_) => None,
         }
     }
@@ -785,6 +790,22 @@ fn index_block<'tree>(
                 statement
                     .child_by_field_name("value")
                     .map(|value| Binder::OkPattern(value, unwrapper))
+            } else if let Some(index) = tuple_pattern_index(pattern, &name, source) {
+                if let Some(ty) = statement.child_by_field_name("type") {
+                    if let Some(elem_ty) = tuple_type_element(ty, index) {
+                        Some(Binder::Typed(elem_ty))
+                    } else if is_tuple_type(ty) {
+                        None
+                    } else {
+                        statement
+                            .child_by_field_name("value")
+                            .map(|value| Binder::TupleElement(value, index))
+                    }
+                } else {
+                    statement
+                        .child_by_field_name("value")
+                        .map(|value| Binder::TupleElement(value, index))
+                }
             } else {
                 None
             };
@@ -817,6 +838,9 @@ enum Binder<'tree> {
     Loop(Node<'tree>),
     /// An untyped parameter of a closure, with the closure and its position.
     ClosureParam(Node<'tree>, usize),
+    /// A top-level element of a tuple-destructured `let`, with the initializer
+    /// expression and its 0-based tuple slot.
+    TupleElement(Node<'tree>, usize),
 }
 
 fn type_of_local<'tree>(
@@ -847,6 +871,7 @@ fn type_of_local<'tree>(
         }
         Binder::Loop(iterable) => loop_element(binders, iterable, scope, hops),
         Binder::ClosureParam(closure, index) => closure_element(binders, closure, index, hops),
+        Binder::TupleElement(_, _) => None,
     }
 }
 
@@ -983,6 +1008,64 @@ fn simple_pattern_is(pattern: Node, name: &str, source: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The 0-based tuple slot of `name` when `pattern` is a top-level
+/// `tuple_pattern` (`let (a, mut b, _) = ...`) and that slot is a simple
+/// identifier or `mut` identifier.
+///
+/// Walks all children (skipping punctuation and comments) so anonymous `_`
+/// wildcards advance the slot counter accurately. Stops at `..`
+/// (`remaining_field_pattern`) because slots after a rest pattern have unknown
+/// index from the front. Nested tuple or struct patterns do not match
+/// `simple_pattern_is`, so they safely abstain (`None`).
+fn tuple_pattern_index(pattern: Node, name: &str, source: &str) -> Option<usize> {
+    if pattern.kind() != "tuple_pattern" {
+        return None;
+    }
+    let mut cursor = pattern.walk();
+    let mut index = 0usize;
+    for child in pattern.children(&mut cursor) {
+        let kind = child.kind();
+        if matches!(kind, "(" | ")" | ",") || kind.ends_with("comment") {
+            continue;
+        }
+        if kind == "remaining_field_pattern" || kind == ".." {
+            return None;
+        }
+        if simple_pattern_is(child, name, source) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Peel leading `&`/`&mut` references from a type node.
+fn peel_ref_type<'tree>(mut ty: Node<'tree>) -> Option<Node<'tree>> {
+    for _ in 0..MAX_PEEL {
+        if ty.kind() != "reference_type" {
+            return Some(ty);
+        }
+        ty = ty.child_by_field_name("type")?;
+    }
+    None
+}
+
+/// Whether `ty` (after peeling leading references) is a `tuple_type`.
+fn is_tuple_type(ty: Node) -> bool {
+    peel_ref_type(ty).is_some_and(|inner| inner.kind() == "tuple_type")
+}
+
+/// The `index`-th type child of a `tuple_type` (after peeling leading
+/// references), ignoring comments.
+fn tuple_type_element<'tree>(ty: Node<'tree>, index: usize) -> Option<Node<'tree>> {
+    let tuple = peel_ref_type(ty).filter(|inner| inner.kind() == "tuple_type")?;
+    let mut cursor = tuple.walk();
+    tuple
+        .named_children(&mut cursor)
+        .filter(|child| !child.kind().ends_with("comment"))
+        .nth(index)
 }
 
 /// `Ok(name)` or `Some(name)` with exactly that one binding. An arm's pattern
@@ -1589,4 +1672,119 @@ fn first_argument_of<'tree>(ty: Node<'tree>, outers: &[&str], source: &str) -> O
 
 fn is_plain_ident(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::extract_file;
+
+    fn local_binding_for<'a>(
+        ext: &'a crate::model::Extraction,
+        name: &str,
+    ) -> &'a crate::model::LocalBinding {
+        ext.local_bindings
+            .iter()
+            .find(|b| b.name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected LocalBinding for {name:?}, got {:?}",
+                    ext.local_bindings
+                )
+            })
+    }
+
+    #[test]
+    fn tuple_pattern_emits_indexed_initializer_hints() {
+        let source = "\
+fn f() -> Result<(), ()> {
+    let (a, mut b) = make_pair();
+    a.ping();
+    b.pong();
+    let (_, c) = make_fallible()?;
+    c.run();
+    let (mut _d, e) = Factory::build().unwrap();
+    e.go();
+    Ok(())
+}
+";
+        let ext = extract_file("src/lib.rs", source);
+        assert_eq!(
+            local_binding_for(&ext, "a").initializer.as_deref(),
+            Some("make_pair().<tuple:0>")
+        );
+        assert_eq!(
+            local_binding_for(&ext, "b").initializer.as_deref(),
+            Some("make_pair().<tuple:1>")
+        );
+        assert_eq!(
+            local_binding_for(&ext, "c").initializer.as_deref(),
+            Some("make_fallible()?.<tuple:1>")
+        );
+        assert_eq!(
+            local_binding_for(&ext, "e").initializer.as_deref(),
+            Some("Factory::build()?.<tuple:1>")
+        );
+    }
+
+    #[test]
+    fn tuple_pattern_resolves_explicit_tuple_type_annotations() {
+        let source = "\
+fn f() {
+    let (a, mut b): (Alpha, Arc<Beta>) = opaque();
+    a.one();
+    b.two();
+    let (_, c): (usize, &Gamma) = opaque();
+    c.three();
+}
+";
+        let ext = extract_file("src/lib.rs", source);
+        assert_eq!(
+            local_binding_for(&ext, "a").declared_type.as_deref(),
+            Some("Alpha")
+        );
+        let b = local_binding_for(&ext, "b");
+        assert_eq!(b.declared_type.as_deref(), Some("Beta"));
+        assert_eq!(b.held_by.as_deref(), Some("Arc"));
+        assert_eq!(
+            local_binding_for(&ext, "c").declared_type.as_deref(),
+            Some("Gamma")
+        );
+    }
+
+    #[test]
+    fn tuple_pattern_abstains_on_nested_struct_rest_and_out_of_bounds() {
+        let source = "\
+fn f(inner: Outer, after_rest: Outer, oob: Outer) {
+    let ((inner, _), outer_ok) = make_nested();
+    inner.ping();
+    outer_ok.ping();
+    let (first, .., after_rest) = make_rest();
+    first.ping();
+    after_rest.ping();
+    let (_, oob): (usize,) = opaque();
+    oob.ping();
+}
+";
+        let ext = extract_file("src/lib.rs", source);
+        let inner = local_binding_for(&ext, "inner");
+        assert_eq!(inner.declared_type, None);
+        assert_eq!(inner.initializer, None);
+
+        assert_eq!(
+            local_binding_for(&ext, "outer_ok").initializer.as_deref(),
+            Some("make_nested().<tuple:1>")
+        );
+        assert_eq!(
+            local_binding_for(&ext, "first").initializer.as_deref(),
+            Some("make_rest().<tuple:0>")
+        );
+
+        let after_rest = local_binding_for(&ext, "after_rest");
+        assert_eq!(after_rest.declared_type, None);
+        assert_eq!(after_rest.initializer, None);
+
+        let oob = local_binding_for(&ext, "oob");
+        assert_eq!(oob.declared_type, None);
+        assert_eq!(oob.initializer, None);
+    }
 }
