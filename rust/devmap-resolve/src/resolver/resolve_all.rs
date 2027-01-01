@@ -778,7 +778,7 @@ impl ResolutionStateSnapshot {
         ResolutionResult {
             edges: self.edges,
             receiver_types: resolver.materialize_receiver_types(),
-            reexport_chains: resolver.reexport_chains.as_untracked().clone(),
+            reexport_chains: resolver.materialize_reexport_chains(),
             unresolved: self.unresolved,
         }
     }
@@ -1397,7 +1397,7 @@ impl Resolver {
             post_pass_edges,
             inert_values: self.inert_values.as_untracked().clone(),
             receiver_types: self.materialize_receiver_types(),
-            reexport_chains: self.reexport_chains.as_untracked().clone(),
+            reexport_chains: self.materialize_reexport_chains(),
         })
     }
 
@@ -1670,7 +1670,7 @@ impl Resolver {
             post_pass_edges,
             inert_values: self.inert_values.as_untracked().clone(),
             receiver_types: self.materialize_receiver_types(),
-            reexport_chains: self.reexport_chains.as_untracked().clone(),
+            reexport_chains: self.materialize_reexport_chains(),
         })
     }
 
@@ -1785,7 +1785,7 @@ impl Resolver {
             new_edges,
             new_unresolved,
             receiver_types: self.materialize_receiver_types(),
-            reexport_chains: self.reexport_chains.as_untracked().clone(),
+            reexport_chains: self.materialize_reexport_chains(),
             usage: meta.usage,
         })
     }
@@ -5317,11 +5317,7 @@ impl Resolver {
                 // lookup that would bind it to whatever repository
                 // symbol shares its name.
                 let binding = entry.qualifier.as_deref().unwrap_or(&entry.name);
-                if let Some(module) = self
-                    .external_imports
-                    .get(&ext.file_path)
-                    .and_then(|imports| imports.get(binding))
-                {
+                if let Some(module) = self.external_imports_get(&ext.file_path, binding) {
                     unresolved.push(UnresolvedReference {
                         source_file: ext.file_path.clone(),
                         source_symbol: route_source.clone(),
@@ -5335,7 +5331,7 @@ impl Resolver {
                             ),
                         }),
                         class: UnresolvedClass::External {
-                            module: module.clone(),
+                            module: module.to_string(),
                         },
                         receiver: entry.qualifier.clone(),
                         site: None,

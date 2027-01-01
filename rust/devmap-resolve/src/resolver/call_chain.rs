@@ -1285,10 +1285,10 @@ impl Resolver {
                 .inherited_method(family, base, method)
                 .map(|(file, symbol, _)| (file, symbol)),
         };
-        let Some(declared) = declared else {
+        let Some((decl_file, decl_sym)) = declared else {
             return false;
         };
-        !self.return_types.contains_key(&declared)
+        self.return_types_get(&decl_file, &decl_sym).is_none()
             || self
                 .method_return_nominal_type(family, file, scope, base, method)
                 .is_some_and(|ty| ty == base)

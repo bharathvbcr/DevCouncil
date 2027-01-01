@@ -690,6 +690,42 @@ impl InternedKey for (PathId, SymbolStrId) {
     }
 }
 
+impl InternedKey for (SymbolStrId, SymbolStrId) {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (interner.resolve_str(self.0), interner.resolve_str(self.1));
+        bucket_id(table, &key)
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (interner.resolve_str(self.0), interner.resolve_str(self.1));
+        entry_key_hash(table, &key)
+    }
+}
+
+impl InternedKey for (PathId, usize, SymbolStrId) {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            interner.resolve_path(self.0),
+            self.1,
+            interner.resolve_str(self.2),
+        );
+        bucket_id(table, &key)
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            interner.resolve_path(self.0),
+            self.1,
+            interner.resolve_str(self.2),
+        );
+        entry_key_hash(table, &key)
+    }
+}
+
 impl InternedKey for (PathId, SymbolStrId, SymbolStrId) {
     #[inline]
     fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
@@ -705,6 +741,28 @@ impl InternedKey for (PathId, SymbolStrId, SymbolStrId) {
     fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
         let key = (
             interner.resolve_path(self.0),
+            interner.resolve_str(self.1),
+            interner.resolve_str(self.2),
+        );
+        entry_key_hash(table, &key)
+    }
+}
+
+impl InternedKey for (SymbolStrId, SymbolStrId, SymbolStrId) {
+    #[inline]
+    fn interned_bucket_id(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            interner.resolve_str(self.0),
+            interner.resolve_str(self.1),
+            interner.resolve_str(self.2),
+        );
+        bucket_id(table, &key)
+    }
+
+    #[inline]
+    fn interned_entry_key_hash(&self, table: TableId, interner: &CorpusInterner) -> u64 {
+        let key = (
+            interner.resolve_str(self.0),
             interner.resolve_str(self.1),
             interner.resolve_str(self.2),
         );
@@ -946,6 +1004,35 @@ impl<V: InternedFingerprint> InternedFingerprint for BTreeMap<SymbolStrId, V> {
             k.fingerprint(h);
             v.fingerprint_interned(interner, h);
         }
+    }
+}
+
+impl InternedFingerprint for BTreeSet<PathId> {
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        self.len().hash(h);
+        let mut entries: Vec<&str> = self.iter().map(|&id| interner.resolve_path(id)).collect();
+        entries.sort_unstable();
+        for s in entries {
+            s.fingerprint(h);
+        }
+    }
+}
+
+impl InternedFingerprint for BTreeSet<SymbolStrId> {
+    fn fingerprint_interned(&self, interner: &CorpusInterner, h: &mut DetHasher) {
+        self.len().hash(h);
+        let mut entries: Vec<&str> = self.iter().map(|&id| interner.resolve_str(id)).collect();
+        entries.sort_unstable();
+        for s in entries {
+            s.fingerprint(h);
+        }
+    }
+}
+
+impl InternedFingerprint for devmap_extract::model::KotlinCallTypeArg {
+    #[inline]
+    fn fingerprint_interned(&self, _interner: &CorpusInterner, h: &mut DetHasher) {
+        fingerprint_debug(self, h);
     }
 }
 

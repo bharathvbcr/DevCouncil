@@ -185,22 +185,30 @@ impl Resolver {
     /// the same set the previous `parent_dir`-per-file scan collected, without
     /// the scan.
     pub(super) fn go_package_dirs(&self) -> impl Iterator<Item = String> + '_ {
-        self.files_by_dir
+        let mut dirs: Vec<String> = self
+            .files_by_dir
             .iter()
-            .filter(|(_, files)| files.iter().any(|path| Self::is_go_package_file(path)))
-            .map(|(dir, _)| dir.clone())
+            .filter(|(_, files)| {
+                files
+                    .iter()
+                    .any(|&path_id| Self::is_go_package_file(self.resolve_path(path_id)))
+            })
+            .map(|(&dir_id, _)| self.resolve_str(dir_id).to_string())
+            .collect();
+        dirs.sort();
+        dirs.into_iter()
     }
 
     pub(super) fn go_files_in_dir(&self, dir: &str) -> Vec<String> {
         let dir = dir.trim_end_matches('/');
         let dir = if dir.is_empty() { "." } else { dir };
-        self.files_by_dir
-            .get(dir)
+        self.files_by_dir_get(dir)
             .map(|files| {
                 files
                     .iter()
+                    .map(|&path_id| self.resolve_path(path_id))
                     .filter(|path| Self::is_go_package_file(path))
-                    .cloned()
+                    .map(str::to_string)
                     .collect()
             })
             .unwrap_or_default()
@@ -531,25 +539,28 @@ impl Resolver {
                 .filter(|target| target.ends_with(".java") || target.ends_with(".kt"));
             let same_package = || {
                 let package = self.jvm_package_by_file.get(file)?;
-                let files = self
-                    .jvm_package_symbols
-                    .get(&(package.clone(), (*only).to_string()))?;
-                let mut others = files.iter().filter(|candidate| candidate.as_str() != file);
+                let files = self.jvm_package_symbols_get(package, only)?;
+                let mut others = files
+                    .iter()
+                    .map(|&candidate| self.resolve_path(candidate))
+                    .filter(|&candidate| candidate != file);
                 let first = others.next()?;
-                others.next().is_none().then(|| first.clone())
+                others.next().is_none().then(|| first.to_string())
             };
             ((*only).to_string(), imported.or_else(same_package)?)
         } else {
             let (type_name, package_parts) = parts.split_last()?;
-            let files = self
-                .jvm_package_symbols
-                .get(&(package_parts.join("."), (*type_name).to_string()))?;
-            let mut others = files.iter().filter(|candidate| candidate.as_str() != file);
+            let pkg = package_parts.join(".");
+            let files = self.jvm_package_symbols_get(&pkg, type_name)?;
+            let mut others = files
+                .iter()
+                .map(|&candidate| self.resolve_path(candidate))
+                .filter(|&candidate| candidate != file);
             let first = others.next()?;
             if others.next().is_some() {
                 return None;
             }
-            ((*type_name).to_string(), first.clone())
+            ((*type_name).to_string(), first.to_string())
         };
         self.jvm_member_target(&type_file, &type_name, member)
             .map(|identity| (type_file, identity))
@@ -633,13 +644,15 @@ impl Resolver {
         for split in (1..parts.len()).rev() {
             let package = parts[..split].join(".");
             let name = parts[split];
-            if let Some(files) = self.jvm_package_symbols.get(&(package, name.to_string())) {
-                let others: Vec<String> = files
+            if let Some(files) = self.jvm_package_symbols_get(&package, name) {
+                let mut others: Vec<String> = files
                     .iter()
-                    .filter(|file| file.as_str() != current_file)
-                    .cloned()
+                    .map(|&file_id| self.resolve_path(file_id))
+                    .filter(|&file| file != current_file)
+                    .map(str::to_string)
                     .collect();
                 if !others.is_empty() {
+                    others.sort();
                     return others;
                 }
             }
@@ -1033,17 +1046,17 @@ impl Resolver {
     ) -> Vec<String> {
         let dir = dir.trim_end_matches('/');
         let dir = if dir.is_empty() { "." } else { dir };
-        self.files_by_dir
-            .get(dir)
+        self.files_by_dir_get(dir)
             .map(|files| {
                 files
                     .iter()
+                    .map(|&path_id| self.resolve_path(path_id))
                     .filter(|path| {
                         extensions
                             .iter()
                             .any(|extension| !extension.is_empty() && path.ends_with(extension))
                     })
-                    .cloned()
+                    .map(str::to_string)
                     .collect()
             })
             .unwrap_or_default()

@@ -47,7 +47,7 @@ const STAR_IMPORT: &str = "*";
 
 /// One package-level declaration, as [`Resolver::go_package_symbols`] holds it:
 /// the file that declares it, its qualified name, and its kind.
-type PackageDecl = (String, String, SymbolKind);
+type PackageDecl = (PathId, SymbolStrId, SymbolKind);
 
 /// Candidate file, kind, language family, and stable qualified identity.
 type IndexedSymbol = (PathId, SymbolKind, LangFamily, SymbolStrId);
@@ -586,7 +586,7 @@ pub struct Resolver {
     /// the extractions so it holds exactly the population the scans walked —
     /// `file_symbols` takes an entry per extraction unconditionally, including
     /// files that declare no symbol.
-    files_by_dir: TrackedMap<String, Vec<String>>,
+    files_by_dir: TrackedMap<SymbolStrId, Vec<PathId>>,
     /// Indexed `.py` files grouped by file name, for the suffix rung of a
     /// Python path load (see [`Self::resolve_path_load`]). Built once, so a
     /// file of thousands of loads costs one lookup each rather than a scan of
@@ -662,7 +662,7 @@ pub struct Resolver {
     /// `(file, qualified name)` → the header a Rust function was declared
     /// with. Read by the rungs that type a binding from a return type or a
     /// closure parameter; see `devmap_extract::rustsig`.
-    rust_signatures: TrackedMap<(String, String), String>,
+    rust_signatures: TrackedMap<(PathId, SymbolStrId), SymbolStrId>,
     /// `(file, qualified name)` of every declaration the language hides from
     /// other files: a Swift `private`/`fileprivate`, a non-exported binding of
     /// a TS/JS module, a non-`pub` Rust item. Read by the bare-name rung so
@@ -677,7 +677,7 @@ pub struct Resolver {
     names_with_unexported: HashSet<SymbolStrId>,
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
-    reexport_chains: TrackedMap<String, String>,
+    reexport_chains: TrackedMap<(PathId, SymbolStrId), (PathId, SymbolStrId)>,
     /// TypeScript / JavaScript module export graph: per-file outgoing named,
     /// namespace (`export * as ns`), and wildcard (`export *`) re-export edges.
     ts_export_graph: TrackedMap<String, ts_export_graph::TsModuleExportNode>,
@@ -806,11 +806,11 @@ pub struct Resolver {
     /// Files for which uncapped `Extraction::py_facts` (schema v113+) was indexed.
     py_facts_extracted: TrackedSet<String>,
     /// `(file, scope, name)` for non-import local bindings inside a Python callable.
-    py_local_rebindings: TrackedSet<(String, String, String)>,
+    py_local_rebindings: TrackedSet<(PathId, SymbolStrId, SymbolStrId)>,
     /// `(file, scope, name)` for locals with >1 binding site in a Python callable.
-    py_multi_bound_locals: TrackedSet<(String, String, String)>,
+    py_multi_bound_locals: TrackedSet<(PathId, SymbolStrId, SymbolStrId)>,
     /// `(file, scope, name)` for parameter names declared on each Python callable.
-    py_callable_params: TrackedSet<(String, String, String)>,
+    py_callable_params: TrackedSet<(PathId, SymbolStrId, SymbolStrId)>,
     /// `(file, scope, target)` -> `[(receiver, attribute)]` for `target = receiver.attribute`.
     py_attr_assigns: TrackedMap<(String, String, String), Vec<(String, String)>>,
     /// `(file, scope, target)` -> `[(callee, index, arity)]` for `a, b = callee(...)`.
@@ -856,7 +856,7 @@ pub struct Resolver {
     /// known which branch chose the target — inferring it afterwards from
     /// `file_symbols` cannot tell `service.py` declaring `service` from the
     /// module `service` itself.
-    value_imports: TrackedMap<(String, String), (String, String)>,
+    value_imports: TrackedMap<(PathId, SymbolStrId), (PathId, SymbolStrId)>,
     /// `(file, name)` → the one indexed class a **module-scope** value is an
     /// instance of: `export const svc = new SvcClass()`, Python
     /// `service = Service()`.
@@ -914,7 +914,7 @@ pub struct Resolver {
     /// `(file, qualified name)` → the return type a callable's declaration
     /// writes, as the extractor recorded it. What types a factory-built value;
     /// read only through [`Self::factory_return_type`].
-    return_types: TrackedMap<(String, String), String>,
+    return_types: TrackedMap<(PathId, SymbolStrId), SymbolStrId>,
     /// `(file, name)` → the initializer shape of a module-scope value built by
     /// a call that is not a class: `var r = NewRegistry()`, `export const s =
     /// createService()`. Resolved lazily, because the factory may be declared
@@ -939,7 +939,7 @@ pub struct Resolver {
     /// resolution defects — the `strings` and `react` imports prove the corpus
     /// never contained them. Populated alongside `import_bindings` from the same
     /// walk, so a specifier lands in exactly one of the two maps.
-    external_imports: TrackedMap<String, BTreeMap<String, String>>,
+    external_imports: TrackedMap<PathId, BTreeMap<SymbolStrId, SymbolStrId>>,
     /// Per-file local import name → module specifier, for imports whose
     /// specifier is **relative** and whose target is not indexed.
     ///
@@ -953,7 +953,7 @@ pub struct Resolver {
     ///
     /// Kept as its own map rather than dropped, so the specifier survives as
     /// evidence in the ledger's reason string.
-    unindexed_local_imports: TrackedMap<String, BTreeMap<String, String>>,
+    unindexed_local_imports: TrackedMap<PathId, BTreeMap<SymbolStrId, SymbolStrId>>,
     /// Per-file set of **module-path roots** this file's imports name, split
     /// into the two halves `external_imports` and `unindexed_local_imports`
     /// already draw: outside the corpus, and repo-relative-but-unindexed.
@@ -1061,12 +1061,13 @@ pub struct Resolver {
     /// block. Holds only declarations whose parent is the file — a method is
     /// declared on its type, not in the package block, so a bare name cannot
     /// reach it.
-    go_package_symbols: TrackedMap<(String, String, String), Vec<PackageDecl>>,
+    go_package_symbols: TrackedMap<(SymbolStrId, SymbolStrId, SymbolStrId), Vec<PackageDecl>>,
     /// The unexported-selector rung's index: `(directory, package clause,
     /// method name)` → every concrete method of that **unexported** name the
     /// package declares, as `(file, qualified name)`. See
     /// [`Resolver::unexported_selector_target`].
-    go_package_methods: TrackedMap<(String, String, String), Vec<(String, String)>>,
+    go_package_methods:
+        TrackedMap<(SymbolStrId, SymbolStrId, SymbolStrId), Vec<(PathId, SymbolStrId)>>,
     /// `(directory, package clause, name)` for every unexported struct field or
     /// interface method the package declares. A name here vetoes the rung: the
     /// selector may be the field or the interface method, not the concrete one.
@@ -1114,7 +1115,7 @@ pub struct Resolver {
     /// `(file, scope, local_or_field_name)` -> explicit call type arguments and
     /// `Class<T>` arguments recorded on the Kotlin call initializing that binding.
     kotlin_binding_type_args:
-        TrackedMap<(String, String, String), devmap_extract::model::KotlinCallTypeArg>,
+        TrackedMap<(PathId, SymbolStrId, SymbolStrId), devmap_extract::model::KotlinCallTypeArg>,
     /// `(file, symbol qualified name)` -> C++ template function type-parameter
     /// list (`Extraction::cpp_template_fn_facts`).
     cpp_template_fn_facts: TrackedMap<(String, String), devmap_extract::model::CppTemplateFnFact>,
@@ -1134,7 +1135,7 @@ pub struct Resolver {
     /// `(package, declared name)` to the files of that package declaring it:
     /// what a Kotlin/Java `import a.b.name` is read against, because a
     /// top-level function or an extension is not in a file named for it.
-    jvm_package_symbols: TrackedMap<(String, String), BTreeSet<String>>,
+    jvm_package_symbols: TrackedMap<(SymbolStrId, SymbolStrId), BTreeSet<PathId>>,
     /// `package.Container.Chain.name` to every JVM declaration of that name;
     /// see [`jvm_tables`].
     jvm_decl_by_fqn: jvm_tables::FxMap<String, jvm_tables::RowList>,
@@ -1202,7 +1203,7 @@ pub struct Resolver {
     /// module rather than the directory because a Swift module is the target,
     /// not a folder: `app/MarkDevKit/Editor/Foo.swift` and
     /// `app/MarkDevKit/Core/Foo.swift` share one namespace.
-    swift_module_symbols: TrackedMap<(String, String), Vec<PackageDecl>>,
+    swift_module_symbols: TrackedMap<(SymbolStrId, SymbolStrId), Vec<PackageDecl>>,
     /// `(file, scope, name)` for every value a callable binds itself.
     ///
     /// `declared_types` can only answer for a binding that carries a *written
@@ -1613,7 +1614,8 @@ impl Resolver {
             .write_interned_fingerprints(&self.interner, &mut out);
         self.selector_symbols.write_fingerprints(&mut out);
         self.entry_names.write_fingerprints(&mut out);
-        self.files_by_dir.write_fingerprints(&mut out);
+        self.files_by_dir
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.py_files_by_name.write_fingerprints(&mut out);
         self.path_module_bindings.write_fingerprints(&mut out);
         self.py_search_dirs.write_fingerprints(&mut out);
@@ -1625,10 +1627,12 @@ impl Resolver {
         self.python_manifest_roots.write_debug_fingerprint(&mut out);
         self.py_package_parents.write_fingerprints(&mut out);
         self.swift_targets.write_debug_fingerprint(&mut out);
-        self.rust_signatures.write_fingerprints(&mut out);
+        self.rust_signatures
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.unexported_symbols
             .write_interned_fingerprints(&self.interner, &mut out);
-        self.reexport_chains.write_fingerprints(&mut out);
+        self.reexport_chains
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.ts_export_graph.write_fingerprints(&mut out);
         self.reexport_glob_cutoff.write_debug_fingerprint(&mut out);
         self.rust_restricted_reexports.write_fingerprints(&mut out);
@@ -1667,9 +1671,12 @@ impl Resolver {
         self.python_ambiguous_scoped_imports
             .write_fingerprints(&mut out);
         self.py_facts_extracted.write_fingerprints(&mut out);
-        self.py_local_rebindings.write_fingerprints(&mut out);
-        self.py_multi_bound_locals.write_fingerprints(&mut out);
-        self.py_callable_params.write_fingerprints(&mut out);
+        self.py_local_rebindings
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.py_multi_bound_locals
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.py_callable_params
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.py_attr_assigns.write_fingerprints(&mut out);
         self.py_tuple_unpacks.write_fingerprints(&mut out);
         self.py_return_shapes.write_fingerprints(&mut out);
@@ -1681,7 +1688,8 @@ impl Resolver {
         self.import_bindings
             .write_interned_fingerprints(&self.interner, &mut out);
         self.cstyle_included_files.write_fingerprints(&mut out);
-        self.value_imports.write_fingerprints(&mut out);
+        self.value_imports
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.module_value_types.write_fingerprints(&mut out);
         self.inert_values.write_fingerprints(&mut out);
         self.star_export_files.write_fingerprints(&mut out);
@@ -1691,12 +1699,15 @@ impl Resolver {
         self.svelte_store_types.write_fingerprints(&mut out);
         self.svelte_store_types_by_name.write_fingerprints(&mut out);
         self.svelte_store_factories.write_fingerprints(&mut out);
-        self.return_types.write_fingerprints(&mut out);
+        self.return_types
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.module_value_factories.write_fingerprints(&mut out);
         self.declared_types
             .write_interned_fingerprints(&self.interner, &mut out);
-        self.external_imports.write_fingerprints(&mut out);
-        self.unindexed_local_imports.write_fingerprints(&mut out);
+        self.external_imports
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.unindexed_local_imports
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.external_module_roots.write_fingerprints(&mut out);
         self.rust_cargo_external_roots.write_fingerprints(&mut out);
         self.rust_declared_method_names.write_fingerprints(&mut out);
@@ -1713,8 +1724,10 @@ impl Resolver {
         self.ts_workspaces.write_debug_fingerprint(&mut out);
         self.csharp_projects.write_debug_fingerprint(&mut out);
         self.go_package_by_file.write_fingerprints(&mut out);
-        self.go_package_symbols.write_fingerprints(&mut out);
-        self.go_package_methods.write_fingerprints(&mut out);
+        self.go_package_symbols
+            .write_interned_fingerprints(&self.interner, &mut out);
+        self.go_package_methods
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.go_package_member_vetoes.write_fingerprints(&mut out);
         self.go_package_dirs_unvouched.write_fingerprints(&mut out);
         self.declaration_loss_scopes.write_fingerprints(&mut out);
@@ -1724,13 +1737,15 @@ impl Resolver {
         self.jvm_package_by_file.write_fingerprints(&mut out);
         self.swift_type_aliases.write_fingerprints(&mut out);
         self.kotlin_fn_facts.write_fingerprints(&mut out);
-        self.kotlin_binding_type_args.write_fingerprints(&mut out);
+        self.kotlin_binding_type_args
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.cpp_template_fn_facts.write_fingerprints(&mut out);
         self.cpp_binding_type_args.write_fingerprints(&mut out);
         self.swift_unassigned_type_mentions
             .write_fingerprints(&mut out);
         self.swift_type_header_mentions.write_fingerprints(&mut out);
-        self.jvm_package_symbols.write_fingerprints(&mut out);
+        self.jvm_package_symbols
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.jvm_unsure_packages.write_fingerprints(&mut out);
         self.write_jvm_tables_fingerprint(&mut out);
         self.field_initializers.write_fingerprints(&mut out);
@@ -1738,7 +1753,8 @@ impl Resolver {
         self.composer_manifests.write_debug_fingerprint(&mut out);
         self.contracts.write_debug_fingerprint(&mut out);
         self.swift_module_files.write_fingerprints(&mut out);
-        self.swift_module_symbols.write_fingerprints(&mut out);
+        self.swift_module_symbols
+            .write_interned_fingerprints(&self.interner, &mut out);
         self.scope_locals
             .write_interned_fingerprints(&self.interner, &mut out);
         self.rust_inline_modules.write_fingerprints(&mut out);

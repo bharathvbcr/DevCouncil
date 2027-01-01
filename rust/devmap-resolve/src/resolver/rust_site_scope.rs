@@ -3092,10 +3092,7 @@ impl Resolver {
     }
 
     pub(super) fn rust_external_import_module(&self, file: &str, name: &str) -> Option<&str> {
-        self.external_imports
-            .get(file)?
-            .get(name)
-            .map(String::as_str)
+        self.external_imports_get(file, name)
     }
 
     fn rust_binds_externally(
@@ -5437,10 +5434,9 @@ impl Resolver {
         let mut kept = BTreeMap::new();
         let mut demoted = BTreeMap::new();
         for (key, terminal) in std::mem::take(self.reexport_chains.as_mut_untracked()) {
-            let Some((file, name)) = terminal.rsplit_once("::") else {
-                kept.insert(key, terminal);
-                continue;
-            };
+            let (tpid, tsid) = terminal;
+            let file = self.resolve_path(tpid);
+            let name = self.resolve_str(tsid);
             let is_rust = file.ends_with(".rs") || self.rust_site_scope.contains_key(file);
             if !is_rust {
                 kept.insert(key, terminal);
@@ -5455,8 +5451,10 @@ impl Resolver {
                     kept.insert(key, terminal);
                 }
                 RustVis::Crate | RustVis::Super | RustVis::In(_) | RustVis::Unknown => {
+                    let key_str =
+                        format!("{}::{}", self.resolve_path(key.0), self.resolve_str(key.1));
                     demoted.insert(
-                        key,
+                        key_str,
                         RustRestrictedHop {
                             terminal_file: file.to_string(),
                             terminal_name: name.to_string(),
@@ -5820,13 +5818,10 @@ impl Resolver {
             };
             return Some((file.to_string(), name.to_string(), constraints));
         }
-        if let Some(terminal) = self.reexport_chains.get(&format!("{file}::{name}")) {
-            return terminal
-                .rsplit_once("::")
-                .filter(|(terminal_file, terminal_name)| {
-                    self.rust_declared_file_level(terminal_file, terminal_name)
-                })
-                .map(|(terminal_file, terminal_name)| {
+        if let Some((terminal_file, terminal_name)) = self.reexport_chains_get(file, name) {
+            return self
+                .rust_declared_file_level(terminal_file, terminal_name)
+                .then(|| {
                     (
                         terminal_file.to_string(),
                         terminal_name.to_string(),
@@ -5871,21 +5866,23 @@ impl Resolver {
                 }
             }
         }
-        let prefix = format!("{target}::");
-        for (name, terminal) in Self::prefixed(self.reexport_chains.as_untracked(), &prefix) {
-            if name.is_empty() || name.contains("::") || name == "*" {
-                continue;
-            }
-            let importable =
-                terminal
-                    .rsplit_once("::")
-                    .is_some_and(|(terminal_file, terminal_name)| {
-                        self.rust_declared_file_level(terminal_file, terminal_name)
-                    });
-            if importable {
-                names.insert(name.to_string());
+        if let Some(target_pid) = self.interner.lookup_path(target) {
+            for (&(_, name_id), &(tpid, tsid)) in self.reexport_chains.as_untracked().range(
+                (target_pid, devmap_extract::intern::SymbolStrId::MIN)
+                    ..=(target_pid, devmap_extract::intern::SymbolStrId::MAX),
+            ) {
+                let name = self.resolve_str(name_id);
+                if name.is_empty() || name.contains("::") || name == "*" {
+                    continue;
+                }
+                let terminal_file = self.resolve_path(tpid);
+                let terminal_name = self.resolve_str(tsid);
+                if self.rust_declared_file_level(terminal_file, terminal_name) {
+                    names.insert(name.to_string());
+                }
             }
         }
+        let prefix = format!("{target}::");
         for (name, hop) in Self::prefixed(hops, &prefix) {
             if name.is_empty() || name.contains("::") {
                 continue;

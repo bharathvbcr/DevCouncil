@@ -151,21 +151,21 @@ fn snapshot_roundtrip_and_magic_version_parity() {
     cold.index_extractions(&corpus);
     let cold_json = canonical_resolution_json(&cold, &corpus);
 
-    let mut bytes = cold.to_snapshot_bytes().expect("serialize DMRSLV07");
-    assert_eq!(&bytes[..8], b"DMRSLV07", "snapshot magic must be DMRSLV07");
+    let mut bytes = cold.to_snapshot_bytes().expect("serialize DMRSLV08");
+    assert_eq!(&bytes[..8], b"DMRSLV08", "snapshot magic must be DMRSLV08");
 
-    let restored = Resolver::from_snapshot_bytes(&bytes, &manifests).expect("deserialize DMRSLV07");
+    let restored = Resolver::from_snapshot_bytes(&bytes, &manifests).expect("deserialize DMRSLV08");
     let restored_json = canonical_resolution_json(&restored, &corpus);
     assert_eq!(
         cold_json, restored_json,
-        "resolution output after DMRSLV07 round-trip must match cold index"
+        "resolution output after DMRSLV08 round-trip must match cold index"
     );
 
-    // Prior format DMRSLV06 must be cleanly rejected.
-    bytes[..8].copy_from_slice(b"DMRSLV06");
+    // Prior format DMRSLV07 must be cleanly rejected.
+    bytes[..8].copy_from_slice(b"DMRSLV07");
     assert!(
         Resolver::from_snapshot_bytes(&bytes, &manifests).is_err(),
-        "DMRSLV06 snapshot must be rejected"
+        "DMRSLV07 snapshot must be rejected"
     );
 }
 
@@ -301,12 +301,13 @@ export class SharedClient {{
         unique_paths, file_count,
         "each unique file path should be interned exactly once"
     );
-    // Each file declares ~7 unique file-qualified names plus ~10 repeated bare
-    // symbol/method/field/receiver names (`SharedService`, `SharedClient`,
-    // `handleRequest`, `executeQuery`, `client`, `helper`, etc.). The shared
-    // identifiers must deduplicate across all 60 files rather than growing per-use.
+    // Each file declares ~7 unique file-qualified names plus 1 unique parent
+    // directory (`files_by_dir`) and ~10 repeated bare symbol/method/field/receiver
+    // names (`SharedService`, `SharedClient`, `handleRequest`, `executeQuery`,
+    // `client`, `helper`, etc.). The shared identifiers must deduplicate across
+    // all 60 files rather than growing per-use.
     assert!(
-        unique_strings < file_count * 8,
+        unique_strings < file_count * 9,
         "repeated symbol/receiver names across {file_count} files should deduplicate (got {unique_strings})"
     );
     // The entire interner arena (paths + strings + offsets + hash buckets) should

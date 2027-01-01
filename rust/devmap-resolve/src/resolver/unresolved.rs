@@ -778,22 +778,19 @@ impl Resolver {
             if let Some(qualifier) = qualifier {
                 let root = qualifier.split("::").next().unwrap_or(qualifier);
                 if let Some(module) = self
-                    .external_imports
-                    .get(file_path)
-                    .and_then(|imports| imports.get(qualifier).or_else(|| imports.get(root)))
+                    .external_imports_get(file_path, qualifier)
+                    .or_else(|| self.external_imports_get(file_path, root))
                 {
                     return UnresolvedClass::External {
-                        module: module.clone(),
+                        module: module.to_string(),
                     };
                 }
                 // A repo-relative qualifier that named no indexed file is an
                 // index gap, exactly as it is for a call — never `External`.
                 if self
-                    .unindexed_local_imports
-                    .get(file_path)
-                    .is_some_and(|imports| {
-                        imports.contains_key(qualifier) || imports.contains_key(root)
-                    })
+                    .unindexed_local_imports_get(file_path, qualifier)
+                    .is_some()
+                    || self.unindexed_local_imports_get(file_path, root).is_some()
                 {
                     return UnresolvedClass::Unresolved;
                 }
@@ -831,27 +828,39 @@ impl Resolver {
             return UnresolvedClass::LocalBinding;
         }
 
-        let external = self.external_imports.get(file_path);
+        let external = self.external_imports_file(file_path);
         // An import whose specifier is repo-relative and whose target is not
         // indexed. Consulted at every point `external` is, and *ahead* of it in
         // no case — the two maps are disjoint by construction — but ahead of the
         // host-global table for the same reason `external` is: `from .helpers
         // import fetch` is file-specific evidence about what `fetch` is, and it
         // must not be answered from a list of runtime globals.
-        let local_gap = self.unindexed_local_imports.get(file_path);
+        let local_gap = self.unindexed_local_imports_file(file_path);
+        let ext_get = |k: &str| -> Option<&str> {
+            let imports = external?;
+            let kid = self.interner.lookup_str(k)?;
+            imports.get(&kid).map(|&v| self.resolve_str(v))
+        };
+        let local_gap_has = |k: &str| -> bool {
+            local_gap.is_some_and(|imports| {
+                self.interner
+                    .lookup_str(k)
+                    .is_some_and(|kid| imports.contains_key(&kid))
+            })
+        };
 
         let Some(receiver) = receiver else {
             // `useState()`: the bare name is itself an imported binding.
-            if let Some(module) = external.and_then(|imports| imports.get(callee_name)) {
+            if let Some(module) = ext_get(callee_name) {
                 return UnresolvedClass::External {
-                    module: module.clone(),
+                    module: module.to_string(),
                 };
             }
             // `from .helpers import thing`: the import proves the name is
             // *inside* this repository, so failing to resolve it is an index
             // gap. That is the tier that means "this may be a defect", never
             // `External`, which is printed as expected and not worth acting on.
-            if local_gap.is_some_and(|imports| imports.contains_key(callee_name)) {
+            if local_gap_has(callee_name) {
                 return UnresolvedClass::Unresolved;
             }
             // A module-scope binding of the file itself (`const fetchThing =
@@ -929,12 +938,12 @@ impl Resolver {
             // that kept it from a namesake. Last, so that a name an explicit
             // import, a builtin or a host global already accounts for keeps
             // the more specific label.
-            if let Some(module) = external.and_then(|imports| imports.get(STAR_IMPORT)) {
+            if let Some(module) = ext_get(STAR_IMPORT) {
                 return UnresolvedClass::External {
-                    module: module.clone(),
+                    module: module.to_string(),
                 };
             }
-            if local_gap.is_some_and(|imports| imports.contains_key(STAR_IMPORT)) {
+            if local_gap_has(STAR_IMPORT) {
                 return UnresolvedClass::Unresolved;
             }
             // A namesake that differs only in case is one where names have none.
@@ -986,16 +995,16 @@ impl Resolver {
         let rust_direct_extension_guard = rust_direct_type
             .is_some_and(|ty| self.rust_type_has_local_method_or_extension(ty, callee_name));
 
-        if let Some(imports) = external {
+        if external.is_some() {
             // `strings.TrimSpace()` / `assert.Equal()`: the receiver is the
             // local handle for a module that resolved to no indexed file.
             // A captured value or local binding bearing that name is a different binding.
             if receiver_binding.is_none()
                 && !self.scope_declares_local(file_path, enclosing_symbol, root)
             {
-                if let Some(module) = imports.get(root) {
+                if let Some(module) = ext_get(root) {
                     return UnresolvedClass::External {
-                        module: module.clone(),
+                        module: module.to_string(),
                     };
                 }
             }
@@ -1027,9 +1036,9 @@ impl Resolver {
                 } else {
                     declared("@mod")
                 };
-                if let Some(module) = mod_qual.and_then(|q| imports.get(q)) {
+                if let Some(module) = mod_qual.and_then(ext_get) {
                     return UnresolvedClass::External {
-                        module: module.clone(),
+                        module: module.to_string(),
                     };
                 }
                 // `use reqwest::Client; c: &Client`: no qualifier survives at the
@@ -1039,9 +1048,9 @@ impl Resolver {
                 } else {
                     declared("@type")
                 };
-                if let Some(module) = typed.and_then(|t| imports.get(t)) {
+                if let Some(module) = typed.and_then(ext_get) {
                     return UnresolvedClass::External {
-                        module: module.clone(),
+                        module: module.to_string(),
                     };
                 }
             }
@@ -1128,9 +1137,9 @@ impl Resolver {
             };
             if let Some(declared_type) = declared_type {
                 let vetoed_by_local_gap = matches!(family, LangFamily::Rust | LangFamily::JsTs)
-                    && local_gap.is_some_and(|imports| imports.contains_key(declared_type));
-                let vetoed_by_external = family == LangFamily::JsTs
-                    && external.is_some_and(|imports| imports.contains_key(declared_type));
+                    && local_gap_has(declared_type);
+                let vetoed_by_external =
+                    family == LangFamily::JsTs && ext_get(declared_type).is_some();
                 let open_index_record = family == LangFamily::JsTs && declared_type == "Record";
                 if !vetoed_by_local_gap
                     && !vetoed_by_external
@@ -1159,8 +1168,7 @@ impl Resolver {
         // and that module is not indexed. The receiver *is* typed — by an
         // import — so this is not an uninferred receiver; it is the same index
         // gap as the bare case above.
-        if receiver_binding.is_none() && local_gap.is_some_and(|imports| imports.contains_key(root))
-        {
+        if receiver_binding.is_none() && local_gap_has(root) {
             return UnresolvedClass::Unresolved;
         }
 
@@ -1371,11 +1379,10 @@ impl Resolver {
             });
             if let Some(dom_type) = dom_type {
                 let dom_name = dom_type.as_str();
-                let vetoed_by_import = local_gap.is_some_and(|imports| {
-                    imports.contains_key("Document") || imports.contains_key(dom_name)
-                }) || external.is_some_and(|imports| {
-                    imports.contains_key("Document") || imports.contains_key(dom_name)
-                });
+                let vetoed_by_import = local_gap_has("Document")
+                    || local_gap_has(dom_name)
+                    || ext_get("Document").is_some()
+                    || ext_get(dom_name).is_some();
                 if !vetoed_by_import
                     && !self.host_global_is_shadowed(family, "document")
                     && !self.prelude_type_is_shadowed(family, "Document")

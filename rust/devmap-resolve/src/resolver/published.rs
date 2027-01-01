@@ -416,7 +416,7 @@ impl Resolver {
                     };
                     let end = format!("{target}::{name}");
                     if !declares
-                        && (edited_target.is_some() || self.reexport_chains.contains_key(&end))
+                        && (edited_target.is_some() || self.reexport_chains_contains(target, name))
                     {
                         return Err("a name is imported from a module that imports it");
                     }

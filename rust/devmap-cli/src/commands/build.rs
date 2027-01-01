@@ -1575,14 +1575,28 @@ fn run_build(
             })?)
         };
         drop(manifests);
-        progress.stage(
-            2,
-            format_args!("resolving {}", progress::count(extractions.len(), "file")),
-        );
         let resolver_degraded_reason = resolver.degraded_reason();
         let disabled_rung = resolver_degraded_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+        // Stream-compress the Resolver snapshot immediately after `resolver:index`
+        // completes and BEFORE Stage 2 accumulates `raw_edges`, so zstd encoder
+        // buffers and serialization never overlap with full resolved edge buffers.
+        // If Stage 2 later encounters budget gaps, this temp file is dropped and
+        // unlinked automatically.
+        let mut resolver_snapshot_file = if !disabled_rung && resolver.can_snapshot() {
+            let encoded = encode_resolver_snapshot_zst_to_temp_file(&resolver, staging_dir)
+                .ok()
+                .map(std::sync::Arc::new);
+            devmap_store::release_freed_heap_pages();
+            encoded
+        } else {
+            None
+        };
+        progress.stage(
+            2,
+            format_args!("resolving {}", progress::count(extractions.len(), "file")),
+        );
         let loaded = load_resolution_reuse(
             path,
             &store,
@@ -1684,16 +1698,15 @@ fn run_build(
         let can_persist_delta =
             !disabled_rung && resolver.can_snapshot() && !summary.has_budget_gaps;
 
-        // Stream-compress the Resolver snapshot to a temporary file and DROP
-        // `resolver` IMMEDIATELY before finalizing/sorting the interned graph.
-        let mut resolver_snapshot_file = if can_persist_delta {
-            encode_resolver_snapshot_zst_to_temp_file(&resolver, staging_dir)
-                .ok()
-                .map(std::sync::Arc::new)
-        } else {
-            None
-        };
+        // Keep the pre-encoded Resolver snapshot only when Stage 2 completed
+        // without budget gaps or disabled rungs; otherwise drop and unlink it.
+        if !can_persist_delta {
+            resolver_snapshot_file = None;
+        }
+        // DROP `resolver` IMMEDIATELY and return freed pages to the OS before
+        // `InternedResolutionResult::finalize_from_streamed` sorts `raw_edges`.
         drop(resolver);
+        devmap_store::release_freed_heap_pages();
 
         let (interner, pool, raw_edges, sidecar_writer) = chunk_sink.into_parts_with_sidecar();
         let (unresolved_sidecar, delta_file_state) = sidecar_writer
@@ -2010,6 +2023,7 @@ fn run_build(
             None
         };
         drop(resolver);
+        devmap_store::release_freed_heap_pages();
 
         let mut delta_persist = if resolver_snapshot_file.is_some() {
             let file_index_deps = streamed_sidecars

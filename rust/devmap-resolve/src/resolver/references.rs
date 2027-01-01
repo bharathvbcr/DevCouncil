@@ -914,14 +914,8 @@ impl Resolver {
     /// as one question: does this file state where that module comes from?
     pub(super) fn qualifier_is_bound(&self, file: &str, qualifier: &str) -> bool {
         self.import_bindings_get(file, qualifier).is_some()
-            || self
-                .external_imports
-                .get(file)
-                .is_some_and(|imports| imports.contains_key(qualifier))
-            || self
-                .unindexed_local_imports
-                .get(file)
-                .is_some_and(|imports| imports.contains_key(qualifier))
+            || self.external_imports_get(file, qualifier).is_some()
+            || self.unindexed_local_imports_get(file, qualifier).is_some()
     }
 
     pub(super) fn resolve_name_reference(

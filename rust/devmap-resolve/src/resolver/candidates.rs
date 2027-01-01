@@ -722,10 +722,7 @@ impl Resolver {
     /// Whether the package scope containing `file` declares `name`.
     pub(super) fn package_scope_declares(&self, file: &str, name: &str) -> bool {
         if let Some(package) = self.jvm_package_by_file.get(file) {
-            if let Some(files) = self
-                .jvm_package_symbols
-                .get(&(package.clone(), name.to_string()))
-            {
+            if let Some(files) = self.jvm_package_symbols_get(package, name) {
                 return !files.is_empty();
             }
         }

@@ -56,10 +56,9 @@ impl Resolver {
     /// the name means in `file`.
     pub(super) fn own_module_declares(&self, file: &str, name: &str) -> bool {
         self.swift_module_by_file.get(file).is_some_and(|modules| {
-            modules.iter().any(|module| {
-                self.swift_module_symbols
-                    .contains_key(&(module.clone(), name.to_string()))
-            })
+            modules
+                .iter()
+                .any(|module| self.swift_module_symbols_get(module, name).is_some())
         })
     }
 
@@ -71,24 +70,27 @@ impl Resolver {
     ) -> Option<(String, String, String)> {
         let mut answers: BTreeSet<(String, String, String)> = BTreeSet::new();
         for module in self.swift_module_by_file.get(file)? {
-            let Some(hits) = self
-                .swift_module_symbols
-                .get(&(module.clone(), name.to_string()))
-            else {
+            let Some(hits) = self.swift_module_symbols_get(module, name) else {
                 continue;
             };
-            let mut visible = hits.iter().filter(|(path, symbol, kind)| {
+            let mut visible = hits.iter().filter(|&&(path_id, symbol_id, kind)| {
+                let path = self.resolve_path(path_id);
+                let symbol = self.resolve_str(symbol_id);
                 path != file
-                    && accept(*kind)
+                    && accept(kind)
                     && self.candidate_is_visible_from(LangFamily::Swift, file, path, symbol)
             });
-            let Some((target_file, target_symbol, _)) = visible.next() else {
+            let Some(&(target_file, target_symbol, _)) = visible.next() else {
                 continue;
             };
             if visible.next().is_some() {
                 return None;
             }
-            answers.insert((target_file.clone(), target_symbol.clone(), module.clone()));
+            answers.insert((
+                self.resolve_path(target_file).to_string(),
+                self.resolve_str(target_symbol).to_string(),
+                module.clone(),
+            ));
         }
         let mut answers = answers.into_iter();
         let first = answers.next()?;
@@ -115,14 +117,15 @@ impl Resolver {
     /// The file in an imported Swift module that uniquely declares `name`.
     pub(super) fn swift_file_declaring(&self, specifier: &str, name: &str) -> Option<String> {
         let module = self.swift_module_named_by(specifier)?;
-        let hits = self
-            .swift_module_symbols
-            .get(&(module.to_string(), name.to_string()))?;
+        let hits = self.swift_module_symbols_get(module, name)?;
         let mut visible = hits
             .iter()
-            .filter(|(_, _, kind)| *kind != SymbolKind::Method);
-        let (file, _, _) = visible.next()?;
-        visible.next().is_none().then(|| file.clone())
+            .filter(|&&(_, _, kind)| kind != SymbolKind::Method);
+        let &(file, _, _) = visible.next()?;
+        visible
+            .next()
+            .is_none()
+            .then(|| self.resolve_path(file).to_string())
     }
 
     pub(super) fn resolve_swift_import(&self, specifier: &str) -> Vec<String> {
@@ -147,12 +150,12 @@ impl Resolver {
     /// `import struct Foundation.Date` records `Date → Foundation`, and
     /// classification needs `Foundation` as the module that was imported.
     pub(super) fn imported_swift_modules(&self, file: &str) -> Vec<String> {
-        let Some(map) = self.external_imports.get(file) else {
+        let Some(map) = self.external_imports_file(file) else {
             return Vec::new();
         };
         let mut modules = BTreeSet::new();
-        for (local, specifier) in map {
-            for name in [local.as_str(), specifier.as_str()] {
+        for (&local_id, &specifier_id) in map {
+            for name in [self.resolve_str(local_id), self.resolve_str(specifier_id)] {
                 if let Some(root) = name.split('.').next().filter(|part| !part.is_empty()) {
                     modules.insert(root.to_string());
                 }
@@ -220,10 +223,7 @@ impl Resolver {
         }
         self.lookup_in_package(module_file, name)
             .or_else(|| {
-                let terminal = self
-                    .reexport_chains
-                    .get(&format!("{module_file}::{name}"))?;
-                let (file, declared) = terminal.rsplit_once("::")?;
+                let (file, declared) = self.reexport_chains_get(module_file, name)?;
                 self.lookup_in_package(file, declared)
             })
             .or_else(|| {
@@ -727,9 +727,7 @@ impl Resolver {
                 (found_file, found)
             }
         };
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?;
+        let written = self.return_types_get(&callee_file, &callee)?;
         let written = written
             .trim()
             .strip_prefix("some ")
@@ -1331,10 +1329,7 @@ impl Resolver {
     ) -> bool {
         let is_external_root = |q: &str| {
             crate::builtins::is_reserved_module_root(LangFamily::Rust, q)
-                || self
-                    .external_imports
-                    .get(&ext.file_path)
-                    .is_some_and(|imports| imports.contains_key(q))
+                || self.external_imports_get(&ext.file_path, q).is_some()
                 || self
                     .external_module_roots
                     .get(&ext.file_path)
@@ -1411,9 +1406,8 @@ impl Resolver {
         });
         !has_same_file_decl
             && self
-                .external_imports
-                .get(&ext.file_path)
-                .is_some_and(|imports| imports.contains_key(class_type))
+                .external_imports_get(&ext.file_path, class_type)
+                .is_some()
     }
 
     /// Whether the type of `receiver` may have come from a path rather than from
