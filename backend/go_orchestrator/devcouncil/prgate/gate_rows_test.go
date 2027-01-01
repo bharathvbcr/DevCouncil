@@ -326,25 +326,48 @@ func TestATextThatNamesASecretPathIsWithheldAsAWhole(t *testing.T) {
 }
 
 // A message is as long as what a pull request can name, so what it costs to read
-// it must not grow faster than its length.
+// it must not grow faster than its length. The price of a byte is compared
+// between two lengths: a time limit alone measures the machine, and the race
+// detector on a busy runner took six seconds for work that is linear.
 func TestRedactingALongTextIsBounded(t *testing.T) {
-	for name, text := range map[string]string{
-		"starts":   strings.Repeat("=a", maxRedactedText/2),
-		"names":    strings.Repeat("a.go, ", maxRedactedText/6),
-		"listed":   strings.Repeat(`, "secrets/a"`, maxRedactedText/13),
-		"one word": strings.Repeat("a", maxRedactedText),
-		"dots":     strings.Repeat("a.", maxRedactedText/2),
-		"quotes":   strings.Repeat(`"'`, maxRedactedText/2),
-		"slashes":  strings.Repeat("a/ ", maxRedactedText/3),
-		"colons":   strings.Repeat("a:", maxRedactedText/2-1) + "/x",
+	const (
+		shorter = maxRedactedText / 8
+		// Work that grows with the square of the length costs eight times as
+		// much per byte in the longer text.
+		maxGrowth = 3
+		// Below this a time is mostly noise.
+		measurable = 50 * time.Millisecond
+		// What no slow machine excuses.
+		ceiling = 30 * time.Second
+	)
+	for name, text := range map[string]func(n int) string{
+		"starts":   func(n int) string { return strings.Repeat("=a", n/2) },
+		"names":    func(n int) string { return strings.Repeat("a.go, ", n/6) },
+		"listed":   func(n int) string { return strings.Repeat(`, "secrets/a"`, n/13) },
+		"one word": func(n int) string { return strings.Repeat("a", n) },
+		"dots":     func(n int) string { return strings.Repeat("a.", n/2) },
+		"quotes":   func(n int) string { return strings.Repeat(`"'`, n/2) },
+		"slashes":  func(n int) string { return strings.Repeat("a/ ", n/3) },
+		"colons":   func(n int) string { return strings.Repeat("a:", n/2-1) + "/x" },
 	} {
-		start := time.Now()
-		got := redactPathsInText(text)
-		if took := time.Since(start); took > 5*time.Second {
-			t.Errorf("%s: %d bytes took %v", name, len(text), took)
+		// The least of three runs, because other work on the machine only adds.
+		cost := func(n int) (time.Duration, float64) {
+			in := text(n)
+			least := ceiling
+			for range 3 {
+				start := time.Now()
+				got := redactPathsInText(in)
+				least = min(least, time.Since(start))
+				if strings.Contains(got, "secrets/") {
+					t.Errorf("%s: a secret path is left", name)
+				}
+			}
+			return least, float64(least) / float64(len(in))
 		}
-		if strings.Contains(got, "secrets/") {
-			t.Errorf("%s: a secret path is left", name)
+		_, short := cost(shorter)
+		took, long := cost(maxRedactedText)
+		if took >= ceiling || took > measurable && long > maxGrowth*short {
+			t.Errorf("%s: %d bytes took %v, %.1f times as much per byte as %d bytes", name, maxRedactedText, took, long/short, shorter)
 		}
 	}
 	if got := redactPathsInText(strings.Repeat("a ", maxRedactedText)); got != withheldText {
