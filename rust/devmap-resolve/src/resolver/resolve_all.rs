@@ -4702,15 +4702,39 @@ impl Resolver {
                             // type, which nothing runs: a use, not a call.
                             let (edge_kind, details) =
                                 self.call_site_edge_kind(family, target_file, target_symbol);
+                            let qualified_target = self.qualified_for(target_file, target_symbol);
                             edges.push(ResolvedEdge::resolved(
                                 ext.file_path.clone(),
                                 target_file.to_string(),
                                 caller_sym.clone(),
-                                self.qualified_for(target_file, target_symbol),
+                                qualified_target.clone(),
                                 edge_kind,
                                 Arc::clone(resolution),
                                 details,
                             ));
+                            if family == LangFamily::Go && edge_kind == EdgeKind::Calls {
+                                if let Some((init_file, init_symbol)) = self
+                                    .go_package_var_call_target(
+                                        target_file,
+                                        &qualified_target,
+                                        &ext.file_path,
+                                    )
+                                {
+                                    if (init_file.as_str(), init_symbol.as_str())
+                                        != (target_file, qualified_target.as_str())
+                                    {
+                                        edges.push(ResolvedEdge::resolved(
+                                            ext.file_path.clone(),
+                                            init_file,
+                                            caller_sym.clone(),
+                                            init_symbol,
+                                            EdgeKind::Calls,
+                                            Arc::clone(resolution),
+                                            Some(format!("via package var {qualified_target}")),
+                                        ));
+                                    }
+                                }
+                            }
                             emitted = true;
                         }
                     }

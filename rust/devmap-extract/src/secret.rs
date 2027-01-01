@@ -140,8 +140,8 @@ fn kind_of(list: &str, field: &str) -> Text {
             "go_facts",
             "Addr" | "Alias" | "Array" | "Assert" | "Chan" | "Composite" | "Defined" | "Expr"
             | "Ident" | "Index" | "Map" | "Ptr" | "Recv" | "Selector" | "Slice" | "Star" | "Type"
-            | "arg0" | "args" | "embeds" | "fun" | "over" | "params" | "pkg" | "recv" | "results"
-            | "source" | "targs" | "ty",
+            | "arg0" | "args" | "embeds" | "fun" | "init" | "over" | "params" | "pkg" | "recv"
+            | "results" | "source" | "targs" | "ty",
         ) => Text::Source,
         (_, field) => match field {
             "file_path" | "language" | "content_hash" | "declaration_hash" | "kind" => {

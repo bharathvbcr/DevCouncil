@@ -261,20 +261,22 @@ impl RustTree for IndexedTree {
     }
 }
 
-/// Apply the shared Rust test-selection widening (per-file `DEEP_WALK`, inline
-/// tests, and the integration tests of every binary built from a changed crate)
-/// to a `devmap affected` / MCP `devmap_affected_tests` report.
+/// Apply shared affected-test honesty guards (Go `func init()` and unresolved
+/// package-level `var` callback caveats, plus language-agnostic budget
+/// truncation caveats) and Rust test-selection widening (per-file `DEEP_WALK`,
+/// inline tests, and the integration tests of every binary built from a changed
+/// crate) to a `devmap affected` / MCP `devmap_affected_tests` report.
 ///
 /// `engine` is the one `report` came from: the same store, and the same cancel,
 /// which ends this with an error and leaves `report` unfit to be used.
 /// `repo_root` is the directory the generation was indexed from; without it there
-/// is nothing to read manifests or sources from, which is a gap. `token_budget`,
-/// `depth` and `min_confidence` are the ones `report` was asked with: added
-/// tests share its budget with the rest, nearest first.
+/// is nothing to read manifests or sources from, which is a gap for Rust
+/// widening and Go file inspection. `token_budget`, `depth` and
+/// `min_confidence` are the ones `report` was asked with: added tests share its
+/// budget with the rest, nearest first.
 ///
-/// Non-Rust targets return immediately without touching `report`. Any read or
-/// parse gap is recorded on `report.tests.honesty` and `report.completeness`
-/// while preserving the base report.
+/// Any coverage gap or budget truncation is recorded on `report.tests.honesty`
+/// and `report.completeness` while preserving the base report.
 pub fn widen_affected_tests_report(
     engine: &StoreQueryEngine<'_>,
     repo_root: Option<&Path>,
@@ -304,86 +306,119 @@ pub fn widen_affected_tests_report(
             rust_seeds_by_file.entry(file).or_default();
         }
     }
-    if rust_seeds_by_file.is_empty() {
-        return Ok(());
-    }
 
     let mut gaps: Vec<String> = Vec::new();
 
-    // What the budget cut is needed too: to rank it against what is added, and
-    // so that a test already found is not added again.
-    let mut tests = std::mem::take(&mut report.tests.items);
-    if report.tests.truncated {
-        match engine.affected_tests(&report.targets, u32::MAX, min_confidence, depth) {
-            Ok(whole) => tests = whole.tests.items,
-            Err(err) => gaps.push(format!(
-                "rust test widening: the untrimmed test list could not be read again: {err}"
-            )),
+    if !rust_seeds_by_file.is_empty() {
+        // What the budget cut is needed too: to rank it against what is added, and
+        // so that a test already found is not added again.
+        let mut tests = std::mem::take(&mut report.tests.items);
+        if report.tests.truncated {
+            match engine.affected_tests(&report.targets, u32::MAX, min_confidence, depth) {
+                Ok(whole) => tests = whole.tests.items,
+                Err(err) => gaps.push(format!(
+                    "rust test widening: the untrimmed test list could not be read again: {err}"
+                )),
+            }
         }
-    }
 
-    let only_one_rust_file = rust_seeds_by_file.len() == 1
-        && report
-            .blast_radius
-            .seeds
-            .iter()
-            .all(|seed| file_of(seed).unwrap_or(seed).ends_with(".rs"));
-    let mut added = deep_walk_tests(
-        engine,
-        &rust_seeds_by_file,
-        depth,
-        min_confidence,
-        only_one_rust_file.then_some(!tests.is_empty()),
-        (depth < DEEP_WALK as usize)
-            .then(|| engine.latest_test_entry_symbols().ok())
-            .flatten()
-            .as_ref(),
-        &mut gaps,
-    );
-
-    let changed: Vec<String> = rust_seeds_by_file.into_keys().collect();
-    engine.cancel().check()?;
-    let outcome = if let Some(repo_root) = repo_root {
-        let tree = IndexedTree::new(engine, repo_root, &mut gaps);
-        rust_tests::widen(&tree, &changed, u32::try_from(depth).unwrap_or(u32::MAX))
-    } else {
-        gaps.push(
-            "rust test widening skipped: the index records no repository root to read manifests and sources from"
-                .to_string(),
+        let only_one_rust_file = rust_seeds_by_file.len() == 1
+            && report
+                .blast_radius
+                .seeds
+                .iter()
+                .all(|seed| file_of(seed).unwrap_or(seed).ends_with(".rs"));
+        let mut added = deep_walk_tests(
+            engine,
+            &rust_seeds_by_file,
+            depth,
+            min_confidence,
+            only_one_rust_file.then_some(!tests.is_empty()),
+            (depth < DEEP_WALK as usize)
+                .then(|| engine.latest_test_entry_symbols().ok())
+                .flatten()
+                .as_ref(),
+            &mut gaps,
         );
-        rust_tests::WidenOutcome::default()
-    };
-    engine.cancel().check()?;
-    gaps.extend(outcome.gaps);
-    added.extend(outcome.added);
-    // The report already says so when nothing goes by a target's name.
-    let unmatched: BTreeSet<String> = report
-        .blast_radius
-        .unmatched_targets
-        .iter()
-        .map(|target| file_named(target))
-        .collect();
-    for path in outcome.absent {
-        if !unmatched.contains(&path) {
-            gaps.push(format!(
-                "rust test widening: inline tests unknown for {path}, which is not in the working tree"
-            ));
+
+        let changed: Vec<String> = rust_seeds_by_file.into_keys().collect();
+        engine.cancel().check()?;
+        let outcome = if let Some(repo_root) = repo_root {
+            let tree = IndexedTree::new(engine, repo_root, &mut gaps);
+            rust_tests::widen(&tree, &changed, u32::try_from(depth).unwrap_or(u32::MAX))
+        } else {
+            gaps.push(
+                "rust test widening skipped: the index records no repository root to read manifests and sources from"
+                    .to_string(),
+            );
+            rust_tests::WidenOutcome::default()
+        };
+        engine.cancel().check()?;
+        gaps.extend(outcome.gaps);
+        added.extend(outcome.added);
+        // The report already says so when nothing goes by a target's name.
+        let unmatched: BTreeSet<String> = report
+            .blast_radius
+            .unmatched_targets
+            .iter()
+            .map(|target| file_named(target))
+            .collect();
+        for path in outcome.absent {
+            if !unmatched.contains(&path) {
+                gaps.push(format!(
+                    "rust test widening: inline tests unknown for {path}, which is not in the working tree"
+                ));
+            }
         }
+
+        let mut held: BTreeSet<String> = tests.iter().map(|test| test.path.clone()).collect();
+        for test in added {
+            if held.insert(test.path.clone()) {
+                tests.push(devmap_query::AffectedTest {
+                    path: test.path,
+                    depth: test.distance as usize,
+                    symbols: Vec::new(),
+                    reached_symbols: 0,
+                    reason: test.reason.map(|reason| reason.as_str().to_string()),
+                });
+            }
+        }
+        report.replace_tests(tests, token_budget);
     }
 
-    let mut held: BTreeSet<String> = tests.iter().map(|test| test.path.clone()).collect();
-    for test in added {
-        if held.insert(test.path.clone()) {
-            tests.push(devmap_query::AffectedTest {
-                path: test.path,
-                depth: test.distance as usize,
-                symbols: Vec::new(),
-                reached_symbols: 0,
-                reason: test.reason.map(|reason| reason.as_str().to_string()),
-            });
+    // Language-agnostic budget-truncation caveat: when `--budget` trims the
+    // affected test list, record a structured caveat on both `tests.honesty`
+    // and `completeness` so callers never see `truncated: true` with null
+    // honesty.
+    if report.tests.truncated {
+        let caveat = HonestyCaveat::WalkCap {
+            category: HonestyCategory::NodeLimit,
+            count: Some(report.tests.hidden as usize),
+            message: format!(
+                "affected tests truncated by token budget ({} of {} shown, {} hidden)",
+                report.tests.shown, report.tests.total, report.tests.hidden
+            ),
+        };
+        report.tests.honesty.push(caveat.clone());
+        report.completeness.push_caveat(caveat);
+    }
+
+    // Go empty-test guards shared with `dc_regress::blast`: when the walk
+    // returned zero tests on an available report, fail closed for Go `func init()`
+    // initializers and Go functions referenced inside package-level `var`
+    // declarations whose downstream callers remain unresolved.
+    if report.tests.items.is_empty()
+        && matches!(
+            report.tests.resolution,
+            devmap_query::ResolutionAvailability::Available
+        )
+    {
+        if let Some(reason) =
+            go_affected_empty_tests_reason(report, repo_root, root_text.as_deref())
+        {
+            gaps.push(reason);
         }
     }
-    report.replace_tests(tests, token_budget);
 
     for gap in gaps {
         if report.tests.walk_incomplete.is_none() {
@@ -394,6 +429,110 @@ pub fn widen_affected_tests_report(
         report.completeness.push_caveat(caveat);
     }
     Ok(())
+}
+
+/// Shared Go empty-test incompleteness check for `widen_affected_tests_report`.
+///
+/// Reuses `dc_regress::blast`'s Go `func init()` and package-level `var`
+/// reference guards so `devmap affected` / MCP `devmap_affected_tests` fail
+/// closed in parity with `devmap blast`.
+fn go_affected_empty_tests_reason(
+    report: &devmap_query::AffectedTestsReport,
+    repo_root: Option<&Path>,
+    root_text: Option<&str>,
+) -> Option<String> {
+    let normalized_targets: Vec<String> = report
+        .targets
+        .iter()
+        .map(|target| devmap_query::path_norm::normalize_query_target(target, root_text))
+        .collect();
+
+    // 1. Go `func init()` directly in resolved seeds or normalized targets.
+    let seed_pairs = report.blast_radius.seeds.iter().map(|seed| {
+        let file = file_of(seed).unwrap_or(seed.as_str());
+        (file, seed.as_str())
+    });
+    if let Some(reason) = dc_regress::blast::go_init_incompleteness_reason(seed_pairs) {
+        return Some(reason);
+    }
+    let target_pairs = normalized_targets.iter().map(|target| {
+        let file = file_of(target).unwrap_or(target.as_str());
+        (file, target.as_str())
+    });
+    if let Some(reason) = dc_regress::blast::go_init_incompleteness_reason(target_pairs) {
+        return Some(reason);
+    }
+
+    let repo_root = repo_root?;
+    let reader = RepoReader::new(repo_root);
+
+    // 2. File-level `.go` target containing `func init(`.
+    let mut file_level_go_targets: BTreeSet<&str> = BTreeSet::new();
+    for target in &normalized_targets {
+        if !target.contains("::") && target.ends_with(".go") {
+            file_level_go_targets.insert(target.as_str());
+        }
+    }
+    for file in &file_level_go_targets {
+        if let Ok(source) = reader.read(file, MAX_SOURCE_BYTES) {
+            if dc_regress::blast::go_file_has_init(&source) {
+                return Some(format!(
+                    "changed Go file {file} contains an implicit func init() initializer not reached by the call graph"
+                ));
+            }
+        }
+    }
+
+    // 3. Fallback: touched Go function referenced inside a package-level `var`
+    //    declaration whose downstream callers remain unresolved.
+    let mut go_seeds_by_file: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for seed in &report.blast_radius.seeds {
+        if let Some(file) = file_of(seed) {
+            if file.ends_with(".go") {
+                go_seeds_by_file
+                    .entry(file)
+                    .or_default()
+                    .push(seed.as_str());
+            }
+        }
+    }
+    for target in &normalized_targets {
+        if let Some(file) = file_of(target) {
+            if file.ends_with(".go") {
+                go_seeds_by_file
+                    .entry(file)
+                    .or_default()
+                    .push(target.as_str());
+            }
+        }
+    }
+    for layer in &report.blast_radius.layers.items {
+        for node in &layer.nodes {
+            if let Some(file) = file_of(node) {
+                if file.ends_with(".go") {
+                    go_seeds_by_file
+                        .entry(file)
+                        .or_default()
+                        .push(node.as_str());
+                }
+            }
+        }
+    }
+    for (file, qualified_names) in go_seeds_by_file {
+        let bare_names = dc_regress::blast::go_bare_function_names(qualified_names);
+        if bare_names.is_empty() {
+            continue;
+        }
+        if let Ok(source) = reader.read(file, MAX_SOURCE_BYTES) {
+            if let Some(reason) =
+                dc_regress::blast::go_var_ref_incompleteness_reason(file, &source, &bare_names)
+            {
+                return Some(reason);
+            }
+        }
+    }
+
+    None
 }
 
 /// Symbols of some files, with the nodes that name a file kept apart.
@@ -3415,6 +3554,290 @@ mod tests {
             );
 
             drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn widen_affected_tests_guards_go_init_var_callbacks_and_budget_truncation() {
+            let root = temp_dir("go-affected-guards");
+            fs::create_dir_all(root.join("pkg")).unwrap();
+
+            let init_src = "package pkg\n\nfunc init() {}\n";
+            let runner_v1 = r#"package pkg
+
+func rootMarker() bool { return false }
+
+func checkBoundary(fn func() bool) bool { return fn() }
+
+func defaultMarker() bool {
+	return checkBoundary(rootMarker)
+}
+
+var markerFn = defaultMarker
+
+func Detect() bool {
+	return markerFn()
+}
+
+func ManyTestsTarget() bool { return true }
+"#;
+            let runner_v2 = runner_v1.replace(
+                "func rootMarker() bool { return false }",
+                "func rootMarker() bool { return true }",
+            );
+            let dynamic_v1 = r#"package pkg
+
+func dynamicOnly() bool { return false }
+
+var dynamicDispatch = map[string]func() bool{
+	"k": dynamicOnly,
+}
+"#;
+            let dynamic_v2 = dynamic_v1.replace(
+                "func dynamicOnly() bool { return false }",
+                "func dynamicOnly() bool { return true }",
+            );
+            let test_a_src = r#"package pkg
+
+func TestDetect() {
+	_ = Detect()
+}
+
+func TestManyA() {
+	_ = ManyTestsTarget()
+}
+"#;
+            let test_b_src = r#"package pkg
+
+func TestManyB() {
+	_ = ManyTestsTarget()
+}
+"#;
+            fs::write(root.join("pkg/init.go"), init_src).unwrap();
+            fs::write(root.join("pkg/runner.go"), runner_v1).unwrap();
+            fs::write(root.join("pkg/dynamic.go"), dynamic_v1).unwrap();
+            fs::write(root.join("pkg/runner_a_test.go"), test_a_src).unwrap();
+            fs::write(root.join("pkg/runner_b_test.go"), test_b_src).unwrap();
+
+            git(&root, &["init", "-b", "main"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "initial"]);
+            let c1 = git(&root, &["rev-parse", "HEAD"]);
+
+            fs::write(root.join("pkg/runner.go"), &runner_v2).unwrap();
+            git(&root, &["add", "pkg/runner.go"]);
+            git(&root, &["commit", "-m", "edit rootMarker"]);
+            let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+            fs::write(root.join("pkg/dynamic.go"), &dynamic_v2).unwrap();
+            git(&root, &["add", "pkg/dynamic.go"]);
+            git(&root, &["commit", "-m", "edit dynamicOnly"]);
+            let c3 = git(&root, &["rev-parse", "HEAD"]);
+
+            let extractions = vec![
+                devmap_extract::extract_file("pkg/init.go", init_src),
+                devmap_extract::extract_file("pkg/runner.go", &runner_v2),
+                devmap_extract::extract_file("pkg/dynamic.go", &dynamic_v2),
+                devmap_extract::extract_file("pkg/runner_a_test.go", test_a_src),
+                devmap_extract::extract_file("pkg/runner_b_test.go", test_b_src),
+            ];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&extractions);
+            let resolution = resolver.resolve_all(&extractions).unwrap();
+            let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+            let db_path = root.join(".devmap").join("store.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let canon = root.canonicalize().unwrap();
+            store.bind_repo_root(&canon).unwrap();
+            store
+                .save_generation_with_metadata(
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    &c3,
+                )
+                .unwrap();
+
+            let engine = devmap_query::StoreQueryEngine::new(&store);
+
+            // 1. Go `func init()` target fails closed with walk_incomplete + honesty + completeness caveats.
+            let mut init_report = engine
+                .affected_tests(&["pkg/init.go::init".to_string()], 4000, 0.0, 3)
+                .unwrap();
+            crate::widen_affected_tests_report(
+                &engine,
+                Some(&root),
+                4000,
+                3,
+                0.0,
+                &mut init_report,
+            )
+            .unwrap();
+            assert_eq!(init_report.tests.total, 0);
+            assert!(
+                init_report
+                    .tests
+                    .walk_incomplete
+                    .as_deref()
+                    .is_some_and(|r| r.contains("func init()")),
+                "Go func init() must set tests.walk_incomplete: {:#?}",
+                init_report.tests
+            );
+            assert!(
+                !init_report.tests.honesty.is_empty(),
+                "Go func init() must populate tests.honesty"
+            );
+            assert!(
+                !init_report.completeness.honesty.caveats.is_empty(),
+                "Go func init() must populate completeness.honesty.caveats"
+            );
+
+            // 2. Resolved Go package-level var callback reaches covering test in both affected and blast
+            //    with zero false-positive caveats.
+            let mut resolved_var_report = engine
+                .affected_tests(&["pkg/runner.go::rootMarker".to_string()], 4000, 0.0, 3)
+                .unwrap();
+            crate::widen_affected_tests_report(
+                &engine,
+                Some(&root),
+                4000,
+                3,
+                0.0,
+                &mut resolved_var_report,
+            )
+            .unwrap();
+            assert!(
+                resolved_var_report
+                    .tests
+                    .items
+                    .iter()
+                    .any(|t| t.path == "pkg/runner_a_test.go"),
+                "rootMarker must reach pkg/runner_a_test.go through var markerFn at default depth 3: {:#?}",
+                resolved_var_report.tests
+            );
+            assert!(
+                !resolved_var_report.tests.honesty.has_warnings(),
+                "resolved non-empty Go affected-tests must not emit false-positive warnings: {:#?}",
+                resolved_var_report.tests.honesty
+            );
+
+            let mut resolved_var_full = engine
+                .affected_tests(&["pkg/runner.go::rootMarker".to_string()], 4000, 0.0, 5)
+                .unwrap();
+            crate::widen_affected_tests_report(
+                &engine,
+                Some(&root),
+                4000,
+                5,
+                0.0,
+                &mut resolved_var_full,
+            )
+            .unwrap();
+            assert!(
+                resolved_var_full.tests.walk_incomplete.is_none(),
+                "completed non-empty Go affected-tests must not emit false-positive walk_incomplete: {:#?}",
+                resolved_var_full.tests.walk_incomplete
+            );
+            assert!(
+                resolved_var_full.tests.honesty.is_empty(),
+                "completed non-empty unbudgeted Go affected-tests must not emit false-positive caveats: {:#?}",
+                resolved_var_full.tests.honesty
+            );
+
+            let graph = StoreGraph::new(&store, &root).unwrap();
+            let blast_resolved = dc_regress::blast(&root, &graph, &c1, &c2, 3);
+            assert!(
+                blast_resolved
+                    .tests
+                    .iter()
+                    .any(|t| t.path == "pkg/runner_a_test.go"),
+                "blast on rootMarker must reach pkg/runner_a_test.go through var markerFn: {:#?}",
+                blast_resolved.tests
+            );
+
+            // 3. Unresolved/dynamic Go package-level var callback fails closed in both affected and blast.
+            let mut dynamic_var_report = engine
+                .affected_tests(&["pkg/dynamic.go::dynamicOnly".to_string()], 4000, 0.0, 3)
+                .unwrap();
+            crate::widen_affected_tests_report(
+                &engine,
+                Some(&root),
+                4000,
+                3,
+                0.0,
+                &mut dynamic_var_report,
+            )
+            .unwrap();
+            assert_eq!(dynamic_var_report.tests.total, 0);
+            assert!(
+                dynamic_var_report
+                    .tests
+                    .walk_incomplete
+                    .as_deref()
+                    .is_some_and(|r| r.contains("dynamicOnly") && r.contains("package-level var")),
+                "unresolved package-level var callback must set walk_incomplete: {:#?}",
+                dynamic_var_report.tests
+            );
+            assert!(
+                !dynamic_var_report.tests.honesty.is_empty(),
+                "unresolved package-level var callback must populate tests.honesty"
+            );
+            assert!(
+                !dynamic_var_report.completeness.honesty.caveats.is_empty(),
+                "unresolved package-level var callback must populate completeness.honesty.caveats"
+            );
+
+            let blast_dynamic = dc_regress::blast(&root, &graph, &c2, &c3, 3);
+            assert!(
+                !blast_dynamic.complete,
+                "blast on unresolved package-level var callback must fail closed: {blast_dynamic:#?}"
+            );
+
+            // 4. Budget-truncated Go affected-test report records a structured truncation caveat.
+            let mut truncated_report = engine
+                .affected_tests(&["pkg/runner.go::ManyTestsTarget".to_string()], 10, 0.0, 3)
+                .unwrap();
+            assert!(
+                truncated_report.tests.truncated,
+                "fixture assumption: tight budget must truncate 2 affected tests: {:#?}",
+                truncated_report.tests
+            );
+            crate::widen_affected_tests_report(
+                &engine,
+                Some(&root),
+                10,
+                3,
+                0.0,
+                &mut truncated_report,
+            )
+            .unwrap();
+            assert!(
+                truncated_report
+                    .tests
+                    .honesty
+                    .caveats
+                    .iter()
+                    .any(|c| c.message().contains("truncated by token budget")),
+                "truncated affected-tests must record structured truncation caveat on tests.honesty: {:#?}",
+                truncated_report.tests.honesty
+            );
+            assert!(
+                truncated_report
+                    .completeness
+                    .honesty
+                    .caveats
+                    .iter()
+                    .any(|c| c.message().contains("truncated by token budget")),
+                "truncated affected-tests must record structured truncation caveat on completeness: {:#?}",
+                truncated_report.completeness.honesty.caveats
+            );
+
+            drop(graph);
+            drop(engine);
             drop(store);
             let _ = remove_readonly_tree(&root);
         }
