@@ -1139,6 +1139,18 @@ func namesSecretPath(text string) bool {
 		word = strings.TrimRight(word, ".")
 		return word != "" && (len(word) > maxPathBytes || policy.SecretPathSpelling(word))
 	}
+	// Windows opens a folder under its name and a colon with anything after it, so
+	// secrets:x/a is a path in secrets.
+	folders := text
+	if !strings.HasSuffix(text, ":") {
+		folders = text[:max(strings.LastIndexAny(text, `/\`), 0)]
+	}
+	for folder := range strings.SplitSeq(folders, ":") {
+		folder = folder[strings.LastIndexFunc(folder, func(r rune) bool { return !isASCIIPathRune(r) })+1:]
+		if isSecret(folder + "/x") {
+			return true
+		}
+	}
 	return slices.ContainsFunc(strings.FieldsFunc(text, func(r rune) bool {
 		return !isASCIIPathRune(r) && !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	}), func(word string) bool {

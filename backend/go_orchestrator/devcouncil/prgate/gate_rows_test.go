@@ -273,6 +273,11 @@ func TestATextThatNamesASecretPathIsWithheldAsAWhole(t *testing.T) {
 		"in secrets/(prod).go",
 		"in 本番secrets/acme.go",
 		"error: deploy/.env: denied",
+		"in secrets:/x.go",
+		"in deploy/Secrets:/x.go: denied",
+		"in a:credentials:b c/x.go",
+		"in secrets::$INDEX_ALLOCATION\\x.go",
+		`in secrets:"a b"/x.go`,
 		"see id_rsa.",
 		// The quotes are part of the name, or of a sentence that holds it.
 		`pathspec 'secrets/acme "prod" key.go' did not match`,
@@ -301,6 +306,8 @@ func TestATextThatNamesASecretPathIsWithheldAsAWhole(t *testing.T) {
 	for _, text := range []string{
 		"",
 		"git exceeded 10s and was killed",
+		"no secrets: none, error: docs",
+		"error: cannot read docs/a.md: denied",
 		"git diff failed: fatal: bad revision 'a...b' (exit status: 128)",
 		"x=1 a=b:c?d=e https://example.com/a?b=c&d=e",
 		"native git merge-tree timed out: wall-clock budget exhausted before merge-tree check",
@@ -329,6 +336,7 @@ func TestRedactingALongTextIsBounded(t *testing.T) {
 		"dots":     strings.Repeat("a.", maxRedactedText/2),
 		"quotes":   strings.Repeat(`"'`, maxRedactedText/2),
 		"slashes":  strings.Repeat("a/ ", maxRedactedText/3),
+		"colons":   strings.Repeat("a:", maxRedactedText/2-1) + "/x",
 	} {
 		start := time.Now()
 		got := redactPathsInText(text)
