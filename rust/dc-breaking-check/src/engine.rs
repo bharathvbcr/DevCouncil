@@ -5,7 +5,7 @@ use std::path::Path;
 
 use devmap_extract::secret::{is_secret_path, WITHHELD_SECRET_PATH};
 use devmap_query::overlay::WorktreeOverlay;
-use devmap_query::{Cancel, StackedStore};
+use devmap_query::{AuditSource, Cancel, StackedStore};
 use devmap_store::{Store, RESOLUTION_REUSE_EPOCH};
 
 use crate::cache::{range_variant, worktree_state, CachedVerdict};
@@ -27,18 +27,22 @@ use crate::routes::{
     RouteCheck,
 };
 
-#[derive(Clone, Copy)]
-enum BreakingCheckSource<'a> {
-    Plain(&'a Store),
-    Stacked(&'a StackedStore),
+trait BreakingCheckSourceExt<'a> {
+    fn primary_store(self) -> &'a Store;
+    fn caller_source(self) -> CallerSource<'a>;
+    fn delta(self) -> Option<&'a WorktreeOverlay>;
+    fn built_by(self) -> anyhow::Result<String>;
+    fn evaluate_routes(
+        self,
+        repo_root: &Path,
+        changed: ChangedFiles<'_>,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Option<RouteCheck>>;
 }
 
-impl<'a> BreakingCheckSource<'a> {
+impl<'a> BreakingCheckSourceExt<'a> for AuditSource<'a> {
     fn primary_store(self) -> &'a Store {
-        match self {
-            Self::Plain(store) => store,
-            Self::Stacked(stacked) => stacked.base_store(),
-        }
+        self.base_store()
     }
 
     fn caller_source(self) -> CallerSource<'a> {
@@ -139,9 +143,32 @@ pub fn check_range_cancellable(
     opts: &BreakingCheckOptions,
     cancel: &Cancel,
 ) -> BreakingCheckReport {
+    check_range_from_source(
+        repo_root,
+        AuditSource::Plain(store),
+        cache_store,
+        base_rev,
+        head_rev,
+        opts,
+        cancel,
+    )
+}
+
+/// Evaluate breaking changes over either a standalone [`Store`] or a
+/// [`StackedStore`] worktree via [`AuditSource`], stopped when `cancel` is
+/// tripped.
+pub fn check_range_from_source(
+    repo_root: &Path,
+    source: AuditSource<'_>,
+    cache_store: Option<&Store>,
+    base_rev: &str,
+    head_rev: &str,
+    opts: &BreakingCheckOptions,
+    cancel: &Cancel,
+) -> BreakingCheckReport {
     check_range_source(
         repo_root,
-        BreakingCheckSource::Plain(store),
+        source,
         cache_store,
         (base_rev, head_rev),
         opts,
@@ -172,11 +199,12 @@ pub fn check_range_stacked_with_cache(
     head_rev: &str,
     opts: &BreakingCheckOptions,
 ) -> BreakingCheckReport {
-    check_range_source(
+    check_range_from_source(
         repo_root,
-        BreakingCheckSource::Stacked(stacked),
+        AuditSource::Stacked(stacked),
         cache_store,
-        (base_rev, head_rev),
+        base_rev,
+        head_rev,
         opts,
         &Cancel::new(),
     )
@@ -184,7 +212,7 @@ pub fn check_range_stacked_with_cache(
 
 fn check_range_source(
     repo_root: &Path,
-    source: BreakingCheckSource<'_>,
+    source: AuditSource<'_>,
     cache_store: Option<&Store>,
     (base_rev, head_rev): (&str, &str),
     opts: &BreakingCheckOptions,

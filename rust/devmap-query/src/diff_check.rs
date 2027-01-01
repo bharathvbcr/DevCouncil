@@ -24,11 +24,9 @@ use devmap_store::Store;
 use serde::{Deserialize, Serialize};
 
 use crate::api_routes::{route_map, shape_check_over, ScanBudget};
+use crate::audit_source::AuditSource;
 use crate::cancel::Cancel;
-use crate::engine::{
-    graph_core_for_stacked_cancellable, graph_core_for_store_cancellable,
-    PREVIEW_CALLER_MIN_CONFIDENCE,
-};
+use crate::engine::PREVIEW_CALLER_MIN_CONFIDENCE;
 use crate::honesty::{HonestyCategory, HonestyCaveat};
 #[cfg(feature = "parse")]
 use crate::model::PreviewChange;
@@ -427,13 +425,32 @@ fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
     }
 }
 
-#[derive(Clone, Copy)]
-enum DiffCheckSource<'a> {
-    Plain(&'a Store),
-    Stacked(&'a StackedStore),
+trait DiffCheckSourceExt {
+    fn indexed_head(self, root: &Path) -> Result<Option<String>>;
+    fn has_extraction_for_path(self, rel_path: &str) -> Result<bool>;
+    #[cfg(feature = "parse")]
+    fn callers_page(
+        self,
+        targets: &[String],
+        exclude_file: &str,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> Result<Option<devmap_store::CallersPage>>;
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_removed_symbol_callers(
+        self,
+        generation: Option<u32>,
+        removed_without_edges: &[(&ExtractedSymbol, String)],
+        path: &str,
+        old_path: &str,
+        exclude_file: &str,
+        min_confidence: f32,
+        callers_by_target: &mut BTreeMap<String, Vec<PreviewCaller>>,
+    ) -> Result<()>;
 }
 
-impl<'a> DiffCheckSource<'a> {
+impl DiffCheckSourceExt for AuditSource<'_> {
     fn indexed_head(self, root: &Path) -> Result<Option<String>> {
         match self {
             Self::Plain(store) => Ok(store.latest_generation_head_sha()?),
@@ -461,13 +478,6 @@ impl<'a> DiffCheckSource<'a> {
             Self::Stacked(stacked) => {
                 stacked.callers_page(targets, exclude_file, min_confidence, cancel)
             }
-        }
-    }
-
-    fn graph_core(self, cancel: &Cancel) -> Result<serde_json::Value> {
-        match self {
-            Self::Plain(store) => graph_core_for_store_cancellable(store, cancel),
-            Self::Stacked(stacked) => graph_core_for_stacked_cancellable(stacked, cancel),
         }
     }
 
@@ -649,7 +659,7 @@ pub fn diff_check_store(
     since: &str,
     options: &DiffCheckOptions,
 ) -> Result<DiffCheckReport> {
-    diff_check_source(DiffCheckSource::Plain(store), root, since, options)
+    diff_check(AuditSource::Plain(store), root, since, options)
 }
 
 /// Evaluate all changed eligible source files in `<since>..<head>` over a
@@ -661,25 +671,19 @@ pub fn diff_check_stacked(
     since: &str,
     options: &DiffCheckOptions,
 ) -> Result<DiffCheckReport> {
-    diff_check_source(DiffCheckSource::Stacked(stacked), root, since, options)
+    diff_check(AuditSource::Stacked(stacked), root, since, options)
 }
 
-fn diff_check_source(
-    source: DiffCheckSource<'_>,
+/// Evaluate all changed eligible source files in `<since>..<head>` over either
+/// a standalone [`Store`] or a [`StackedStore`] worktree via [`AuditSource`].
+pub fn diff_check(
+    source: AuditSource<'_>,
     root: &Path,
     since: &str,
     options: &DiffCheckOptions,
 ) -> Result<DiffCheckReport> {
-    let (has_generation, freshness) = match source {
-        DiffCheckSource::Plain(store) => (
-            store.latest_generation_id()?.is_some(),
-            crate::model::SourceFreshness::from_store(store.query_source_freshness()),
-        ),
-        DiffCheckSource::Stacked(stacked) => (
-            stacked.base_store().latest_generation_id()?.is_some(),
-            stacked.delta_source_freshness(),
-        ),
-    };
+    let has_generation = source.latest_generation_id()?.is_some();
+    let freshness = source.source_freshness();
     if !has_generation {
         let mut report =
             DiffCheckReport::unbuilt(since, crate::model::RecoveryAction::for_repo_root(root));
@@ -935,7 +939,7 @@ fn diff_check_source(
 #[cfg(feature = "parse")]
 #[allow(clippy::too_many_arguments)]
 fn analyze_file_with_parser(
-    source: DiffCheckSource<'_>,
+    source: AuditSource<'_>,
     path: &str,
     old_path: &str,
     kind: &FileChangeKind,
@@ -1139,14 +1143,14 @@ fn analyze_file_with_parser(
 }
 
 fn run_route_shape_checks(
-    source: DiffCheckSource<'_>,
+    source: AuditSource<'_>,
     root: &Path,
     changed_paths: &BTreeSet<String>,
     options: &DiffCheckOptions,
     findings: &mut Vec<DiffCheckFinding>,
     degraded: &mut Vec<DiffCheckDegraded>,
 ) -> Result<()> {
-    let graph = match source.graph_core(&options.cancel) {
+    let graph = match source.graph_core_cancellable(&options.cancel) {
         Ok(graph) => graph,
         Err(err) => {
             if options.cancel.is_cancelled() {

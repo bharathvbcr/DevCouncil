@@ -1590,14 +1590,41 @@ pub fn api_impact_from_stacked(
             "cannot tell whether the stacked delta is current ({err})"
         )),
     };
-    api_impact_with_analysis(
+    let mut out = api_impact_with_analysis(
         root,
         graph,
         budget,
         target,
         caveat.as_ref(),
         unsynced.as_deref(),
-    )
+    );
+    stamp_source_envelope(
+        crate::AuditSource::Stacked(stacked),
+        &mut out,
+        caveat.as_ref(),
+    );
+    out
+}
+
+/// Stamp `source.honesty_envelope()` plus `analysis_caveat` and any scan
+/// caveats from `target["scan"]` onto a route/shape/impact JSON payload,
+/// replacing any in-memory `HonestyEnvelope::unverified` stamp.
+fn stamp_source_envelope(
+    source: crate::AuditSource<'_>,
+    target: &mut Value,
+    analysis_caveat: Option<&crate::honesty::HonestyCaveat>,
+) {
+    let Some(map) = target.as_object_mut() else {
+        return;
+    };
+    let scan_summary = map.get("scan").map(scan_json_caveats).unwrap_or_default();
+    map.remove("walk_incomplete");
+    map.remove("honesty");
+    let mut envelope = source.honesty_envelope();
+    if let Some(caveat) = analysis_caveat {
+        envelope.push_caveat(caveat.clone());
+    }
+    envelope.with_summary(scan_summary).apply_to_json(map);
 }
 
 /// `lane_gap` is a reason the graph itself is behind the tree (a stacked
@@ -2022,6 +2049,47 @@ fn resolve_store_symbols(
     Ok((by_id, by_name))
 }
 
+/// Routes, their handlers, and the clients that call them — read through
+/// [`crate::AuditSource`].
+///
+/// Standalone [`Store`]s use the direct indexed SQLite tables without building
+/// a graph DOM; [`crate::StackedStore`] lanes build the merged base + delta
+/// graph and stamp [`crate::honesty::HonestyEnvelope::from_stacked`].
+pub fn route_map_from_source(
+    root: &Path,
+    source: crate::AuditSource<'_>,
+    budget: &ScanBudget,
+    filter: Option<&str>,
+) -> anyhow::Result<Value> {
+    match source {
+        crate::AuditSource::Plain(store) => {
+            route_map_with_analysis_from_store(root, store, budget, filter)
+                .map(|(mapped, _)| mapped)
+        }
+        crate::AuditSource::Stacked(stacked) => {
+            budget.cancel.check()?;
+            if stacked.base_store().latest_generation_id()?.is_none() {
+                return route_map_with_analysis_from_store(
+                    root,
+                    stacked.base_store(),
+                    budget,
+                    filter,
+                )
+                .map(|(mapped, _)| mapped);
+            }
+            let graph = source.graph_core_cancellable(&budget.cancel)?;
+            let mut mapped = route_map(root, &graph, budget);
+            if let Some(filter) = filter {
+                retain_matching_routes(&mut mapped, filter);
+            }
+            let analysis = source.analysis_disclosure(&budget.cancel);
+            let analysis_caveat = crate::honesty::analysis_status_caveat(analysis.as_ref());
+            stamp_source_envelope(source, &mut mapped, analysis_caveat.as_ref());
+            Ok(mapped)
+        }
+    }
+}
+
 /// Routes, their handlers, and the clients that call them — read directly from
 /// indexed SQLite tables (`payload_routes`, `payload_nodes`, `file_rows`) and
 /// `Store::generation_edges` without decoding `file_payloads` or building a
@@ -2035,7 +2103,7 @@ pub fn route_map_from_store(
     budget: &ScanBudget,
     filter: Option<&str>,
 ) -> anyhow::Result<Value> {
-    route_map_with_analysis_from_store(root, store, budget, filter).map(|(mapped, _)| mapped)
+    route_map_from_source(root, crate::AuditSource::Plain(store), budget, filter)
 }
 
 /// [`route_map_from_store`], plus the corpus-analysis caveat it stamped on the
@@ -2253,6 +2321,36 @@ fn route_map_with_analysis_from_store(
     Ok((out, analysis_caveat))
 }
 
+/// [`shape_check`] over either a standalone [`Store`] or a [`crate::StackedStore`]
+/// via [`crate::AuditSource`].
+pub fn shape_check_from_source(
+    root: &Path,
+    source: crate::AuditSource<'_>,
+    budget: &ScanBudget,
+    route_filter: Option<&str>,
+) -> anyhow::Result<Value> {
+    match source {
+        crate::AuditSource::Plain(store) => {
+            let mapped = route_map_from_store(root, store, budget, route_filter)?;
+            Ok(shape_check_over(&mapped, route_filter))
+        }
+        crate::AuditSource::Stacked(stacked) => {
+            budget.cancel.check()?;
+            if stacked.base_store().latest_generation_id()?.is_none() {
+                let mapped =
+                    route_map_from_store(root, stacked.base_store(), budget, route_filter)?;
+                return Ok(shape_check_over(&mapped, route_filter));
+            }
+            let graph = source.graph_core_cancellable(&budget.cancel)?;
+            let mut checked = shape_check(root, &graph, budget, route_filter);
+            let analysis = source.analysis_disclosure(&budget.cancel);
+            let analysis_caveat = crate::honesty::analysis_status_caveat(analysis.as_ref());
+            stamp_source_envelope(source, &mut checked, analysis_caveat.as_ref());
+            Ok(checked)
+        }
+    }
+}
+
 /// Direct store-backed [`shape_check`].
 pub fn shape_check_from_store(
     root: &Path,
@@ -2260,12 +2358,45 @@ pub fn shape_check_from_store(
     budget: &ScanBudget,
     route_filter: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let mapped = route_map_from_store(root, store, budget, route_filter)?;
-    Ok(shape_check_over(&mapped, route_filter))
+    shape_check_from_source(root, crate::AuditSource::Plain(store), budget, route_filter)
+}
+
+/// [`api_impact`] over either a standalone [`Store`] or a [`crate::StackedStore`]
+/// via [`crate::AuditSource`].
+pub fn api_impact_from_source(
+    root: &Path,
+    source: crate::AuditSource<'_>,
+    budget: &ScanBudget,
+    target: &str,
+) -> anyhow::Result<Value> {
+    match source {
+        crate::AuditSource::Plain(store) => {
+            api_impact_from_store_inner(root, store, budget, target)
+        }
+        crate::AuditSource::Stacked(stacked) => {
+            budget.cancel.check()?;
+            if stacked.base_store().latest_generation_id()?.is_none() {
+                return api_impact_from_store_inner(root, stacked.base_store(), budget, target);
+            }
+            let graph = source.graph_core_cancellable(&budget.cancel)?;
+            Ok(api_impact_from_stacked(
+                root, stacked, &graph, budget, target,
+            ))
+        }
+    }
 }
 
 /// Direct store-backed [`api_impact`].
 pub fn api_impact_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    budget: &ScanBudget,
+    target: &str,
+) -> anyhow::Result<Value> {
+    api_impact_from_source(root, crate::AuditSource::Plain(store), budget, target)
+}
+
+fn api_impact_from_store_inner(
     root: &Path,
     store: &devmap_store::Store,
     budget: &ScanBudget,

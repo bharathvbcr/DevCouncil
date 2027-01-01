@@ -3944,7 +3944,9 @@ pub(crate) fn dispatch_with_stacked(
             apply_optional_budget("devmap_blast", value, budget)
         }
         IpcCommand::Routes { filter, budget } => {
-            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+            let audit_source = devmap_query::AuditSource::from_parts(store, stacked);
+            let root = if !audit_source.is_stacked() && audit_source.latest_generation_id()?.is_none()
+            {
                 store
                     .path()
                     .and_then(|p| p.parent())
@@ -3954,26 +3956,12 @@ pub(crate) fn dispatch_with_stacked(
             } else {
                 route_scan_root(store, stacked)?
             };
-            let mut mapped = match stacked {
-                Some(stacked) => {
-                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
-                    let mut mapped = devmap_query::api_routes::route_map(
-                        &root,
-                        &graph,
-                        &route_scan_budget(cancel),
-                    );
-                    if let Some(filter) = filter.as_deref() {
-                        devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
-                    }
-                    mapped
-                }
-                None => devmap_query::api_routes::route_map_from_store(
-                    &root,
-                    store,
-                    &route_scan_budget(cancel),
-                    filter.as_deref(),
-                )?,
-            };
+            let mut mapped = devmap_query::api_routes::route_map_from_source(
+                &root,
+                audit_source,
+                &route_scan_budget(cancel),
+                filter.as_deref(),
+            )?;
             // A scan the caller abandoned says so in `scan.cancelled`, but the
             // dispatcher's contract is the engine arms': a cancelled request
             // answers with `QueryCancelled`, never a value that could be read
@@ -3984,7 +3972,9 @@ pub(crate) fn dispatch_with_stacked(
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route, budget } => {
-            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+            let audit_source = devmap_query::AuditSource::from_parts(store, stacked);
+            let root = if !audit_source.is_stacked() && audit_source.latest_generation_id()?.is_none()
+            {
                 store
                     .path()
                     .and_then(|p| p.parent())
@@ -3994,24 +3984,12 @@ pub(crate) fn dispatch_with_stacked(
             } else {
                 route_scan_root(store, stacked)?
             };
-            let impact = match stacked {
-                Some(stacked) => {
-                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
-                    devmap_query::api_routes::api_impact_from_stacked(
-                        &root,
-                        stacked,
-                        &graph,
-                        &route_scan_budget(cancel),
-                        &route,
-                    )
-                }
-                None => devmap_query::api_routes::api_impact_from_store(
-                    &root,
-                    store,
-                    &route_scan_budget(cancel),
-                    &route,
-                )?,
-            };
+            let impact = devmap_query::api_routes::api_impact_from_source(
+                &root,
+                audit_source,
+                &route_scan_budget(cancel),
+                &route,
+            )?;
             cancel.check()?;
             apply_optional_budget("devmap_api_impact", impact, budget)
         }
@@ -4023,7 +4001,8 @@ pub(crate) fn dispatch_with_stacked(
             max_file_bytes,
             budget,
         } => {
-            if stacked.is_none() && store.latest_generation_id()?.is_none() {
+            let audit_source = devmap_query::AuditSource::from_parts(store, stacked);
+            if audit_source.latest_generation_id()?.is_none() {
                 let report = devmap_query::DiffCheckReport::unbuilt(
                     &since,
                     devmap_store::RecoveryAction::build_index(),
@@ -4036,9 +4015,9 @@ pub(crate) fn dispatch_with_stacked(
                 min_confidence,
                 max_route_files: max_files,
                 max_route_file_bytes: max_file_bytes,
-                ..devmap_query::DiffCheckOptions::default()
+                cancel: cancel.clone(),
             };
-            let report = devmap_query::diff_check_store(store, &root, &since, &options)?;
+            let report = devmap_query::diff_check(audit_source, &root, &since, &options)?;
             cancel.check()?;
             let value = serde_json::to_value(report)?;
             apply_optional_budget("devmap_diff_check", value, budget)
@@ -4052,6 +4031,7 @@ pub(crate) fn dispatch_with_stacked(
             no_routes,
             budget,
         } => {
+            let audit_source = devmap_query::AuditSource::from_parts(store, stacked);
             let root = route_scan_root(store, stacked)?;
             let opts = dc_breaking_check::BreakingCheckOptions {
                 min_confidence,
@@ -4060,8 +4040,14 @@ pub(crate) fn dispatch_with_stacked(
                 include_routes: !no_routes,
                 expected_schema_version: devmap_store::CURRENT_SCHEMA_VERSION,
             };
-            let report = dc_breaking_check::check_range_cancellable(
-                &root, store, None, &base, &head, &opts, cancel,
+            let report = dc_breaking_check::check_range_from_source(
+                &root,
+                audit_source,
+                None,
+                &base,
+                &head,
+                &opts,
+                cancel,
             );
             cancel.check()?;
             let value = serde_json::to_value(report)?;
@@ -4073,7 +4059,9 @@ pub(crate) fn dispatch_with_stacked(
             max_file_bytes,
             budget,
         } => {
-            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+            let audit_source = devmap_query::AuditSource::from_parts(store, stacked);
+            let root = if !audit_source.is_stacked() && audit_source.latest_generation_id()?.is_none()
+            {
                 store
                     .path()
                     .and_then(|p| p.parent())
@@ -4086,23 +4074,12 @@ pub(crate) fn dispatch_with_stacked(
             let mut scan_budget = route_scan_budget(cancel);
             scan_budget.max_files = max_files;
             scan_budget.max_file_bytes = max_file_bytes;
-            let checked = match stacked {
-                Some(stacked) => {
-                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
-                    devmap_query::api_routes::shape_check(
-                        &root,
-                        &graph,
-                        &scan_budget,
-                        filter.as_deref(),
-                    )
-                }
-                None => devmap_query::api_routes::shape_check_from_store(
-                    &root,
-                    store,
-                    &scan_budget,
-                    filter.as_deref(),
-                )?,
-            };
+            let checked = devmap_query::api_routes::shape_check_from_source(
+                &root,
+                audit_source,
+                &scan_budget,
+                filter.as_deref(),
+            )?;
             cancel.check()?;
             apply_optional_budget("devmap_shape_check", checked, budget)
         }
@@ -10099,4 +10076,416 @@ pub(crate) fn parse_ipc_command_variant_fields(
     }
 
     variants
+}
+
+#[cfg(all(test, unix))]
+mod stacked_audit_dispatch_tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use devmap_query::honesty::HonestySummary;
+    use devmap_query::stacked::{provision_stacked_worktree, StackedStore};
+    use devmap_query::Cancel;
+    use devmap_store::Store;
+    use serde_json::json;
+
+    use super::{dispatch_with_stacked, IpcCommand, IpcRequest, UnappliedEdits, PROTOCOL_VERSION};
+
+    fn run_git(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git invocation");
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed: {}",
+            args,
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn setup_stacked_repo(tag: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, PathBuf) {
+        let root = crate::testdir::create(&format!("stacked-audit-{tag}"));
+        let anchor = root.join("anchor");
+        let lane = root.join("lane");
+        std::fs::create_dir_all(&anchor).unwrap();
+
+        for (rel, content) in files {
+            let full = anchor.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, content).unwrap();
+        }
+
+        run_git(&anchor, &["init", "-b", "main"]);
+        run_git(&anchor, &["add", "."]);
+        run_git(&anchor, &["commit", "-m", "init"]);
+
+        let db_path = devmap_extract::paths::store_path(&anchor);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let anchor_canon = anchor.canonicalize().unwrap();
+        store.bind_repo_root(&anchor_canon).unwrap();
+
+        let exts: Vec<_> = files
+            .iter()
+            .map(|(rel, content)| devmap_extract::extract_file(rel, content))
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        let head = run_git(&anchor, &["rev-parse", "HEAD"]);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head,
+            )
+            .unwrap();
+        drop(store);
+
+        run_git(
+            &anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature",
+                lane.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        (root, anchor, lane)
+    }
+
+    fn sync_file_to_delta(lane: &Path, rel: &str, content: &str) {
+        let full = lane.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, content).unwrap();
+        let ext = devmap_extract::extract_file(rel, content);
+        let mut stacked = StackedStore::open(lane).unwrap();
+        stacked
+            .record_extracted_file(rel, content.as_bytes(), &ext)
+            .unwrap();
+    }
+
+    #[test]
+    fn stacked_diff_check_and_breaking_check_include_delta_overlay_changes() {
+        let (root, _anchor, lane) = setup_stacked_repo(
+            "diff-breaking",
+            &[(
+                "src/lib.rs",
+                "pub fn compute_total(x: i32) -> i32 { x + 1 }\n",
+            )],
+        );
+
+        let caller_src =
+            "use crate::compute_total;\npub fn invoke() -> i32 { compute_total(42) }\n";
+        sync_file_to_delta(&lane, "src/delta_caller.rs", caller_src);
+
+        let broken_lib = "pub fn compute_total(x: i32, y: i32) -> i32 { x + y }\n";
+        std::fs::write(lane.join("src/lib.rs"), broken_lib).unwrap();
+        run_git(&lane, &["add", "src/lib.rs"]);
+        run_git(&lane, &["commit", "-m", "change compute_total signature"]);
+        sync_file_to_delta(&lane, "src/lib.rs", broken_lib);
+
+        let stacked = StackedStore::open(&lane).unwrap();
+        let cancel = Cancel::new();
+        let unapplied = UnappliedEdits::default();
+
+        // 1. Stacked DiffCheck via protocol::dispatch_with_stacked
+        let diff_val = dispatch_with_stacked(
+            stacked.base_store(),
+            Some(&stacked),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::DiffCheck {
+                    since: "HEAD~1".to_string(),
+                    head: Some("HEAD".to_string()),
+                    min_confidence: 0.5,
+                    max_files: 5_000,
+                    max_file_bytes: 1 << 20,
+                    budget: None,
+                },
+            },
+            &cancel,
+            &unapplied,
+        )
+        .expect("stacked DiffCheck dispatch");
+
+        let diff_findings = diff_val["findings"]
+            .as_array()
+            .expect("diff_check findings array");
+        let saw_delta_caller_in_diff = diff_findings.iter().any(|finding| {
+            finding["symbol"].as_str() == Some("compute_total")
+                && finding["broken_callers"].as_array().is_some_and(|callers| {
+                    callers
+                        .iter()
+                        .any(|c| c["caller_file"].as_str() == Some("src/delta_caller.rs"))
+                })
+        });
+        assert!(
+            saw_delta_caller_in_diff,
+            "stacked DiffCheck must detect delta_caller.rs from delta.sqlite: {diff_val}"
+        );
+
+        // 2. Stacked BreakingCheck via protocol::dispatch_with_stacked
+        let breaking_val = dispatch_with_stacked(
+            stacked.base_store(),
+            Some(&stacked),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::BreakingCheck {
+                    base: "HEAD~1".to_string(),
+                    head: "HEAD".to_string(),
+                    min_confidence: 0.5,
+                    max_depth: 3,
+                    no_cache: true,
+                    no_routes: false,
+                    budget: None,
+                },
+            },
+            &cancel,
+            &unapplied,
+        )
+        .expect("stacked BreakingCheck dispatch");
+
+        assert_eq!(
+            breaking_val["verdict"], "blocking",
+            "stacked BreakingCheck must report blocking verdict for delta caller: {breaking_val}"
+        );
+        let saw_delta_caller_in_breaking = breaking_val["files"].as_array().is_some_and(|files| {
+            files.iter().any(|file| {
+                file["callers"].as_array().is_some_and(|callers| {
+                    callers
+                        .iter()
+                        .any(|c| c["caller_file"].as_str() == Some("src/delta_caller.rs"))
+                })
+            })
+        });
+        assert!(
+            saw_delta_caller_in_breaking,
+            "stacked BreakingCheck must detect delta_caller.rs from delta.sqlite: {breaking_val}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stacked_routes_api_impact_and_shape_check_emit_from_stacked_honesty_envelope() {
+        let base_server = r#"const express = require('express');
+const app = express();
+function listItems(req, res) {
+  res.json({ items: [] });
+}
+app.get('/api/items', listItems);
+"#;
+        let base_client = r#"async function loadItems() {
+  const res = await fetch('/api/items');
+  const data = await res.json();
+  return data.items;
+}
+"#;
+        let (root, _anchor, lane) = setup_stacked_repo(
+            "routes-honesty",
+            &[("server.js", base_server), ("client.js", base_client)],
+        );
+
+        let delta_server = r#"const express = require('express');
+const app = express();
+function getProfile(req, res) {
+  res.json({ id: 1, name: 'alice' });
+}
+app.get('/api/profile', getProfile);
+"#;
+        sync_file_to_delta(&lane, "profile_routes.js", delta_server);
+
+        let stacked = StackedStore::open(&lane).unwrap();
+        let cancel = Cancel::new();
+        let unapplied = UnappliedEdits::default();
+
+        let assert_stacked_envelope = |label: &str, val: &serde_json::Value| {
+            let reason = val["source_freshness"]["reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                reason.contains("stacked delta file(s)"),
+                "{label} must emit HonestyEnvelope::from_stacked, got source_freshness={}: {val}",
+                val["source_freshness"]
+            );
+            assert!(
+                !reason.contains("no store handle"),
+                "{label} must not emit HonestyEnvelope::unverified: {val}"
+            );
+        };
+
+        let routes_val = dispatch_with_stacked(
+            stacked.base_store(),
+            Some(&stacked),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Routes {
+                    filter: None,
+                    budget: 4_000,
+                },
+            },
+            &cancel,
+            &unapplied,
+        )
+        .expect("stacked Routes dispatch");
+        assert!(
+            routes_val["routes"]
+                .as_array()
+                .is_some_and(|rs| rs.iter().any(|r| r["path"] == "/api/profile")),
+            "stacked Routes must include delta route /api/profile: {routes_val}"
+        );
+        assert_stacked_envelope("Routes", &routes_val);
+
+        let impact_val = dispatch_with_stacked(
+            stacked.base_store(),
+            Some(&stacked),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::ApiImpact {
+                    route: "/api/profile".to_string(),
+                    budget: None,
+                },
+            },
+            &cancel,
+            &unapplied,
+        )
+        .expect("stacked ApiImpact dispatch");
+        assert_eq!(impact_val["found"], true, "{impact_val}");
+        assert_stacked_envelope("ApiImpact", &impact_val);
+
+        let shape_val = dispatch_with_stacked(
+            stacked.base_store(),
+            Some(&stacked),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::ShapeCheck {
+                    filter: Some("/api/profile".to_string()),
+                    max_files: 5_000,
+                    max_file_bytes: 1 << 20,
+                    budget: None,
+                },
+            },
+            &cancel,
+            &unapplied,
+        )
+        .expect("stacked ShapeCheck dispatch");
+        assert_eq!(
+            shape_val["checks"].as_array().map(Vec::len),
+            Some(1),
+            "stacked ShapeCheck must check delta route /api/profile: {shape_val}"
+        );
+        assert_stacked_envelope("ShapeCheck", &shape_val);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stacked_exit_gate_updates_honesty_replaces_donor_freshness_and_downgrades_index_state() {
+        let (root, _anchor, lane) =
+            setup_stacked_repo("exit-gate", &[("src/a.rs", "pub fn a() -> i32 { 1 }\n")]);
+
+        // Case 1: Unsynced edit on disk (no delta.sqlite yet).
+        std::fs::write(lane.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        let unsynced = StackedStore::open(&lane).unwrap();
+        let mut unsynced_payload = json!({
+            "index_state": "ready",
+            "source_freshness": { "fresh": true, "generation_id": 1 },
+            "items": []
+        });
+        let (unsynced_state, unsynced_recovery) = unsynced
+            .apply_exit_gate(&mut unsynced_payload)
+            .expect("unsynced apply_exit_gate");
+
+        assert_eq!(unsynced_state, devmap_store::IndexState::Stale);
+        assert!(unsynced_recovery.is_some());
+        assert_eq!(
+            unsynced_payload["index_state"], "stale",
+            "{unsynced_payload}"
+        );
+        assert!(
+            unsynced_payload["recovery_action"].is_object(),
+            "{unsynced_payload}"
+        );
+        assert_eq!(
+            unsynced_payload["source_freshness"]["fresh"], false,
+            "unsynced lane must replace donor source_freshness.fresh=true: {unsynced_payload}"
+        );
+        let unsynced_honesty: HonestySummary =
+            serde_json::from_value(unsynced_payload["honesty"].clone()).expect("honesty summary");
+        assert!(
+            unsynced_honesty.has_warnings(),
+            "unsynced lane must record warning caveats in structured honesty: {unsynced_payload}"
+        );
+        assert!(
+            unsynced_payload["walk_incomplete"]
+                .as_str()
+                .is_some_and(|s| s.contains("src/b.rs")),
+            "{unsynced_payload}"
+        );
+
+        // Case 2: Synced dirty delta in delta.sqlite.
+        sync_file_to_delta(&lane, "src/b.rs", "pub fn b() -> i32 { 2 }\n");
+        let dirty = StackedStore::open(&lane).unwrap();
+        let mut dirty_payload = json!({
+            "index_state": "ready",
+            "source_freshness": { "fresh": true, "generation_id": 1 },
+            "items": []
+        });
+        let (dirty_state, dirty_recovery) = dirty
+            .apply_exit_gate(&mut dirty_payload)
+            .expect("dirty apply_exit_gate");
+
+        assert_eq!(dirty_state, devmap_store::IndexState::Stale);
+        assert!(dirty_recovery.is_some());
+        assert_eq!(dirty_payload["index_state"], "stale", "{dirty_payload}");
+        assert!(
+            dirty_payload["recovery_action"].is_object(),
+            "{dirty_payload}"
+        );
+        assert_eq!(
+            dirty_payload["source_freshness"]["fresh"],
+            serde_json::Value::Null,
+            "dirty lane must replace donor source_freshness.fresh=true: {dirty_payload}"
+        );
+        assert!(
+            dirty_payload["source_freshness"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("stacked delta file(s)")),
+            "{dirty_payload}"
+        );
+        let dirty_honesty: HonestySummary =
+            serde_json::from_value(dirty_payload["honesty"].clone()).expect("honesty summary");
+        assert!(
+            dirty_honesty.has_warnings(),
+            "dirty lane must record warning caveats in structured honesty: {dirty_payload}"
+        );
+        assert!(
+            dirty_payload["walk_incomplete"]
+                .as_str()
+                .is_some_and(|s| s.contains("stacked worktree delta")),
+            "{dirty_payload}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

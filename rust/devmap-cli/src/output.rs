@@ -24,29 +24,36 @@ impl ReadStore {
         }
     }
 
-    /// Print a JSON answer. A lane's answer also carries what it may be missing
-    /// (see [`devmap_query::StackedStore::attach_incompleteness`]), the same
-    /// statement the MCP server makes, so the two transports cannot disagree.
+    /// Print a JSON answer. A lane's answer goes through
+    /// [`devmap_query::StackedStore::apply_exit_gate`], the same unified exit
+    /// gate the MCP server invokes, so the two transports cannot disagree.
     pub(crate) fn emit_answer(
         &self,
         cli: &Cli,
         mut answer: serde_json::Value,
     ) -> anyhow::Result<()> {
-        if let Self::Stacked(stacked) = self {
-            stacked.attach_incompleteness(&mut answer)?;
-        }
-        let (opened, freshness_override) = match self {
-            Self::Plain(store) => (store.as_ref(), None),
+        match self {
+            Self::Plain(store) => emit_store_answer_with_freshness(cli, store, answer, None),
             Self::Stacked(stacked) => {
-                let freshness = if stacked.has_delta_changes() {
-                    Some(stacked.delta_source_freshness().fresh)
-                } else {
-                    None
-                };
-                (stacked.base_store(), freshness)
+                stacked.apply_exit_gate(&mut answer)?;
+                if let (Some(object), Some(path)) =
+                    (answer.as_object_mut(), stacked.base_store().path())
+                {
+                    object.entry("repository").or_insert_with(|| {
+                        devmap_serve::repo_scope::RepositoryRef::for_cli_read(
+                            path,
+                            &cli.root_hint(),
+                            cli.root.is_some(),
+                            cli.db.is_some(),
+                        )
+                        .to_json()
+                    });
+                }
+                let fitted = emit_json_value(cli, answer)?;
+                remember_answer(fitted);
+                Ok(())
             }
-        };
-        emit_store_answer_with_freshness(cli, opened, answer, freshness_override)
+        }
     }
 
     /// After a human-readable answer: the lane's incompleteness warning, if any.

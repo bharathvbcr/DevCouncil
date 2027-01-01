@@ -3823,35 +3823,115 @@ impl StackedStore {
             .as_deref()
     }
 
-    /// Put [`Self::incompleteness_reason`] on a lane answer's JSON, appended to
-    /// any `walk_incomplete` the producer already gave, and stamp the
-    /// delta's freshness on an answer type that carries none of its own
-    /// (`literals`, `doc_drift`, `savings` do not go through the engine's
-    /// freshness exit). A value that is not an object is left alone.
-    pub fn attach_incompleteness(&self, value: &mut serde_json::Value) -> Result<()> {
+    /// Unified stacked exit gate for every non-status JSON answer on a stacked
+    /// worktree lane (shared by MCP `lane_answer` / `run_dispatch` and CLI
+    /// `ReadStore::emit_answer`).
+    ///
+    /// 1. Appends any lane incompleteness reason to structured `honesty` (as a
+    ///    warning-severity [`crate::honesty::HonestyCategory::Overlay`] caveat)
+    ///    and keeps legacy `walk_incomplete` derived from `honesty`.
+    /// 2. Replaces any donor or unverified `source_freshness` with the stacked
+    ///    lane's own worktree freshness whenever the lane has delta changes or
+    ///    unsynced edits.
+    /// 3. Derives `(IndexState, Option<RecoveryAction>)` against the lane's own
+    ///    `base_store()` and worktree freshness via
+    ///    [`crate::contract::derive_store_json_health_with_freshness`] (never
+    ///    probing a donor store), downgrading `index_state` to `Stale` on dirty
+    ///    or unsynced worktrees, and stamps `index_state` and `recovery_action`
+    ///    monotonically onto `value`.
+    pub fn apply_exit_gate(
+        &self,
+        value: &mut serde_json::Value,
+    ) -> Result<(
+        devmap_store::IndexState,
+        Option<devmap_store::RecoveryAction>,
+    )> {
         let reason = self.incompleteness_reason()?;
-        let Some(object) = value.as_object_mut() else {
-            return Ok(());
+        let unsynced_state = match self.unsynced_paths() {
+            Ok(paths) if paths.is_empty() => None,
+            Ok(paths) => Some(format!(
+                "{} edited file(s) are not in the stacked delta yet",
+                paths.len()
+            )),
+            Err(err) => Some(format!(
+                "cannot tell whether the stacked delta is current ({err})"
+            )),
         };
-        if let Some(reason) = reason {
-            let existing = object
-                .get("walk_incomplete")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if let Some(combined) = devmap_analyze::combine_reasons(existing, Some(reason)) {
+        let is_unsynced = unsynced_state.is_some();
+        let is_dirty = self.has_delta_changes();
+        let lane_stale = is_dirty || is_unsynced;
+
+        if let Some(object) = value.as_object_mut() {
+            if let Some(reason) = reason {
+                let mut summary = match object.get("honesty").and_then(|v| {
+                    serde_json::from_value::<crate::honesty::HonestySummary>(v.clone()).ok()
+                }) {
+                    Some(existing) => existing,
+                    None => object
+                        .get("walk_incomplete")
+                        .and_then(serde_json::Value::as_str)
+                        .map(crate::honesty::HonestySummary::from_legacy_reason)
+                        .unwrap_or_default(),
+                };
+                if !summary.caveats.iter().any(|c| c.message() == reason) {
+                    summary.push_coverage_gap(
+                        crate::honesty::HonestyCategory::Overlay,
+                        None,
+                        reason,
+                    );
+                }
+                if let Some(combined) = summary.legacy_walk_incomplete() {
+                    object.insert(
+                        "walk_incomplete".into(),
+                        serde_json::Value::String(combined),
+                    );
+                }
+                object.insert("honesty".into(), serde_json::to_value(&summary)?);
+            }
+
+            if is_unsynced {
+                let freshness = crate::model::SourceFreshness {
+                    fresh: Some(false),
+                    generation_id: Some(self.lease.generation_id),
+                    reason: unsynced_state,
+                    verified_age_ms: Some(0),
+                };
+                object.insert("source_freshness".into(), serde_json::to_value(freshness)?);
+            } else if is_dirty {
                 object.insert(
-                    "walk_incomplete".into(),
-                    serde_json::Value::String(combined),
+                    "source_freshness".into(),
+                    serde_json::to_value(self.delta_source_freshness())?,
                 );
             }
         }
-        if self.has_delta_changes() && !object.contains_key("source_freshness") {
-            object.insert(
-                "source_freshness".into(),
-                serde_json::to_value(self.delta_source_freshness())?,
+
+        let freshness_override = if lane_stale {
+            Some(Some(false))
+        } else {
+            Some(None)
+        };
+        let verdict = crate::contract::derive_store_json_health_with_freshness(
+            self.base_store(),
+            &self.worktree_root,
+            value,
+            freshness_override,
+        );
+        if value.is_object() {
+            crate::contract::stamp_json_index_health(
+                value,
+                &self.worktree_root,
+                Some(verdict.clone()),
             );
         }
+        Ok(verdict)
+    }
+
+    /// Put [`Self::incompleteness_reason`], structured `honesty`, stacked
+    /// `source_freshness`, `index_state`, and `recovery_action` on a lane
+    /// answer's JSON via [`Self::apply_exit_gate`]. A value that is not an
+    /// object is left alone.
+    pub fn attach_incompleteness(&self, value: &mut serde_json::Value) -> Result<()> {
+        self.apply_exit_gate(value)?;
         Ok(())
     }
 
@@ -17973,10 +18053,14 @@ pub(crate) mod tests {
             walk.contains("no delta.sqlite yet") && walk.contains("src/b.rs"),
             "{walk}"
         );
-        assert!(
-            answer.get("source_freshness").is_none(),
-            "a lane with no delta changes is the base's own answer: {answer}"
-        );
+        let caveats = answer["honesty"]["caveats"]
+            .as_array()
+            .expect("honesty.caveats");
+        assert_eq!(caveats.len(), 2, "{answer}");
+        assert_eq!(caveats[1]["category"], "overlay", "{answer}");
+        assert_eq!(answer["source_freshness"]["fresh"], false, "{answer}");
+        assert_eq!(answer["index_state"], "stale", "{answer}");
+        assert!(answer["recovery_action"].is_object(), "{answer}");
 
         a3_sync(&lane);
         let synced = StackedStore::open(&lane).unwrap();
@@ -17988,13 +18072,23 @@ pub(crate) mod tests {
                 .is_some_and(|r| r.contains("stacked delta file(s)")),
             "{bare}"
         );
-        let mut stamped = serde_json::json!({"source_freshness": {"fresh": true}});
+        assert_eq!(bare["index_state"], "stale", "{bare}");
+        assert!(bare["recovery_action"].is_object(), "{bare}");
+        let mut stamped =
+            serde_json::json!({"index_state": "ready", "source_freshness": {"fresh": true}});
         synced.attach_incompleteness(&mut stamped).unwrap();
-        assert_eq!(
-            stamped["source_freshness"],
-            serde_json::json!({"fresh": true}),
-            "an answer that already carries a stamp keeps it"
+        assert!(
+            stamped["source_freshness"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("stacked delta file(s)")),
+            "dirty stacked lane must replace donor source_freshness: {stamped}"
         );
+        assert_eq!(
+            stamped["source_freshness"]["fresh"],
+            serde_json::Value::Null
+        );
+        assert_eq!(stamped["index_state"], "stale", "{stamped}");
+        assert!(stamped["recovery_action"].is_object(), "{stamped}");
         let mut not_an_object = serde_json::json!([1, 2]);
         synced.attach_incompleteness(&mut not_an_object).unwrap();
         assert_eq!(not_an_object, serde_json::json!([1, 2]));
