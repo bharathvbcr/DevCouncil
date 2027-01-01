@@ -2191,13 +2191,24 @@ async fn only_the_exact_paths_and_only_get_are_pages() {
 async fn a_query_string_selects_nothing() {
     let (address, _scratch) = start_pages(true).await;
     let (_, _, plain) = exchange(&address, &get("/map_preview.html", "")).await;
-    let (status, _, queried) = exchange(
+    let (status, _, queried) =
+        exchange(&address, &get("/map_preview.html?root=/&foo=bar", "")).await;
+    assert_eq!(status, 200);
+    assert_eq!(plain, queried, "unrelated query parameters are ignored");
+
+    // Passing a mismatched repo_path on a pinned server is refused rather than
+    // silently falling back to the pinned repository.
+    let (status, head, body) = exchange(
         &address,
         &get("/map_preview.html?repo_path=/etc&root=/", ""),
     )
     .await;
-    assert_eq!(status, 200);
-    assert_eq!(plain, queried, "no query parameter is honoured");
+    assert_eq!(
+        status, 404,
+        "mismatched repo_path on pinned server: {head}\n{body}"
+    );
+    assert!(head.to_ascii_lowercase().contains("text/plain"), "{head}");
+    assert!(!body.contains("<html"), "{body}");
 }
 
 #[tokio::test]
@@ -2210,4 +2221,125 @@ async fn the_post_endpoint_is_unchanged_by_the_pages() {
     .await;
     assert_eq!(status, 200);
     assert!(!body.contains("<html"), "{body}");
+}
+
+fn populate_with_marker(store: &Store, module_dir: &str, symbol_name: &str) {
+    let file_path = format!("{module_dir}/{symbol_name}.py");
+    let source = format!("def {symbol_name}(rows):\n    return sum(rows)\n");
+    let extractions = vec![devmap_extract::extract_file(&file_path, &source)];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve");
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("generation");
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn multi_workspace_pages_select_repository_via_repo_path_query() {
+    let base = std::env::temp_dir().join(format!(
+        "devmap-http-multi-pages-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _scratch = Scratch { dir: base.clone() };
+    let empty_cwd = base.join("empty_cwd");
+    let repo_a = base.join("repo_alpha");
+    let repo_b = base.join("repo beta");
+    std::fs::create_dir_all(&empty_cwd).expect("empty cwd");
+    for (repo, module_dir, symbol) in [
+        (&repo_a, "alpha_subsys", "alpha_unique_fn"),
+        (&repo_b, "beta_subsys", "beta_unique_fn"),
+    ] {
+        let db = devmap_extract::paths::store_path(repo);
+        std::fs::create_dir_all(db.parent().expect("state dir")).expect("state dir");
+        let store = Store::open(&db).expect("file store");
+        populate_with_marker(&store, module_dir, symbol);
+    }
+
+    let slot = Arc::new(StoreSlot::resolving(None, empty_cwd, None));
+    slot.set_mcp_roots(vec![repo_a.clone(), repo_b.clone()]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(devmap_serve::mcp_http::serve_http_on(slot, listener));
+
+    // Unqualified requests on an unpinned multi-workspace server are ambiguous
+    // and must return 404 rather than picking an arbitrary repository.
+    for path in ["/map_preview.html", "/code_graph.html"] {
+        let (status, head, body) = exchange(&address, &get(path, "")).await;
+        assert_eq!(status, 404, "{path}: {head}\n{body}");
+        assert!(head.to_ascii_lowercase().contains("text/plain"), "{head}");
+    }
+
+    // Passing repo_path selects each repository distinctly on both preview routes,
+    // including a repository path containing spaces when percent-encoded.
+    let encoded_a = percent_encode_query_component(&repo_a.to_string_lossy());
+    let encoded_b = percent_encode_query_component(&repo_b.to_string_lossy());
+    for page in ["/map_preview.html", "/code_graph.html"] {
+        let (status_a, head_a, body_a) =
+            exchange(&address, &get(&format!("{page}?repo_path={encoded_a}"), "")).await;
+        assert_eq!(status_a, 200, "{page} repo_a: {head_a}\n{body_a}");
+        assert!(
+            head_a
+                .to_ascii_lowercase()
+                .contains("content-type: text/html; charset=utf-8"),
+            "{head_a}"
+        );
+        assert!(
+            body_a.contains("alpha_subsys"),
+            "{page} for repo_a missing alpha_subsys"
+        );
+        assert!(
+            !body_a.contains("beta_subsys"),
+            "{page} for repo_a leaked beta_subsys"
+        );
+
+        let (status_b, head_b, body_b) =
+            exchange(&address, &get(&format!("{page}?repo_path={encoded_b}"), "")).await;
+        assert_eq!(status_b, 200, "{page} repo_b: {head_b}\n{body_b}");
+        assert!(
+            head_b
+                .to_ascii_lowercase()
+                .contains("content-type: text/html; charset=utf-8"),
+            "{head_b}"
+        );
+        assert!(
+            body_b.contains("beta_subsys"),
+            "{page} for repo_b missing beta_subsys"
+        );
+        assert!(
+            !body_b.contains("alpha_subsys"),
+            "{page} for repo_b leaked alpha_subsys"
+        );
+    }
+
+    // Invalid query strings return 400 Bad Request in plain text.
+    for bad_query in [
+        "/map_preview.html?repo_path=",
+        "/code_graph.html?repo_path",
+        &format!("/map_preview.html?repo_path={encoded_a}&repo_path={encoded_b}"),
+        "/code_graph.html?repo_path=%ZZ",
+        "/map_preview.html?repo_path=/tmp/foo%2",
+    ] {
+        let (status, head, body) = exchange(&address, &get(bad_query, "")).await;
+        assert_eq!(status, 400, "{bad_query}: {head}\n{body}");
+        assert!(head.to_ascii_lowercase().contains("text/plain"), "{head}");
+        assert!(!body.contains("<html"), "{body}");
+    }
 }

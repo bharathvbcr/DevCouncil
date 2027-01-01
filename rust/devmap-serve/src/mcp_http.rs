@@ -28,9 +28,10 @@
 //!
 //! Two exact paths answer `GET`: [`MAP_PREVIEW_PATH`] and [`CODE_GRAPH_PATH`].
 //! They return the already-built repo map / code graph rendered by
-//! `devmap_query::host`, for the one repository the slot resolves for MCP calls
-//! (no query string, no repository selector, no other path). Every other
-//! request, `GET /` included, is still the `405` below. See
+//! `devmap_query::host`, for the repository [`StoreSlot::open_for_call`]
+//! resolves (using an optional `repo_path` query parameter on shared
+//! multi-workspace servers, with pinned servers still enforcing their pin).
+//! Every other request, `GET /` included, is still the `405` below. See
 //! [`origin_is_acceptable`] for why a GET needs more than the POST path did.
 //!
 //! # Binding
@@ -344,26 +345,105 @@ fn render_live_page_from_store(
     }
 }
 
+/// Plain-text media type for preview page error responses.
+const PAGE_TEXT_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_query_value(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == 0 {
+            return Err("invalid percent-encoding in repo_path query parameter".to_string());
+        }
+        if byte == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid percent-encoding in repo_path query parameter".to_string());
+            }
+            let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            ) else {
+                return Err("invalid percent-encoding in repo_path query parameter".to_string());
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err("invalid percent-encoding in repo_path query parameter".to_string());
+            }
+            out.push(decoded);
+            i += 3;
+            continue;
+        }
+        out.push(byte);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .map_err(|_| "invalid UTF-8 in percent-decoded repo_path query parameter".to_string())
+}
+
+/// Extract an optional `repo_path` query parameter from a preview page URI.
+///
+/// Unrelated query parameters are ignored. Returns `Err(message)` when
+/// `repo_path` repeats, is empty, or contains invalid percent-encoding or UTF-8.
+fn parse_repo_path_query(query: Option<&str>) -> Result<Option<String>, String> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut found: Option<String> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (pair, None),
+        };
+        if key != "repo_path" {
+            continue;
+        }
+        if found.is_some() {
+            return Err("duplicate repo_path query parameter".to_string());
+        }
+        let decoded = percent_decode_query_value(value.unwrap_or(""))?;
+        if decoded.is_empty() {
+            return Err("repo_path query parameter must not be empty".to_string());
+        }
+        found = Some(decoded);
+    }
+    Ok(found)
+}
+
 /// Render one of the read-only pages for the repository the slot resolves.
 ///
 /// The repository and live store come from [`StoreSlot::open_for_call`], the
-/// same resolution an MCP call without `repo_path` uses, so this cannot reach
-/// a repository the slot would not answer for. When a committed SQLite
-/// generation exists, the page is rendered directly from the live store and
-/// cached by `(repo_root, generation_id, path)`. Only when no store generation
-/// exists does this fall back to [`devmap_query::host::FilesystemArtifactProvider`].
+/// same resolution an MCP call uses (honouring optional `repo_path` and
+/// enforcing any server pin), so this cannot reach a repository the slot would
+/// not answer for. When a committed SQLite generation exists, the page is
+/// rendered directly from the live store and cached by
+/// `(repo_root, generation_id, path)`. Only when no store generation exists
+/// does this fall back to [`devmap_query::host::FilesystemArtifactProvider`].
 async fn serve_page(
     store: Arc<StoreSlot>,
     cache: Arc<Mutex<PageRenderCache>>,
     path: &'static str,
+    repo_path: Option<String>,
 ) -> Response<Full<Bytes>> {
     use devmap_query::host::{ArtifactError, ArtifactProvider, FilesystemArtifactProvider};
-    const TEXT: &str = "text/plain; charset=utf-8";
     let rendered = tokio::time::timeout(
         EXCHANGE_TIMEOUT,
         tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
             let (live_store, repo) = store
-                .open_for_call(None)
+                .open_for_call(repo_path.as_deref())
                 .map_err(|message| (StatusCode::NOT_FOUND, message))?;
             let generation_id = live_store
                 .latest_generation_id()
@@ -402,15 +482,15 @@ async fn serve_page(
     .await;
     match rendered {
         Ok(Ok(Ok(html))) => page_response(StatusCode::OK, "text/html; charset=utf-8", html),
-        Ok(Ok(Err((status, message)))) => page_response(status, TEXT, message),
+        Ok(Ok(Err((status, message)))) => page_response(status, PAGE_TEXT_MEDIA_TYPE, message),
         Ok(Err(_)) => page_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            TEXT,
+            PAGE_TEXT_MEDIA_TYPE,
             "the page renderer stopped unexpectedly".to_string(),
         ),
         Err(_) => page_response(
             StatusCode::GATEWAY_TIMEOUT,
-            TEXT,
+            PAGE_TEXT_MEDIA_TYPE,
             format!(
                 "rendering exceeded {}s and was abandoned",
                 EXCHANGE_TIMEOUT.as_secs()
@@ -947,8 +1027,9 @@ can legitimately reach 127.0.0.1 under a public name, so this is a rebound reque
         ));
     }
 
-    // Read-only pages: exact path match, no query honoured. After the origin and
-    // host checks above, so a cross-origin or rebound GET never reaches them.
+    // Read-only pages: exact path match, with optional `repo_path` query
+    // parameter. After the origin and host checks above, so a cross-origin or
+    // rebound GET never reaches them.
     if request.method() == Method::GET {
         let page = match request.uri().path() {
             MAP_PREVIEW_PATH => Some(MAP_PREVIEW_PATH),
@@ -956,7 +1037,17 @@ can legitimately reach 127.0.0.1 under a public name, so this is a rebound reque
             _ => None,
         };
         if let Some(page) = page {
-            return Ok(serve_page(store, page_cache, page).await);
+            let repo_path = match parse_repo_path_query(request.uri().query()) {
+                Ok(repo_path) => repo_path,
+                Err(message) => {
+                    return Ok(page_response(
+                        StatusCode::BAD_REQUEST,
+                        PAGE_TEXT_MEDIA_TYPE,
+                        message,
+                    ));
+                }
+            };
+            return Ok(serve_page(store, page_cache, page, repo_path).await);
         }
     }
 
@@ -1389,5 +1480,134 @@ mod page_cache_tests {
         assert_eq!(cache.get(&k2), None);
         assert_eq!(cache.get(&k1).as_deref(), Some("html-1"));
         assert_eq!(cache.get(&k3).as_deref(), Some("html-3"));
+    }
+}
+
+#[cfg(test)]
+mod preview_query_tests {
+    use super::{
+        parse_repo_path_query, serve_page, PageRenderCache, CODE_GRAPH_PATH, MAP_PREVIEW_PATH,
+        PAGE_CACHE_CAPACITY, PAGE_TEXT_MEDIA_TYPE,
+    };
+    use crate::mcp::StoreSlot;
+    use http_body_util::BodyExt;
+    use hyper::{header, StatusCode};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn parse_repo_path_query_decodes_spaces_and_ignores_unrelated_params() {
+        assert_eq!(parse_repo_path_query(None), Ok(None));
+        assert_eq!(parse_repo_path_query(Some("")), Ok(None));
+        assert_eq!(parse_repo_path_query(Some("root=/&foo=bar")), Ok(None));
+        assert_eq!(
+            parse_repo_path_query(Some("foo=1&repo_path=%2Ftmp%2Fmy%20repo%20dir&bar=2")),
+            Ok(Some("/tmp/my repo dir".to_string()))
+        );
+        assert_eq!(
+            parse_repo_path_query(Some("repo_path=/tmp/c++_repo")),
+            Ok(Some("/tmp/c++_repo".to_string()))
+        );
+        assert_eq!(
+            parse_repo_path_query(Some("repo_path=%2Ftmp%2Fcaf%C3%A9")),
+            Ok(Some("/tmp/café".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_repo_path_query_rejects_empty_duplicate_and_invalid_percent_encoding() {
+        for bad in [
+            "repo_path=",
+            "repo_path",
+            "foo=1&repo_path=",
+            "repo_path=/a&repo_path=/b",
+            "repo_path=/a&foo=1&repo_path=/b",
+            "repo_path=/a&repo_path=",
+            "repo_path=/tmp/foo%",
+            "repo_path=/tmp/foo%2",
+            "repo_path=/tmp/foo%ZZ",
+            "repo_path=/tmp/%FF",
+            "repo_path=/tmp/%00bar",
+        ] {
+            assert!(
+                parse_repo_path_query(Some(bad)).is_err(),
+                "expected query {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_page_rejects_mismatched_repo_path_on_pinned_server() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-http-pin-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let pinned_repo = base.join("pinned");
+        let other_repo = base.join("other");
+        std::fs::create_dir_all(&other_repo).expect("other dir");
+
+        let db = devmap_extract::paths::store_path(&pinned_repo);
+        std::fs::create_dir_all(db.parent().expect("state dir")).expect("state dir");
+        let store = Arc::new(devmap_store::Store::open(&db).expect("file store"));
+        let extractions = vec![devmap_extract::extract_file(
+            "pinned_mod/main.py",
+            "def pinned_fn():\n    return 1\n",
+        )];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).expect("resolve");
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("save generation");
+
+        let slot = Arc::new(StoreSlot::ready(db, store));
+        let cache = Arc::new(Mutex::new(PageRenderCache::new(PAGE_CACHE_CAPACITY)));
+
+        for page in [MAP_PREVIEW_PATH, CODE_GRAPH_PATH] {
+            let response = serve_page(
+                Arc::clone(&slot),
+                Arc::clone(&cache),
+                page,
+                Some(other_repo.to_string_lossy().into_owned()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{page}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(PAGE_TEXT_MEDIA_TYPE),
+                "{page}"
+            );
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let body = String::from_utf8_lossy(&bytes);
+            assert!(
+                body.contains("pin"),
+                "expected pin refusal message for {page}, got: {body}"
+            );
+            assert!(!body.contains("<html"), "{body}");
+        }
+
+        // Omitting repo_path still serves the pinned repository normally.
+        let ok_response = serve_page(
+            Arc::clone(&slot),
+            Arc::clone(&cache),
+            MAP_PREVIEW_PATH,
+            None,
+        )
+        .await;
+        assert_eq!(ok_response.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
