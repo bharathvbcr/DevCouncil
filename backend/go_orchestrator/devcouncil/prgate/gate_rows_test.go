@@ -327,13 +327,15 @@ func TestATextThatNamesASecretPathIsWithheldAsAWhole(t *testing.T) {
 
 // A message is as long as what a pull request can name, so what it costs to read
 // it must not grow faster than its length. The price of a byte is compared
-// between two lengths: a time limit alone measures the machine, and the race
-// detector on a busy runner took six seconds for work that is linear.
+// between one length and the next: a time limit alone measures the machine, and
+// the race detector on a busy runner took six seconds for work that is linear.
+// Three lengths, because a spelling that is very long is given up at once, which
+// makes work that is quadratic up to there look cheap in the longest text.
 func TestRedactingALongTextIsBounded(t *testing.T) {
 	const (
-		shorter = maxRedactedText / 8
-		// Work that grows with the square of the length costs eight times as
-		// much per byte in the longer text.
+		// From one length to the next. Work that grows with the square of the
+		// length costs as many times as much per byte in the longer text.
+		step      = 8
 		maxGrowth = 3
 		// Below this a time is mostly noise.
 		measurable = 50 * time.Millisecond
@@ -364,10 +366,14 @@ func TestRedactingALongTextIsBounded(t *testing.T) {
 			}
 			return least, float64(least) / float64(len(in))
 		}
+		shorter := maxRedactedText / (step * step)
 		_, short := cost(shorter)
-		took, long := cost(maxRedactedText)
-		if took >= ceiling || took > measurable && long > maxGrowth*short {
-			t.Errorf("%s: %d bytes took %v, %.1f times as much per byte as %d bytes", name, maxRedactedText, took, long/short, shorter)
+		for longer := shorter * step; longer <= maxRedactedText; longer *= step {
+			took, long := cost(longer)
+			if took >= ceiling || took > measurable && long > maxGrowth*short {
+				t.Errorf("%s: %d bytes took %v, %.1f times as much per byte as %d bytes", name, longer, took, long/short, shorter)
+			}
+			shorter, short = longer, long
 		}
 	}
 	if got := redactPathsInText(strings.Repeat("a ", maxRedactedText)); got != withheldText {
