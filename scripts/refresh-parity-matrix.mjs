@@ -757,11 +757,209 @@ function measureColdPeakRssMib(toolKey, binPath, targetRepoPath) {
 }
 
 /**
+ * Writes raw artifacts, canonical v1 `summary.json`, and `REPORT.md` for a
+ * single isolated `competition_bench.py --mode latency` session.
+ * Never pools measurements across separate sessions.
+ */
+function writeSingleSessionArtifacts({
+  repoRoot,
+  sessionOutDir,
+  runId,
+  runDate,
+  corpusName,
+  safeCorpusSlug,
+  commit,
+  trackedFiles,
+  targetRepoPath,
+  devmapBin,
+  peerBins,
+  repeatCount,
+  maxLoad,
+  binariesBefore,
+  binariesAfter,
+  measurements,
+  storeSizes,
+  loadGateSummary,
+}) {
+  // Verify no binary changed during this session
+  for (const key of Object.keys(binariesBefore)) {
+    if (binariesBefore[key]?.sha256 !== binariesAfter[key]?.sha256) {
+      throw new Error(`Binary "${key}" changed SHA-256 during benchmark run`);
+    }
+  }
+
+  fs.mkdirSync(sessionOutDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionOutDir, "binaries.json"), JSON.stringify(binariesBefore, null, 2) + "\n", "utf8");
+  fs.writeFileSync(path.join(sessionOutDir, "binaries-after.json"), JSON.stringify(binariesAfter, null, 2) + "\n", "utf8");
+  fs.writeFileSync(
+    path.join(sessionOutDir, "measurements.jsonl"),
+    measurements.map((m) => JSON.stringify(m)).join("\n") + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(sessionOutDir, "provenance.json"),
+    JSON.stringify(
+      {
+        run_date: runDate,
+        host: `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`,
+        binaries_before: binariesBefore,
+        binaries_after: binariesAfter,
+      },
+      null,
+      2
+    ) + "\n",
+    "utf8"
+  );
+
+  const schemas = readSchemaVersions(repoRoot);
+  const tools = {};
+  const metrics = [];
+  const accuracy = {};
+
+  for (const [toolKey, binInfo] of Object.entries(binariesBefore)) {
+    const toolId = BENCH_KEY_TO_TOOL_ID[toolKey] ?? toolKey;
+    const peerSpec = PINNED_PEERS[toolId];
+    const label =
+      toolKey === "devmap"
+        ? `DevMap ${normalizeVersion(binInfo.version)} (schema ${schemas.devmapStoreCurrent})`
+        : peerSpec?.label ?? toolKey;
+    const iface =
+      toolKey === "cbm"
+        ? "CLI (--persistence true)"
+        : toolKey === "graphify"
+          ? "CLI (AST-only, --no-cluster)"
+          : toolKey === "gortex"
+            ? "CLI/daemon"
+            : "CLI";
+
+    tools[toolKey] = {
+      label,
+      version: binInfo.version || (peerSpec ? peerSpec.version : "0.0.0"),
+      sha256: binInfo.sha256 ?? "",
+      interface: iface,
+    };
+
+    const prefix = `${safeCorpusSlug}-${toolKey}`;
+    const toolRecords = measurements.filter(
+      (r) => typeof r.label === "string" && r.label.startsWith(`${prefix}-`) && !r.label.includes("-aa_")
+    );
+    const collectSec = (suffix) =>
+      toolRecords
+        .filter((r) => r.label === `${prefix}-${suffix}` && r.ok && typeof r.wall_ms === "number")
+        .map((r) => r.wall_ms / 1000);
+    const collectMs = (predicate) =>
+      toolRecords
+        .filter((r) => predicate(r.label) && r.ok && typeof r.wall_ms === "number")
+        .map((r) => r.wall_ms);
+
+    const coldVals = collectSec("cold");
+    const editVals = collectSec("edit");
+    const restoreVals = collectSec("restore");
+    const searchVals = collectMs((l) => l === `${prefix}-check-edit` || l === `${prefix}-check-restore`);
+
+    const storeBytes = storeSizes[prefix]?.total_bytes ?? 0;
+    const storeMib = storeBytes > 0 ? Number((storeBytes / (1024 * 1024)).toFixed(1)) : null;
+    const binPathForRss = toolKey === "devmap" ? devmapBin : peerBins[toolKey];
+    const peakRssMib = binPathForRss ? measureColdPeakRssMib(toolKey, binPathForRss, targetRepoPath) : null;
+
+    if (coldVals.length > 0) {
+      metrics.push({
+        corpus: corpusName,
+        stage: "cold",
+        tool: toolKey,
+        unit: "s",
+        ...stats(coldVals),
+        peak_rss_mib: peakRssMib,
+        store_mib: storeMib,
+      });
+    }
+    if (restoreVals.length > 0) {
+      metrics.push({
+        corpus: corpusName,
+        stage: "refresh",
+        tool: toolKey,
+        unit: "s",
+        ...stats(restoreVals),
+      });
+    }
+    if (editVals.length > 0) {
+      metrics.push({
+        corpus: corpusName,
+        stage: "edit",
+        tool: toolKey,
+        unit: "s",
+        ...stats(editVals),
+      });
+    }
+    if (searchVals.length > 0) {
+      metrics.push({
+        corpus: corpusName,
+        stage: "query_search",
+        tool: toolKey,
+        unit: "ms",
+        ...stats(searchVals),
+      });
+    }
+
+    const editVerified = toolRecords.filter((r) => r.label === `${prefix}-edit` && r.verified === true).length;
+    const editTotal = toolRecords.filter((r) => r.label === `${prefix}-edit`).length;
+    const restoreVerified = toolRecords.filter((r) => r.label === `${prefix}-restore` && r.verified === true).length;
+    const restoreTotal = toolRecords.filter((r) => r.label === `${prefix}-restore`).length;
+
+    accuracy[toolKey] = {
+      defs_passed: editVerified + restoreVerified,
+      defs_total: editTotal + restoreTotal,
+      edit_passed: editVerified,
+      edit_total: editTotal,
+      languages: ["Rust", "Go", "TypeScript", "Python"],
+    };
+  }
+
+  const passed = loadGateSummary ? loadGateSummary.passed !== false : true;
+  const observedLoads = measurements
+    .map((m) => (Array.isArray(m.loadavg) && typeof m.loadavg[0] === "number" ? m.loadavg[0] : null))
+    .filter((v) => v !== null);
+  const minLoad = observedLoads.length > 0 ? Math.min(...observedLoads) : null;
+  const maxObservedLoad = observedLoads.length > 0 ? Math.max(...observedLoads) : null;
+  const manifest = buildCanonicalManifest({
+    runId,
+    runDate,
+    title: `DevMap ${normalizeVersion(binariesBefore.devmap?.version ?? "0.2.5")} (schema ${schemas.devmapStoreCurrent}) vs pinned local_graph peers`,
+    host: `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`,
+    repeatCount,
+    interleaved: true,
+    primaryStatistic: "min",
+    rawPaths: ["summary.json", "provenance.json", "binaries.json", "binaries-after.json", "measurements.jsonl"],
+    tools,
+    corpora: [{ name: corpusName, commit, files: trackedFiles }],
+    metrics,
+    accuracy,
+    loadGate: {
+      max_load: maxLoad,
+      passed,
+      min_load: minLoad,
+      max_observed_load: maxObservedLoad,
+      sessions: 1,
+    },
+  });
+
+  validateManifest(manifest, runId, { strict: true });
+  fs.writeFileSync(path.join(sessionOutDir, "summary.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  fs.writeFileSync(path.join(sessionOutDir, "REPORT.md"), renderCompetitionReport(manifest), "utf8");
+  return manifest;
+}
+
+/**
  * Runs interleaved `benchmarks/competition_bench.py --mode latency` sessions
  * (counterbalanced, A/A noise-floor calibrated, load-gated, with
- * `--cbm-persistence`) for DevMap and all 5 pinned local_graph peers into a
+ * `--cbm-persistence`) for DevMap and all configured local_graph peers into a
  * NEW dated directory, then normalizes into canonical v1 `summary.json` and
  * `REPORT.md`.
+ *
+ * Defaults to `singleSession = true` so all tools share one counterbalanced
+ * session under a single `session_id`. When `singleSession = false`, each
+ * pairwise session is emitted into its own subdirectory with its own
+ * `session_id` rather than pooling measurements across sessions.
  */
 export function runBenchmarkRefresh({
   repoRoot = REPO_ROOT,
@@ -774,7 +972,7 @@ export function runBenchmarkRefresh({
   runDate,
   corpusDir = null,
   corpusName = "DevCouncil",
-  singleSession = false,
+  singleSession = true,
 }) {
   if (fs.existsSync(outDir)) {
     throw new Error(`Refusing to overwrite existing benchmark directory: ${outDir}`);
@@ -816,20 +1014,21 @@ export function runBenchmarkRefresh({
   }
 
   const peerEntries = Object.entries(peerBins).filter(([, p]) => p && fs.existsSync(p));
+  if (!singleSession && peerEntries.length === 0) {
+    throw new Error("No peer binaries available for isolated pairwise sessions");
+  }
   const sessions = singleSession
     ? [{ name: "all", peers: peerEntries }]
     : peerEntries.map(([k, v]) => ({ name: k, peers: [[k, v]] }));
 
   const safeCorpusSlug = corpusName.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 40);
-  const allBinariesBefore = {};
-  const allBinariesAfter = {};
-  const allMeasurements = [];
-  const allStoreSizes = {};
-  const loadGateSummaries = [];
+  const baseRunId = path.basename(outDir);
+  /** @type {Array<{ name: string, manifest: Record<string, any>, outDir: string }>} */
+  const sessionResults = [];
 
   for (const session of sessions) {
     const armCount = 1 + session.peers.length;
-    const sessionRepeat = Math.max(repeat, armCount);
+    const sessionRepeat = Math.max(2, repeat, armCount);
     const adjustedRepeat =
       sessionRepeat % armCount === 0
         ? sessionRepeat
@@ -896,21 +1095,12 @@ export function runBenchmarkRefresh({
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line));
-
-    Object.assign(allBinariesBefore, binBefore);
-    Object.assign(allBinariesAfter, binAfter);
-    allMeasurements.push(...meas);
-    if (latSummary.store_sizes) {
-      Object.assign(allStoreSizes, latSummary.store_sizes);
-    }
-    if (latSummary.load_gate) {
-      loadGateSummaries.push(latSummary.load_gate);
-    }
+    const sessionStoreSizes = latSummary.store_sizes ? { ...latSummary.store_sizes } : {};
 
     // Measure on-disk store size before cleaning up cloned worktrees
     for (const toolKey of Object.keys(binBefore)) {
       const prefix = `${safeCorpusSlug}-${toolKey}`;
-      if (allStoreSizes[prefix]?.total_bytes) continue;
+      if (sessionStoreSizes[prefix]?.total_bytes) continue;
       const stateDir = path.join(sessionDir, prefix);
       let bytes = 0;
       if (toolKey === "devmap") {
@@ -936,12 +1126,36 @@ export function runBenchmarkRefresh({
           dirSizeBytes(path.join(os.homedir(), ".gortex", "cache"));
       }
       if (bytes > 0) {
-        allStoreSizes[prefix] = { total_bytes: bytes };
+        sessionStoreSizes[prefix] = { total_bytes: bytes };
       }
     }
 
     // Clean up temporary benchmark session directory
     fs.rmSync(scratchBase, { recursive: true, force: true });
+
+    const sessionOutDir = singleSession ? outDir : path.join(outDir, session.name);
+    const sessionRunId = singleSession ? baseRunId : `${baseRunId}-${session.name}`;
+    const manifest = writeSingleSessionArtifacts({
+      repoRoot,
+      sessionOutDir,
+      runId: sessionRunId,
+      runDate,
+      corpusName,
+      safeCorpusSlug,
+      commit,
+      trackedFiles,
+      targetRepoPath,
+      devmapBin,
+      peerBins,
+      repeatCount: adjustedRepeat,
+      maxLoad,
+      binariesBefore: binBefore,
+      binariesAfter: binAfter,
+      measurements: meas,
+      storeSizes: sessionStoreSizes,
+      loadGateSummary: latSummary.load_gate,
+    });
+    sessionResults.push({ name: session.name, manifest, outDir: sessionOutDir });
   }
 
   // Stop gortex daemon if it was started during benchmarking
@@ -950,171 +1164,24 @@ export function runBenchmarkRefresh({
     spawnSync(gortexBin, ["daemon", "stop"], { stdio: "ignore", timeout: 10_000 });
   }
 
-  // Verify no binary changed during run
-  for (const key of Object.keys(allBinariesBefore)) {
-    if (allBinariesBefore[key]?.sha256 !== allBinariesAfter[key]?.sha256) {
-      throw new Error(`Binary "${key}" changed SHA-256 during benchmark run`);
-    }
+  if (singleSession) {
+    return sessionResults[0].manifest;
   }
 
-  fs.writeFileSync(path.join(outDir, "binaries.json"), JSON.stringify(allBinariesBefore, null, 2) + "\n", "utf8");
-  fs.writeFileSync(path.join(outDir, "binaries-after.json"), JSON.stringify(allBinariesAfter, null, 2) + "\n", "utf8");
-  fs.writeFileSync(
-    path.join(outDir, "measurements.jsonl"),
-    allMeasurements.map((m) => JSON.stringify(m)).join("\n") + "\n",
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(outDir, "provenance.json"),
-    JSON.stringify(
-      {
-        run_date: runDate,
-        host: `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`,
-        binaries_before: allBinariesBefore,
-        binaries_after: allBinariesAfter,
-      },
-      null,
-      2
-    ) + "\n",
-    "utf8"
-  );
-
-  const schemas = readSchemaVersions(repoRoot);
-  const tools = {};
-  const metrics = [];
-  const accuracy = {};
-
-  for (const [toolKey, binInfo] of Object.entries(allBinariesBefore)) {
-    const toolId = BENCH_KEY_TO_TOOL_ID[toolKey] ?? toolKey;
-    const peerSpec = PINNED_PEERS[toolId];
-    const label =
-      toolKey === "devmap"
-        ? `DevMap ${normalizeVersion(binInfo.version)} (schema ${schemas.devmapStoreCurrent})`
-        : peerSpec?.label ?? toolKey;
-    const iface =
-      toolKey === "cbm"
-        ? "CLI (--persistence true)"
-        : toolKey === "graphify"
-          ? "CLI (AST-only, --no-cluster)"
-          : toolKey === "gortex"
-            ? "CLI/daemon"
-            : "CLI";
-
-    tools[toolKey] = {
-      label,
-      version: binInfo.version || (peerSpec ? peerSpec.version : "0.0.0"),
-      sha256: binInfo.sha256 ?? "",
-      interface: iface,
-    };
-
-    const prefix = `${safeCorpusSlug}-${toolKey}`;
-    const toolRecords = allMeasurements.filter(
-      (r) => typeof r.label === "string" && r.label.startsWith(`${prefix}-`) && !r.label.includes("-aa_")
-    );
-    const collectSec = (suffix) =>
-      toolRecords
-        .filter((r) => r.label === `${prefix}-${suffix}` && r.ok && typeof r.wall_ms === "number")
-        .map((r) => r.wall_ms / 1000);
-    const collectMs = (predicate) =>
-      toolRecords
-        .filter((r) => predicate(r.label) && r.ok && typeof r.wall_ms === "number")
-        .map((r) => r.wall_ms);
-
-    const coldVals = collectSec("cold");
-    const editVals = collectSec("edit");
-    const restoreVals = collectSec("restore");
-    const searchVals = collectMs((l) => l === `${prefix}-check-edit` || l === `${prefix}-check-restore`);
-
-    const storeBytes = allStoreSizes[prefix]?.total_bytes ?? 0;
-    const storeMib = storeBytes > 0 ? Number((storeBytes / (1024 * 1024)).toFixed(1)) : null;
-    const binPathForRss = toolKey === "devmap" ? devmapBin : peerBins[toolKey];
-    const peakRssMib = binPathForRss ? measureColdPeakRssMib(toolKey, binPathForRss, targetRepoPath) : null;
-
-    if (coldVals.length > 0) {
-      metrics.push({
-        corpus: corpusName,
-        stage: "cold",
-        tool: toolKey,
-        unit: "s",
-        ...stats(coldVals),
-        peak_rss_mib: peakRssMib,
-        store_mib: storeMib,
-      });
-    }
-    if (restoreVals.length > 0) {
-      metrics.push({
-        corpus: corpusName,
-        stage: "refresh",
-        tool: toolKey,
-        unit: "s",
-        ...stats(restoreVals),
-      });
-    }
-    if (editVals.length > 0) {
-      metrics.push({
-        corpus: corpusName,
-        stage: "edit",
-        tool: toolKey,
-        unit: "s",
-        ...stats(editVals),
-      });
-    }
-    if (searchVals.length > 0) {
-      metrics.push({
-        corpus: corpusName,
-        stage: "query_search",
-        tool: toolKey,
-        unit: "ms",
-        ...stats(searchVals),
-      });
-    }
-
-    const editVerified = toolRecords.filter((r) => r.label === `${prefix}-edit` && r.verified === true).length;
-    const editTotal = toolRecords.filter((r) => r.label === `${prefix}-edit`).length;
-    const restoreVerified = toolRecords.filter((r) => r.label === `${prefix}-restore` && r.verified === true).length;
-    const restoreTotal = toolRecords.filter((r) => r.label === `${prefix}-restore`).length;
-
-    accuracy[toolKey] = {
-      defs_passed: editVerified + restoreVerified,
-      defs_total: editTotal + restoreTotal,
-      edit_passed: editVerified,
-      edit_total: editTotal,
-      languages: ["Rust", "Go", "TypeScript", "Python"],
-    };
-  }
-
-  const allPassed = loadGateSummaries.every((g) => g.passed !== false);
-  const observedLoads = allMeasurements
-    .map((m) => (Array.isArray(m.loadavg) && typeof m.loadavg[0] === "number" ? m.loadavg[0] : null))
-    .filter((v) => v !== null);
-  const minLoad = observedLoads.length > 0 ? Math.min(...observedLoads) : null;
-  const maxObservedLoad = observedLoads.length > 0 ? Math.max(...observedLoads) : null;
-  const runId = path.basename(outDir);
-  const manifest = buildCanonicalManifest({
-    runId,
-    runDate,
-    title: `DevMap ${normalizeVersion(allBinariesBefore.devmap?.version ?? "0.2.5")} (schema ${schemas.devmapStoreCurrent}) vs pinned local_graph peers`,
-    host: `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`,
-    repeatCount: repeat,
-    interleaved: true,
-    primaryStatistic: "min",
-    rawPaths: ["summary.json", "provenance.json", "binaries.json", "binaries-after.json", "measurements.jsonl"],
-    tools,
-    corpora: [{ name: corpusName, commit, files: trackedFiles }],
-    metrics,
-    accuracy,
-    loadGate: {
-      max_load: maxLoad,
-      passed: allPassed,
-      min_load: minLoad,
-      max_observed_load: maxObservedLoad,
-      sessions: loadGateSummaries.length,
-    },
-  });
-
-  fs.writeFileSync(path.join(outDir, "summary.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
-  fs.writeFileSync(path.join(outDir, "REPORT.md"), renderCompetitionReport(manifest), "utf8");
-  return manifest;
+  const indexPayload = {
+    isolated_sessions: true,
+    sessions: sessionResults.map((s) => ({
+      name: s.name,
+      run_id: s.manifest.run_id,
+      session_id: s.manifest.session_id,
+      manifest_path: path.posix.join(s.name, "summary.json"),
+    })),
+  };
+  fs.writeFileSync(path.join(outDir, "sessions.json"), JSON.stringify(indexPayload, null, 2) + "\n", "utf8");
+  return {
+    isolated_sessions: true,
+    sessions: sessionResults.map((s) => s.manifest),
+  };
 }
 
 /**
@@ -1171,13 +1238,13 @@ export function applyParityRefresh({
   return updatedData;
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const opts = {
     installPeers: false,
     runBench: false,
     apply: false,
     dryRun: false,
-    singleSession: false,
+    singleSession: true,
     peersDir: "/tmp/parity-peers",
     devmapBin: path.join(REPO_ROOT, "rust", "target", "release", "devmap"),
     runDir: null,
@@ -1201,6 +1268,7 @@ function parseCliArgs(argv) {
       opts.apply = true;
     } else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--single-session") opts.singleSession = true;
+    else if (arg === "--pairwise-sessions" || arg === "--no-single-session") opts.singleSession = false;
     else if (arg === "--peers-dir") opts.peersDir = argv[++i];
     else if (arg === "--devmap") opts.devmapBin = argv[++i];
     else if (arg === "--run-dir") opts.runDir = argv[++i];
@@ -1223,7 +1291,7 @@ function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   if (!opts.installPeers && !opts.runBench && !opts.apply) {
     console.error(
-      "Usage: node scripts/refresh-parity-matrix.mjs [--install-peers] [--run-bench] [--apply] [--all] [--peers-dir DIR] [--devmap BIN] [--out-dir DIR] [--run-dir DIR] [--corpus-dir DIR] [--corpus-name NAME] [--repeat N] [--aa-rounds N] [--max-load F] [--single-session] [--date YYYY-MM-DD] [--dry-run]"
+      "Usage: node scripts/refresh-parity-matrix.mjs [--install-peers] [--run-bench] [--apply] [--all] [--peers-dir DIR] [--devmap BIN] [--out-dir DIR] [--run-dir DIR] [--corpus-dir DIR] [--corpus-name NAME] [--repeat N] [--aa-rounds N] [--max-load F] [--single-session|--pairwise-sessions] [--date YYYY-MM-DD] [--dry-run]"
     );
     process.exit(2);
   }
@@ -1254,12 +1322,14 @@ function main() {
       corpusName: opts.corpusName,
       singleSession: opts.singleSession,
     });
-    runDir = outDir;
+    if (opts.singleSession) {
+      runDir = outDir;
+    }
   }
 
   if (opts.apply) {
     if (!runDir) {
-      throw new Error("--apply requires --run-dir or --run-bench");
+      throw new Error("--apply requires --run-dir or a single-session --run-bench run");
     }
     applyParityRefresh({
       repoRoot: REPO_ROOT,

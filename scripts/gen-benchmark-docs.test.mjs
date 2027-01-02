@@ -88,6 +88,73 @@ describe("validateManifest", () => {
       /min <= median <= max/
     );
   });
+
+  it("rejects new manifests with n < 2, n < repeat_count, unbalanced tool sample counts, or load_gate.sessions > 1", () => {
+    assert.throws(
+      () =>
+        validateManifest(
+          makeValidManifest({
+            repeat_count: 1,
+            metrics: [
+              { corpus: "DevPrism", stage: "cold", tool: "devmap", unit: "s", n: 1, min: 0.8, median: 0.8, max: 0.8 },
+            ],
+          })
+        ),
+      /must be >= 2/
+    );
+
+    assert.throws(
+      () =>
+        validateManifest(
+          makeValidManifest({
+            repeat_count: 4,
+            metrics: [
+              { corpus: "DevPrism", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 0.8, median: 0.85, max: 0.9 },
+            ],
+          })
+        ),
+      /< repeat_count/
+    );
+
+    assert.throws(
+      () =>
+        validateManifest(
+          makeValidManifest({
+            repeat_count: 2,
+            metrics: [
+              { corpus: "DevPrism", stage: "cold", tool: "devmap", unit: "s", n: 5, min: 0.8, median: 0.85, max: 0.9 },
+              { corpus: "DevPrism", stage: "cold", tool: "orbit", unit: "s", n: 2, min: 1.0, median: 1.05, max: 1.1 },
+            ],
+          })
+        ),
+      /unbalanced tool sample counts/
+    );
+
+    assert.throws(
+      () =>
+        validateManifest(
+          makeValidManifest({
+            load_gate: { max_load: 6.0, passed: true, sessions: 5 },
+          })
+        ),
+      /load_gate\.sessions must be <= 1/
+    );
+  });
+
+  it("preserves backward compatibility for frozen historical runs unless strict is requested", () => {
+    const frozen = makeValidManifest({
+      run_id: "20270101-parity-refresh",
+      session_id: "20270101-parity-refresh",
+      repeat_count: 2,
+      load_gate: { max_load: 6.0, passed: true, sessions: 5 },
+      metrics: [
+        { corpus: "DevCouncil", stage: "cold", tool: "devmap", unit: "s", n: 5, min: 34.0, median: 36.0, max: 37.0 },
+        { corpus: "DevCouncil", stage: "cold", tool: "codegraph", unit: "s", n: 1, min: 43.5, median: 43.5, max: 43.5 },
+      ],
+    });
+    assert.doesNotThrow(() => validateManifest(frozen));
+    assert.throws(() => validateManifest(frozen, "frozen", { strict: true }), /load_gate\.sessions must be <= 1/);
+  });
 });
 
 describe("formatSpread and formatPrimaryWithSpread", () => {

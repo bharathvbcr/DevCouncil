@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -8,12 +10,15 @@ import {
   findStaleCells,
   validateParityMatrix,
 } from "./check-parity-matrix.mjs";
+import { validateManifest } from "./gen-benchmark-docs.mjs";
 import {
   PINNED_PEERS,
   buildCanonicalManifest,
   normalizeVersion,
+  parseCliArgs,
   refreshParityMatrixData,
   renderCompetitionReport,
+  runBenchmarkRefresh,
 } from "./refresh-parity-matrix.mjs";
 
 const checkedInData = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
@@ -323,4 +328,169 @@ test("renderCompetitionReport outputs reproducible markdown with binary digests 
   assert.ok(report.includes("GitNexus"));
   assert.ok(report.includes("Gortex"));
   assert.ok(report.includes("a".repeat(64)));
+});
+
+test("parseCliArgs defaults singleSession to true and supports --pairwise-sessions", () => {
+  assert.equal(parseCliArgs([]).singleSession, true);
+  assert.equal(parseCliArgs(["--run-bench"]).singleSession, true);
+  assert.equal(parseCliArgs(["--pairwise-sessions"]).singleSession, false);
+  assert.equal(parseCliArgs(["--no-single-session"]).singleSession, false);
+  assert.equal(parseCliArgs(["--pairwise-sessions", "--single-session"]).singleSession, true);
+});
+
+function makeStubBenchFixture() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "refresh-parity-bench-"));
+  const corpusDir = path.join(tmpDir, "corpus");
+  fs.mkdirSync(corpusDir, { recursive: true });
+  fs.writeFileSync(path.join(corpusDir, "app.py"), "def hello():\n    return 1\n", "utf8");
+  execFileSync("git", ["init", "-q"], { cwd: corpusDir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: corpusDir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: corpusDir });
+  execFileSync("git", ["add", "app.py"], { cwd: corpusDir });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: corpusDir });
+
+  const devmapBin = path.join(tmpDir, "stub-devmap");
+  fs.writeFileSync(
+    devmapBin,
+    [
+      "#!/usr/bin/env python3",
+      "import json, pathlib, sys",
+      "args = sys.argv[1:]",
+      "if '--version' in args:",
+      "    print('devmap 0.2.5 (store schema 49)')",
+      "elif 'paths' in args:",
+      "    r = args[-1]",
+      "    print(json.dumps({'root': r, 'db_path': str(pathlib.Path(r).parent / 'devmap.sqlite')}))",
+      "elif 'build' in args:",
+      "    print(json.dumps({'ok': True}))",
+      "elif 'search' in args:",
+      "    q = args[args.index('search') + 1]",
+      "    p = pathlib.Path('gt_python/m0.py')",
+      "    items = [{'file_path': 'gt_python/m0.py', 'symbol_name': q}] if p.exists() and q in p.read_text() else []",
+      "    print(json.dumps({'items': items, 'truncated': False, 'resolution': 'Available', 'total': len(items), 'shown': len(items), 'hidden': 0}))",
+      "",
+    ].join("\n"),
+    { mode: 0o755 }
+  );
+
+  const gitnexusBin = path.join(tmpDir, "stub-gitnexus");
+  fs.writeFileSync(
+    gitnexusBin,
+    [
+      "#!/usr/bin/env python3",
+      "import json, pathlib, sys",
+      "args = sys.argv[1:]",
+      "if '--version' in args:",
+      "    print('1.6.9')",
+      "elif 'analyze' in args:",
+      "    print(json.dumps({'ok': True}))",
+      "elif 'context' in args:",
+      "    q = args[args.index('context') + 1]",
+      "    p = pathlib.Path('gt_python/m0.py')",
+      "    if p.exists() and q in p.read_text():",
+      "        print(json.dumps({'status': 'found', 'symbol': {'filePath': 'gt_python/m0.py', 'name': q}}))",
+      "    else:",
+      "        print(json.dumps({'status': 'not_found'}))",
+      "",
+    ].join("\n"),
+    { mode: 0o755 }
+  );
+
+  const codegraphBin = path.join(tmpDir, "stub-codegraph");
+  fs.writeFileSync(
+    codegraphBin,
+    [
+      "#!/usr/bin/env python3",
+      "import json, pathlib, sys",
+      "args = sys.argv[1:]",
+      "if '--version' in args:",
+      "    print('1.6.0')",
+      "elif 'init' in args or 'index' in args:",
+      "    print(json.dumps({'ok': True}))",
+      "elif 'query' in args:",
+      "    q = args[args.index('query') + 1]",
+      "    p = pathlib.Path('gt_python/m0.py')",
+      "    rows = [{'filePath': 'gt_python/m0.py', 'name': q}] if p.exists() and q in p.read_text() else []",
+      "    print(json.dumps({'results': rows, 'total': len(rows)}))",
+      "",
+    ].join("\n"),
+    { mode: 0o755 }
+  );
+
+  return { tmpDir, corpusDir, devmapBin, gitnexusBin, codegraphBin };
+}
+
+test("runBenchmarkRefresh defaults to single-session balanced execution with load_gate.sessions === 1", () => {
+  const { tmpDir, corpusDir, devmapBin, gitnexusBin, codegraphBin } = makeStubBenchFixture();
+  try {
+    const outDir = path.join(tmpDir, "20270102-parity-refresh");
+    const manifest = runBenchmarkRefresh({
+      repoRoot: REPO_ROOT,
+      devmapBin,
+      peerBins: { gitnexus: gitnexusBin, codegraph: codegraphBin },
+      outDir,
+      repeat: 2,
+      aaRounds: 2,
+      maxLoad: 100.0,
+      runDate: "2027-01-02",
+      corpusDir,
+      corpusName: "DemoCorpus",
+    });
+
+    assert.equal(manifest.load_gate.sessions, 1);
+    assert.equal(manifest.repeat_count, 3);
+    assert.deepEqual(Object.keys(manifest.tools).sort(), ["codegraph", "devmap", "gitnexus"]);
+    assert.ok(fs.existsSync(path.join(outDir, "summary.json")));
+    assert.doesNotThrow(() => validateManifest(manifest, "single-session", { strict: true }));
+
+    for (const stage of ["cold", "refresh", "edit", "query_search"]) {
+      const stageRows = manifest.metrics.filter((m) => m.stage === stage);
+      assert.equal(stageRows.length, 3, `expected 3 tools for stage ${stage}`);
+      const counts = new Set(stageRows.map((m) => m.n));
+      assert.equal(counts.size, 1, `expected balanced n for ${stage}, got ${stageRows.map((m) => `${m.tool}:${m.n}`)}`);
+      assert.ok(stageRows[0].n >= 3, `expected n >= 3 for ${stage}, got ${stageRows[0].n}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runBenchmarkRefresh with singleSession: false emits isolated per-session manifests without pooling", () => {
+  const { tmpDir, corpusDir, devmapBin, gitnexusBin, codegraphBin } = makeStubBenchFixture();
+  try {
+    const outDir = path.join(tmpDir, "20270102-isolated");
+    const result = runBenchmarkRefresh({
+      repoRoot: REPO_ROOT,
+      devmapBin,
+      peerBins: { gitnexus: gitnexusBin, codegraph: codegraphBin },
+      outDir,
+      repeat: 2,
+      aaRounds: 2,
+      maxLoad: 100.0,
+      runDate: "2027-01-02",
+      corpusDir,
+      corpusName: "DemoCorpus",
+      singleSession: false,
+    });
+
+    assert.equal(result.isolated_sessions, true);
+    assert.equal(result.sessions.length, 2);
+    // Must NEVER emit a pooled top-level summary.json
+    assert.equal(fs.existsSync(path.join(outDir, "summary.json")), false);
+    assert.equal(fs.existsSync(path.join(outDir, "sessions.json")), true);
+
+    const sessionIds = new Set(result.sessions.map((s) => s.session_id));
+    assert.equal(sessionIds.size, 2, "each isolated session must have a distinct session_id");
+
+    for (const peer of ["gitnexus", "codegraph"]) {
+      const subSummaryPath = path.join(outDir, peer, "summary.json");
+      assert.equal(fs.existsSync(subSummaryPath), true, `missing ${subSummaryPath}`);
+      const subManifest = JSON.parse(fs.readFileSync(subSummaryPath, "utf8"));
+      assert.equal(subManifest.load_gate.sessions, 1);
+      assert.deepEqual(Object.keys(subManifest.tools).sort(), [peer, "devmap"].sort());
+      assert.doesNotThrow(() => validateManifest(subManifest, peer, { strict: true }));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

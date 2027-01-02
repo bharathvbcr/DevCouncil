@@ -14,7 +14,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadRunManifest, replaceGeneratedBlock } from "./gen-benchmark-docs.mjs";
+import {
+  checkManifestStatisticalFairness,
+  loadRunManifest,
+  replaceGeneratedBlock,
+} from "./gen-benchmark-docs.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -503,6 +507,7 @@ function findManifestTool(manifest, toolId, toolName) {
 const DIMENSION_METRICS = {
   index_build_incremental_time: (m) => ["cold", "refresh", "edit"].includes(m.stage),
   store_size: (m) => typeof m.store_mib === "number",
+  install_footprint: (m) => typeof m.peak_rss_mib === "number",
   query_latency: (m) => ["query_search", "callers", "mcp_search"].includes(m.stage) || (typeof m.symbol === "string" && typeof m.median === "number"),
 };
 
@@ -533,7 +538,16 @@ function missingEvidence(manifest, toolKey, dimensionId) {
   const backs = DIMENSION_METRICS[dimensionId];
   if (!backs) return null;
   const rows = [...(manifest.metrics ?? []), ...(manifest.queries ?? [])];
-  return rows.some((m) => m.tool === toolKey && backs(m)) ? null : "has no measured result for this tool";
+  if (!rows.some((m) => m.tool === toolKey && backs(m))) {
+    return "has no measured result for this tool";
+  }
+  if (manifest.schema_version === 1 && !manifest.format) {
+    const fairnessViolation = checkManifestStatisticalFairness(manifest);
+    if (fairnessViolation) {
+      return fairnessViolation;
+    }
+  }
+  return null;
 }
 
 /**
