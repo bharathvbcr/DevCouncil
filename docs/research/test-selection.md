@@ -357,15 +357,45 @@ Then remove the flag and set the ledger to `adopt`.
 ## Graduation
 
 The Rust rule now lives in `rust/dc-regress/src/rust_tests.rs` and is applied by
-`blast` and `affected` in the CLI, the daemon and MCP, without a flag. Every figure
-on this page was measured on the prototype or on the shipped selector before it.
+`blast` and `affected` in the CLI, the daemon and MCP, without a flag. The
+executed-test figures above were measured on the prototype (`5c946751`) or on
+the shipped selector before it (`2026-12-25.md`).
 
-**The acceptance rerun was not done.** The condition above asks
-`benchmarks/test-selection` to reproduce the prototype's selections on `ripgrep`
-and `just`, and the other seven repositories' selections to stay as they were.
-None of the nine was rerun on the graduated code. The defects listed above have
-tests; the figures do not carry over until someone runs it. `arms.py --prototype`
-takes a build of `5c946751` for that comparison.
+### Post-graduation verification (2027-01-02)
+
+The nine-repository offline selection comparison (`benchmarks/test-selection/compare_shipped.py`,
+prototype `5c9467510ba4` with `DEVMAP_EXP_TEST_SELECTION=1` on Rust vs shipped
+default `aa5cb13e4d16` with no flag, 55 seeded faults per repo / 495 total, no
+test runner executed) is recorded in
+[`benchmarks/test-selection/results/2027-01-02-compare-shipped.md`](../../benchmarks/test-selection/results/2027-01-02-compare-shipped.md)
+(raw JSONL: [`2027-01-02-compare-shipped.jsonl`](../../benchmarks/test-selection/results/2027-01-02-compare-shipped.jsonl)):
+
+- **Seven non-Rust repositories (`click`, `zap`, `hono`, `werkzeug`, `chi`, `h3`, `gson`)**:
+  **0 / 385 differing faults** on both `blast` and `affected` (`added = 0`,
+  `removed = 0`). Graduated changes and post-graduation edits (including
+  `SEEDS_PER_TEST_WALK = 16` in `rust/dc-regress-store/src/lib.rs`) did not
+  alter a single non-Rust selection.
+- **`ripgrep` (Rust, 55 faults)**: `removed_outside_test_modules = []` on both
+  `blast` and `affected`. `blast` differed on 55 / 55 faults solely by dropping
+  the 11 `tests/*.rs` support modules of the explicit `[[test]]` target
+  `tests/tests.rs` (`autotests = false`, which stays selected on all 55 faults)
+  and adding 1 inline-test file (`crates/searcher/src/searcher/glue.rs` ×5 via
+  the graduated per-file `deep_walk` rule). `affected` differed on 55 / 55
+  faults with 0 removals, adding `tests/tests.rs` on all 55 faults (the rule is
+  now shared with `affected`) plus 6 inline-test source files (13 entries).
+- **`just` (Rust, 55 faults)**: `removed_outside_test_modules = []` on both
+  `blast` and `affected`. `blast` differed on 52 / 55 faults by dropping the
+  121 `tests/*.rs` support modules of `tests/lib.rs` (`autotests = false`) and
+  adding 2 inline-test source files (`src/compiler.rs` ×16,
+  `src/invocation_parser.rs` ×21) newly reached by post-graduation Rust
+  extractor/resolver updates and `SEEDS_PER_TEST_WALK = 16` chunking. `affected`
+  differed on 23 / 55 faults with 0 removals, adding 7 inline-test source files
+  (37 entries; `tests/lib.rs` was already selected on all 55 faults).
+
+Every difference from the `5c946751` prototype is either a support-module
+removal explained by the handover spec's `[[test]]` / `autotests = false` fix
+or an additive inline/integration test selection. The nine-repository handover
+acceptance condition is satisfied.
 
 How the graduated rule differs from the prototype:
 

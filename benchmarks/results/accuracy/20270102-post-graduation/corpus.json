@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "description": "Pinned external (non-owner) repository corpus for DevMap blast-radius and regression-suspects accuracy evaluation.",
+  "excluded_owner_repos": [
+    "GitPulse",
+    "DevCouncil",
+    "Manvi",
+    "Portfolio-VBCR"
+  ],
+  "repositories": [
+    {
+      "name": "ripgrep",
+      "repo": "BurntSushi/ripgrep",
+      "url": "https://github.com/BurntSushi/ripgrep.git",
+      "language": "rust",
+      "extensions": [".rs"],
+      "pinned_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "lsp_server": "rust-analyzer"
+    },
+    {
+      "name": "zap",
+      "repo": "uber-go/zap",
+      "url": "https://github.com/uber-go/zap.git",
+      "language": "go",
+      "extensions": [".go"],
+      "pinned_commit": "4892335e05f14bce8a98a69a577fcf3844a42623",
+      "lsp_server": "gopls"
+    },
+    {
+      "name": "zod",
+      "repo": "colinhacks/zod",
+      "url": "https://github.com/colinhacks/zod.git",
+      "language": "typescript",
+      "extensions": [".ts", ".tsx"],
+      "pinned_commit": "3202cedf255f9cb1df1b790ae481b8aa04009813",
+      "lsp_server": "typescript-language-server"
+    },
+    {
+      "name": "click",
+      "repo": "pallets/click",
+      "url": "https://github.com/pallets/click.git",
+      "language": "python",
+      "extensions": [".py"],
+      "pinned_commit": "656c391b60c93f2cb052967f7e9c66a8d678900d",
+      "lsp_server": "pyright-langserver"
+    },
+    {
+      "name": "swift-argument-parser",
+      "repo": "apple/swift-argument-parser",
+      "url": "https://github.com/apple/swift-argument-parser.git",
+      "language": "swift",
+      "extensions": [".swift"],
+      "pinned_commit": "56a2bc5f22e05cce8d3dfddda6112bd7aca01141",
+      "lsp_server": "sourcekit-lsp"
+    },
+    {
+      "name": "kotlinpoet",
+      "repo": "square/kotlinpoet",
+      "url": "https://github.com/square/kotlinpoet.git",
+      "language": "kotlin",
+      "extensions": [".kt"],
+      "pinned_commit": "8edf5f0450fdd20985521ae9870e43f5deb5d468",
+      "lsp_server": "kotlin-language-server"
+    },
+    {
+      "name": "lz4",
+      "repo": "lz4/lz4",
+      "url": "https://github.com/lz4/lz4.git",
+      "language": "c",
+      "extensions": [".c", ".h"],
+      "pinned_commit": "dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4",
+      "lsp_server": "clangd"
+    },
+    {
+      "name": "gson",
+      "repo": "google/gson",
+      "url": "https://github.com/google/gson.git",
+      "language": "java",
+      "extensions": [".java"],
+      "pinned_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "lsp_server": "jdtls"
+    }
+  ]
+}

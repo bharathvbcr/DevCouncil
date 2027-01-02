@@ -582,16 +582,16 @@ The query row matters for anyone reading across reports: raw cross-report number
   population-level accuracy or noise-gated latency verdicts.
 - **The speed campaign is not an accuracy benchmark.** Population-level
   precision, recall and incomplete-walk rates are in the separate
-  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261225-peer-impact/REPORT.md)
+  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20270102-post-graduation/REPORT.md)
   (80 real breaking PRs and 40 `git bisect` regressions across 8 external repos
   at 3 repeats: `ripgrep`, `zap`, `zod`, `click`, `swift-argument-parser`,
   `kotlinpoet`, `lz4`, and `gson`). On that external corpus,
   blast-radius completeness is **refuted** (`devmap impact` 51.3% micro recall /
-  82.5% `walk_incomplete`; `devmap blast` 48.6% recall / 100.0% `complete: false`
-  vs `rg` 82.4% recall, on a truth selected by name, which favours `rg`), and `devmap suspects` is also **refuted** against
-  `git blame` recency (52.5% vs 50.0% Hit@1; 72.5% vs 90.0% Hit@5; 0.606 vs
-  0.660 MRR; 0.0% fatal refusal, 82.5% `complete: false`). Those `suspects`
-  figures were measured before symptom-file blame fusion became its default.
+  82.5% `walk_incomplete`; `devmap blast` 47.3% recall / 100.0% `complete: false`
+  vs `rg` 82.4% recall, on a truth selected by name, which favours `rg`), while
+  post-graduation default-on `devmap suspects` **passed** against
+  `git blame` recency (62.5% vs 50.0% Hit@1; 95.0% vs 90.0% Hit@5; 0.752 vs
+  0.660 MRR; 0.0% fatal refusal, 82.5% `complete: false`, 0.376 s median wall).
 - **Latency is not analysis.** Output scopes differ: DevMap `explore` returns a
   broader neighbourhood, GitNexus returns source, CodeGraph and Gortex return
   narrower traversals. Equal milliseconds are not equal answers.

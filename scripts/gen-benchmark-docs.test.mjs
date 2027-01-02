@@ -185,6 +185,8 @@ describe("drift detection (--check)", () => {
         "benchmarks/results/accuracy/20261225-peer-impact/summary.json",
         "benchmarks/results/accuracy/20261225-peer-impact/blast_cases.json",
         "benchmarks/results/accuracy/20261225-peer-impact/measurements.jsonl",
+        "benchmarks/results/accuracy/20270102-post-graduation/REPORT.md",
+        "benchmarks/results/accuracy/20270102-post-graduation/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -470,6 +472,8 @@ describe("validateComparisonClaims", () => {
         "benchmarks/results/accuracy/20261225-peer-impact/summary.json",
         "benchmarks/results/accuracy/20261225-peer-impact/blast_cases.json",
         "benchmarks/results/accuracy/20261225-peer-impact/measurements.jsonl",
+        "benchmarks/results/accuracy/20270102-post-graduation/REPORT.md",
+        "benchmarks/results/accuracy/20270102-post-graduation/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -539,24 +543,38 @@ describe("validateComparisonClaims", () => {
   });
 
   it("rejects superseded accuracy run links and contradicted regression-suspects pass claims", () => {
-    const doc = [
-      "In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261214-multirepo/REPORT.md), **Regression suspects",
-      "passed** against `git blame` recency (85.5% vs 81.8% Hit@5).",
-      "| Which commit? *(passed vs `git blame` recency; [report](benchmarks/results/accuracy/20261214-multirepo/REPORT.md))* | `devmap suspects` |",
-    ].join("\n");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dc-superseded-acc-"));
+    try {
+      for (const rel of [
+        "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+        "benchmarks/results/accuracy/20261225-peer-impact/summary.json",
+      ]) {
+        const dst = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
+      }
 
-    const violations = validateComparisonClaims(doc, "README.md", {
-      repoRoot: REPO_ROOT,
-      asOfDate: "2026-12-21",
-    });
-    assert.deepEqual(
-      violations.map((v) => ({ line: v.line, rule: v.rule })),
-      [
-        { line: 1, rule: "superseded-accuracy-run" },
-        { line: 1, rule: "superseded-accuracy-verdict" },
-        { line: 3, rule: "superseded-accuracy-run" },
-        { line: 3, rule: "superseded-accuracy-verdict" },
-      ]
-    );
+      const doc = [
+        "In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261214-multirepo/REPORT.md), **Regression suspects",
+        "passed** against `git blame` recency (85.5% vs 81.8% Hit@5).",
+        "| Which commit? *(passed vs `git blame` recency; [report](benchmarks/results/accuracy/20261214-multirepo/REPORT.md))* | `devmap suspects` |",
+      ].join("\n");
+
+      const violations = validateComparisonClaims(doc, "README.md", {
+        repoRoot: tmp,
+        asOfDate: "2026-12-25",
+      });
+      assert.deepEqual(
+        violations.map((v) => ({ line: v.line, rule: v.rule })),
+        [
+          { line: 1, rule: "superseded-accuracy-run" },
+          { line: 1, rule: "superseded-accuracy-verdict" },
+          { line: 3, rule: "superseded-accuracy-run" },
+          { line: 3, rule: "superseded-accuracy-verdict" },
+        ]
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
