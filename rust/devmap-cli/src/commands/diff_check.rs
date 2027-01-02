@@ -1,7 +1,6 @@
 use anyhow::bail;
 
 use crate::cli::Cli;
-use crate::commands::prgate_bundle::open_breaking_cache_store;
 use crate::output::{emit_completeness_footer, open_for_read, ReadStore};
 
 #[derive(clap::Args)]
@@ -45,22 +44,17 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_route_file_bytes: *max_file_bytes,
         ..devmap_query::DiffCheckOptions::default()
     };
-    let cache_store = open_breaking_cache_store(&read_store, &root);
+    // Keep `devmap diff-check` strictly read-only (matching `open_for_read` and
+    // `devmap-serve`): it still reads any existing breaking-check range verdict
+    // cached in the store without mutating the cache as a side effect before a
+    // subsequent `devmap breaking-check` runs.
     let report = match &read_store {
-        ReadStore::Plain(store) => dc_breaking_check::diff_check_store_with_cache(
-            store,
-            cache_store.as_ref(),
-            &root,
-            since,
-            &options,
-        )?,
-        ReadStore::Stacked(stacked) => dc_breaking_check::diff_check_stacked_with_cache(
-            stacked,
-            cache_store.as_ref(),
-            &root,
-            since,
-            &options,
-        )?,
+        ReadStore::Plain(store) => {
+            dc_breaking_check::diff_check_store(store, &root, since, &options)?
+        }
+        ReadStore::Stacked(stacked) => {
+            dc_breaking_check::diff_check_stacked(stacked, &root, since, &options)?
+        }
     };
     if cli.json {
         read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
