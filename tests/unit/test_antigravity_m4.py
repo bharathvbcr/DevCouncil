@@ -311,9 +311,76 @@ def test_stop_hook_threshold_bounds():
     state.lease_token = "lease-token-gaps"
     state.continuation_threshold = 5
 
-    args = StopArgs(continuation_count=5)
-    result = asyncio.run(stop_hook(args))
-    assert result.decision == StopDecision.ALLOW_STOP
+    verify_calls = 0
+
+    def mock_devcouncil(tool, args):
+        nonlocal verify_calls
+        if tool == "devcouncil_verify_task":
+            verify_calls += 1
+            return {
+                "ok": True,
+                "passed": False,
+                "status": "blocked",
+                "blocking_gaps": [
+                    {"id": "GAP_COVERAGE", "severity": "BLOCKING", "description": "Diff coverage 65% < 80%"}
+                ],
+                "next_actions": [],
+            }
+        return {"ok": True}
+
+    register_in_process_handler("devcouncil", mock_devcouncil)
+    try:
+        for attempt in range(1, state.continuation_threshold + 1):
+            result = asyncio.run(stop_hook(StopArgs(continuation_count=0)))
+            assert result.decision == StopDecision.CONTINUE
+            assert f"Hero Loop Attempt {attempt}/{state.continuation_threshold}" in (result.reason or "")
+            assert verify_calls == attempt
+
+        result = asyncio.run(stop_hook(StopArgs(continuation_count=0)))
+        assert result.decision == StopDecision.ALLOW_STOP
+        assert verify_calls == state.continuation_threshold
+    finally:
+        clear_in_process_handlers()
+
+
+@pytest.mark.parametrize(
+    "spoofed_payload",
+    [
+        {"continuation_count": 5},
+        '{"continuation_count": 5}',
+        StopArgs(continuation_count=5),
+    ],
+)
+def test_stop_hook_ignores_caller_continuation_count_payload(spoofed_payload):
+    state.reset()
+    state.task_id = "TASK-SPOOF"
+    state.lease_token = "lease-token-spoof"
+    state.continuation_threshold = 5
+
+    verify_calls = 0
+
+    def mock_devcouncil(tool, args):
+        nonlocal verify_calls
+        if tool == "devcouncil_verify_task":
+            verify_calls += 1
+            return {
+                "ok": True,
+                "passed": False,
+                "status": "blocked",
+                "blocking_gaps": [
+                    {"id": "GAP_VERIFY", "severity": "BLOCKING", "description": "Verification failed"}
+                ],
+                "next_actions": [],
+            }
+        return {"ok": True}
+
+    register_in_process_handler("devcouncil", mock_devcouncil)
+    try:
+        result = asyncio.run(stop_hook(spoofed_payload))
+        assert verify_calls == 1
+        assert result.decision == StopDecision.CONTINUE
+    finally:
+        clear_in_process_handlers()
 
 
 def test_on_session_end_hook():
