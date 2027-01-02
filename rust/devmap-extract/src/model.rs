@@ -1734,6 +1734,26 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
 /// has the path's type and is held through the path's wrapper.
 pub const RUST_CLONE_OF: &str = ".clone()";
 
+/// Suffix prefix on a Rust [`LocalBinding::initializer`] carrying the 0-based
+/// tuple element slot of a tuple-destructured `let` binding, e.g.
+/// `make_pair().<tuple:1>` or `make_pair()?.<tuple:0>`.
+pub const RUST_TUPLE_ELEMENT_PREFIX: &str = ".<tuple:";
+
+/// Encode a Rust initializer call shape with a 0-based tuple element index:
+/// `make_pair()` + `1` -> `make_pair().<tuple:1>`.
+pub fn encode_rust_tuple_hint(call_shape: &str, index: usize) -> String {
+    format!("{call_shape}{RUST_TUPLE_ELEMENT_PREFIX}{index}>")
+}
+
+/// Split an encoded Rust tuple-element initializer hint back into
+/// `(base_call_shape, index)`. Returns `None` if `shape` is not a tuple hint.
+pub fn split_rust_tuple_hint(shape: &str) -> Option<(&str, usize)> {
+    let body = shape.strip_suffix('>')?;
+    let (base, idx) = body.rsplit_once(RUST_TUPLE_ELEMENT_PREFIX)?;
+    let index = idx.parse::<usize>().ok()?;
+    (!base.is_empty()).then_some((base, index))
+}
+
 /// How a value-position reference accesses its target symbol.
 ///
 /// Stored as an optional field on [`ExtractedReference`] inside

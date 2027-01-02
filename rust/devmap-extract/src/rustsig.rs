@@ -235,6 +235,58 @@ pub fn peel_result_or_option(returns: &str) -> Option<&str> {
     None
 }
 
+/// Extract the `index`-th element type from a Rust tuple return type
+/// `(T0, T1, ...)`, seeing through leading references/lifetimes and
+/// `RUST_DEREF_TRANSPARENT` wrappers (`Arc`, `Rc`, `Box`), and peeling at most
+/// one outer `Result`/`Option` wrapper when `unwrapped` is true.
+///
+/// Returns `None` if the (peeled) type is not a balanced tuple `(..)` with at
+/// least one top-level comma, if `index` is out of bounds, or for raw pointers
+/// and opaque type aliases.
+pub fn tuple_element_type(returns: &str, index: usize, unwrapped: bool) -> Option<&str> {
+    let mut ty = returns.trim();
+    let mut peeled_wrapper = false;
+    for _ in 0..8 {
+        if is_raw_pointer(ty) {
+            return None;
+        }
+        ty = strip_ref_prefixes(ty);
+        if ty.is_empty() {
+            return None;
+        }
+        if ty.starts_with('(') {
+            let close = matching_close(ty, 0)?;
+            if close + 1 != ty.len() {
+                return None;
+            }
+            let inner = &ty[1..close];
+            let parts = split_top(inner, ',');
+            if parts.len() < 2 {
+                return None;
+            }
+            return parts
+                .into_iter()
+                .map(str::trim)
+                .filter(|elem| !elem.is_empty())
+                .nth(index);
+        }
+        let (outer, args) = generic_parts(ty)?;
+        let first = split_top(args, ',').into_iter().next().unwrap_or("").trim();
+        if first.is_empty() {
+            return None;
+        }
+        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+            ty = first;
+        } else if !peeled_wrapper && unwrapped && (outer == "Result" || outer == "Option") {
+            peeled_wrapper = true;
+            ty = first;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 /// Peel a single outer Rust collection wrapper (`Vec<T>`, `VecDeque<T>`,
 /// `HashSet<T>`, `BTreeSet<T>`, slice `[T]`, or array `[T; N]`), seeing
 /// through leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers
@@ -952,5 +1004,46 @@ mod tests {
             substitute_self("Result<SelfBuilder, Self>", "Store"),
             "Result<SelfBuilder, Store>"
         );
+    }
+
+    #[test]
+    fn tuple_element_type_extracts_indexed_elements_and_peels_unwrapped_wrappers() {
+        assert_eq!(
+            tuple_element_type("(std::path::PathBuf, Daemon)", 0, false),
+            Some("std::path::PathBuf")
+        );
+        assert_eq!(
+            tuple_element_type("(std::path::PathBuf, Daemon)", 1, false),
+            Some("Daemon")
+        );
+        assert_eq!(
+            tuple_element_type("(std::path::PathBuf, Daemon)", 2, false),
+            None
+        );
+        assert_eq!(
+            tuple_element_type("(HashMap<String, Vec<u8>>, Arc<State>)", 1, false),
+            Some("Arc<State>")
+        );
+        assert_eq!(
+            tuple_element_type("Result<(PathBuf, Daemon), io::Error>", 1, true),
+            Some("Daemon")
+        );
+        assert_eq!(
+            tuple_element_type("Result<(PathBuf, Daemon), io::Error>", 1, false),
+            None
+        );
+        assert_eq!(
+            tuple_element_type("Option<(Arc<State>, Guard, Repo, Token)>", 0, true),
+            Some("Arc<State>")
+        );
+        assert_eq!(
+            tuple_element_type("Result<Option<(A, B)>, E>", 0, true),
+            None
+        );
+        assert_eq!(tuple_element_type("(OnlyOne,)", 0, false), Some("OnlyOne"));
+        assert_eq!(tuple_element_type("(OnlyOne,)", 1, false), None);
+        assert_eq!(tuple_element_type("(Parenthesized)", 0, false), None);
+        assert_eq!(tuple_element_type("OpaquePair", 0, false), None);
+        assert_eq!(tuple_element_type("*const (A, B)", 0, false), None);
     }
 }

@@ -816,6 +816,9 @@ impl Resolver {
             // maps below are asked instead of ending the answer here. Every
             // other family keeps the binding's word as final (SC9).
             let scoped = binding.scope.as_deref().and_then(|declaring_scope| {
+                if family == Some(LangFamily::Rust) {
+                    return None;
+                }
                 self.scoped_receiver_types_get(file, declaring_scope, name)
                     .map(str::to_string)
                     .or_else(|| {
@@ -1843,6 +1846,36 @@ impl Resolver {
         } else {
             devmap_extract::rustsig::value_type(written, false)?
         };
+        self.rust_admissible_return_nominal(file, callee_file, callee, value)
+    }
+
+    /// The `tuple_index`-th nominal element type a call to
+    /// `(callee_file, callee)` yields at a call site in `file`, or `None`
+    /// unless the return type is a tuple (optionally behind `Result`/`Option`
+    /// when `unwrapped`) and the slot names one indexed type.
+    fn rust_function_tuple_element_type(
+        &self,
+        file: &str,
+        callee_file: &str,
+        callee: &str,
+        tuple_index: usize,
+        unwrapped: bool,
+    ) -> Option<String> {
+        let written = self
+            .return_types
+            .get(&(callee_file.to_string(), callee.to_string()))?;
+        let elem = devmap_extract::rustsig::tuple_element_type(written, tuple_index, unwrapped)?;
+        let value = devmap_extract::rustsig::value_type(elem, false)?;
+        self.rust_admissible_return_nominal(file, callee_file, callee, value)
+    }
+
+    fn rust_admissible_return_nominal(
+        &self,
+        file: &str,
+        callee_file: &str,
+        callee: &str,
+        value: &str,
+    ) -> Option<String> {
         if devmap_extract::rustsig::is_raw_pointer(value) {
             return None;
         }
@@ -2709,6 +2742,10 @@ impl Resolver {
         shape: &str,
     ) -> Option<String> {
         use devmap_extract::rustsig;
+        if let Some((base_shape, tuple_index)) = devmap_extract::model::split_rust_tuple_hint(shape)
+        {
+            return self.type_from_rust_tuple_call(file, scope, base_shape, tuple_index);
+        }
         if let Some(closure) = shape.strip_prefix('|') {
             let mut parts = closure.split('|');
             let (callee, arg, param) = (parts.next()?, parts.next()?, parts.next()?);
@@ -2806,6 +2843,34 @@ impl Resolver {
                     })
         });
         (!hits.is_empty() && every_hit_returns_it).then_some(type_name)
+    }
+
+    /// Resolve a tuple-destructured Rust initializer call (`f().<tuple:k>`,
+    /// `f()?.<tuple:k>`, `T::f().<tuple:k>`) to the nominal type at slot `k`.
+    fn type_from_rust_tuple_call(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        base_shape: &str,
+        tuple_index: usize,
+    ) -> Option<String> {
+        let (call, unwrapped) = match base_shape.strip_suffix("()?") {
+            Some(call) => (call, true),
+            None => (base_shape.strip_suffix("()")?, false),
+        };
+        if !call.contains("::")
+            && scope.is_some_and(|scope| self.scope_declares_local(file, scope, call))
+        {
+            return None;
+        }
+        let resolved_call = if let Some(rest) = call.strip_prefix("Self::") {
+            let owner = self.declaring_type_of(file, scope?)?;
+            format!("{owner}::{rest}")
+        } else {
+            call.to_string()
+        };
+        let (callee_file, callee) = self.rust_called_function(file, scope, &resolved_call)?;
+        self.rust_function_tuple_element_type(file, &callee_file, &callee, tuple_index, unwrapped)
     }
 
     /// Whether `type_name` names a visible indexed Rust concrete type (`Struct`
