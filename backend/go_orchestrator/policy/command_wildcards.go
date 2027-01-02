@@ -51,6 +51,13 @@ const gitListedNothing = "git could not list them"
 // wildcardViolation reports a file-changing command in line whose pattern or
 // directory reaches a protected path, with the rule that protects it.
 func (g CommandGate) wildcardViolation(line string) (RuleID, string) {
+	return g.wildcardViolationAt(line, 0)
+}
+
+func (g CommandGate) wildcardViolationAt(line string, depth int) (RuleID, string) {
+	if depth > maxShellUnwrapDepth {
+		return "", ""
+	}
 	for _, clause := range SplitCommandChain(line) {
 		if g.Time.Up(slowCommands) {
 			return "", ""
@@ -58,12 +65,18 @@ func (g CommandGate) wildcardViolation(line string) (RuleID, string) {
 		words := shellWords(clause)
 		peel := peelCommand(words)
 		if peel.reparse != "" {
-			if rule, reason := g.wildcardViolation(reparseLine(peel.reparse, peel.reparseRest)); rule != "" {
+			if rule, reason := g.wildcardViolationAt(reparseLine(peel.reparse, peel.reparseRest), depth+1); rule != "" {
 				return rule, reason
 			}
 			continue
 		}
 		if peel.at < 0 {
+			continue
+		}
+		if payload, ok := peelShellPayloadAt(words, peel.at); ok {
+			if rule, reason := g.wildcardViolationAt(payload, depth+1); rule != "" {
+				return rule, reason
+			}
 			continue
 		}
 		args := words[peel.at+1:]

@@ -654,3 +654,69 @@ func TestOutsideARepositoryThereIsNothingToAsk(t *testing.T) {
 		t.Fatalf("got %s: %s", d.Rule, d.Reason)
 	}
 }
+
+func TestShellWrappedWildcardsAreRefused(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "src/.env", "secrets/token")
+	writeFiles(t, root, "build/.env")
+
+	refused := []struct {
+		name string
+		line string
+		rule RuleID
+	}{
+		// Aimed patterns wrapped in POSIX shells
+		{"sh_rm_aimed_secret", `sh -c 'rm -f .en?'`, RuleSecretPath},
+		{"bash_git_rm_aimed_secret", `bash -c 'git rm -f -- .e*'`, RuleSecretPath},
+		{"sh_git_checkout_aimed_restricted", `sh -c 'git checkout -- .gi?'`, RuleRestrictedPath},
+		{"bin_sh_lc_rm_aimed_secret", `/bin/sh -lc 'rm -f .en?'`, RuleSecretPath},
+		{"env_sh_git_rm_aimed_secret", `env FOO=1 sh -c 'git rm -f -- .e*'`, RuleSecretPath},
+		{"sh_dashdash_rm_aimed_secret", `sh -c -- 'rm -f .en?'`, RuleSecretPath},
+		{"sh_o_pipefail_git_checkout_restricted", `sh -o pipefail -c 'git checkout -- .gi?'`, RuleRestrictedPath},
+		{"compound_payload_rm_aimed_secret", `sh -c 'echo ok && rm -f .en?'`, RuleSecretPath},
+		{"nested_shell_rm_aimed_secret", `sh -c 'bash -c "rm -f .en?"'`, RuleSecretPath},
+
+		// Broad git commands wrapped in POSIX shells reaching protected files
+		{"sh_git_checkout_dot", `sh -c 'git checkout .'`, RuleSecretPath},
+		{"bash_git_clean_build", `bash -c 'git clean -fd build'`, RuleSecretPath},
+		{"sh_git_rm_src", `sh -c 'git rm -r -- src'`, RuleSecretPath},
+		{"nested_shell_git_checkout_dot", `sh -c 'bash -c "git checkout ."'`, RuleSecretPath},
+	}
+
+	for _, tc := range refused {
+		t.Run("deny/"+tc.name, func(t *testing.T) {
+			d := judgeLine(root, tc.line)
+			if d.Action != Deny || d.Severity != Hard || d.Rule != tc.rule {
+				t.Errorf("%s: got %s/%s %s (%s), want Hard Deny %s", tc.line, d.Action, d.Severity, d.Rule, d.Reason, tc.rule)
+			}
+		})
+	}
+
+	// Inner quoting is preserved and safe wrapped commands are not hard-refused.
+	allowed := []struct {
+		name string
+		line string
+	}{
+		{"sh_quoted_rm_pattern", `sh -c 'rm -f ".en?"'`},
+		{"sh_git_status", `sh -c 'git status'`},
+		{"sh_rm_non_protected_glob", `sh -c 'rm -f *.o'`},
+		{"sh_git_checkout_docs", `sh -c 'git checkout -- docs'`},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			if d := judgeLine(root, tc.line); d.Severity == Hard {
+				t.Errorf("%s: refused by %s: %s", tc.line, d.Rule, d.Reason)
+			}
+		})
+	}
+
+	// Direct wildcardViolation call must terminate safely on deeply nested shells.
+	t.Run("depth_bound", func(t *testing.T) {
+		deep := `rm -f .en?`
+		for range 8 {
+			deep = `sh -c "` + strings.ReplaceAll(strings.ReplaceAll(deep, `\`, `\\`), `"`, `\"`) + `"`
+		}
+		gate := CommandGate{HardRules: true, Root: root}
+		_, _ = gate.wildcardViolation(deep)
+	})
+}

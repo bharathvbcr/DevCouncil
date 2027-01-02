@@ -1149,9 +1149,18 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 			}
 		}
 	}
-	helperInputs := []string{normalized}
-	if stripped := withoutRedirections(normalized); stripped != normalized {
-		helperInputs = append(helperInputs, stripped)
+	helperInputs := make([]string, 0, 2)
+	addHelperInput := func(v string) {
+		if v == "" || slices.Contains(helperInputs, v) {
+			return
+		}
+		helperInputs = append(helperInputs, v)
+	}
+	addHelperInput(normalized)
+	addHelperInput(withoutRedirections(normalized))
+	for _, unwrapped := range unwrapShellClauses(normalized, maxShellUnwrapDepth) {
+		addHelperInput(unwrapped)
+		addHelperInput(withoutRedirections(unwrapped))
 	}
 	for _, input := range helperInputs {
 		if gitCommitShortNoVerify(input) {
@@ -1171,6 +1180,137 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 		return *best, true
 	}
 	return Decision{}, false
+}
+
+// maxShellUnwrapDepth bounds recursive unwrapping of POSIX shell `-c` payloads,
+// matching maxHarnessDepth.
+const maxShellUnwrapDepth = 4
+
+// posixShellRunners are the POSIX shell binaries whose `-c` / `--command`
+// operand executes as a command string.
+var posixShellRunners = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true,
+}
+
+// peelShellPayload checks whether words invoke a POSIX shell runner with `-c`
+// or `--command` (after peeling leading assignments, redirections, and known
+// wrappers via peelCommand) and returns the first command-string payload with
+// its outer shell quotes already removed by shellWords.
+func peelShellPayload(words []shellWord) (string, bool) {
+	peel := peelCommand(words)
+	if peel.at < 0 {
+		return "", false
+	}
+	return peelShellPayloadAt(words, peel.at)
+}
+
+func peelShellPayloadAt(words []shellWord, at int) (string, bool) {
+	if at < 0 || at >= len(words) || !posixShellRunners[wrapperName(words[at].text)] {
+		return "", false
+	}
+	sawC := false
+	for j := at + 1; j < len(words); j++ {
+		if targetNext, isRedirect := redirectionWord(words[j]); isRedirect {
+			if targetNext {
+				j++
+			}
+			continue
+		}
+		text := words[j].text
+		switch {
+		case text == "--" || text == "-":
+			j++
+			for j < len(words) {
+				if targetNext, isRedirect := redirectionWord(words[j]); isRedirect {
+					j++
+					if targetNext {
+						j++
+					}
+					continue
+				}
+				break
+			}
+			if sawC && j < len(words) && words[j].text != "" {
+				return words[j].text, true
+			}
+			return "", false
+		case strings.HasPrefix(text, "--"):
+			name, val, hasEq := strings.Cut(text, "=")
+			if name == "--command" {
+				if hasEq {
+					if val != "" {
+						return val, true
+					}
+					return "", false
+				}
+				sawC = true
+				continue
+			}
+			if !hasEq && (name == "--rcfile" || name == "--init-file") {
+				j++
+			}
+		case strings.HasPrefix(text, "-") && len(text) > 1:
+			cluster := text[1:]
+			for k := 0; k < len(cluster); k++ {
+				switch cluster[k] {
+				case 'c':
+					sawC = true
+				case 'o', 'O':
+					if k == len(cluster)-1 {
+						j++
+					}
+					k = len(cluster)
+				}
+			}
+		case strings.HasPrefix(text, "+") && len(text) > 1:
+			cluster := text[1:]
+			for k := 0; k < len(cluster); k++ {
+				if cluster[k] == 'o' || cluster[k] == 'O' {
+					if k == len(cluster)-1 {
+						j++
+					}
+					break
+				}
+			}
+		default:
+			if sawC && text != "" {
+				return text, true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// unwrapShellClauses recursively extracts command clauses carried inside POSIX
+// shell `-c` / `--command` wrappers (and `env -S` reparsed lines), bounded at
+// maxDepth levels of unwrapping.
+func unwrapShellClauses(line string, maxDepth int) []string {
+	if maxDepth <= 0 {
+		return nil
+	}
+	var out []string
+	for _, clause := range SplitCommandChain(line) {
+		words := shellWords(clause)
+		peel := peelCommand(words)
+		if peel.reparse != "" {
+			reparsed := reparseLine(peel.reparse, peel.reparseRest)
+			for _, sub := range SplitCommandChain(reparsed) {
+				out = append(out, sub)
+				out = append(out, unwrapShellClauses(sub, maxDepth-1)...)
+			}
+			continue
+		}
+		payload, ok := peelShellPayloadAt(words, peel.at)
+		if !ok {
+			continue
+		}
+		for _, sub := range SplitCommandChain(payload) {
+			out = append(out, sub)
+			out = append(out, unwrapShellClauses(sub, maxDepth-1)...)
+		}
+	}
+	return out
 }
 
 // gitDirectoryEscape reports whether a git invocation redirects itself at a
