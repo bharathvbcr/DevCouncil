@@ -318,7 +318,7 @@ func DefineHarnessFlags(r *Registry) error {
 			Key: AgentsMaxSpawnDepth, Kind: KindInt,
 			Default: strconv.Itoa(DefaultAgentsMaxSpawnDepth),
 			Min:     0, Max: MaxAgentsMaxSpawnDepth,
-			Mutable: HumanOnly,
+			Mutable: HumanOnly, Safety: true,
 			Description: "Maximum sub-agent delegation depth. A ceiling in code, not a prompt instruction. " +
 				"Zero means this harness delegates nothing at all; the upper bound is " +
 				strconv.Itoa(MaxAgentsMaxSpawnDepth) + ", and a value past it is refused rather than clamped.",
@@ -327,19 +327,19 @@ func DefineHarnessFlags(r *Registry) error {
 			Key: AgentsMaxFanout, Kind: KindInt,
 			Default: strconv.Itoa(DefaultAgentsMaxFanout),
 			Min:     1, Max: MaxAgentsMaxFanout,
-			Mutable: HumanOnly,
+			Mutable: HumanOnly, Safety: true,
 			Description: "Maximum concurrent sub-agents per parent, from 1 to " + strconv.Itoa(MaxAgentsMaxFanout) + ". " +
 				"This is the concurrency, not a queue depth: the pool launches one goroutine per task and refuses a " +
 				"batch wider than this, so the number is how many model turns run at once.",
 		},
 		{
-			Key: SubagentsDynamicEnabled, Kind: KindBool, Default: "true",
-			Mutable:     HumanOnly,
+			Key: SubagentsDynamicEnabled, Kind: KindBool, Default: "true", Ladder: []string{"false", "true"},
+			Mutable: HumanOnly, Safety: true,
 			Description: "Let a model define new subagent role types at runtime. Off refuses devcouncil_define_subagent, naming this setting; the built-in roles stay invocable, and fan-out is bounded by agents.max_fanout rather than by this.",
 		},
 		{
-			Key: MCPEnabled, Kind: KindBool, Default: "true",
-			Mutable: HumanOnly,
+			Key: MCPEnabled, Kind: KindBool, Default: "true", Ladder: []string{"false", "true"},
+			Mutable: HumanOnly, Safety: true,
 			Description: "Discover and register Model Context Protocol (MCP 2.0 stateless) servers and Open Plugin 1.0 manifests. " +
 				"Off means no declaration file or plugin directory is read and every mcp_* tool refuses, naming this setting — " +
 				"the tools are still offered to the model, because the surface is built once and the refusal is what tells it. " +
@@ -347,7 +347,7 @@ func DefineHarnessFlags(r *Registry) error {
 		},
 		{
 			Key: MCPConfig, Kind: KindString, Default: ".devcouncil/mcp.json",
-			Mutable: Startup,
+			Mutable: Startup, OperatorOnly: true,
 			Description: "Server declaration file, relative to the repository root or absolute. " +
 				"Set explicitly, that file and only that file is read, and it must exist: a path someone wrote down " +
 				"is a statement that servers are declared there, and a missing one is refused rather than resolved into 'no servers'. " +
@@ -412,16 +412,16 @@ func DefineHarnessFlags(r *Registry) error {
 			Description: "Provider used when a role does not name one.",
 		},
 		{
-			Key: LLMXAIBaseURL, Kind: KindString, Default: "https://api.x.ai/v1", Mutable: HumanOnly,
+			Key: LLMXAIBaseURL, Kind: KindString, Default: "https://api.x.ai/v1", Mutable: HumanOnly, OperatorOnly: true,
 			Description: "Base URL for the xAI (Grok) adapter, from xAI's current documentation. Overridable for a proxy or gateway.",
 		},
 		{
 			Key: LLMGeminiBaseURL, Kind: KindString,
-			Default: "https://generativelanguage.googleapis.com/v1beta", Mutable: HumanOnly,
+			Default: "https://generativelanguage.googleapis.com/v1beta", Mutable: HumanOnly, OperatorOnly: true,
 			Description: "Base URL for the Gemini adapter. The current API is /v1beta/interactions, not the older generateContent path.",
 		},
 		{
-			Key: LLMLocalBaseURL, Kind: KindString, Default: "http://127.0.0.1:8000/v1", Mutable: HumanOnly,
+			Key: LLMLocalBaseURL, Kind: KindString, Default: "http://127.0.0.1:8000/v1", Mutable: HumanOnly, OperatorOnly: true,
 			Description: "Base URL for the local OpenAI-compatible server. While this is unset the harness scans the addresses local runtimes listen on (Ollama 11434, vLLM 8000, LM Studio 1234, llama.cpp and mlx_lm.server 8080, Jan 1337) and uses the one that answers, reporting that it did; it picks nothing when several answer. Setting it stops the scan entirely — an address someone typed is used as typed. Run 'manvi local' to see what is running.",
 		},
 		{

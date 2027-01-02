@@ -115,6 +115,11 @@ type Def struct {
 	// decisions they affect. From repository scope a Safety flag may only be
 	// tightened; see Ladder and ScopeRepository.
 	Safety bool
+	// OperatorOnly marks a flag that repository-scope config files may never
+	// set (even to restate its default), such as LLM endpoint URLs or external
+	// MCP server config paths. Unlike Safety, an OperatorOnly flag does not
+	// appear in Weakened when set from operator scope or the environment.
+	OperatorOnly bool
 	// Ladder orders a Safety flag's legal values from strictest to loosest. It
 	// is how "the repository's config may only tighten" is decided: a
 	// repository-scope value is accepted when it stands at or before the value
@@ -123,10 +128,11 @@ type Def struct {
 	// A Safety enum must declare one, because enum values have no order of
 	// their own and a guess would be a guess about a gate. A Safety bool may
 	// leave it empty, and then its safest value (Safest, or Default) is the
-	// strict end. A Safety duration declares none: every one in the catalogue is
-	// a ceiling, so shorter is stricter. A Safety flag of any other kind has no
-	// order, and repository scope may only restate the value already in force.
-	// A non-Safety flag may not declare one — it would be a rule nothing reads.
+	// strict end. A Safety duration or int declares none: every one in the
+	// catalogue is a ceiling, so shorter or smaller is stricter. A Safety flag
+	// of any other kind has no order, and repository scope may only restate the
+	// value already in force. A non-Safety flag may not declare one — it would
+	// be a rule nothing reads.
 	Ladder []string
 }
 
@@ -224,6 +230,9 @@ func (r *Registry) Define(defs ...Def) error {
 		if d.Safety && d.Mutable == AgentSettable {
 			return fmt.Errorf("flags: %q is a safety flag and cannot be agent-settable", d.Key)
 		}
+		if d.OperatorOnly && d.Mutable == AgentSettable {
+			return fmt.Errorf("flags: %q is an operator-only flag and cannot be agent-settable", d.Key)
+		}
 		// Mutability is a string, so omitting it is not a compile error — it is
 		// the zero value, and the authority switch in Set matched none of the
 		// three cases and fell through to the assignment. "I forgot to say who
@@ -314,7 +323,7 @@ func (r *Registry) LoadConfig(values map[string]string) error {
 func (r *Registry) LoadLayer(layer ConfigLayer) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var unknown, loosened []string
+	var unknown, operatorOnly, loosened []string
 	toSet := map[string]string{}
 	at := func(k string) string {
 		if line, ok := layer.Lines[k]; ok {
@@ -340,7 +349,10 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 		if err := validate(d, raw); err != nil {
 			return fmt.Errorf("flags: config %s: %w", at(k), err)
 		}
-		if repository && d.Safety {
+		if repository && d.OperatorOnly {
+			operatorOnly = append(operatorOnly, fmt.Sprintf("%s (set it with %s or operator config instead)",
+				at(k), EnvKey(k)))
+		} else if repository && d.Safety {
 			// The value it would replace: one an operator layer already put
 			// here, or the default. Loosening either is the repository
 			// overruling a decision that was not its to make.
@@ -367,6 +379,13 @@ func (r *Registry) LoadLayer(layer ConfigLayer) error {
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
 		return fmt.Errorf("flags: unknown key(s) in config: %s", strings.Join(unknown, ", "))
+	}
+	if len(operatorOnly) > 0 {
+		sort.Strings(operatorOnly)
+		return fmt.Errorf("flags: repository config may not set operator-only flags: %s. "+
+			"This file ships with the repository and an agent can write it, so it cannot redirect endpoints or load external tool configs; "+
+			"remove those lines, and set them via environment variables or an operator config outside the repository",
+			strings.Join(operatorOnly, "; "))
 	}
 	if len(loosened) > 0 {
 		sort.Strings(loosened)
@@ -642,7 +661,7 @@ func (r *Registry) Weakened() []Value {
 			safest = d.Default
 		}
 		v, err := r.Lookup(k)
-		if err != nil || v.Raw == safest {
+		if err != nil || atLeastAsStrict(d, v.Raw, safest) {
 			continue
 		}
 		out = append(out, v)
@@ -732,6 +751,10 @@ func atLeastAsStrict(d Def, candidate, current string) bool {
 		ci := slices.Index(ladder, strconv.FormatBool(c))
 		ri := slices.Index(ladder, strconv.FormatBool(cur))
 		return ci >= 0 && ri >= 0 && ci <= ri
+	case KindInt:
+		c, cerr := strconv.Atoi(candidate)
+		cur, rerr := strconv.Atoi(current)
+		return cerr == nil && rerr == nil && c <= cur
 	case KindDuration:
 		c, cerr := time.ParseDuration(candidate)
 		cur, rerr := time.ParseDuration(current)
