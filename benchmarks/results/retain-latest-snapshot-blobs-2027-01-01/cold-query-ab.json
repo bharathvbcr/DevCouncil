@@ -1,0 +1,314 @@
+{
+  "mode": "abba",
+  "rounds": 6,
+  "binaries": {
+    "a": {
+      "path": "/tmp/devmap-base",
+      "sha256": "9ba585b11db4f7c7e177ae15351c0ca251a45fdbb533f94abaaa25b865fd7e7b"
+    },
+    "b": {
+      "path": "/tmp/devmap-cand",
+      "sha256": "19c375d75e27509a4929f8ba526f7869ba76aaf16110b4df7a43e5d1b6c3e863"
+    }
+  },
+  "corpora": [
+    {
+      "name": "DevCouncil",
+      "repo": "/tmp/corpus-devcouncil",
+      "store": {
+        "db_path": "/tmp/bench-retain-snapshots/stores/devcouncil-cand.sqlite",
+        "db_bytes": 434044928,
+        "db_mib": 413.94,
+        "generation_id": 3,
+        "indexed_files": 3868,
+        "scoped_attribution_rows": 56358,
+        "default_file": "docs/research/suspects-fusion.md",
+        "default_symbol": "backend/go_orchestrator/cmd/dcinstall/main_test.go::TestAnUnknownVerbIsAUsageError"
+      },
+      "bytes_saved_on_disk": 0,
+      "noise_floor_ms": 8.18,
+      "queries": {
+        "snapshots_all": {
+          "args": [
+            "snapshots"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 6,
+              "min_ms": 20.11,
+              "median_ms": 20.63,
+              "max_ms": 21.31,
+              "spread_ms": 1.2,
+              "peak_rss_mib_median": 18.29,
+              "peak_rss_mib_max": 18.59
+            },
+            "b": {
+              "n": 6,
+              "min_ms": 20.41,
+              "median_ms": 20.94,
+              "max_ms": 21.36,
+              "spread_ms": 0.95,
+              "peak_rss_mib_median": 20.07,
+              "peak_rss_mib_max": 20.18
+            }
+          },
+          "delta": {
+            "min_ms_saved": -0.3,
+            "median_ms_saved": -0.31,
+            "speedup_median": 0.99,
+            "peak_rss_mib_saved": -1.78
+          }
+        },
+        "snapshots_file": {
+          "args": [
+            "snapshots",
+            "docs/research/suspects-fusion.md"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 6,
+              "min_ms": 16.97,
+              "median_ms": 17.61,
+              "max_ms": 17.81,
+              "spread_ms": 0.84,
+              "peak_rss_mib_median": 17.84,
+              "peak_rss_mib_max": 18.05
+            },
+            "b": {
+              "n": 6,
+              "min_ms": 16.85,
+              "median_ms": 17.67,
+              "max_ms": 18.44,
+              "spread_ms": 1.59,
+              "peak_rss_mib_median": 19.21,
+              "peak_rss_mib_max": 19.58
+            }
+          },
+          "delta": {
+            "min_ms_saved": 0.12,
+            "median_ms_saved": -0.06,
+            "speedup_median": 1.0,
+            "peak_rss_mib_saved": -1.37
+          }
+        },
+        "explore": {
+          "args": [
+            "explore",
+            "backend/go_orchestrator/cmd/dcinstall/main_test.go::TestAnUnknownVerbIsAUsageError"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 6,
+              "min_ms": 81.11,
+              "median_ms": 82.24,
+              "max_ms": 131.84,
+              "spread_ms": 50.73,
+              "peak_rss_mib_median": 41.44,
+              "peak_rss_mib_max": 41.93
+            },
+            "b": {
+              "n": 6,
+              "min_ms": 81.32,
+              "median_ms": 81.74,
+              "max_ms": 84.57,
+              "spread_ms": 3.25,
+              "peak_rss_mib_median": 43.55,
+              "peak_rss_mib_max": 43.8
+            }
+          },
+          "delta": {
+            "min_ms_saved": -0.21,
+            "median_ms_saved": 0.5,
+            "speedup_median": 1.01,
+            "peak_rss_mib_saved": -2.11
+          }
+        },
+        "impact": {
+          "args": [
+            "impact",
+            "backend/go_orchestrator/cmd/dcinstall/main_test.go::TestAnUnknownVerbIsAUsageError"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 6,
+              "min_ms": 72.81,
+              "median_ms": 73.53,
+              "max_ms": 74.21,
+              "spread_ms": 1.4,
+              "peak_rss_mib_median": 39.17,
+              "peak_rss_mib_max": 39.29
+            },
+            "b": {
+              "n": 6,
+              "min_ms": 73.34,
+              "median_ms": 73.76,
+              "max_ms": 75.81,
+              "spread_ms": 2.47,
+              "peak_rss_mib_median": 41.49,
+              "peak_rss_mib_max": 41.96
+            }
+          },
+          "delta": {
+            "min_ms_saved": -0.53,
+            "median_ms_saved": -0.23,
+            "speedup_median": 1.0,
+            "peak_rss_mib_saved": -2.32
+          }
+        }
+      }
+    },
+    {
+      "name": "WayLode",
+      "repo": "/app/WayLode",
+      "store": {
+        "db_path": "/tmp/bench-retain-snapshots/stores/waylode-cand.sqlite",
+        "db_bytes": 888930304,
+        "db_mib": 847.75,
+        "generation_id": 3,
+        "indexed_files": 6379,
+        "scoped_attribution_rows": 161695,
+        "default_file": "src-tauri/vendored/devmap-extract/src/treesitter/references.rs",
+        "default_symbol": ".devcontainer/setup.sh::fetch_pinned"
+      },
+      "bytes_saved_on_disk": 0,
+      "noise_floor_ms": 7.75,
+      "queries": {
+        "snapshots_all": {
+          "args": [
+            "snapshots"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 6,
+              "min_ms": 22.16,
+              "median_ms": 22.72,
+              "max_ms": 23.05,
+              "spread_ms": 0.89,
+              "peak_rss_mib_median": 18.57,
+              "peak_rss_mib_max": 18.69
+            },
+            "b": {
+              "n": 6,
+              "min_ms": 22.54,
+              "median_ms": 22.87,
+              "max_ms": 23.54,
+              "spread_ms": 0.99,
+              "peak_rss_mib_median": 20.49,
+              "peak_rss_mib_max": 20.81
+            }
+          },
+          "delta": {
+            "min_ms_saved": -0.38,
+            "median_ms_saved": -0.15,
+            "speedup_median": 0.99,
+            "peak_rss_mib_saved": -1.92
+          }
+        },
+        "snapshots_file": {
+          "args": [
+            "snapshots",
+            "src-tauri/vendored/devmap-extract/src/treesitter/references.rs"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 6,
+              "min_ms": 17.05,
+              "median_ms": 17.54,
+              "max_ms": 18.72,
+              "spread_ms": 1.68,
+              "peak_rss_mib_median": 17.84,
+              "peak_rss_mib_max": 17.89
+            },
+            "b": {
+              "n": 6,
+              "min_ms": 17.48,
+              "median_ms": 17.71,
+              "max_ms": 17.92,
+              "spread_ms": 0.44,
+              "peak_rss_mib_median": 19.61,
+              "peak_rss_mib_max": 19.83
+            }
+          },
+          "delta": {
+            "min_ms_saved": -0.43,
+            "median_ms_saved": -0.17,
+            "speedup_median": 0.99,
+            "peak_rss_mib_saved": -1.77
+          }
+        },
+        "explore": {
+          "args": [
+            "explore",
+            ".devcontainer/setup.sh::fetch_pinned"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 6,
+              "min_ms": 130.87,
+              "median_ms": 132.51,
+              "max_ms": 137.04,
+              "spread_ms": 6.17,
+              "peak_rss_mib_median": 58.03,
+              "peak_rss_mib_max": 58.41
+            },
+            "b": {
+              "n": 6,
+              "min_ms": 131.46,
+              "median_ms": 133.76,
+              "max_ms": 137.02,
+              "spread_ms": 5.56,
+              "peak_rss_mib_median": 60.06,
+              "peak_rss_mib_max": 60.68
+            }
+          },
+          "delta": {
+            "min_ms_saved": -0.59,
+            "median_ms_saved": -1.25,
+            "speedup_median": 0.99,
+            "peak_rss_mib_saved": -2.03
+          }
+        },
+        "impact": {
+          "args": [
+            "impact",
+            ".devcontainer/setup.sh::fetch_pinned"
+          ],
+          "parity": "identical",
+          "arms": {
+            "a": {
+              "n": 6,
+              "min_ms": 128.24,
+              "median_ms": 130.3,
+              "max_ms": 132.35,
+              "spread_ms": 4.11,
+              "peak_rss_mib_median": 56.28,
+              "peak_rss_mib_max": 56.54
+            },
+            "b": {
+              "n": 6,
+              "min_ms": 127.97,
+              "median_ms": 131.47,
+              "max_ms": 131.81,
+              "spread_ms": 3.84,
+              "peak_rss_mib_median": 58.89,
+              "peak_rss_mib_max": 59.52
+            }
+          },
+          "delta": {
+            "min_ms_saved": 0.27,
+            "median_ms_saved": -1.17,
+            "speedup_median": 0.99,
+            "peak_rss_mib_saved": -2.61
+          }
+        }
+      }
+    }
+  ]
+}

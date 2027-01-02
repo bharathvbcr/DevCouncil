@@ -1639,7 +1639,7 @@ impl GenerationEdges {
 
         raw[8..12].copy_from_slice(&new_gen.to_le_bytes());
 
-        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::SNAPSHOT_ZSTD_LEVEL)
+        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::ZSTD_LEVEL)
             .map_err(|err| format!("zstd compressor init failed: {err}"))?;
         compressor
             .include_checksum(true)
@@ -2400,7 +2400,14 @@ mod tests {
             GenerationEdges::patch_snapshot_header_generation(&blob1, 1, 2, gen1.len())
                 .expect("header patch");
         assert_eq!(mismatches, gen1.confidence_mismatches());
-        assert_eq!(patched_blob2, expected_blob2);
+        // Carry-forward header patching compresses at ZSTD_LEVEL (1) while full
+        // builds use SNAPSHOT_ZSTD_LEVEL (3); their decompressed DMES payloads
+        // must remain byte-for-byte identical.
+        let patched_raw = zstd::bulk::decompress(&patched_blob2, MAX_EDGE_SNAPSHOT_BYTES)
+            .expect("decompress patched");
+        let expected_raw = zstd::bulk::decompress(&expected_blob2, MAX_EDGE_SNAPSHOT_BYTES)
+            .expect("decompress expected");
+        assert_eq!(patched_raw, expected_raw);
 
         let decoded = GenerationEdges::decode_snapshot(&patched_blob2, 2, None).expect("decode");
         assert_eq!(decoded.generation(), Some(2));

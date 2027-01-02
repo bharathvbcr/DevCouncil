@@ -988,7 +988,7 @@ impl GenerationSummarySnapshot {
 
         raw[8..12].copy_from_slice(&new_gen.to_le_bytes());
 
-        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::SNAPSHOT_ZSTD_LEVEL)
+        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::ZSTD_LEVEL)
             .map_err(|err| format!("zstd compressor init failed: {err}"))?;
         compressor
             .include_checksum(true)
@@ -1459,7 +1459,17 @@ mod tests {
         .unwrap()
         .encode_snapshot()
         .unwrap();
-        assert_eq!(patched_blob, rebuilt_gen8);
+        // Header-only generation patch compresses at ZSTD_LEVEL (1) while full
+        // builds use SNAPSHOT_ZSTD_LEVEL (3); their decompressed DMSS payloads
+        // must remain byte-for-byte identical and decode cleanly.
+        let patched_raw = zstd::bulk::decompress(&patched_blob, MAX_SUMMARY_SNAPSHOT_BYTES)
+            .expect("decompress patched");
+        let rebuilt_raw = zstd::bulk::decompress(&rebuilt_gen8, MAX_SUMMARY_SNAPSHOT_BYTES)
+            .expect("decompress rebuilt");
+        assert_eq!(patched_raw, rebuilt_raw);
+        let decoded_patched = GenerationSummarySnapshot::decode_snapshot(&patched_blob, 8)
+            .expect("decode patched gen8");
+        assert_eq!(decoded_patched.generation_id(), 8);
         assert!(GenerationSummarySnapshot::patch_snapshot_header_generation(&blob, 99, 8).is_err());
     }
 }
