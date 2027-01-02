@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -719,8 +720,10 @@ func findTelegramBotTokenSpans(text string) [][2]int {
 }
 
 const (
-	maxFallbackPasses       = 8
-	maxFallbackDecodePasses = 2
+	maxFallbackPasses         = 8
+	maxFallbackDecodePasses   = 3
+	minFallbackBase64TokenLen = 20
+	maxFallbackBase64TokenLen = 4096
 )
 
 type decodeShadowSegment struct {
@@ -894,19 +897,94 @@ func decodeJSONUnicodeAt(s string, i int) (rune, int, bool) {
 	return rune(code), 6, true
 }
 
+func decodeJSONSlashAt(s string, i int) (rune, int, bool) {
+	if i+1 < len(s) && s[i] == '\\' && s[i+1] == '/' {
+		return '/', 2, true
+	}
+	return 0, 0, false
+}
+
+func decodeHexEscapeAt(s string, i int) (rune, int, bool) {
+	if i+3 >= len(s) || s[i] != '\\' || s[i+1] != 'x' {
+		return 0, 0, false
+	}
+	b0, ok := parseHexByte(s[i+2], s[i+3])
+	if !ok || b0 >= 0x80 {
+		return 0, 0, false
+	}
+	return rune(b0), 4, true
+}
+
+func decodeHTMLEntityAt(s string, i int) (rune, int, bool) {
+	const maxHTMLDigits = 8
+	if i+3 >= len(s) || s[i] != '&' || s[i+1] != '#' {
+		return 0, 0, false
+	}
+	isHex := s[i+2] == 'x' || s[i+2] == 'X'
+	j := i + 2
+	if isHex {
+		j = i + 3
+	}
+	digitsStart := j
+	var code uint32
+	for j < len(s) && j-digitsStart < maxHTMLDigits {
+		b := s[j]
+		var d byte
+		var ok bool
+		if isHex {
+			d, ok = hexValByte(b)
+		} else if b >= '0' && b <= '9' {
+			d, ok = b-'0', true
+		}
+		if !ok {
+			break
+		}
+		if isHex {
+			code = code*16 + uint32(d)
+		} else {
+			code = code*10 + uint32(d)
+		}
+		if code > utf8.MaxRune {
+			return 0, 0, false
+		}
+		j++
+	}
+	if j == digitsStart || j >= len(s) || s[j] != ';' || code == 0 {
+		return 0, 0, false
+	}
+	r := rune(code)
+	if !utf8.ValidRune(r) {
+		return 0, 0, false
+	}
+	return r, j + 1 - i, true
+}
+
+func decodeFallbackEscapeAt(s string, i int) (rune, int, bool) {
+	switch s[i] {
+	case '%':
+		return decodePercentAt(s, i)
+	case '\\':
+		if r, consumed, ok := decodeJSONUnicodeAt(s, i); ok {
+			return r, consumed, true
+		}
+		if r, consumed, ok := decodeHexEscapeAt(s, i); ok {
+			return r, consumed, true
+		}
+		return decodeJSONSlashAt(s, i)
+	case '&':
+		return decodeHTMLEntityAt(s, i)
+	default:
+		return 0, 0, false
+	}
+}
+
 func hasFallbackDecodableEscape(s string) bool {
-	if strings.IndexByte(s, '%') < 0 && strings.IndexByte(s, '\\') < 0 {
+	if strings.IndexByte(s, '%') < 0 && strings.IndexByte(s, '\\') < 0 && strings.IndexByte(s, '&') < 0 {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		if s[i] == '%' {
-			if _, _, ok := decodePercentAt(s, i); ok {
-				return true
-			}
-		} else if s[i] == '\\' {
-			if _, _, ok := decodeJSONUnicodeAt(s, i); ok {
-				return true
-			}
+		if _, _, ok := decodeFallbackEscapeAt(s, i); ok {
+			return true
 		}
 	}
 	return false
@@ -922,15 +1000,7 @@ func decodeFallbackEscapesStep(src string) (string, decodeShadowStep, bool) {
 	i := 0
 	plainStart := 0
 	for i < len(src) {
-		var r rune
-		var consumed int
-		var ok bool
-		if src[i] == '%' {
-			r, consumed, ok = decodePercentAt(src, i)
-		} else if src[i] == '\\' {
-			r, consumed, ok = decodeJSONUnicodeAt(src, i)
-		}
-		if ok {
+		if r, consumed, ok := decodeFallbackEscapeAt(src, i); ok {
 			if plainStart < i {
 				segs = append(segs, decodeShadowSegment{
 					dstStart: dst.Len(),
@@ -972,6 +1042,140 @@ func decodeFallbackEscapesStep(src string) (string, decodeShadowStep, bool) {
 		srcLen:   len(src),
 		dstLen:   len(out),
 	}, true
+}
+
+func isStdBase64BodyByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+}
+
+func base64RunEnd(s string, start int) int {
+	end := start
+	for end < len(s) && isStdBase64BodyByte(s[end]) {
+		end++
+	}
+	if end < len(s) && s[end] == '=' {
+		eqEnd := end
+		for eqEnd < len(s) && s[eqEnd] == '=' {
+			eqEnd++
+		}
+		if eqEnd-end <= 2 && (eqEnd >= len(s) || !isStdBase64BodyByte(s[eqEnd])) {
+			end = eqEnd
+		}
+	}
+	return end
+}
+
+func decodePrintableBase64(token string) (string, bool) {
+	if len(token) < minFallbackBase64TokenLen || len(token) > maxFallbackBase64TokenLen {
+		return "", false
+	}
+	body := strings.TrimRight(token, "=")
+	pad := len(token) - len(body)
+	if len(body) < 4 || pad > 2 || len(body)%4 == 1 {
+		return "", false
+	}
+	if pad > 0 && (len(body)+pad)%4 != 0 {
+		return "", false
+	}
+	raw, err := base64.RawStdEncoding.DecodeString(body)
+	if err != nil || len(raw) == 0 || !utf8.Valid(raw) {
+		return "", false
+	}
+	decoded := string(raw)
+	for _, r := range decoded {
+		if unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r' {
+			return "", false
+		}
+	}
+	return decoded, true
+}
+
+func containsBase64FallbackSecret(text string, rules []fallbackRule) bool {
+	at := 0
+	for at < len(text) {
+		if !isStdBase64BodyByte(text[at]) {
+			at++
+			continue
+		}
+		end := base64RunEnd(text, at)
+		if end-at >= minFallbackBase64TokenLen && end-at <= maxFallbackBase64TokenLen {
+			if decoded, ok := decodePrintableBase64(text[at:end]); ok {
+				if containsRawFallbackSecret(decoded, rules) {
+					return true
+				}
+			}
+		}
+		at = end
+	}
+	return false
+}
+
+func findBase64FallbackSpans(text string, rules []fallbackRule) []fallbackSpan {
+	var spans []fallbackSpan
+	at := 0
+	for at < len(text) {
+		if !isStdBase64BodyByte(text[at]) {
+			at++
+			continue
+		}
+		end := base64RunEnd(text, at)
+		if end-at >= minFallbackBase64TokenLen && end-at <= maxFallbackBase64TokenLen {
+			if decoded, ok := decodePrintableBase64(text[at:end]); ok {
+				if matches := findAllFallbackSpans(decoded, rules); len(matches) > 0 {
+					marker := matches[0].marker
+					if marker == "" {
+						marker = "[REDACTED]"
+					}
+					spans = append(spans, fallbackSpan{start: at, end: end, marker: marker})
+				}
+			}
+		}
+		at = end
+	}
+	return spans
+}
+
+func replaceFallbackSpans(text string, spans []fallbackSpan) string {
+	if len(spans) == 0 {
+		return text
+	}
+	sort.SliceStable(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	merged := make([]fallbackSpan, 0, len(spans))
+	for _, sp := range spans {
+		if n := len(merged); n > 0 && sp.start < merged[n-1].end {
+			if sp.end > merged[n-1].end {
+				merged[n-1].end = sp.end
+			}
+			continue
+		}
+		merged = append(merged, sp)
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	last := 0
+	for _, sp := range merged {
+		if sp.start < last {
+			continue
+		}
+		b.WriteString(text[last:sp.start])
+		b.WriteString(sp.marker)
+		last = sp.end
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+func scrubBase64Tokens(text string, rules []fallbackRule) string {
+	spans := findBase64FallbackSpans(text, rules)
+	if len(spans) == 0 {
+		return text
+	}
+	return replaceFallbackSpans(text, spans)
 }
 
 func buildDecodeShadowView(text string) *decodeShadowView {
@@ -1059,11 +1263,11 @@ func containsRawFallbackSecret(text string, rules []fallbackRule) bool {
 func Contains(text string) bool { return contains(text, fallbackRules()) }
 
 func contains(text string, rules []fallbackRule) bool {
-	if containsRawFallbackSecret(text, rules) {
+	if containsRawFallbackSecret(text, rules) || containsBase64FallbackSecret(text, rules) {
 		return true
 	}
 	if shadow := buildDecodeShadowView(text); shadow != nil {
-		return containsRawFallbackSecret(shadow.text, rules)
+		return containsRawFallbackSecret(shadow.text, rules) || containsBase64FallbackSecret(shadow.text, rules)
 	}
 	return false
 }
@@ -1096,6 +1300,7 @@ func scrubEncodedShadow(text string, rules []fallbackRule) (string, error) {
 		return text, nil
 	}
 	shadowSpans := findAllFallbackSpans(shadow.text, rules)
+	shadowSpans = append(shadowSpans, findBase64FallbackSpans(shadow.text, rules)...)
 	if len(shadowSpans) == 0 {
 		return text, nil
 	}
@@ -1119,35 +1324,7 @@ func scrubEncodedShadow(text string, rules []fallbackRule) (string, error) {
 		}
 		mapped = append(mapped, fallbackSpan{start: lo, end: hi, marker: sp.marker})
 	}
-	sort.SliceStable(mapped, func(i, j int) bool {
-		if mapped[i].start != mapped[j].start {
-			return mapped[i].start < mapped[j].start
-		}
-		return mapped[i].end > mapped[j].end
-	})
-	merged := make([]fallbackSpan, 0, len(mapped))
-	for _, sp := range mapped {
-		if n := len(merged); n > 0 && sp.start < merged[n-1].end {
-			if sp.end > merged[n-1].end {
-				merged[n-1].end = sp.end
-			}
-			continue
-		}
-		merged = append(merged, sp)
-	}
-	var b strings.Builder
-	b.Grow(len(text))
-	last := 0
-	for _, sp := range merged {
-		if sp.start < last {
-			continue
-		}
-		b.WriteString(text[last:sp.start])
-		b.WriteString(sp.marker)
-		last = sp.end
-	}
-	b.WriteString(text[last:])
-	return b.String(), nil
+	return replaceFallbackSpans(text, mapped), nil
 }
 
 // ScrubFallback redacts high-confidence secret token and contextual secret
@@ -1183,6 +1360,7 @@ func scrub(text string, rules []fallbackRule) (string, error) {
 				lower = folded(next)
 			}
 		}
+		next = scrubBase64Tokens(next, rules)
 		var err error
 		next, err = scrubEncodedShadow(next, rules)
 		if err != nil {

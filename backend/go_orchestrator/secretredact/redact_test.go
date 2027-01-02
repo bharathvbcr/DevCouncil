@@ -1,6 +1,7 @@
 package secretredact
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"math/rand/v2"
 	"regexp"
@@ -247,5 +248,144 @@ func TestARuleIsOnlyLeftOutWhenItCannotMatch(t *testing.T) {
 		if got, err := Scrub(text); err != nil || strings.Contains(got, "hunter2xyz") {
 			t.Errorf("%q: got %q, %v", text, got, err)
 		}
+	}
+}
+
+func TestExtendedShadowDecodersAndBase64ScannerBypasses(t *testing.T) {
+	ghpTail := "0123456789abcdefghijklmnopqrstuvwxyzAB"
+	ghpPlain := "ghp" + "_" + ghpTail
+	b64GHP := base64.StdEncoding.EncodeToString([]byte(ghpPlain))
+	openaiTail := "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm"
+
+	cases := []struct {
+		name  string
+		input string
+		leak  string
+	}{
+		{
+			name:  "bypass-json-escaped-slash-dsn",
+			input: `{"dsn":"postgres:\/` + `\/admin:s3cr3tP4ssw0rd@db.internal:5432\/prod"}`,
+			leak:  "s3cr3tP4ssw0rd",
+		},
+		{
+			name:  "bypass-hex-escape-ghp",
+			input: `{"val":"ghp\x` + `5f` + ghpTail + `"}`,
+			leak:  ghpTail,
+		},
+		{
+			name:  "bypass-html-entity-dec-ghp",
+			input: `<p>ghp&#` + `95;` + ghpTail + `</p>`,
+			leak:  ghpTail,
+		},
+		{
+			name:  "bypass-html-entity-hex-ghp",
+			input: `<p>ghp&#x` + `5f;` + ghpTail + `</p>`,
+			leak:  ghpTail,
+		},
+		{
+			name:  "bypass-triple-url-encoded-openai",
+			input: "https://api.example.com/?k=sk%25" + "252Dproj%25" + "252D" + openaiTail,
+			leak:  openaiTail,
+		},
+		{
+			name:  "bypass-base64-ghp",
+			input: "payload=" + b64GHP,
+			leak:  b64GHP,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !Contains(tc.input) {
+				t.Fatalf("Contains(%q) = false, want true", tc.input)
+			}
+			got, err := Scrub(tc.input)
+			if err != nil {
+				t.Fatalf("Scrub(%q) error: %v", tc.input, err)
+			}
+			if strings.Contains(got, tc.leak) {
+				t.Fatalf("Scrub leaked %q in %q", tc.leak, got)
+			}
+			if Contains(got) {
+				t.Fatalf("Contains(%q) = true after Scrub", got)
+			}
+			again, err := Scrub(got)
+			if err != nil || again != got {
+				t.Fatalf("Scrub not idempotent: got %q, err=%v (want %q)", again, err, got)
+			}
+		})
+	}
+
+	// Verify exact span preservation for JSON-escaped slash DSN and Base64 token.
+	dsnOut, err := Scrub(cases[0].input)
+	if err != nil {
+		t.Fatalf("Scrub DSN error: %v", err)
+	}
+	if !strings.HasPrefix(dsnOut, `{"dsn":"postgres:\/\/admin:`) || !strings.HasSuffix(dsnOut, `@db.internal:5432\/prod"}`) {
+		t.Fatalf("unexpected DSN redaction span: %q", dsnOut)
+	}
+	b64Out, err := Scrub(cases[5].input)
+	if err != nil {
+		t.Fatalf("Scrub Base64 error: %v", err)
+	}
+	if !strings.HasPrefix(b64Out, "payload=[REDACTED:") {
+		t.Fatalf("unexpected Base64 redaction span: %q", b64Out)
+	}
+}
+
+func TestExtendedShadowDecodersAndBase64ScannerBenignAndInvalid(t *testing.T) {
+	benignB64 := base64.StdEncoding.EncodeToString([]byte("hello world, this is a benign log payload!"))
+	binaryB64 := base64.StdEncoding.EncodeToString([]byte{0x00, 0x01, 0x02, 0xFF, 0xFE, 0x07, 0x1B, 0x7F, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0})
+	oversizedB64 := strings.Repeat("A", maxFallbackBase64TokenLen+64)
+
+	benignCases := []string{
+		`{"path":"https:\/\/example.com\/docs\/v1\/index.html"}`,
+		`note=\x48\x65\x6c\x6c\x6f \xZZ \xff`,
+		`<p>a &amp; b &#65; &#x42; &#0; &#55296; &#xD800; &#xDFFF; &#1114112; &#x110000; &#; &#x; &#999999999;</p>`,
+		`https://example.com/?q=hello%252520world&page=2`,
+		"note=" + benignB64,
+		"blob=" + binaryB64,
+		"huge=" + oversizedB64,
+		"plain log line without any escapes or long base64 tokens",
+	}
+
+	for _, line := range benignCases {
+		if Contains(line) {
+			t.Errorf("Contains(%q) = true, want false", line)
+		}
+		got, err := Scrub(line)
+		if err != nil || got != line {
+			t.Errorf("Scrub(%q) = (%q, %v), want unchanged", line, got, err)
+		}
+	}
+
+	for _, invalid := range []string{"&#0;", "&#55296;", "&#xD800;", "&#xDFFF;", "&#1114112;", "&#x110000;", "&#;", "&#x;"} {
+		if _, _, ok := decodeHTMLEntityAt(invalid, 0); ok {
+			t.Errorf("decodeHTMLEntityAt(%q) succeeded, want false", invalid)
+		}
+	}
+	if r, n, ok := decodeHTMLEntityAt("&#95;", 0); !ok || r != '_' || n != 5 {
+		t.Errorf("decodeHTMLEntityAt(&#95;) = (%q, %d, %v), want ('_', 5, true)", r, n, ok)
+	}
+	if r, n, ok := decodeHTMLEntityAt("&#x5f;", 0); !ok || r != '_' || n != 6 {
+		t.Errorf("decodeHTMLEntityAt(&#x5f;) = (%q, %d, %v), want ('_', 6, true)", r, n, ok)
+	}
+	if r, n, ok := decodeHTMLEntityAt("&#X5F;", 0); !ok || r != '_' || n != 6 {
+		t.Errorf("decodeHTMLEntityAt(&#X5F;) = (%q, %d, %v), want ('_', 6, true)", r, n, ok)
+	}
+	if r, n, ok := decodeHexEscapeAt(`\x5f`, 0); !ok || r != '_' || n != 4 {
+		t.Errorf(`decodeHexEscapeAt(\x5f) = (%q, %d, %v), want ('_', 4, true)`, r, n, ok)
+	}
+	if _, _, ok := decodeHexEscapeAt(`\xff`, 0); ok {
+		t.Errorf(`decodeHexEscapeAt(\xff) succeeded, want false`)
+	}
+	if r, n, ok := decodeJSONSlashAt(`\/`, 0); !ok || r != '/' || n != 2 {
+		t.Errorf(`decodeJSONSlashAt(\/) = (%q, %d, %v), want ('/', 2, true)`, r, n, ok)
+	}
+	if _, ok := decodePrintableBase64(binaryB64); ok {
+		t.Errorf("decodePrintableBase64(binaryB64) succeeded, want false")
+	}
+	if _, ok := decodePrintableBase64(oversizedB64); ok {
+		t.Errorf("decodePrintableBase64(oversizedB64) succeeded, want false")
 	}
 }
