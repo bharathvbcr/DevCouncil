@@ -11,8 +11,8 @@ use super::Store;
 use super::{
     bucket_identities, charge, claim_matching_candidate, decode_stored_outcome, edge_tuple_ref,
     lock_conn, payload_digest, refusal, stored_is_parse_failure, validate_head_sha, EdgeTuple,
-    GenerationSidecars, GenerationWriteOpts, PersistFastPathStats, RowSetDigest, StoredPayload,
-    UnresolvedTuple, WriteBreakdown,
+    GenerationSidecars, GenerationWriteOpts, PersistFastPathStats, RowSetDigest,
+    StagedSummaryMetadata, StoredPayload, UnresolvedTuple, WriteBreakdown,
 };
 #[cfg(feature = "parse")]
 use crate::payload_codec::{
@@ -1620,6 +1620,10 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
+        let paths_empty_at_start: bool =
+            tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM paths)", [], |row| {
+                row.get(0)
+            })?;
         // One path-id memo for the whole generation write. See
         // `ensure_path_id_cached`: the edge loop alone asks for two ids per
         // edge drawn from a file set two orders of magnitude smaller.
@@ -1880,7 +1884,17 @@ impl Store {
             Self::widen_fts_buffers_of_an_empty_store(&tx)?;
         }
 
+        let mut staged_summary = opts.staged_summary;
         if let Some(stage) = staged {
+            let mut collected_summary = if staged_summary.is_none()
+                && extractions.is_empty()
+                && full_rewrite
+                && carry.is_empty()
+            {
+                Some(StagedSummaryMetadata::default())
+            } else {
+                None
+            };
             Self::write_staged_payloads_tx(
                 &tx,
                 stage,
@@ -1895,8 +1909,12 @@ impl Store {
                 &mut fresh_languages,
                 &mut symbols,
                 &mut values,
+                collected_summary.as_mut(),
                 spent,
             )?;
+            if let Some(collected) = collected_summary {
+                staged_summary = Some(collected);
+            }
         } else {
             // The serializer threads, started once for the whole write and only
             // when there is more than one extraction and more than one thread to
@@ -2532,10 +2550,14 @@ impl Store {
             // nothing outside a test does that: the only `UPDATE` either ranged
             // table takes in this crate sets `valid_to`, twice, in this function.
             // A row's content is written by its `INSERT` and never again.
+            let edge_table_empty: bool =
+                tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM edge_facts)", [], |row| {
+                    row.get(0)
+                })?;
             let mut edge_global_count_matches = false;
             let mut live_edge_rows: std::collections::HashMap<u32, u64> =
                 std::collections::HashMap::new();
-            if scope_by_digest {
+            if scope_by_digest && !edge_table_empty {
                 let expected_live_edges: u64 = stored_edge_digests
                     .values()
                     .map(|digest| digest.rows)
@@ -2605,38 +2627,42 @@ impl Store {
             // that doc describes — a structure built under one rule and searched
             // under another, whose symptom is not a crash but a build that keeps
             // rows it should have closed.
-            let edge_identity = |index: usize| -> Option<EdgeTuple<'_>> {
-                let (src_f_id, tgt_f_id) = edge_ids[index]?;
-                // Not a candidate for anything: this file's live rows are not read
-                // back, so nothing can claim them, and its fresh rows are already
-                // stored, so nothing may insert them.
-                if unchanged_edge_files.contains(&src_f_id) {
-                    return None;
-                }
-                Some(edge_tuple_ref(
-                    resolution.edge_at(index),
-                    &kind_labels,
-                    src_f_id,
-                    tgt_f_id,
-                ))
-            };
-            let (edge_buckets, edge_chain) =
-                bucket_identities(resolution.edges_len(), edge_identity);
-            // Pre-claimed rather than left false: an unchanged file's rows are
-            // already valid, so the insert loop below must not write them again,
-            // and it skips exactly what is marked here.
-            let mut edge_matched: Vec<bool> = (0..resolution.edges_len())
-                .map(|index| {
-                    edge_ids[index]
-                        .is_some_and(|(src_f_id, _)| unchanged_edge_files.contains(&src_f_id))
-                })
-                .collect();
-
-            // The rows already valid, streamed rather than materialised: the probe
-            // key is built per row and dropped, so the peak is this map plus the
-            // ids that need closing, not a second copy of the generation.
             let mut closed_edges: Vec<i64> = Vec::new();
-            {
+            let mut edge_matched: Vec<bool>;
+            if edge_table_empty {
+                // Cold empty-table write: no live rows exist to match or close.
+                edge_matched = vec![false; resolution.edges_len()];
+            } else {
+                let edge_identity = |index: usize| -> Option<EdgeTuple<'_>> {
+                    let (src_f_id, tgt_f_id) = edge_ids[index]?;
+                    // Not a candidate for anything: this file's live rows are not read
+                    // back, so nothing can claim them, and its fresh rows are already
+                    // stored, so nothing may insert them.
+                    if unchanged_edge_files.contains(&src_f_id) {
+                        return None;
+                    }
+                    Some(edge_tuple_ref(
+                        resolution.edge_at(index),
+                        &kind_labels,
+                        src_f_id,
+                        tgt_f_id,
+                    ))
+                };
+                let (edge_buckets, edge_chain) =
+                    bucket_identities(resolution.edges_len(), edge_identity);
+                // Pre-claimed rather than left false: an unchanged file's rows are
+                // already valid, so the insert loop below must not write them again,
+                // and it skips exactly what is marked here.
+                edge_matched = (0..resolution.edges_len())
+                    .map(|index| {
+                        edge_ids[index]
+                            .is_some_and(|(src_f_id, _)| unchanged_edge_files.contains(&src_f_id))
+                    })
+                    .collect();
+
+                // The rows already valid, streamed rather than materialised: the probe
+                // key is built per row and dropped, so the peak is this map plus the
+                // ids that need closing, not a second copy of the generation.
                 let mut process_edge_row = |row: &rusqlite::Row<'_>| -> Result<()> {
                     let source_file_id: u32 = row.get(1)?;
                     if unchanged_edge_files.contains(&source_file_id) {
@@ -2694,12 +2720,12 @@ impl Store {
                     } else {
                         for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                             let sql = format!(
-                            "SELECT edge_id, source_file_id, target_file_id, source_symbol,
+                                "SELECT edge_id, source_file_id, target_file_id, source_symbol,
                                     target_symbol, edge_kind, confidence, resolution, candidate_total
                              FROM edge_rows
                              WHERE source_file_id IN ({}) AND valid_to IS NULL",
-                            placeholders(chunk.len()),
-                        );
+                                placeholders(chunk.len()),
+                            );
                             let mut stmt = tx.prepare(&sql)?;
                             let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
                             while let Some(row) = rows.next()? {
@@ -2730,10 +2756,18 @@ impl Store {
                         (!edge_matched[index]).then_some((index, ids))
                     })
                 };
+                let rebuild_edge_indexes = edge_table_empty && resolution.edges_len() > 0;
+                if rebuild_edge_indexes {
+                    drop_edge_indexes(&tx)?;
+                }
                 let rows = fresh_edges().map(|(index, (src_f_id, tgt_f_id))| {
                     edge_tuple_ref(resolution.edge_at(index), &kind_labels, src_f_id, tgt_f_id)
                 });
                 let inserted_count = insert_edges(&tx, &mut symbols, rows, gen_id)?;
+                if rebuild_edge_indexes {
+                    tx.execute_batch(crate::schema::V47_EDGE_INDEXES)?;
+                    fast_path_stats.edge_indexes_deferred = true;
+                }
                 for (index, _) in fresh_edges() {
                     let path = resolution.edge_at(index).source_file;
                     if !changed_edge_source_paths.contains(path) {
@@ -2857,11 +2891,22 @@ impl Store {
                 }
             }
         }
-        for entry in devmap_analyze::extraction_gaps(extractions) {
-            if deleted.contains(&entry.path) {
-                continue;
+        if extractions.is_empty() {
+            if let Some(ref summary) = staged_summary {
+                for (gap, path, reason) in &summary.extraction_gaps {
+                    if deleted.contains(path) {
+                        continue;
+                    }
+                    gap_rows.push((gap.clone(), path.clone(), reason.clone()));
+                }
             }
-            gap_rows.push((entry.gap.label().to_string(), entry.path, entry.reason));
+        } else {
+            for entry in devmap_analyze::extraction_gaps(extractions) {
+                if deleted.contains(&entry.path) {
+                    continue;
+                }
+                gap_rows.push((entry.gap.label().to_string(), entry.path, entry.reason));
+            }
         }
         // A resolution budget that degraded candidate lists. Read off the
         // ledger rows this write is about to store, so the gap and the rows it
@@ -3244,6 +3289,9 @@ impl Store {
         // that had not changed at all and was rewritten in full every time.
         // Declared out here because the digest write below reads it, and the
         // block it is filled in is scoped to the charge it belongs to.
+        let mut summary_and_attribution_written = false;
+        let staged_summary_covers_all = staged_summary.is_some() && carry.is_empty();
+        let extractions_cover_all = !extractions.is_empty() && carry.is_empty();
         let mut fresh_unresolved_digests: std::collections::HashMap<u32, RowSetDigest> =
             std::collections::HashMap::new();
         let mut used_scoped_unresolved_digests = false;
@@ -3407,7 +3455,14 @@ impl Store {
                                     )?;
                                 }
                             }
-                            let slot_ids = intern_slot_texts(&tx, &mut symbols, &slot_text)?;
+                            let slot_ids = intern_slot_texts(
+                                &tx,
+                                &mut symbols,
+                                &path_ids,
+                                paths_empty_at_start,
+                                &slot_text,
+                                &mut fast_path_stats.ledger_path_sql_queries,
+                            )?;
                             let scoped_identity = |slot_idx: usize| -> Option<UnresolvedTuple<'_>> {
                                 let (unres_idx, fid) = scoped_entries[slot_idx];
                                 if !changed_set.contains(&fid) {
@@ -3610,7 +3665,14 @@ impl Store {
                     let text_id_of: std::collections::HashMap<&str, i64> = distinct_texts
                         .iter()
                         .copied()
-                        .zip(intern_ledger_texts(&tx, &mut symbols, &distinct_texts)?)
+                        .zip(intern_ledger_texts(
+                            &tx,
+                            &mut symbols,
+                            &path_ids,
+                            paths_empty_at_start,
+                            &distinct_texts,
+                            &mut fast_path_stats.ledger_path_sql_queries,
+                        )?)
                         .collect();
                     let text_id = |text: &str, what: &str, file: &str| -> Result<i64> {
                         text_id_of.get(text).copied().ok_or_else(|| {
@@ -3773,18 +3835,144 @@ impl Store {
                         inserted += insert_ledger_rows(&tx, &mut symbols, rows, gen_id)?;
                         Ok(())
                     };
-                    let mut sql_err: Option<rusqlite::Error> = None;
-                    let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
-                        write_chunk(&chunk).map_err(|error| {
-                            let message = error.to_string();
-                            sql_err = Some(error);
-                            message
-                        })
-                    });
-                    if let Some(err) = sql_err {
-                        return Err(err);
+                    let can_carry_summary_snapshot = scope_by_digest
+                        && !files_membership_changed
+                        && fresh_cmp.summary_inputs_unchanged
+                        && packages_unchanged
+                        && prev_gen.is_some();
+                    let fuse_summary_and_attribution = !can_carry_summary_snapshot
+                        && (staged_summary_covers_all || extractions_cover_all);
+
+                    if fuse_summary_and_attribution {
+                        let (live_file_inputs, live_symbol_names) = if staged_summary_covers_all {
+                            let summary = staged_summary.as_ref().expect("staged summary");
+                            let files = summary
+                                .files
+                                .iter()
+                                .filter(|f| !deleted.contains(&f.path))
+                                .cloned()
+                                .collect();
+                            (files, summary.symbol_names.clone())
+                        } else {
+                            let mut files = Vec::with_capacity(member_files.len());
+                            let mut sym_names = std::collections::BTreeSet::new();
+                            for ext in extractions {
+                                if deleted.contains(&ext.file_path) {
+                                    continue;
+                                }
+                                let display_language = if ext.language == "c" {
+                                    devmap_extract::model::code_language_of(
+                                        &ext.language,
+                                        &ext.engine,
+                                    )
+                                    .to_string()
+                                } else {
+                                    ext.language.clone()
+                                };
+                                files.push(crate::summary_snapshot::SummaryFileInput {
+                                    path: ext.file_path.clone(),
+                                    language: ext.language.clone(),
+                                    display_language,
+                                    is_clean: matches!(
+                                        ext.parse_outcome,
+                                        devmap_extract::model::ParseOutcome::Clean
+                                    ),
+                                    is_call_blind: devmap_extract::model::is_call_blind(
+                                        &ext.language,
+                                        &ext.engine,
+                                        &ext.parse_outcome,
+                                    ),
+                                });
+                                for sym in &ext.symbols {
+                                    sym_names.insert(sym.name.clone());
+                                }
+                            }
+                            (files, sym_names)
+                        };
+                        let mut attribution =
+                            crate::attribution_chunks::AttributionWriter::new(&tx, gen_id)?;
+                        let live_sym_refs: std::collections::HashSet<&str> =
+                            live_symbol_names.iter().map(String::as_str).collect();
+                        let mut scoped_builder =
+                            crate::scoped_attribution::ScopedAttributionStreamBuilder::new(
+                                &live_sym_refs,
+                                opts.package_manifests.as_ref(),
+                            );
+                        let mut summary_builder =
+                            crate::summary_snapshot::GenerationSummarySnapshotBuilder::new(
+                                gen_id,
+                                live_file_inputs,
+                                live_symbol_names.clone(),
+                            );
+                        let mut sql_err: Option<rusqlite::Error> = None;
+                        fast_path_stats.streamed_unresolved_passes += 1;
+                        let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
+                            write_chunk(&chunk).map_err(|error| {
+                                let message = error.to_string();
+                                sql_err = Some(error);
+                                message
+                            })?;
+                            let file_buckets = scoped_builder.push_chunk(&chunk);
+                            if let Err(err) = attribution.write(&file_buckets) {
+                                sql_err = Some(err);
+                                return Err("sqlite scoped bucket insert error".to_string());
+                            }
+                            drop(file_buckets);
+                            for u in &chunk {
+                                summary_builder.push_site(
+                                    crate::summary_snapshot::SummaryUnresolvedInput {
+                                        source_file: u.source_file.as_str(),
+                                        source_symbol: u.source_symbol.as_str(),
+                                        callee_name: u.callee_name.as_str(),
+                                        receiver: u.receiver.as_deref(),
+                                        is_explained: u.class.is_explained(),
+                                    },
+                                );
+                            }
+                            Ok(())
+                        });
+                        if let Some(err) = sql_err {
+                            return Err(err);
+                        }
+                        stream_res.map_err(refusal)?;
+                        let outer_buckets = scoped_builder.finish();
+                        attribution.write(&outer_buckets)?;
+                        drop(outer_buckets);
+                        attribution.finish()?;
+                        drop(live_sym_refs);
+                        drop(live_symbol_names);
+
+                        let summary_snapshot = summary_builder.finish().map_err(refusal)?;
+                        let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+                        drop(summary_snapshot);
+                        tx.execute(
+                            "INSERT OR REPLACE INTO generation_summary_snapshots
+                             (generation_id, format_version, snapshot_blob)
+                             VALUES (?1, ?2, ?3)",
+                            params![
+                                gen_id,
+                                i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION),
+                                summary_blob,
+                            ],
+                        )?;
+                        drop(summary_blob);
+                        fast_path_stats.streamed_attribution_and_summary = true;
+                        summary_and_attribution_written = true;
+                    } else {
+                        let mut sql_err: Option<rusqlite::Error> = None;
+                        fast_path_stats.streamed_unresolved_passes += 1;
+                        let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
+                            write_chunk(&chunk).map_err(|error| {
+                                let message = error.to_string();
+                                sql_err = Some(error);
+                                message
+                            })
+                        });
+                        if let Some(err) = sql_err {
+                            return Err(err);
+                        }
+                        stream_res.map_err(refusal)?;
                     }
-                    stream_res.map_err(refusal)?;
 
                     if !ledger_table_empty {
                         // Close any open rows belonging to files that produced no
@@ -3951,7 +4139,14 @@ impl Store {
                     if !scope_by_digest {
                         symbols.load(&tx)?;
                     }
-                    let slot_ids = intern_slot_texts(&tx, &mut symbols, &slot_text)?;
+                    let slot_ids = intern_slot_texts(
+                        &tx,
+                        &mut symbols,
+                        &path_ids,
+                        paths_empty_at_start,
+                        &slot_text,
+                        &mut fast_path_stats.ledger_path_sql_queries,
+                    )?;
                     let reason_ids: Vec<i64> = reason_slots
                         .iter()
                         .map(|&slot| {
@@ -4217,10 +4412,11 @@ impl Store {
             } // end if !used_scoped_unresolved_digests
         }
 
-        // The ledger is the last writer of symbols.
+        // Rebuild symbol_texts indexes after the ledger while keeping the
+        // in-memory `symbols` map alive for `god_node_reports`.
         {
             let _charge = charge(&mut spent.unresolved);
-            if symbols.finish(&tx)? {
+            if symbols.finish_indexes(&tx)? {
                 Self::record_symbol_sweep(&tx)?;
             }
         }
@@ -4377,6 +4573,7 @@ impl Store {
         // A build is therefore never observable without its history entry, and
         // a rolled-back generation leaves no phantom row behind.
         let history_charge = charge(&mut spent.history);
+        let mut symbol_texts = symbols;
         let whole_tree_build = prev_gen.is_none() || full_rewrite;
         let symbols: i64 = if whole_tree_build {
             fresh_symbols
@@ -4450,7 +4647,13 @@ impl Store {
         // On whole-tree builds, count canonical failures directly from in-memory extractions.
         // On incremental builds, track delta from prev_gen's build_history plus modified/deleted files.
         let parse_failed: i64 = match prev_gen.filter(|_| !full_rewrite) {
-            None => extractions.iter().filter(|e| e.is_parse_failure()).count() as i64,
+            None => {
+                if extractions.is_empty() {
+                    staged_summary.as_ref().map_or(0, |s| s.parse_failed)
+                } else {
+                    extractions.iter().filter(|e| e.is_parse_failure()).count() as i64
+                }
+            }
             Some(prev_id) => {
                 let prev_count: Option<i64> = tx
                     .query_row(
@@ -4602,31 +4805,30 @@ impl Store {
             if let Some(counts) = carried_arch_history {
                 counts
             } else {
-                let arch_summary = if scoped_resolution_slice {
+                let arch_totals = if scoped_resolution_slice {
                     if live_edges_for_scoped.is_none() {
                         live_edges_for_scoped =
                             Some(Self::load_live_resolved_edges_in_tx(&tx, &kind_labels)?);
                     }
-                    devmap_analyze::analyze_architecture_with_context(
+                    devmap_analyze::architecture_totals_with_context(
                         live_edges_for_scoped.as_deref().unwrap_or(&[]),
                         boundary_cfg.as_ref(),
                         arch_min_conf,
-                        usize::MAX,
                         &arch_ctx,
                     )
                 } else {
-                    devmap_analyze::analyze_architecture_with_context_view(
+                    devmap_analyze::architecture_totals_with_context_view(
                         resolution,
                         boundary_cfg.as_ref(),
                         arch_min_conf,
-                        usize::MAX,
                         &arch_ctx,
                     )
                 };
+                fast_path_stats.fast_arch_history_totals = true;
                 (
-                    arch_summary.subsystem_cycles_total as i64,
-                    arch_summary.boundary_violations_total as i64,
-                    arch_summary.cross_subsystem_edges_total as i64,
+                    arch_totals.subsystem_cycles_total as i64,
+                    arch_totals.boundary_violations_total as i64,
+                    arch_totals.cross_subsystem_edges_total as i64,
                 )
             }
         };
@@ -4898,14 +5100,9 @@ impl Store {
             // Persist the precomputed per-generation symbol-name, file-metadata,
             // and bounded unattributed-site summary snapshot atomically inside
             // the commit transaction.
-            let extractions_cover_all = extractions
-                .iter()
-                .filter(|ext| !deleted.contains(&ext.file_path))
-                .count()
-                == member_files.len();
-
             let mut carried_summary_snapshot = false;
-            if scope_by_digest
+            if !summary_and_attribution_written
+                && scope_by_digest
                 && !unresolved_changed
                 && !files_membership_changed
                 && fresh_cmp.summary_inputs_unchanged
@@ -4956,10 +5153,19 @@ impl Store {
 
             let mut live_file_inputs_opt: Option<Vec<crate::summary_snapshot::SummaryFileInput>> =
                 None;
-            if !carried_summary_snapshot {
+            if !carried_summary_snapshot && !summary_and_attribution_written {
                 let mut attribution =
                     crate::attribution_chunks::AttributionWriter::new(&tx, gen_id)?;
-                let (live_file_inputs, live_symbol_names) = if extractions_cover_all {
+                let (live_file_inputs, live_symbol_names) = if staged_summary_covers_all {
+                    let summary = staged_summary.as_ref().expect("staged summary");
+                    let files = summary
+                        .files
+                        .iter()
+                        .filter(|f| !deleted.contains(&f.path))
+                        .cloned()
+                        .collect();
+                    (files, summary.symbol_names.clone())
+                } else if extractions_cover_all {
                     let mut files = Vec::with_capacity(member_files.len());
                     let mut sym_names = std::collections::BTreeSet::new();
                     for ext in extractions {
@@ -5052,6 +5258,7 @@ impl Store {
                         }
                         out
                     } else {
+                        fast_path_stats.summary_payload_rereads += 1;
                         let mut out = Vec::with_capacity(member_files.len());
                         let mut stmt = tx.prepare(
                             "SELECT p.path, fp.language, fp.engine_json, fp.parse_outcome_json
@@ -5101,6 +5308,7 @@ impl Store {
                         }
                         out
                     };
+                    fast_path_stats.summary_payload_rereads += 1;
                     let mut sym_names = std::collections::BTreeSet::new();
                     let mut stmt = tx.prepare(
                         "SELECT DISTINCT n.name
@@ -5133,6 +5341,7 @@ impl Store {
                             live_symbol_names.clone(),
                         );
                     let mut sql_err: Option<rusqlite::Error> = None;
+                    fast_path_stats.streamed_unresolved_passes += 1;
                     let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
                         let file_buckets = scoped_builder.push_chunk(&chunk);
                         if let Err(err) = attribution.write(&file_buckets) {
@@ -5300,7 +5509,16 @@ impl Store {
                     precomputed
                 } else {
                     let live_symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord> =
-                        if extractions_cover_all {
+                        if staged_summary_covers_all {
+                            staged_summary
+                                .as_ref()
+                                .expect("staged summary")
+                                .symbol_sizes
+                                .iter()
+                                .filter(|rec| !deleted.contains(&rec.file_path))
+                                .cloned()
+                                .collect()
+                        } else if extractions_cover_all {
                             let mut records = Vec::new();
                             for ext in extractions {
                                 if deleted.contains(&ext.file_path) {
@@ -5325,6 +5543,7 @@ impl Store {
                             }
                             records
                         } else {
+                            fast_path_stats.summary_payload_rereads += 1;
                             let mut records = Vec::new();
                             let mut stmt = tx.prepare(
                             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
@@ -5377,6 +5596,15 @@ impl Store {
                         live_file_inputs_opt
                     {
                         inputs.iter().map(|f| f.path.as_str()).collect()
+                    } else if staged_summary_covers_all {
+                        staged_summary
+                            .as_ref()
+                            .expect("staged summary")
+                            .files
+                            .iter()
+                            .filter(|f| !deleted.contains(&f.path))
+                            .map(|f| f.path.as_str())
+                            .collect()
                     } else if extractions_cover_all {
                         extractions
                             .iter()
@@ -5418,14 +5646,14 @@ impl Store {
                         "INSERT INTO god_node_lists (generation_id, list_id) VALUES (?1, ?1)",
                         params![gen_id],
                     )?;
-                    let mut god_symbols = TextIds::open(&tx, SYMBOL_TEXTS)?;
                     if precomputed.god_nodes.len() > 256 {
-                        god_symbols.load(&tx)?;
+                        symbol_texts.load(&tx)?;
                     }
-                    god_symbols.intern_all(
+                    symbol_texts.intern_all(
                         &tx,
                         precomputed.god_nodes.iter().map(|node| node.id.as_str()),
                     )?;
+                    fast_path_stats.reused_symbol_texts_for_god_nodes = true;
                     let mut insert_god = tx.prepare(
                         "INSERT INTO god_node_reports
                          (list_id, ordinal, file_id, symbol_id, degree, fan_in, fan_out, body_nodes, byte_span)
@@ -5438,7 +5666,7 @@ impl Store {
                     ranked.sort_by(|a, b| b.degree.cmp(&a.degree).then_with(|| a.id.cmp(&b.id)));
                     for (ordinal, node) in ranked.into_iter().enumerate() {
                         let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &node.path)?;
-                        let symbol_id = god_symbols.id(&node.id)?;
+                        let symbol_id = symbol_texts.id(&node.id)?;
                         insert_god.execute(params![
                             gen_id,
                             i64::try_from(ordinal)
@@ -5587,9 +5815,14 @@ impl Store {
         if sidecars.resolver_snapshot_file.is_some() && staged_resolver_sidecar.is_some() {
             fast_path_stats.streamed_resolver_snapshot_sidecar = true;
         }
-        if opts.delta_state.is_some() && sidecars.streamed_delta_file_state.is_some() {
-            fast_path_stats.streamed_delta_file_state = true;
+        if opts.delta_state.is_some() {
+            fast_path_stats.zero_copy_delta_edges = true;
+            if sidecars.streamed_delta_file_state.is_some() {
+                fast_path_stats.streamed_delta_file_state = true;
+            }
         }
+        drop(symbol_texts);
+        drop(staged_summary);
 
         Self::persist_delta_state_in_tx(
             &tx,
@@ -5640,6 +5873,7 @@ impl Store {
         fresh_languages: &mut std::collections::HashSet<String>,
         symbols: &mut TextIds,
         values: &mut TextIds,
+        mut collect_summary: Option<&mut StagedSummaryMetadata>,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         struct StagedCursor<'s, T, F> {
@@ -5852,6 +6086,45 @@ impl Store {
             let route_count: i64 = row.get(13)?;
             let clone_block_count: i64 = row.get(14)?;
 
+            if let Some(summary) = collect_summary.as_deref_mut() {
+                let engine: devmap_extract::model::ExtractionEngine =
+                    serde_json::from_str(&engine_json).map_err(|err| {
+                        refusal(format!(
+                            "could not decode staged engine_json for {file_path}: {err}"
+                        ))
+                    })?;
+                let parse_outcome: devmap_extract::model::ParseOutcome =
+                    serde_json::from_str(&parse_outcome_json).map_err(|err| {
+                        refusal(format!(
+                            "could not decode staged parse_outcome_json for {file_path}: {err}"
+                        ))
+                    })?;
+                if stored_is_parse_failure(&parse_outcome, &engine) {
+                    summary.parse_failed += 1;
+                }
+                let display_language = if language == "c" {
+                    devmap_extract::model::code_language_of(&language, &engine).to_string()
+                } else {
+                    language.clone()
+                };
+                summary
+                    .files
+                    .push(crate::summary_snapshot::SummaryFileInput {
+                        path: file_path.clone(),
+                        language: language.clone(),
+                        display_language,
+                        is_clean: matches!(
+                            parse_outcome,
+                            devmap_extract::model::ParseOutcome::Clean
+                        ),
+                        is_call_blind: devmap_extract::model::is_call_blind(
+                            &language,
+                            &engine,
+                            &parse_outcome,
+                        ),
+                    });
+            }
+
             let file_id = Self::ensure_path_id_cached(tx, path_ids, &file_path)?;
             let (payload_id, payload_state) = {
                 let _charge = charge(&mut spent.payloads);
@@ -6012,6 +6285,29 @@ impl Store {
                                 body_sketch,
                                 is_test_scoped,
                             ])?;
+                    }
+                    if let Some(summary) = collect_summary.as_deref_mut() {
+                        summary.symbol_names.insert(name.clone());
+                        if let Some(sym_kind) =
+                            devmap_extract::model::SymbolKind::from_persisted(&kind)
+                        {
+                            if sym_kind != devmap_extract::model::SymbolKind::File {
+                                let (s_start, s_end) = crate::db::checked_span(
+                                    &file_path, &name, span_start, span_end,
+                                )?;
+                                summary.symbol_sizes.push(devmap_analyze::SymbolSizeRecord {
+                                    file_path: file_path.clone(),
+                                    symbol_name: name.clone(),
+                                    qualified_name: qualified_name.clone(),
+                                    kind: sym_kind,
+                                    span_start: s_start,
+                                    span_end: s_end,
+                                    is_exported: is_exported != 0,
+                                    body_nodes: body_nodes.and_then(|v| u32::try_from(v).ok()),
+                                    is_test_scoped: is_test_scoped != 0,
+                                });
+                            }
+                        }
                     }
                     fts_chunk.push((fts_rowid, name, qualified_name));
                     ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
@@ -6946,13 +7242,23 @@ fn dead_symbols_match_prev(
 fn intern_slot_texts(
     tx: &rusqlite::Transaction<'_>,
     symbols: &mut TextIds,
+    path_ids: &std::collections::HashMap<String, u32>,
+    path_ids_complete: bool,
     slot_text: &[std::rc::Rc<str>],
+    path_sql_queries: &mut u64,
 ) -> Result<Vec<i64>> {
     let mut order: Vec<usize> = (0..slot_text.len()).collect();
     order.sort_unstable_by(|left, right| slot_text[*left].cmp(&slot_text[*right]));
     let sorted: Vec<&str> = order.iter().map(|slot| slot_text[*slot].as_ref()).collect();
     let mut slot_ids = vec![0; slot_text.len()];
-    for (slot, id) in order.iter().zip(intern_ledger_texts(tx, symbols, &sorted)?) {
+    for (slot, id) in order.iter().zip(intern_ledger_texts(
+        tx,
+        symbols,
+        path_ids,
+        path_ids_complete,
+        &sorted,
+        path_sql_queries,
+    )?) {
         slot_ids[*slot] = id;
     }
     Ok(slot_ids)
@@ -7033,5 +7339,21 @@ fn drop_ledger_indexes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
          DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
          DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
+    )
+}
+
+/// Drop `edge_facts`' secondary indexes for a cold write into an empty table,
+/// which recreates them in one sorted pass after `insert_edges`
+/// ([`crate::schema::V47_EDGE_INDEXES`]).
+#[cfg(feature = "parse")]
+fn drop_edge_indexes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_edge_rows_source;
+         DROP INDEX IF EXISTS idx_edge_rows_target;
+         DROP INDEX IF EXISTS idx_edge_facts_source_symbol;
+         DROP INDEX IF EXISTS idx_edge_facts_target_symbol;
+         DROP INDEX IF EXISTS idx_edge_rows_closed;
+         DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
+         DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;",
     )
 }

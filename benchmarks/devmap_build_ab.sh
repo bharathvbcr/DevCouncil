@@ -15,7 +15,7 @@
 #   inc2    another file changed                   (2 -> 3, prunes back to 2: steady state)
 # Every build's `--json` result is kept as <out>/<arm>-<rep>-<kind>.json and one
 # row per build lands in <out>/runs.tsv:
-#   arm rep kind total extract resolver_index resolve analyze persist write prune_gen prune_ext vacuum artifacts art_status art_freshness art_load art_render art_write art_stamp symbols edges unresolved peak_rss_kib peak_rss_mib db_bytes db_main_bytes db_wal_bytes sidecar_bytes daemon_peak_rss_mib
+#   arm rep kind total extract resolver_index resolve analyze persist write write_edges write_unresolved write_history write_other prune_gen prune_ext vacuum artifacts art_status art_freshness art_load art_render art_write art_stamp symbols edges unresolved peak_rss_kib peak_rss_mib db_bytes db_main_bytes db_wal_bytes sidecar_bytes daemon_peak_rss_mib
 # AB_MANIFEST=1 adds --manifest to every build, so the "writing consumer
 # artifacts" stage and its artifacts:* phases are measured (a build without the
 # flag writes none and those columns are empty). A binary that predates the
@@ -39,7 +39,7 @@ REPS=$3
 shift 3
 mkdir -p "$OUT"
 TSV="$OUT/runs.tsv"
-printf 'arm\trep\tkind\ttotal\textract\tresolver_index\tresolve\tanalyze\tpersist\twrite\tprune_gen\tprune_ext\tvacuum\tartifacts\tart_status\tart_freshness\tart_load\tart_render\tart_write\tart_stamp\tsymbols\tedges\tunresolved\tpeak_rss_kib\tpeak_rss_mib\tdb_bytes\tdb_main_bytes\tdb_wal_bytes\tsidecar_bytes\tdaemon_peak_rss_mib\n' > "$TSV"
+printf 'arm\trep\tkind\ttotal\textract\tresolver_index\tresolve\tanalyze\tpersist\twrite\twrite_edges\twrite_unresolved\twrite_history\twrite_other\tprune_gen\tprune_ext\tvacuum\tartifacts\tart_status\tart_freshness\tart_load\tart_render\tart_write\tart_stamp\tsymbols\tedges\tunresolved\tpeak_rss_kib\tpeak_rss_mib\tdb_bytes\tdb_main_bytes\tdb_wal_bytes\tsidecar_bytes\tdaemon_peak_rss_mib\n' > "$TSV"
 MANIFEST_FLAG=""
 if [ "${AB_MANIFEST:-0}" = 1 ]; then MANIFEST_FLAG="--manifest"; fi
 
@@ -91,6 +91,14 @@ def find(stages, prefix):
 def sec(prefix):
     s = find(t["stages"], prefix)
     return "%.4f" % s["seconds"] if s else ""
+def write_sub_sec(name):
+    pw = find(t["stages"], "persist:write")
+    if not pw:
+        return ""
+    for s in pw.get("sub", []):
+        if s.get("stage") == name:
+            return "%.4f" % s["seconds"]
+    return ""
 db_main = os.path.getsize(db) if os.path.exists(db) else 0
 db_wal = os.path.getsize(db + "-wal") if os.path.exists(db + "-wal") else 0
 size = db_main + db_wal
@@ -119,6 +127,7 @@ for state_dir in state_dirs:
                     sidecar_bytes += os.path.getsize(fpath)
 print("\t".join([arm, rep, kind, "%.4f" % t["total_seconds"], sec("extract:files"), sec("resolver:index"),
                  sec("resolving"), sec("analyzing"), sec("persisting"), sec("persist:write"),
+                 write_sub_sec("edges"), write_sub_sec("unresolved"), write_sub_sec("history"), write_sub_sec("other"),
                  sec("persist:prune_generations"), sec("persist:prune_extractions"), sec("persist:vacuum"),
                  sec("writing consumer artifacts"), sec("artifacts:status"), sec("artifacts:freshness"),
                  sec("artifacts:load"), sec("artifacts:render"), sec("artifacts:write"),
@@ -248,7 +257,7 @@ for spec in arm_specs:
     arm_meta[label] = (mode, bin_path)
 
 rows = list(csv.DictReader(open(tsv_path), delimiter="\t"))
-cols = ["total", "extract", "resolver_index", "resolve", "analyze", "persist", "write", "prune_gen", "vacuum", "artifacts", "art_status", "art_freshness", "art_load", "art_render", "art_write", "art_stamp", "peak_rss_kib", "peak_rss_mib", "db_bytes", "db_main_bytes", "db_wal_bytes", "sidecar_bytes", "daemon_peak_rss_mib"]
+cols = ["total", "extract", "resolver_index", "resolve", "analyze", "persist", "write", "write_edges", "write_unresolved", "write_history", "write_other", "prune_gen", "vacuum", "artifacts", "art_status", "art_freshness", "art_load", "art_render", "art_write", "art_stamp", "peak_rss_kib", "peak_rss_mib", "db_bytes", "db_main_bytes", "db_wal_bytes", "sidecar_bytes", "daemon_peak_rss_mib"]
 groups = {}
 for r in rows:
     groups.setdefault((r["kind"], r["arm"]), []).append(r)

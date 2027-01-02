@@ -2847,6 +2847,85 @@ impl StoredFile {
     }
 }
 
+/// Lightweight file and symbol summary metadata passed from staged extraction
+/// so cold `save_generation_staged_with_policy` writes do not re-read
+/// `file_payloads` and `payload_nodes` from SQLite for summary snapshots,
+/// scoped attribution, or precomputed graph intelligence.
+#[derive(Debug, Clone, Default)]
+pub struct StagedSummaryMetadata {
+    /// Per-file metadata needed by `GenerationSummarySnapshotBuilder` and
+    /// `compute_precomputed_intel_view`.
+    pub files: Vec<crate::summary_snapshot::SummaryFileInput>,
+    /// Distinct symbol names across all live files.
+    pub symbol_names: std::collections::BTreeSet<String>,
+    /// Non-`File` symbol size records needed by `compute_precomputed_intel_view`.
+    pub symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord>,
+    /// Canonical parse failure count for `build_history`.
+    pub parse_failed: i64,
+    /// Precomputed extraction coverage gaps (`(gap_label, path, reason)`).
+    pub extraction_gaps: Vec<(String, String, String)>,
+}
+
+impl StagedSummaryMetadata {
+    /// Build compact summary metadata directly from in-memory extractions
+    /// (such as Stage 1/3 liveness projections) before dropping them prior to
+    /// Stage 4 persistence.
+    pub fn from_extractions(extractions: &[Extraction]) -> Self {
+        let mut files = Vec::with_capacity(extractions.len());
+        let mut symbol_names = std::collections::BTreeSet::new();
+        let mut symbol_sizes = Vec::new();
+        let mut parse_failed = 0i64;
+        for ext in extractions {
+            if ext.is_parse_failure() {
+                parse_failed += 1;
+            }
+            let display_language = if ext.language == "c" {
+                devmap_extract::model::code_language_of(&ext.language, &ext.engine).to_string()
+            } else {
+                ext.language.clone()
+            };
+            files.push(crate::summary_snapshot::SummaryFileInput {
+                path: ext.file_path.clone(),
+                language: ext.language.clone(),
+                display_language,
+                is_clean: matches!(ext.parse_outcome, ParseOutcome::Clean),
+                is_call_blind: devmap_extract::model::is_call_blind(
+                    &ext.language,
+                    &ext.engine,
+                    &ext.parse_outcome,
+                ),
+            });
+            for sym in &ext.symbols {
+                symbol_names.insert(sym.name.clone());
+                if sym.kind != devmap_extract::model::SymbolKind::File {
+                    symbol_sizes.push(devmap_analyze::SymbolSizeRecord {
+                        file_path: ext.file_path.clone(),
+                        symbol_name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind,
+                        span_start: sym.span.start_byte,
+                        span_end: sym.span.end_byte,
+                        is_exported: sym.is_exported,
+                        body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                        is_test_scoped: sym.is_test_scoped,
+                    });
+                }
+            }
+        }
+        let extraction_gaps = devmap_analyze::extraction_gaps(extractions)
+            .into_iter()
+            .map(|entry| (entry.gap.label().to_string(), entry.path, entry.reason))
+            .collect();
+        Self {
+            files,
+            symbol_names,
+            symbol_sizes,
+            parse_failed,
+            extraction_gaps,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerationWriteOpts {
     /// Files whose rows must be rewritten (differential path). Empty = full rewrite of inputs.
@@ -2934,6 +3013,10 @@ pub struct GenerationWriteOpts {
     /// Optional SQLite delta reuse metadata persisted atomically alongside the
     /// committed generation (`delta_resolution_meta` + `delta_file_state`).
     pub delta_state: Option<DeltaGenerationPersist>,
+    /// Optional lightweight staged file and symbol summary metadata supplied by
+    /// staged cold builds so Stage 4 skips re-reading `file_payloads` and
+    /// `payload_nodes` from SQLite.
+    pub staged_summary: Option<StagedSummaryMetadata>,
 }
 
 /// Optional temporary sidecar handles passed alongside [`GenerationWriteOpts`]
@@ -2994,6 +3077,34 @@ pub struct PersistFastPathStats {
     /// `GenerationSidecars::streamed_delta_file_state`.
     #[serde(default)]
     pub streamed_delta_file_state: bool,
+    /// `edge_facts` secondary indexes were dropped before cold bulk inserts and
+    /// recreated in one sorted pass afterwards.
+    #[serde(default)]
+    pub edge_indexes_deferred: bool,
+    /// Number of fallback `SELECT id FROM paths` SQL queries executed inside
+    /// `intern_ledger_texts` (0 on cold builds when `path_ids` is complete).
+    #[serde(default)]
+    pub ledger_path_sql_queries: u64,
+    /// Number of fallback SQLite re-reads of `file_payloads` / `payload_nodes`
+    /// performed for summary snapshots or precomputed graph intelligence.
+    #[serde(default)]
+    pub summary_payload_rereads: u64,
+    /// Number of decompression passes over `streamed_unresolved` during Stage 4.
+    #[serde(default)]
+    pub streamed_unresolved_passes: u64,
+    /// `persist_delta_state_in_tx` serialized `delta_file_state.edges_blob`
+    /// directly from borrowed `EdgeRef<'_>` slices without `Vec<ResolvedEdge>`
+    /// deep clones.
+    #[serde(default)]
+    pub zero_copy_delta_edges: bool,
+    /// `god_node_reports` reused the in-memory `symbols` `TextIds` map instead
+    /// of reopening and reloading `symbol_texts` from SQLite.
+    #[serde(default)]
+    pub reused_symbol_texts_for_god_nodes: bool,
+    /// `build_history` architecture totals used the fast totals-only pass over
+    /// `opts.architecture` context instead of full `analyze_architecture_with_context_view`.
+    #[serde(default)]
+    pub fast_arch_history_totals: bool,
 }
 
 /// What one generation write spent, charged to the relation that spent it.

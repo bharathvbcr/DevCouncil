@@ -1288,6 +1288,23 @@ fn decode_deps_blob(bytes: &[u8], dict: &[u64]) -> Result<Vec<u64>, String> {
     decode_raw_le_u64s(bytes)
 }
 
+/// Zero-allocation slice wrapper that serializes `&[EdgeRef<'_>]` identically
+/// to `Vec<ResolvedEdge>` under bincode.
+#[cfg(feature = "parse")]
+struct WireEdgeSlice<'a>(&'a [devmap_resolve::interned::EdgeRef<'a>]);
+
+#[cfg(feature = "parse")]
+impl serde::Serialize for WireEdgeSlice<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for edge in self.0 {
+            seq.serialize_element(&WireResolvedEdge::from(*edge))?;
+        }
+        seq.end()
+    }
+}
+
 #[cfg(feature = "parse")]
 pub(crate) fn encode_zst_bincode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), DELTA_ZSTD_LEVEL)
@@ -1749,22 +1766,7 @@ impl Store {
                         let file_edges = edges_by_file
                             .get(path.as_str())
                             .map_or(&[][..], Vec::as_slice);
-                        let owned_edges: Vec<ResolvedEdge> = file_edges
-                            .iter()
-                            .map(|e| ResolvedEdge {
-                                source_file: e.source_file.to_string(),
-                                target_file: e.target_file.to_string(),
-                                source_symbol: e.source_symbol.to_string(),
-                                target_symbol: e.target_symbol.to_string(),
-                                edge_kind: e.edge_kind,
-                                confidence: e.confidence,
-                                resolution: e.resolution.map(|r| std::sync::Arc::new(r.clone())),
-                                evidence: e.evidence,
-                                details: e.details.map(str::to_string),
-                                access_mode: e.access_mode,
-                            })
-                            .collect();
-                        let edges_blob = encode_zst_bincode(&owned_edges)?;
+                        let edges_blob = encode_zst_bincode(&WireEdgeSlice(file_edges))?;
                         Ok((path, deps_blob, edges_blob, unresolved_blob))
                     })
                     .collect();
@@ -3053,6 +3055,55 @@ mod tests {
             assert_eq!(a.class, b.class);
             assert_eq!(a.receiver, b.receiver);
             assert_eq!(b.site, None);
+        }
+    }
+
+    #[test]
+    fn wire_edge_slice_matches_owned_resolved_edge_bincode_bytes() {
+        let res = Arc::new(Resolution::SameFile {
+            target_file: "src/b.rs".to_string(),
+            target_symbol: "callee".to_string(),
+        });
+        let edge_none = ResolvedEdge::resolved(
+            "src/a.rs".to_string(),
+            "src/b.rs".to_string(),
+            "caller".to_string(),
+            "callee".to_string(),
+            EdgeKind::Calls,
+            Arc::clone(&res),
+            Some("direct call".to_string()),
+        );
+        let mut edge_some = ResolvedEdge::resolved(
+            "src/a.rs".to_string(),
+            "src/b.rs".to_string(),
+            "reader".to_string(),
+            "callee".to_string(),
+            EdgeKind::References,
+            Arc::clone(&res),
+            None,
+        );
+        edge_some.access_mode = Some(AccessMode::ReadWrite);
+
+        let owned = vec![edge_none, edge_some];
+        let refs: Vec<EdgeRef<'_>> = owned.iter().map(EdgeRef::from_resolved).collect();
+
+        let owned_bytes = encode_zst_bincode(&owned).expect("encode owned edges");
+        let wire_bytes = encode_zst_bincode(&WireEdgeSlice(&refs)).expect("encode wire edges");
+        assert_eq!(owned_bytes, wire_bytes);
+
+        let decoded: Vec<ResolvedEdge> =
+            decode_zst_bincode(&wire_bytes).expect("decode wire edges");
+        assert_eq!(decoded.len(), owned.len());
+        for (a, b) in owned.iter().zip(decoded.iter()) {
+            assert_eq!(a.source_file, b.source_file);
+            assert_eq!(a.target_file, b.target_file);
+            assert_eq!(a.source_symbol, b.source_symbol);
+            assert_eq!(a.target_symbol, b.target_symbol);
+            assert_eq!(a.edge_kind, b.edge_kind);
+            assert_eq!(a.confidence.0.to_bits(), b.confidence.0.to_bits());
+            assert_eq!(a.evidence, b.evidence);
+            assert_eq!(a.details, b.details);
+            assert_eq!(a.access_mode, b.access_mode);
         }
     }
 }

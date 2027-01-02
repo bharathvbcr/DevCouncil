@@ -46,7 +46,7 @@ if [ -n "$db" ]; then
   printf 'maindb' > "$db"
   printf 'waldata' > "${db}-wal"
 fi
-echo '{"timings":{"total_seconds":0.5,"stages":[{"stage":"resolving","seconds":0.2,"sub":[{"stage":"resolver:index","seconds":0.05,"sub":[]}]}]},"symbols":3,"edges":2,"unresolved_calls":1}'
+echo '{"timings":{"total_seconds":0.5,"stages":[{"stage":"resolving","seconds":0.2,"sub":[{"stage":"resolver:index","seconds":0.05,"sub":[]}]},{"stage":"persisting","seconds":0.2,"sub":[{"stage":"persist:write","seconds":0.18,"sub":[{"stage":"edges","seconds":0.04,"sub":[]},{"stage":"unresolved","seconds":0.05,"sub":[]},{"stage":"history","seconds":0.03,"sub":[]},{"stage":"other","seconds":0.06,"sub":[]}]}]}]},"symbols":3,"edges":2,"unresolved_calls":1}'
 STUB
 cat > "$WORK/stub-bad" <<'STUB'
 #!/bin/bash
@@ -91,12 +91,16 @@ rows = list(csv.DictReader(open(sys.argv[1]), delimiter="\t"))
 assert len(rows) == 6, f"expected 6 rows, got {len(rows)}"
 for r in rows:
     assert r["resolver_index"] == "0.0500", f"bad resolver_index: {r['resolver_index']}"
+    assert r["write_edges"] == "0.0400", f"bad write_edges: {r['write_edges']}"
+    assert r["write_unresolved"] == "0.0500", f"bad write_unresolved: {r['write_unresolved']}"
+    assert r["write_history"] == "0.0300", f"bad write_history: {r['write_history']}"
+    assert r["write_other"] == "0.0600", f"bad write_other: {r['write_other']}"
     assert int(r["peak_rss_kib"]) > 0, f"bad peak_rss_kib: {r['peak_rss_kib']}"
     assert int(r["db_main_bytes"]) == 6, f"bad db_main_bytes: {r['db_main_bytes']}"
     assert int(r["db_wal_bytes"]) == 7, f"bad db_wal_bytes: {r['db_wal_bytes']}"
     assert int(r["db_bytes"]) == 13, f"bad db_bytes: {r['db_bytes']}"
 summary = open(sys.argv[2]).read()
-for col in ("resolver_index(min/med/max)", "peak_rss_kib(min/med/max)", "db_main_bytes(min/med/max)", "db_wal_bytes(min/med/max)"):
+for col in ("resolver_index(min/med/max)", "write_edges(min/med/max)", "write_unresolved(min/med/max)", "write_history(min/med/max)", "write_other(min/med/max)", "peak_rss_kib(min/med/max)", "db_main_bytes(min/med/max)", "db_wal_bytes(min/med/max)"):
     assert col in summary, f"missing {col} in summary.txt"
 PY
 

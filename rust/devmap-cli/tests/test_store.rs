@@ -91,6 +91,7 @@ fn test_deletion_reconciliation_and_incremental_write() -> anyhow::Result<()> {
             verify_every_row: false,
             precomputed_intel: None,
             delta_state: None,
+            staged_summary: None,
         },
     )?;
     assert_eq!(gen2, 2);
