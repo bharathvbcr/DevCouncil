@@ -50,7 +50,7 @@ Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 202
 | Serena | `code_intelligence` | 8/9 | 0 | `v2.1.0`, `2.1.0` | `public_doc`, `reproduced_run` |
 | CodeGraph | `local_graph` | 9/9 | 0 | `1.6.7`, `v1.6.0`, `v1.6.7` | `reproduced_run`, `public_doc` |
 | codebase-memory-mcp | `local_graph` | 9/9 | 0 | `0.13.0`, `v0.10.8` | `reproduced_run`, `public_doc` |
-| Graphify | `local_graph` | 9/9 | 0 | `0.9.132`, `0.9.133`, `0.9.59` | `reproduced_run`, `public_doc` |
+| Graphify | `local_graph` | 9/9 | 0 | `0.9.133`, `0.9.59`, `0.9.132` | `reproduced_run`, `public_doc` |
 | GitNexus | `local_graph` | 9/9 | 0 | `1.6.12`, `1.6.9` | `reproduced_run`, `public_doc` |
 | Gortex | `local_graph` | 9/9 | 0 | `v0.64.14`, `v0.64.14+9c9e5c224`, `v0.64.3` | `public_doc`, `reproduced_run` |
 <!-- END GENERATED: devmap-parity-overview -->
