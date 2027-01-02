@@ -317,7 +317,7 @@ func ParseVerificationLayer(path string, layer flags.ConfigLayer) (ParsedVerific
 	if v, ok, err := parseModeKey("verification.rigor.stub_detection"); err != nil {
 		return out, err
 	} else if ok {
-		if v == "off" || v == "never" {
+		if v != "always" {
 			return out, fmt.Errorf(
 				"%s:%d: verification.rigor.stub_detection cannot be set to %q because stub_detection is a hard-safety gate that runs unconditionally; set it to \"always\" or remove the key",
 				path, layer.Lines["verification.rigor.stub_detection"], v,

@@ -525,6 +525,12 @@ func TestLoadVerificationConfigRejectsRetiredAndDisablingRigorKeys(t *testing.T)
 			wantKey:  "verification.rigor.stub_detection",
 			wantLine: ":3:",
 		},
+		{
+			name:     "unsupported stub_detection hard",
+			body:     "verification:\n  rigor:\n    stub_detection: hard\n",
+			wantKey:  "verification.rigor.stub_detection",
+			wantLine: ":3:",
+		},
 	}
 
 	for _, tc := range cases {
