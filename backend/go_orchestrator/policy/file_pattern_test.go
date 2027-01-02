@@ -33,6 +33,9 @@ func TestAPatternThatRunsACommandIsRefused(t *testing.T) {
 		"echo $((1+$(ls *(exidx) | wc -l)))",
 		// With `#q` brackets and choices are qualifiers too.
 		"echo *(#qe(id))", "echo *(#qoe(id)N)", "echo *(#qP(x)e(id))", "echo *(#qexid|catx)", "echo *(#qexidx)(N)",
+		// Nested parentheses and paired brackets inside qualifiers.
+		"echo *(#qe((id)))", "echo *(#qe:((1)); id:)", "echo *(#qe:( (id) ):)", "echo *(#qP((a))e(id))", "echo *(e'((id))')", "case x in a) echo *(e'((id))');; esac",
+		"echo *(#qe[[id]])", "echo *(#qe{{id}})", "echo *(#qe< <id> >)", "echo *(e'[[id]]')", "echo *(e'{{id}}')", "echo *(e'<<id>>')", "echo *(#qP((a))u((root))e(id))",
 		// A substitution can leave any of it, and zsh runs one in an index.
 		"echo *($(cat names))", "echo *(.$(cat names))", "echo *(ex$(print idx))", "echo *(e$X)", "echo *(ex$X)", "echo *(['$(id)'])",
 		// Outside quotes too, a space is one more character to zsh.
@@ -146,6 +149,40 @@ func TestBracketsInBracketsAreReadOnce(t *testing.T) {
 			if fastest > 2*time.Second {
 				t.Errorf("%d bytes of %q took %s", len(line), piece, fastest)
 			}
+		}
+	}
+}
+
+func TestNestedQualifierDepthAndUnbalancedArguments(t *testing.T) {
+	gate := groupGate(t)
+
+	// Within the nesting cap, balanced nested parens running a command are refused.
+	withinCap := "echo *(#qe" + strings.Repeat("(", 8) + "id" + strings.Repeat(")", 8) + ")"
+	if d := gate.EvaluateCommand(withinCap, nil); d.Rule != RuleCommandSubstitution || d.Severity != Hard {
+		t.Errorf("withinCap: %+v", d)
+	}
+
+	// Exceeding the nesting cap behind #q fails closed.
+	overCap := "echo *(#qe" + strings.Repeat("(", maxQualifierDepth+2) + "id" + strings.Repeat(")", maxQualifierDepth+2) + ")"
+	if d := gate.EvaluateCommand(overCap, nil); d.Rule != RuleCommandSubstitution || d.Severity != Hard {
+		t.Errorf("overCap: %+v", d)
+	}
+
+	// Unbalanced nested paired arguments return ok=false without panicking or advancing out of bounds.
+	for _, tc := range []struct {
+		text string
+		idx  int
+	}{
+		{"e((id)", 1},
+		{"e[[id]", 1},
+		{"e{{id}", 1},
+		{"e<<id>", 1},
+		{"e(", 1},
+		{"e", 1},
+	} {
+		end, empty, ok := afterArgument([]rune(tc.text), tc.idx)
+		if ok || empty || end > len([]rune(tc.text)) {
+			t.Errorf("afterArgument(%q, %d) = (%d, %v, %v), want ok=false, empty=false, end<=len", tc.text, tc.idx, end, empty, ok)
 		}
 	}
 }

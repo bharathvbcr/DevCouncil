@@ -15,7 +15,10 @@ import (
 // reads the list as zsh does, letter by letter, and counts only for a bracket that
 // ends its word (endsWord).
 func runsForFiles(before rune, runes []rune) (looks, atEnd bool) {
-	text, special, spaced, ok := patternQualifiers(runes)
+	text, special, spaced, ok, tooDeep := patternQualifiers(runes)
+	if tooDeep {
+		return true, true
+	}
 	if !ok {
 		return false, false
 	}
@@ -180,15 +183,30 @@ func afterNumber(text []rune, i int, units string) (end int, ok bool) {
 
 // afterArgument returns the end of an argument that stands between the sign at i
 // and the same sign, or the bracket that closes it. Any character is such a sign.
+// Paired brackets track nesting depth so nested delimiters inside the argument do
+// not terminate it early.
 func afterArgument(text []rune, i int) (end int, empty, ok bool) {
 	if i >= len(text) {
 		return i, false, false
 	}
-	closing := text[i]
-	if at := strings.IndexRune("([{<", closing); at >= 0 {
-		closing = rune(")]}>"[at])
+	open := text[i]
+	if at := strings.IndexRune("([{<", open); at >= 0 {
+		closing := rune(")]}>"[at])
+		depth := 1
+		for j := i + 1; j < len(text); j++ {
+			switch text[j] {
+			case open:
+				depth++
+			case closing:
+				depth--
+				if depth == 0 {
+					return j + 1, j == i+1, true
+				}
+			}
+		}
+		return i, false, false
 	}
-	length := slices.Index(text[i+1:], closing)
+	length := slices.Index(text[i+1:], open)
 	return i + length + 2, length == 0, length >= 0
 }
 
@@ -218,8 +236,8 @@ func looksRun(text []rune, special int) bool {
 			continue
 		}
 		closing := sign
-		if at := strings.IndexRune("[{<", sign); at >= 0 {
-			closing = rune("]}>"[at])
+		if at := strings.IndexRune("([{<", sign); at >= 0 {
+			closing = rune(")]}>"[at])
 		}
 		substituted := text[len(text)-1] == '`'
 		switch {
@@ -240,6 +258,9 @@ const (
 	// letters and digits. One behind an `e` says nothing until it comes again
 	// at the end, or something stands behind it that names seldom hold.
 	signsInNames = " ._-/*?[{}=,@~%+^"
+	// maxQualifierDepth caps nested unquoted parentheses inside `(#q…)` so
+	// repeated `*(#q` sequences stop scanning quickly and fail closed.
+	maxQualifierDepth = 32
 )
 
 func isNameRune(r rune) bool {
@@ -273,10 +294,11 @@ func isDigitRange(sign, next rune) bool {
 // character there. Of a list written with one the signs say nothing.
 //
 // ok is false when runes cannot be qualifiers: with a `|` or a bracket outside
-// quotes they are a pattern, unless `#q` says otherwise. One bracket in another
-// is read then, and no deeper, so a line of brackets is not read again for each.
-func patternQualifiers(runes []rune) (text []rune, special int, spaced, ok bool) {
-	quote, choice, inner := rune(0), false, false
+// quotes they are a pattern, unless `#q` says otherwise. Nested brackets behind
+// `#q` are tracked up to maxQualifierDepth; deeper nesting returns tooDeep so
+// callers fail closed without quadratic rescanning.
+func patternQualifiers(runes []rune) (text []rune, special int, spaced, ok, tooDeep bool) {
+	quote, choice, innerDepth := rune(0), false, 0
 	for i := 0; i < len(runes); {
 		next, now, handled := shellQuoteStep(runes, i, quote)
 		if handled {
@@ -297,23 +319,30 @@ func patternQualifiers(runes []rune) (text []rune, special int, spaced, ok bool)
 		i++
 		switch {
 		case r == '`' || r == '$' && i < len(runes) && runes[i] == '(':
-			return append(text, '`'), special, spaced, true
+			return append(text, '`'), special, spaced, true, false
 		case r == '$':
 			special, text = len(text), append(text, '$')
 			end, ends := afterVariable(runes, i)
 			if !ends {
-				return append(text, '`'), special, spaced, true
+				return append(text, '`'), special, spaced, true, false
 			}
 			i = end
-		case quote == 0 && r == ')' && inner, quote == 0 && r == '(' && !inner && explicitQualifiers(text):
-			inner, text = !inner, append(text, r)
+		case quote == 0 && r == ')' && innerDepth > 0:
+			innerDepth--
+			text = append(text, r)
+		case quote == 0 && r == '(' && explicitQualifiers(text):
+			if innerDepth >= maxQualifierDepth {
+				return nil, 0, false, false, true
+			}
+			innerDepth++
+			text = append(text, r)
 		case quote == 0 && r == ')':
 			if choice && !explicitQualifiers(text) {
-				return nil, 0, false, false
+				return nil, 0, false, false, false
 			}
-			return text, special, spaced, len(text) > 0
+			return text, special, spaced, len(text) > 0, false
 		case quote == 0 && r == '(':
-			return nil, 0, false, false
+			return nil, 0, false, false, false
 		default:
 			choice = choice || quote == 0 && r == '|'
 			spaced = spaced || quote == 0 && unicode.IsSpace(r)
@@ -323,7 +352,7 @@ func patternQualifiers(runes []rune) (text []rune, special int, spaced, ok bool)
 			text = append(text, r)
 		}
 	}
-	return nil, 0, false, false
+	return nil, 0, false, false, false
 }
 
 // afterVariable returns the end of the variable whose `$` stands before i. ends
