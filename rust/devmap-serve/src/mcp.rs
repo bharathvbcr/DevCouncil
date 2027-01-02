@@ -7004,20 +7004,14 @@ fn status_payload_index_health(
             Some(devmap_store::RecoveryAction::for_repo_root(root)),
         );
     }
-    if object
-        .get("degraded_reason")
-        .and_then(Value::as_str)
-        .is_some()
+    if object.get("search_index_damaged").and_then(Value::as_bool) == Some(true)
+        || object.get("rebuild_required").and_then(Value::as_bool) == Some(true)
         || object.get("query_ready").and_then(Value::as_bool) == Some(false)
     {
-        let only_unreadable = object.get("query_ready").and_then(Value::as_bool) != Some(false)
-            && object
-                .get("degraded_reason")
-                .and_then(Value::as_str)
-                .is_some_and(devmap_analyze::liveness::is_only_unreadable_corpus);
-        let recovery =
-            (!only_unreadable).then(|| devmap_store::RecoveryAction::for_repo_root(root));
-        return (devmap_store::IndexState::Degraded, recovery);
+        return (
+            devmap_store::IndexState::Degraded,
+            Some(devmap_store::RecoveryAction::for_repo_root(root)),
+        );
     }
     if object.get("is_fresh").and_then(Value::as_bool) == Some(false)
         || object
@@ -7030,6 +7024,12 @@ fn status_payload_index_health(
             devmap_store::IndexState::Stale,
             Some(devmap_store::RecoveryAction::for_repo_root(root)),
         );
+    }
+    if let Some(reason) = object.get("degraded_reason").and_then(Value::as_str) {
+        let only_unreadable = devmap_analyze::liveness::is_only_unreadable_corpus(reason);
+        let recovery =
+            (!only_unreadable).then(|| devmap_store::RecoveryAction::for_repo_root(root));
+        return (devmap_store::IndexState::Degraded, recovery);
     }
     (devmap_store::IndexState::Ready, None)
 }
@@ -13686,15 +13686,15 @@ fn describe(cmd: &str) -> (&'static str, Value) {
         let mut degraded_payload = json!({
             "index_state": "ready",
             "generation_id": 1,
-            "is_fresh": false,
+            "is_fresh": true,
             "query_ready": true,
             "schema_outdated": false,
-            "degraded_reason": "cannot verify stacked worktree freshness: git failed",
+            "degraded_reason": "2 files failed to parse",
             "source_freshness": {
-                "fresh": null,
+                "fresh": true,
                 "generation_id": 1,
-                "reason": "cannot verify stacked worktree freshness: git failed",
-                "verified_age_ms": null
+                "reason": null,
+                "verified_age_ms": 0
             }
         });
         super::synthesize_index_health("devmap_status", &mut degraded_payload, &attr, None);
@@ -13706,6 +13706,31 @@ fn describe(cmd: &str) -> (&'static str, Value) {
         assert!(
             degraded_payload["recovery_action"].is_object(),
             "downgraded degraded devmap_status must attach recovery_action: {degraded_payload}"
+        );
+
+        // When a payload matches `status_index_health` (`!is_fresh` with an
+        // unverified-freshness `degraded_reason`, e.g., an in-memory store with
+        // no repo root), MCP must preserve `stale` so MCP and IPC stay aligned.
+        let mut unverified_stale_payload = json!({
+            "index_state": "stale",
+            "generation_id": 1,
+            "is_fresh": false,
+            "query_ready": true,
+            "schema_outdated": false,
+            "search_index_damaged": false,
+            "rebuild_required": false,
+            "degraded_reason": "source freshness unverified: this generation has no repository root",
+            "source_freshness": {
+                "fresh": null,
+                "generation_id": 1,
+                "reason": "source freshness unverified: this generation has no repository root"
+            }
+        });
+        super::synthesize_index_health("devmap_status", &mut unverified_stale_payload, &attr, None);
+        assert_eq!(
+            unverified_stale_payload["index_state"],
+            json!("stale"),
+            "synthesize_index_health must keep stale aligned with status_index_health: {unverified_stale_payload}"
         );
     }
 }
