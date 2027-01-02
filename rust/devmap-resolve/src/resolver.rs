@@ -1964,6 +1964,9 @@ mod parallel_sort_tests;
 #[cfg(test)]
 mod reference_resolution_tests;
 
+#[cfg(test)]
+mod resolution_state_tests;
+
 #[cfg(all(test, feature = "parse"))]
 mod published_tests;
 
