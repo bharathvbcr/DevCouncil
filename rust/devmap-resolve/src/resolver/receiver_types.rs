@@ -718,13 +718,6 @@ impl Resolver {
             if let Some(from_header) = self.type_from_rust_header(file, scope, binding) {
                 return Some(ChainReceiverOutcome::Resolved(from_header));
             }
-            if family == Some(LangFamily::Rust)
-                && binding.initializer.as_deref().is_some_and(|shape| {
-                    devmap_extract::model::split_rust_tuple_hint(shape).is_some()
-                })
-            {
-                return None;
-            }
             // `w := NewWorker()`: the binding's initializer is a factory, and
             // the factory's declaration says what it returns.
             if let Some(from_factory) = binding.initializer.as_deref().and_then(|shape| {
@@ -823,14 +816,7 @@ impl Resolver {
             // maps below are asked instead of ending the answer here. Every
             // other family keeps the binding's word as final (SC9).
             let scoped = binding.scope.as_deref().and_then(|declaring_scope| {
-                if family == Some(LangFamily::Rust)
-                    && self.declared_types_contains(
-                        file,
-                        Some(declaring_scope),
-                        name,
-                        DeclaredSlot::Type,
-                    )
-                {
+                if family == Some(LangFamily::Rust) {
                     return None;
                 }
                 self.scoped_receiver_types_get(file, declaring_scope, name)

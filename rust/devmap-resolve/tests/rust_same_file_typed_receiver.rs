@@ -453,6 +453,11 @@ pub struct Daemon {
 impl Daemon {
     pub fn drain_pending_batch(&self) -> Result<usize, ()> { Ok(1) }
     pub fn make_pair() -> (usize, Self) { (0, Daemon { store: Store }) }
+    pub fn self_tuple_destructuring() {
+        let (_idx, daemon) = Self::make_pair();
+        daemon.store.enqueue_pending_paths();
+        let _ = daemon.drain_pending_batch();
+    }
 }
 
 fn budget_refused_daemon(_tag: &str) -> (std::path::PathBuf, Daemon) {
@@ -525,6 +530,7 @@ mod tests {
         "src/daemon.rs::unwrapped_result_tuple_destructuring",
         "src/daemon.rs::explicit_tuple_type_annotation",
         "src/daemon.rs::inside_mod_tests_tuple_destructuring",
+        "src/daemon.rs::Daemon.self_tuple_destructuring",
     ] {
         assert!(
             has_edge(caller, "src/daemon.rs::Store.enqueue_pending_paths"),
@@ -565,6 +571,7 @@ fn returns_result_tuple() -> Result<(usize, Daemon), ()> { Ok((0, Daemon)) }
 fn returns_opaque_alias() -> OpaquePair { (0, Daemon) }
 fn returns_nested_tuple() -> ((usize, Daemon), Daemon) { ((0, Daemon), Daemon) }
 fn returns_short_tuple() -> (usize,) { (0,) }
+fn returns_pair() -> (usize, Daemon) { (0, Daemon) }
 
 pub fn ununwrapped_result_abstains(daemon: Daemon) {
     let (_a, daemon) = returns_result_tuple();
@@ -595,6 +602,12 @@ pub fn out_of_bounds_explicit_annotation_abstains(daemon: Daemon) {
     let (_a, daemon): (usize,) = opaque_value();
     daemon.drain_pending_batch();
 }
+
+pub fn local_shadowing_callee_abstains() {
+    let returns_pair = || (0usize, 1usize);
+    let (_a, daemon) = returns_pair();
+    daemon.drain_pending_batch();
+}
 ";
     let result = resolve(&[("src/fallback.rs", source)]);
     for caller in [
@@ -604,6 +617,7 @@ pub fn out_of_bounds_explicit_annotation_abstains(daemon: Daemon) {
         "src/fallback.rs::nested_tuple_pattern_abstains_for_inner_binding",
         "src/fallback.rs::out_of_bounds_tuple_slot_abstains",
         "src/fallback.rs::out_of_bounds_explicit_annotation_abstains",
+        "src/fallback.rs::local_shadowing_callee_abstains",
     ] {
         let hits: Vec<_> = result
             .edges
