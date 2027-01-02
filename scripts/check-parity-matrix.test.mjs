@@ -821,3 +821,98 @@ test("non-applicable peer cells are classified as not_applicable and only runnab
   assert.equal(summary.byPath.not_applicable, 9);
   assert.equal(summary.byPath.competition_bench ?? 0, 0);
 });
+
+test("check-parity-matrix verifies install_footprint peak_rss_mib and rejects unbalanced, single-sample, or pooled new manifests", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "parity-fairness-test-"));
+  try {
+    const rel = "benchmarks/results/competition/20270102-new-run";
+    const runDir = path.join(tmpDir, rel);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "REPORT.md"), "# New Run\n");
+
+    const baseManifest = () => ({
+      schema_version: 1,
+      run_id: "20270102-new-run",
+      run_date: "2027-01-02",
+      session_id: "20270102-new-run",
+      title: "New balanced run",
+      report_path: "REPORT.md",
+      raw_paths: ["summary.json"],
+      repeat_count: 2,
+      interleaved: true,
+      primary_statistic: "min",
+      load_gate: { max_load: 6.0, passed: true, sessions: 1 },
+      tools: {
+        devmap: { label: "DevMap 0.2.5", version: "0.2.5", sha256: "a".repeat(64) },
+        codegraph: { label: "CodeGraph", version: "1.6.0", sha256: "b".repeat(64) },
+      },
+      corpora: [{ name: "DevCouncil", commit: "abcdef12", files: 100 }],
+      metrics: [
+        { corpus: "DevCouncil", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 1.0, median: 1.1, max: 1.2, peak_rss_mib: 512.0, store_mib: 120.0 },
+        { corpus: "DevCouncil", stage: "cold", tool: "codegraph", unit: "s", n: 2, min: 1.5, median: 1.6, max: 1.7, peak_rss_mib: 900.0, store_mib: 80.0 },
+      ],
+    });
+
+    const writeManifest = (m) =>
+      fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(m, null, 2), "utf8");
+
+    const makeDataForCell = (dimensionId) => {
+      const data = cloneCheckedIn();
+      for (const c of data.cells) {
+        if (c.status === "verified" && !c.source_ref.startsWith("https://")) {
+          c.source_ref = `${rel}/REPORT.md`;
+          c.source_type = "public_doc";
+          delete c.manifest_ref;
+        }
+      }
+      const target = data.cells.find((c) => c.tool_id === "devmap" && c.dimension_id === dimensionId);
+      Object.assign(target, {
+        status: "verified",
+        summary: "Measured value",
+        pinned_version: "0.2.5",
+        verified_date: "2027-01-02",
+        source_type: "reproduced_run",
+        source_ref: `${rel}/REPORT.md`,
+        manifest_ref: `${rel}/summary.json`,
+      });
+      return data;
+    };
+
+    // 1. Balanced new manifest with numeric peak_rss_mib passes both install_footprint and build time.
+    writeManifest(baseManifest());
+    assert.deepEqual(validateParityMatrix(makeDataForCell("install_footprint"), { repoRoot: tmpDir }), []);
+    assert.deepEqual(validateParityMatrix(makeDataForCell("index_build_incremental_time"), { repoRoot: tmpDir }), []);
+
+    // 2. install_footprint without numeric peak_rss_mib is rejected.
+    const noRss = baseManifest();
+    noRss.metrics[0].peak_rss_mib = null;
+    writeManifest(noRss);
+    const noRssErrs = validateParityMatrix(makeDataForCell("install_footprint"), { repoRoot: tmpDir });
+    assert.ok(noRssErrs.some((e) => e.includes("has no measured result for this tool")), noRssErrs.join("; "));
+
+    // 3. New manifest with n < 2 is rejected.
+    const singleSample = baseManifest();
+    singleSample.metrics[0].n = 1;
+    singleSample.metrics[1].n = 1;
+    writeManifest(singleSample);
+    const singleErrs = validateParityMatrix(makeDataForCell("index_build_incremental_time"), { repoRoot: tmpDir });
+    assert.ok(singleErrs.some((e) => e.includes("must be >= 2")), singleErrs.join("; "));
+
+    // 4. New manifest with asymmetric tool sample counts is rejected.
+    const asymmetric = baseManifest();
+    asymmetric.metrics[0].n = 5;
+    asymmetric.metrics[1].n = 2;
+    writeManifest(asymmetric);
+    const asymErrs = validateParityMatrix(makeDataForCell("index_build_incremental_time"), { repoRoot: tmpDir });
+    assert.ok(asymErrs.some((e) => e.includes("unbalanced tool sample counts")), asymErrs.join("; "));
+
+    // 5. New manifest with load_gate.sessions > 1 is rejected.
+    const pooled = baseManifest();
+    pooled.load_gate.sessions = 5;
+    writeManifest(pooled);
+    const pooledErrs = validateParityMatrix(makeDataForCell("index_build_incremental_time"), { repoRoot: tmpDir });
+    assert.ok(pooledErrs.some((e) => e.includes("load_gate.sessions must be <= 1")), pooledErrs.join("; "));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

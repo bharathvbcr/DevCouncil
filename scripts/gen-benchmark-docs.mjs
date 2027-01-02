@@ -391,13 +391,86 @@ export function validateComparisonClaims(
 }
 
 /**
+ * Committed historical manifests frozen before single-session balanced cold
+ * builds and strict fairness validation were introduced. Kept valid without
+ * retroactive rewrites; all new manifests must satisfy strict fairness checks.
+ */
+export const FROZEN_LEGACY_RUN_IDS = new Set([
+  "20261221-parity-refresh",
+  "20261221-sixtool",
+  "20261224-parity-refresh",
+  "20270101-parity-refresh",
+]);
+
+/**
+ * Checks statistical fairness invariants on a canonical v1 manifest:
+ * - Single-session only (`load_gate.sessions <= 1`).
+ * - Timed metric rows must have `n >= 2` and `n >= repeat_count`.
+ * - Every `(corpus, stage)` group must record equal `n` across all tools.
+ *
+ * Frozen historical runs listed in `FROZEN_LEGACY_RUN_IDS` are exempt unless
+ * `options.strict === true`.
+ *
+ * @param {Record<string, any>} manifest
+ * @param {{ strict?: boolean }} [options]
+ * @returns {string | null} violation message, or null when fair
+ */
+export function checkManifestStatisticalFairness(manifest, options = {}) {
+  const strict = Boolean(options.strict);
+  if (!strict && typeof manifest.run_id === "string" && FROZEN_LEGACY_RUN_IDS.has(manifest.run_id)) {
+    return null;
+  }
+
+  if (manifest.load_gate && typeof manifest.load_gate === "object") {
+    const sessions = manifest.load_gate.sessions;
+    if (typeof sessions === "number" && sessions > 1) {
+      return `pools ${sessions} sessions (load_gate.sessions must be <= 1; cross-session pooling under one session_id is forbidden)`;
+    }
+  }
+
+  const metrics = Array.isArray(manifest.metrics) ? manifest.metrics : [];
+  const repeatCount = Number.isInteger(manifest.repeat_count) ? manifest.repeat_count : 1;
+  /** @type {Map<string, Array<{ tool: string, n: number }>>} */
+  const byCorpusStage = new Map();
+
+  for (const row of metrics) {
+    if (!row || typeof row !== "object") continue;
+    if (!Number.isInteger(row.n) || row.n < 2) {
+      return `${row.corpus}/${row.stage}/${row.tool} has n=${row.n} (must be >= 2 for new runs)`;
+    }
+    if (row.n < repeatCount) {
+      return `${row.corpus}/${row.stage}/${row.tool} has n=${row.n} < repeat_count (${repeatCount})`;
+    }
+    const key = `${row.corpus}\0${row.stage}`;
+    let entries = byCorpusStage.get(key);
+    if (!entries) {
+      entries = [];
+      byCorpusStage.set(key, entries);
+    }
+    entries.push({ tool: row.tool, n: row.n });
+  }
+
+  for (const [key, entries] of byCorpusStage.entries()) {
+    const counts = new Set(entries.map((e) => e.n));
+    if (counts.size > 1) {
+      const [corpus, stage] = key.split("\0");
+      const detail = entries.map((e) => `${e.tool}=${e.n}`).join(", ");
+      return `has unbalanced tool sample counts for ${corpus}/${stage} (${detail})`;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Validate a canonical v1 benchmark summary manifest.
  * Throws an Error with a clear message if any required field is missing or invalid.
  *
  * @param {unknown} manifest
  * @param {string} [sourceLabel]
+ * @param {{ strict?: boolean }} [options]
  */
-export function validateManifest(manifest, sourceLabel = "manifest") {
+export function validateManifest(manifest, sourceLabel = "manifest", options = {}) {
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
     throw new Error(`${sourceLabel}: manifest must be a JSON object`);
   }
@@ -469,6 +542,10 @@ export function validateManifest(manifest, sourceLabel = "manifest") {
         `${sourceLabel}: metrics[${idx}] violates min <= median <= max (${row.min}, ${row.median}, ${row.max})`
       );
     }
+  }
+  const fairnessViolation = checkManifestStatisticalFairness(m, options);
+  if (fairnessViolation) {
+    throw new Error(`${sourceLabel}: ${fairnessViolation}`);
   }
   return m;
 }

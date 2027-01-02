@@ -2178,42 +2178,98 @@ def latency_mode(
         if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
             raise BenchError("repository name must be a safe directory component")
         adapters, envs, baselines = {}, {}, {}
-        cold_failed = []
-        for key, tool in arms:
-            prefix = f"{name}-{key}"
-            state = out / prefix
-            state.mkdir()
-            root = state / "repo"
-            clone_revision(out, repo, root, state)
-            ground_truth.generate(root, args.seed)
-            run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
-            baselines[key] = manifest(root)
-            save(state / "source-manifest.json", baselines[key])
-            cbm_persistence = _resolve_cbm_persistence(args, config)
-            env = bench_env(state, tool)
-            adapter = Adapter(tool, binary_paths[key], root, state, prefix,
-                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
-                              language=repo.get("language"))
-            if tool == "devmap":
-                paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
-                locations = recorder.read(paths)
-                if locations["root"] != str(root):
-                    raise BenchError("DevMap resolved a different repository")
-                adapter.db = Path(locations["db_path"])
-            cold = recorder.command(prefix + "-cold", adapter.build(True), root, env,
-                                    collect_instructions=collect_instructions)
-            if not cold["ok"]:
-                cold_failed.append(key)
-                continue
-            if tool == "cbm" and cbm_persistence:
-                store_bytes = measure_cbm_store_bytes(root, state)
-                save(state / "cbm-store-size.json", store_bytes)
-                cold["store_size_bytes"] = store_bytes["total_bytes"]
-                cold["store_size_detail"] = store_bytes
-                report.setdefault("store_sizes", {})[prefix] = store_bytes
-            adapters[key], envs[key] = adapter, env
+        arm_tools = dict(arms)
+        cold_failed: list[str] = []
+        cold_failed_set: set[str] = set()
+        cold_executed: list[list[str]] = []
+        prev_cold_state: dict[str, Path] = {}
+        baseline_json: str | None = None
+        cbm_persistence = _resolve_cbm_persistence(args, config)
 
-        if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
+        # 0. Counterbalanced, host-load-gated cold-build repeat phase with fresh per-repeat state isolation.
+        for cold_round_idx, order in enumerate(orders):
+            load_ok, load1 = check_host_load(max_load, load_fn)
+            if not load_ok:
+                rejected_rounds.append({
+                    "phase": "cold",
+                    "repository": name,
+                    "round": cold_round_idx,
+                    "load1": load1,
+                    "max_load": max_load,
+                })
+                continue
+            is_final_cold_round = cold_round_idx == len(orders) - 1
+            round_cold_executed: list[str] = []
+            for position, key in enumerate(order):
+                if key in cold_failed_set:
+                    continue
+                tool = arm_tools[key]
+                prefix = f"{name}-{key}"
+                if key in prev_cold_state:
+                    shutil.rmtree(prev_cold_state[key], ignore_errors=True)
+                state = out / prefix if is_final_cold_round else out / f"{prefix}-cold-r{cold_round_idx}"
+                state.mkdir()
+                root = state / "repo"
+                clone_revision(out, repo, root, state)
+                ground_truth.generate(root, args.seed)
+                run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
+                current_baseline = manifest(root)
+                current_json = json.dumps(current_baseline)
+                if baseline_json is None:
+                    baseline_json = current_json
+                elif current_json != baseline_json:
+                    raise BenchError(f"corpus bytes differ across arm clones: {name}")
+                baselines[key] = current_baseline
+                save(state / "source-manifest.json", current_baseline)
+                env = bench_env(state, tool)
+                adapter = Adapter(tool, binary_paths[key], root, state, prefix,
+                                  custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
+                                  language=repo.get("language"))
+                if tool == "devmap":
+                    paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
+                    locations = recorder.read(paths)
+                    if locations["root"] != str(root):
+                        raise BenchError("DevMap resolved a different repository")
+                    adapter.db = Path(locations["db_path"])
+                load = load_fn()
+                cold = recorder.command(prefix + "-cold", adapter.build(True), root, env,
+                                        collect_instructions=collect_instructions)
+                cold_ok = bool(cold["ok"])
+                cold.update({
+                    "arm": key,
+                    "tool": tool,
+                    "scenario": "cold",
+                    "round": cold_round_idx,
+                    "position": position,
+                    "loadavg": load,
+                    "verified": cold_ok,
+                    "semantic_status": "passed" if cold_ok else "unverified",
+                })
+                cold_row = {k: cold[k] for k in ("arm", "scenario", "round", "position",
+                                                 "wall_ms", "verified", "loadavg", "measurement_id")}
+                if collect_instructions:
+                    cold_row["instructions_retired"] = cold.get("instructions_retired")
+                    cold_row["instructions_status"] = cold.get("instructions_status")
+                samples.append(cold_row)
+                round_cold_executed.append(key)
+                if not cold_ok:
+                    cold_failed.append(key)
+                    cold_failed_set.add(key)
+                    adapters.pop(key, None)
+                    envs.pop(key, None)
+                    prev_cold_state[key] = state
+                    continue
+                if tool == "cbm" and cbm_persistence:
+                    store_bytes = measure_cbm_store_bytes(root, state)
+                    save(state / "cbm-store-size.json", store_bytes)
+                    cold["store_size_bytes"] = store_bytes["total_bytes"]
+                    cold["store_size_detail"] = store_bytes
+                    report.setdefault("store_sizes", {})[prefix] = store_bytes
+                adapters[key], envs[key] = adapter, env
+                prev_cold_state[key] = state
+            cold_executed.append(round_cold_executed)
+
+        if baselines and len({json.dumps(b) for b in baselines.values()}) != 1:
             raise BenchError(f"corpus bytes differ across arm clones: {name}")
         live_orders = [[arm for arm in order if arm in adapters] for order in orders]
         if cold_failed:
@@ -2279,7 +2335,7 @@ def latency_mode(
                 probe.write_bytes(original)
 
         verifications = {}
-        guards = [source_guard(adapters[key].root, baselines[key], out / f"{name}-{key}") for key in adapters]
+        guards = [source_guard(adapters[key].root, baselines[key], adapters[key].state) for key in adapters]
         for guard in guards:
             guard.__enter__()
         executed: list[list[str]] = []
@@ -2330,6 +2386,8 @@ def latency_mode(
 
         report["repositories"].append({
             "name": name,
+            "cold_planned_orders": orders,
+            "cold_executed_orders": cold_executed,
             "planned_orders": live_orders,
             "executed_orders": executed,
             "source_verification": verifications,

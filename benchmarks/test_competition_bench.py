@@ -2090,6 +2090,118 @@ class CbmPersistenceTests(unittest.TestCase):
             self.assertTrue(size_file.exists())
             self.assertEqual(json.loads(size_file.read_text())["total_bytes"], 320)
 
+    def test_latency_mode_runs_counterbalanced_cold_builds_with_isolated_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "demo-repo"
+            repo.mkdir()
+            (repo / "hello.py").write_text("def hello():\n    return 1\n")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, text=True, capture_output=True
+            ).stdout.strip()
+
+            cold_log = root / "cold-log.jsonl"
+            stub_devmap = root / "stub_devmap.py"
+            stub_devmap.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                f"LOG = pathlib.Path({str(cold_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if '--version' in args:\n"
+                "    print('stub-devmap 0.2.5')\n"
+                "elif 'paths' in args:\n"
+                "    r = args[-1]\n"
+                "    print(json.dumps({'root': r, 'db_path': str(pathlib.Path(r).parent / 'devmap.sqlite')}))\n"
+                "elif 'build' in args:\n"
+                "    marker = pathlib.Path(os.environ['XDG_CACHE_HOME']) / 'cold.marker'\n"
+                "    if not marker.exists():\n"
+                "        marker.parent.mkdir(parents=True, exist_ok=True)\n"
+                "        marker.write_text('built')\n"
+                "        with LOG.open('a') as f:\n"
+                "            f.write(json.dumps({'tool': 'devmap', 'cache': os.environ['XDG_CACHE_HOME'], 'had_marker': False}) + '\\n')\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif 'search' in args:\n"
+                "    q = args[args.index('search') + 1]\n"
+                "    p = pathlib.Path('gt_python/m0.py')\n"
+                "    items = [{'file_path': 'gt_python/m0.py', 'symbol_name': q}] if p.exists() and q in p.read_text() else []\n"
+                "    print(json.dumps({'items': items, 'truncated': False, 'resolution': 'Available', 'total': len(items), 'shown': len(items), 'hidden': 0}))\n"
+            )
+            stub_devmap.chmod(stub_devmap.stat().st_mode | stat.S_IEXEC)
+
+            stub_gitnexus = root / "stub_gitnexus.py"
+            stub_gitnexus.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                f"LOG = pathlib.Path({str(cold_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if '--version' in args:\n"
+                "    print('stub-gitnexus 1.6.9')\n"
+                "elif 'analyze' in args:\n"
+                "    marker = pathlib.Path(os.environ['GITNEXUS_HOME']) / 'cold.marker'\n"
+                "    if not marker.exists():\n"
+                "        marker.parent.mkdir(parents=True, exist_ok=True)\n"
+                "        marker.write_text('built')\n"
+                "        with LOG.open('a') as f:\n"
+                "            f.write(json.dumps({'tool': 'gitnexus', 'home': os.environ['GITNEXUS_HOME'], 'had_marker': False}) + '\\n')\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif 'context' in args:\n"
+                "    q = args[args.index('context') + 1]\n"
+                "    p = pathlib.Path('gt_python/m0.py')\n"
+                "    if p.exists() and q in p.read_text():\n"
+                "        print(json.dumps({'status': 'found', 'symbol': {'filePath': 'gt_python/m0.py', 'name': q}}))\n"
+                "    else:\n"
+                "        print(json.dumps({'status': 'not_found'}))\n"
+            )
+            stub_gitnexus.chmod(stub_gitnexus.stat().st_mode | stat.S_IEXEC)
+
+            cfg = {
+                "devmap": str(stub_devmap),
+                "gitnexus": str(stub_gitnexus),
+                "repositories": [{"name": "demo", "path": str(repo), "revision": commit}],
+            }
+            out_dir = root / "out-balanced"
+            out_dir.mkdir()
+            args = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_dir),
+                               "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            latency_mode(args, cfg, out_dir, Recorder(out_dir), load_fn=lambda: (0.4, 0.3, 0.2))
+
+            summary = json.loads((out_dir / "summary.json").read_text())
+            report = json.loads((out_dir / "latency.json").read_text())
+            measurements = [json.loads(line) for line in (out_dir / "measurements.jsonl").read_text().splitlines() if line]
+
+            # Counterbalanced cold order across the 2 rounds
+            self.assertEqual(report["repositories"][0]["cold_executed_orders"], [["devmap", "gitnexus"], ["gitnexus", "devmap"]])
+            self.assertEqual(summary["cells"]["devmap/cold"]["n"], 2)
+            self.assertEqual(summary["cells"]["gitnexus/cold"]["n"], 2)
+            self.assertEqual(sum(1 for m in measurements if m["label"] == "demo-devmap-cold"), 2)
+            self.assertEqual(sum(1 for m in measurements if m["label"] == "demo-gitnexus-cold"), 2)
+
+            # Each cold repeat saw a fresh isolated state dir and ran in counterbalanced order
+            cold_events = [json.loads(line) for line in cold_log.read_text().splitlines() if line]
+            self.assertEqual([e["tool"] for e in cold_events], ["devmap", "gitnexus", "gitnexus", "devmap"])
+            self.assertTrue(all(not e["had_marker"] for e in cold_events))
+            # Final cold-build state preserved at out_dir / demo-<arm>
+            self.assertTrue((out_dir / "demo-devmap" / "cache" / "cold.marker").exists())
+            self.assertTrue((out_dir / "demo-gitnexus" / "gitnexus-home" / "cold.marker").exists())
+            # Earlier non-final cold state directories cleaned up
+            self.assertFalse((out_dir / "demo-devmap-cold-r0").exists())
+            self.assertFalse((out_dir / "demo-gitnexus-cold-r0").exists())
+
+            # Host-load gate also gates cold rounds
+            out_loaded = root / "out-cold-loaded"
+            out_loaded.mkdir()
+            args_loaded = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_loaded),
+                                      "--repeat", "2", "--aa-rounds", "2", "--max-load", "1.0"])
+            latency_mode(args_loaded, cfg, out_loaded, Recorder(out_loaded), load_fn=lambda: (12.0, 10.0, 9.0))
+            summary_loaded = json.loads((out_loaded / "summary.json").read_text())
+            self.assertFalse(summary_loaded["load_gate"]["passed"])
+            self.assertTrue(any(r["phase"] == "cold" for r in summary_loaded["load_gate"]["rejected_rounds"]))
+
 
 if __name__ == "__main__":
     unittest.main()
