@@ -52,10 +52,12 @@ impl Resolver {
     /// so a variant the resolver gives edges to is one liveness exempts.
     ///
     /// Keyed on `(directory, package clause)`, so it never reaches another
-    /// package or the external `package x_test`. Functions only: a method is
-    /// decided by its receiver's type, which a call of the bare name does not
-    /// carry. `from_test` says the caller is a `_test.go` file, which sees the
-    /// package's test declarations; any other caller does not.
+    /// package or the external `package x_test`. Package-level functions and
+    /// values (`const`/`var`) only: a method is decided by its receiver's type,
+    /// which a call of the bare name does not carry, and struct fields are not
+    /// package-level declarations. `from_test` says the caller is a `_test.go`
+    /// file, which sees the package's test declarations; any other caller does
+    /// not.
     ///
     /// One edge per variant, emitted by the dispatch arm at the dispatch tier's
     /// confidence (0.4). The provenance is the edge detail, `via build variants
@@ -74,7 +76,9 @@ impl Resolver {
         let mut declared = GoVariantDeclarations::default();
         let mut candidates: Vec<(String, String)> = Vec::new();
         for (path, qualified, kind) in hits {
-            if *kind != SymbolKind::Function || (!from_test && path.ends_with("_test.go")) {
+            if !matches!(kind, SymbolKind::Function | SymbolKind::Variable)
+                || (!from_test && path.ends_with("_test.go"))
+            {
                 continue;
             }
             declared.declare(path, self.go_constrained_files.contains(path));

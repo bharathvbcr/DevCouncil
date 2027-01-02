@@ -411,3 +411,120 @@ fn an_exemption_in_one_file_does_not_exempt_a_namesake_in_another() {
         "and the published one must not be: {members:?}"
     );
 }
+
+/// A build-variant `const` referenced from a shared package file is exempt in
+/// both single-symbol liveness and cluster passes (never confident dead).
+#[test]
+fn build_variant_const_referenced_from_shared_file_is_exempt() {
+    let files = &[
+        (
+            "safefile/platform_unix.go",
+            "//go:build unix\n\npackage safefile\n\nconst noFollowFlags = 1\n",
+        ),
+        (
+            "safefile/platform_windows.go",
+            "//go:build windows\n\npackage safefile\n\nconst noFollowFlags = 0\n",
+        ),
+        (
+            "safefile/safefile.go",
+            "package safefile\n\nfunc Open(flag int) int { return flag | noFollowFlags }\n",
+        ),
+    ];
+    let (extractions, resolution) = resolve(files);
+    let reports = analyze_liveness(&extractions, &resolution);
+    for file in ["safefile/platform_unix.go", "safefile/platform_windows.go"] {
+        let found = reports
+            .iter()
+            .find(|r| r.file_path == file && r.symbol_name == "noFollowFlags")
+            .unwrap_or_else(|| panic!("{file}::noFollowFlags must appear as exempt: {reports:?}"));
+        assert!(
+            found.is_exempt,
+            "{file}::noFollowFlags is referenced from safefile.go and must be exempt: {found:?}"
+        );
+        assert_eq!(
+            found.exemption_reason.as_deref(),
+            Some(devmap_analyze::GO_BUILD_VARIANT_REASON),
+            "expected GO_BUILD_VARIANT_REASON: {found:?}"
+        );
+    }
+}
+
+/// A build-variant function called from a sibling build-constrained file on the
+/// same-file rung (like `getState` in `raw_unix.go` vs fallback `raw_other.go`)
+/// exempts the other platform's variant in both passes.
+#[test]
+fn build_variant_function_called_on_same_file_rung_exempts_sibling_in_both_passes() {
+    let isolated = &[
+        (
+            "term/raw_unix.go",
+            "//go:build unix\n\npackage term\n\nfunc getState() int { return 1 }\n\nfunc MakeRaw() int { return getState() }\n",
+        ),
+        (
+            "term/raw_other.go",
+            "//go:build !unix\n\npackage term\n\nfunc getState() int { return 0 }\n\nfunc MakeRaw() int { return 0 }\n",
+        ),
+    ];
+    let (extractions, resolution) = resolve(isolated);
+    let reports = analyze_liveness(&extractions, &resolution);
+    let fallback = reports
+        .iter()
+        .find(|r| r.file_path == "term/raw_other.go" && r.symbol_name == "getState")
+        .unwrap_or_else(|| panic!("raw_other.go::getState must appear as exempt: {reports:?}"));
+    assert!(
+        fallback.is_exempt,
+        "raw_other.go::getState has a live sibling in raw_unix.go and must be exempt: {fallback:?}"
+    );
+    assert_eq!(
+        fallback.exemption_reason.as_deref(),
+        Some(devmap_analyze::GO_BUILD_VARIANT_REASON),
+        "expected GO_BUILD_VARIANT_REASON: {fallback:?}"
+    );
+
+    let recursive = &[
+        (
+            "term/raw_unix.go",
+            "//go:build unix\n\npackage term\n\nfunc getState() int { return 1 }\n\nfunc MakeRaw() int { return getState() }\n",
+        ),
+        (
+            "term/raw_other.go",
+            "//go:build !unix\n\npackage term\n\nfunc getState() int { return helper() }\n\nfunc helper() int { return getState() }\n\nfunc MakeRaw() int { return 0 }\n",
+        ),
+    ];
+    let cluster_scan = scan(recursive);
+    let members = clustered(&cluster_scan);
+    assert!(
+        !members.contains("term/raw_other.go::getState"),
+        "exempt sibling build variant must not be reported as a dead cluster: {cluster_scan:?}"
+    );
+}
+
+/// Negative test: an unreferenced build-variant set (both `const` and `func`)
+/// must still be reported as confident dead.
+#[test]
+fn unreferenced_build_variant_set_still_reports_as_confident_dead() {
+    let files = &[
+        (
+            "pkg/plat_unix.go",
+            "//go:build unix\n\npackage pkg\n\nconst unusedFlag = 1\n\nfunc unusedHelper() int { return 1 }\n",
+        ),
+        (
+            "pkg/plat_other.go",
+            "//go:build !unix\n\npackage pkg\n\nconst unusedFlag = 0\n\nfunc unusedHelper() int { return 0 }\n",
+        ),
+        ("pkg/shared.go", "package pkg\n\nfunc Entry() int { return 42 }\n"),
+    ];
+    let (extractions, resolution) = resolve(files);
+    let reports = analyze_liveness(&extractions, &resolution);
+    for file in ["pkg/plat_unix.go", "pkg/plat_other.go"] {
+        for sym in ["unusedFlag", "unusedHelper"] {
+            let found = reports
+                .iter()
+                .find(|r| r.file_path == file && r.symbol_name == sym)
+                .unwrap_or_else(|| panic!("{file}::{sym} must be reported dead: {reports:?}"));
+            assert!(
+                !found.is_exempt && found.confidence > 0.5,
+                "unreferenced build variant {file}::{sym} must stay confident dead: {found:?}"
+            );
+        }
+    }
+}
