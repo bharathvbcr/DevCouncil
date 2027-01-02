@@ -413,6 +413,108 @@ func TestResolveWorkbenchDBStateDirEnvOverride(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects nonexistent child under symlinked DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := t.TempDir()
+		linkDir := filepath.Join(t.TempDir(), "state-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, filepath.Join(linkDir, "nonexistent-sub"))
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected nonexistent child under symlinked DEVCOUNCIL_STATE_DIR to be rejected")
+		}
+	})
+
+	t.Run("rejects nested nonexistent child under symlinked DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := t.TempDir()
+		linkDir := filepath.Join(t.TempDir(), "state-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, filepath.Join(linkDir, "a", "b"))
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected nested nonexistent child under symlinked DEVCOUNCIL_STATE_DIR to be rejected")
+		}
+	})
+
+	t.Run("rejects nonexistent child under existing dir inside symlinked ancestor", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := t.TempDir()
+		existingSub := filepath.Join(realDir, "existing")
+		if err := os.Mkdir(existingSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "state-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, filepath.Join(linkDir, "existing", "nonexistent-sub"))
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected nonexistent child under existing dir inside symlinked ancestor to be rejected")
+		}
+	})
+
+	t.Run("rejects existing dir inside symlinked ancestor", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := t.TempDir()
+		existingSub := filepath.Join(realDir, "existing")
+		if err := os.Mkdir(existingSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "state-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, filepath.Join(linkDir, "existing"))
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected existing dir inside symlinked ancestor to be rejected")
+		}
+	})
+
+	t.Run("rejects DEVCOUNCIL_STATE_DIR under regular file ancestor", func(t *testing.T) {
+		root := t.TempDir()
+		filePath := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, filepath.Join(filePath, "nonexistent-sub"))
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected DEVCOUNCIL_STATE_DIR under regular file ancestor to be rejected")
+		}
+	})
+
+	t.Run("accepts nonexistent child under real DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := t.TempDir()
+		stateDir := filepath.Join(realDir, "nonexistent-sub")
+		t.Setenv(WorkbenchStateDirEnv, stateDir)
+		loc, err := ResolveWorkbenchDB(root)
+		if err != nil {
+			t.Fatalf("expected nonexistent child under real dir to succeed, got: %v", err)
+		}
+		if loc.Origin != OriginEnv {
+			t.Fatalf("origin = %q, want %q", loc.Origin, OriginEnv)
+		}
+		if err := lexicallyInside(stateDir, loc.Path); err != nil {
+			t.Fatalf("expected path inside %q, got %q: %v", stateDir, loc.Path, err)
+		}
+	})
+
+	t.Run("rejects DEVCOUNCIL_STATE_DIR exceeding ancestor walk depth limit", func(t *testing.T) {
+		root := t.TempDir()
+		parts := make([]string, 0, 260)
+		parts = append(parts, t.TempDir())
+		for i := 0; i < 258; i++ {
+			parts = append(parts, "d")
+		}
+		t.Setenv(WorkbenchStateDirEnv, filepath.Join(parts...))
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected overly deep nonexistent DEVCOUNCIL_STATE_DIR to be rejected")
+		}
+	})
+
 	t.Run("rejects symlinked per-repo parent directory inside DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
 		root := t.TempDir()
 		stateDir := t.TempDir()
