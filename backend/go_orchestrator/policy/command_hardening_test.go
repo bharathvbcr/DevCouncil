@@ -686,3 +686,64 @@ func TestStructuredGitPushAndResetSafety(t *testing.T) {
 		})
 	}
 }
+
+func TestGitResetAbbreviatedHardFlagIsDenied(t *testing.T) {
+	strictGate := CommandGate{HardRules: true}
+	strictTask := &dc.Task{ID: "TASK-STRICT", AllowedCommands: []string{"git status"}}
+
+	devGate := CommandGate{
+		GlobalAllowedCommands: []string{"git *"},
+		HardRules:             true,
+	}
+	devTask := &dc.Task{ID: "TASK-DEV", AllowedCommands: []string{"git *"}}
+
+	denied := []struct {
+		name string
+		cmd  string
+	}{
+		{"reset_har_main", `git reset --har main`},
+		{"reset_ha_origin_main", `git reset --ha origin/main`},
+		{"reset_h_master", `git reset --h master`},
+	}
+
+	for _, tc := range denied {
+		t.Run("deny/"+tc.name, func(t *testing.T) {
+			for _, posture := range []struct {
+				name string
+				eval func(string) Decision
+			}{
+				{"git_safety", GitSafety},
+				{"strict", func(c string) Decision { return strictGate.EvaluateCommand(c, strictTask) }},
+				{"dev", func(c string) Decision { return devGate.EvaluateCommand(c, devTask) }},
+			} {
+				d := posture.eval(tc.cmd)
+				if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandProtectedReset || d.Overridable() {
+					t.Errorf("[%s] %q = %v/%s/%s (overridable=%v, reason=%q), want Hard Deny/%s",
+						posture.name, tc.cmd, d.Action, d.Severity, d.Rule, d.Overridable(), d.Reason, RuleCommandProtectedReset)
+				}
+			}
+		})
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"reset_soft_main", `git reset --soft main`},
+		{"reset_help", `git reset --help`},
+		{"reset_help_main", `git reset --help main`},
+		{"reset_short_h_main", `git reset -h main`},
+		{"reset_h_feature", `git reset --h feature`},
+	}
+
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			if d := GitSafety(tc.cmd); d.Action != Allow {
+				t.Errorf("GitSafety(%q) = %v/%s (%s), want Allow", tc.cmd, d.Action, d.Rule, d.Reason)
+			}
+			if d := devGate.EvaluateCommand(tc.cmd, devTask); d.Action != Allow {
+				t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Allow", tc.cmd, d.Action, d.Rule, d.Reason)
+			}
+		})
+	}
+}

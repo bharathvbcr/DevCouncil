@@ -210,7 +210,7 @@ func gitResetArgsProtectedHard(args []shellWord) bool {
 			}
 			if strings.HasPrefix(tok, "--") && len(tok) > 2 {
 				name, _, hasEq := strings.Cut(strings.ToLower(tok), "=")
-				if name == "--hard" {
+				if isGitResetHardLongFlag(name) {
 					hard = true
 				} else if !hasEq && name == "--pathspec-from-file" {
 					i = skipNextNonRedirect(args, i+1)
@@ -236,6 +236,13 @@ func gitResetArgsProtectedHard(args []shellWord) bool {
 		}
 	}
 	return false
+}
+
+// isGitResetHardLongFlag reports whether name is `--hard` or an unambiguous
+// git long-option prefix (`--h`, `--ha`, `--har`). No other `git reset` option
+// starts with `--h` (and `--help` is not a prefix of `--hard`).
+func isGitResetHardLongFlag(name string) bool {
+	return len(name) >= len("--h") && strings.HasPrefix("--hard", name)
 }
 
 // isProtectedBranchRef reports whether ref resolves to `main` or `master`
