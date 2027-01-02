@@ -381,3 +381,29 @@ func TestGitCommandGuardsReachSubmoduleGits(t *testing.T) {
 		t.Fatalf("the submodule's fsmonitor ran under the guards: %s", ran)
 	}
 }
+
+func TestIsFilterFreeCatFile(t *testing.T) {
+	cases := []struct {
+		name    string
+		sub     string
+		subArgs []string
+		want    bool
+	}{
+		{"batch-check is filter-free", "cat-file", []string{"--batch-check"}, true},
+		{"batch is filter-free", "cat-file", []string{"--batch"}, true},
+		{"pretty print is filter-free", "cat-file", []string{"-p", "HEAD:a.go"}, true},
+		{"size is filter-free", "cat-file", []string{"-s", "HEAD:a.go"}, true},
+		{"after double-dash is ignored", "cat-file", []string{"-p", "--", "--filters"}, true},
+		{"filters flag requires config probe", "cat-file", []string{"--filters", "HEAD:a.go"}, false},
+		{"filters equals flag requires config probe", "cat-file", []string{"--filters=1", "--batch"}, false},
+		{"textconv flag requires config probe", "cat-file", []string{"--textconv", "HEAD:a.go"}, false},
+		{"textconv equals flag requires config probe", "cat-file", []string{"--textconv=1", "--batch"}, false},
+		{"diff is not filter-free", "diff", []string{"--name-status"}, false},
+		{"rev-parse is filter-free", "rev-parse", []string{"HEAD"}, true},
+	}
+	for _, c := range cases {
+		if got := isFilterFree(c.sub, c.subArgs); got != c.want {
+			t.Errorf("%s: isFilterFree(%q, %q) = %v, want %v", c.name, c.sub, c.subArgs, got, c.want)
+		}
+	}
+}

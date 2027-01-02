@@ -214,8 +214,10 @@ where
         .into_iter()
         .map(|a| a.as_ref().to_os_string())
         .collect();
-    let subcommand = args.get(subcommand_index(&args)).and_then(|s| s.to_str());
-    let filter_free = subcommand.is_some_and(|s| FILTER_FREE.contains(&s));
+    let sub_idx = subcommand_index(&args);
+    let subcommand = args.get(sub_idx).and_then(|s| s.to_str());
+    let sub_args = args.get(sub_idx.saturating_add(1)..).unwrap_or(&[]);
+    let filter_free = is_filter_free(subcommand, sub_args);
     // Decision D9 in ft-ff2153d9: a git that does not honour
     // GIT_NO_LAZY_FETCH may read an ordinary clone, and refuses a partial
     // clone's read. The version is asked only when it decides something: a
@@ -891,6 +893,31 @@ fn subcommand_index(args: &[std::ffi::OsString]) -> usize {
 /// filter read until someone shows it cannot need one. The Go host's
 /// `proc.filterFree` is the same list.
 const FILTER_FREE: &[&str] = &["rev-parse", "rev-list", "log"];
+
+/// Whether `subcommand` with `sub_args` cannot invoke a repository filter or
+/// textconv driver. `cat-file` reads raw git objects unless `--filters` or
+/// `--textconv` is passed. Mirrored by `proc.isFilterFree` in the Go host.
+fn is_filter_free(subcommand: Option<&str>, sub_args: &[std::ffi::OsString]) -> bool {
+    let Some(sub) = subcommand else {
+        return false;
+    };
+    if FILTER_FREE.contains(&sub) {
+        return true;
+    }
+    if sub == "cat-file" {
+        return !sub_args
+            .iter()
+            .take_while(|a| a.as_os_str() != "--")
+            .any(|a| {
+                let bytes = a.as_encoded_bytes();
+                bytes == b"--filters"
+                    || bytes.starts_with(b"--filters=")
+                    || bytes == b"--textconv"
+                    || bytes.starts_with(b"--textconv=")
+            });
+    }
+    false
+}
 
 /// The config listing read before a git read is bounded; one that does not
 /// fit is refused, because a truncated listing could omit a driver.
@@ -4141,5 +4168,38 @@ mod tests {
         assert!(symlink_entry.symlink_metadata().is_ok());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cat_file_is_filter_free_only_without_filters_or_textconv() {
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+        assert!(is_filter_free(Some("cat-file"), &os(&["--batch-check"])));
+        assert!(is_filter_free(Some("cat-file"), &os(&["--batch"])));
+        assert!(is_filter_free(Some("cat-file"), &os(&["-p", "HEAD:a.rs"])));
+        assert!(is_filter_free(Some("cat-file"), &os(&["-s", "HEAD:a.rs"])));
+        assert!(is_filter_free(
+            Some("cat-file"),
+            &os(&["-p", "--", "--filters"])
+        ));
+        assert!(!is_filter_free(
+            Some("cat-file"),
+            &os(&["--filters", "HEAD:a.rs"])
+        ));
+        assert!(!is_filter_free(
+            Some("cat-file"),
+            &os(&["--filters=1", "--batch"])
+        ));
+        assert!(!is_filter_free(
+            Some("cat-file"),
+            &os(&["--textconv", "HEAD:a.rs"])
+        ));
+        assert!(!is_filter_free(
+            Some("cat-file"),
+            &os(&["--textconv=1", "--batch"])
+        ));
+        assert!(!is_filter_free(Some("diff"), &os(&["--name-status"])));
+        assert!(is_filter_free(Some("rev-parse"), &os(&["HEAD"])));
     }
 }
