@@ -79,23 +79,40 @@ var (
 	prURLPattern = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)$`)
 	})
+	prReviewsAPIPattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls/([0-9]+)/reviews$`)
+	})
+	apiHostnamePattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$`)
+	})
+	allowedReviewAPIHeaders = map[string]string{
+		"Accept: application/vnd.github+json": "header:accept",
+		"X-GitHub-Api-Version: 2022-11-28":    "header:api-version",
+	}
 )
 
 // parseApprovalCommand reads the one command a ticket may authorize.
 //
 // It is not ParseRemotePrMutation. That one decides what to block, so it finds
 // a mutation anywhere in a line and may read too much. This one decides what to
-// let through, so it has to account for every word: one plain `gh pr <verb>`,
-// with the repository named in the command, and nothing it does not know.
-// `gh api` is refused, because what a call does can be in a body or a field that
-// no plan shows.
+// let through, so it has to account for every word: one plain `gh pr <verb>`
+// naming its repository, or the strictly scoped `gh api --method POST` PR
+// review creation call (`repos/{owner}/{repo}/pulls/{number}/reviews` with
+// `--input -`), and nothing it does not know. All other `gh api` paths,
+// methods, and flags are refused.
 func parseApprovalCommand(command string) (approvalCommand, error) {
 	words, err := plainWords(command)
 	if err != nil {
 		return approvalCommand{}, err
 	}
-	if len(words) < 3 || (words[0] != "gh" && words[0] != "gh.exe") || words[1] != "pr" {
-		return approvalCommand{}, errors.New("an approval ticket covers only a plain `gh pr <command>`")
+	if len(words) < 3 || (words[0] != "gh" && words[0] != "gh.exe") {
+		return approvalCommand{}, errors.New("an approval ticket covers only a plain `gh pr <command>` or scoped PR review `gh api` call")
+	}
+	if words[1] == "api" {
+		return parseApprovalAPICommand(words)
+	}
+	if words[1] != "pr" {
+		return approvalCommand{}, errors.New("an approval ticket covers only a plain `gh pr <command>` or scoped PR review `gh api` call")
 	}
 	verb := words[2]
 	flags, ok := ticketFlags[verb]
@@ -178,6 +195,100 @@ func parseApprovalCommand(command string) (approvalCommand, error) {
 		return approvalCommand{}, errors.New("the command must name its repository with --repo owner/repo; without it, gh picks one from its environment")
 	}
 	return cmd, nil
+}
+
+// parseApprovalAPICommand parses the only `gh api` invocation an approval
+// ticket may cover: a POST to `repos/{owner}/{repo}/pulls/{number}/reviews`
+// with `--input -`, optional fixed GitHub REST headers, and optional
+// `--hostname`. Every other endpoint, HTTP method, header, or flag is refused.
+func parseApprovalAPICommand(words []string) (approvalCommand, error) {
+	var (
+		endpoint  string
+		hasMethod bool
+		hasInput  bool
+		seen      = map[string]bool{}
+	)
+	for i := 2; i < len(words); i++ {
+		word := words[i]
+		if !strings.HasPrefix(word, "-") {
+			if endpoint != "" || word == "" {
+				return approvalCommand{}, fmt.Errorf("unexpected argument %q", word)
+			}
+			endpoint = word
+			continue
+		}
+		name, value, hasValue := word, "", false
+		if strings.HasPrefix(word, "--") {
+			name, value, hasValue = strings.Cut(word, "=")
+		}
+		switch name {
+		case "--method", "--input", "-H", "--header", "--hostname":
+		default:
+			return approvalCommand{}, fmt.Errorf("%q is not covered by an approval ticket for `gh api`", word)
+		}
+		if !hasValue {
+			i++
+			if i >= len(words) {
+				return approvalCommand{}, fmt.Errorf("%s needs a value", name)
+			}
+			value = words[i]
+		}
+
+		var key string
+		switch name {
+		case "--method":
+			key = "method"
+			if value != "POST" {
+				return approvalCommand{}, fmt.Errorf("`gh api` approval ticket only allows --method POST, got %q", value)
+			}
+			hasMethod = true
+		case "--input":
+			key = "input"
+			if value != "-" {
+				return approvalCommand{}, fmt.Errorf("`gh api` approval ticket only allows --input -, got %q", value)
+			}
+			hasInput = true
+		case "-H", "--header":
+			headerKey, ok := allowedReviewAPIHeaders[value]
+			if !ok {
+				return approvalCommand{}, fmt.Errorf("header %q is not covered by an approval ticket for `gh api`", value)
+			}
+			key = headerKey
+		case "--hostname":
+			key = "hostname"
+			if !apiHostnamePattern().MatchString(value) {
+				return approvalCommand{}, fmt.Errorf("--hostname %q is not a valid host name", value)
+			}
+		}
+		if seen[key] {
+			return approvalCommand{}, fmt.Errorf("%s is given more than once", name)
+		}
+		seen[key] = true
+	}
+
+	if !hasMethod {
+		return approvalCommand{}, errors.New("`gh api` approval ticket requires --method POST")
+	}
+	if !hasInput {
+		return approvalCommand{}, errors.New("`gh api` approval ticket requires --input -")
+	}
+	m := prReviewsAPIPattern().FindStringSubmatch(endpoint)
+	if m == nil {
+		return approvalCommand{}, fmt.Errorf("endpoint %q is not covered by an approval ticket for `gh api`", endpoint)
+	}
+	owner, repoName, _ := strings.Cut(m[1], "/")
+	if owner == "." || owner == ".." || repoName == "." || repoName == ".." {
+		return approvalCommand{}, fmt.Errorf("endpoint %q has an invalid repository slug", endpoint)
+	}
+	n, err := strconv.ParseUint(m[2], 10, 64)
+	if err != nil || n == 0 {
+		return approvalCommand{}, errors.New("the command must name a concrete PR number")
+	}
+	return approvalCommand{
+		action: "api_mutation",
+		number: n,
+		repo:   m[1],
+	}, nil
 }
 
 // setTarget reads the pull request: a number, or its github.com URL, which also

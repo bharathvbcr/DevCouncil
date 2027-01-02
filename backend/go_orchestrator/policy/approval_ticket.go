@@ -29,7 +29,7 @@ const DefaultClockSkew = 30 * time.Second
 // BulkPlanItem is one pinned PR mutation inside an approval ticket or BulkPlan.
 type BulkPlanItem struct {
 	Number  uint64 `json:"number"`
-	Action  string `json:"action"` // "create" | "review" | "ready" | "merge" | "close" | "reopen"
+	Action  string `json:"action"` // "create" | "review" | "api_mutation" | "ready" | "merge" | "close" | "reopen"
 	HeadOID string `json:"head_oid"`
 	// Method says how, and is signed: "merge" (the default), "squash" or "rebase"
 	// for merge; "approve", "comment" or "request-changes" for review; "undo" for
@@ -83,7 +83,7 @@ func planMethod(item BulkPlanItem) (string, error) {
 	case "close":
 		// v1 has always ignored a method here, so a signed plan may carry one.
 		return "", nil
-	case "create", "reopen":
+	case "create", "reopen", "api_mutation":
 		allowed = []string{""}
 	default:
 		return "", fmt.Errorf("unsupported action %q", item.Action)
@@ -126,7 +126,11 @@ func ComputePlanDigest(repo string, items []BulkPlanItem) (string, error) {
 			if item.Number == 0 {
 				return "", fmt.Errorf("approval plan item %d has invalid PR number 0", i)
 			}
-			if !isHexOID(headOID) {
+			if action == "api_mutation" {
+				if headOID != "" && !isHexOID(headOID) {
+					return "", fmt.Errorf("approval plan item %d (#%d) has invalid head_oid %q", i, item.Number, item.HeadOID)
+				}
+			} else if !isHexOID(headOID) {
 				return "", fmt.Errorf("approval plan item %d (#%d) has invalid head_oid %q", i, item.Number, item.HeadOID)
 			}
 		}
@@ -407,11 +411,11 @@ func (v *TicketVerifier) VerifyTicket(ticket *ApprovalTicket) error {
 // exactly what one item of the signed plan says, and consumes that item. Each
 // item of a plan can be used once.
 //
-// The command must be one plain `gh pr` command that names its repository (see
-// parseApprovalCommand). A merge must pin the signed head with
-// --match-head-commit. gh has no such flag for the other actions, so for those
-// headOIDHint should be the pull request's current head; if it is empty, the
-// signed head is not compared.
+// The command must be one plain `gh pr` command that names its repository or
+// the strictly scoped `gh api` PR review call (see parseApprovalCommand). A
+// merge must pin the signed head with --match-head-commit. gh has no such flag
+// for the other actions, so for those headOIDHint should be the pull request's
+// current head; if it is empty, the signed head is not compared.
 func (v *TicketVerifier) VerifyAndConsumeForCommand(ticket *ApprovalTicket, command string, headOIDHint string) error {
 	if err := v.VerifyTicket(ticket); err != nil {
 		return err
