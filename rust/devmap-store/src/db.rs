@@ -2847,6 +2847,16 @@ impl StoredFile {
     }
 }
 
+/// Lightweight file and symbol summaries produced by a staged cold/full build
+/// so `save_generation_*` does not need to re-read `file_rows`, `file_payloads`,
+/// or `payload_nodes` from SQLite when `extractions` is empty.
+#[derive(Debug, Clone, Default)]
+pub struct StagedBuildSummaries {
+    pub live_files: Vec<crate::summary_snapshot::SummaryFileInput>,
+    pub live_symbol_names: std::collections::BTreeSet<String>,
+    pub parse_failed: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerationWriteOpts {
     /// Files whose rows must be rewritten (differential path). Empty = full rewrite of inputs.
@@ -2929,11 +2939,20 @@ pub struct GenerationWriteOpts {
     pub architecture: Option<crate::architecture::StoredArchitecture>,
     /// Optional precomputed graph intelligence (god nodes, circular imports,
     /// and per-file coupling) supplied by a warm daemon's incremental analysis
-    /// pass. When `None`, `save_generation_tx` computes it from scratch.
+    /// pass or precomputed on Rayon before acquiring the SQLite write lock.
+    /// When `None`, `save_generation_tx` computes it from scratch.
     pub precomputed_intel: Option<devmap_analyze::PrecomputedGraphIntel>,
     /// Optional SQLite delta reuse metadata persisted atomically alongside the
     /// committed generation (`delta_resolution_meta` + `delta_file_state`).
     pub delta_state: Option<DeltaGenerationPersist>,
+    /// Optional lightweight summaries from a staged cold/full build (`extractions`
+    /// empty, files already staged in SQLite) to avoid re-scanning `file_rows`,
+    /// `file_payloads`, and `payload_nodes` inside the write transaction.
+    pub staged_summaries: Option<StagedBuildSummaries>,
+    /// Optional precomputed `(subsystem_cycles, boundary_violations, cross_subsystem_edges)`
+    /// for `build_history`, computed ahead of the SQLite write lock so
+    /// `save_generation_tx` does not re-scan all edges via `analyze_architecture_with_context_view`.
+    pub precomputed_arch_history: Option<(i64, i64, i64)>,
 }
 
 /// Optional temporary sidecar handles passed alongside [`GenerationWriteOpts`]
@@ -2994,6 +3013,29 @@ pub struct PersistFastPathStats {
     /// `GenerationSidecars::streamed_delta_file_state`.
     #[serde(default)]
     pub streamed_delta_file_state: bool,
+    /// `idx_ledger_texts_key` was dropped before empty-table cold inserts into
+    /// `ledger_texts` and rebuilt once afterward (Schema 50).
+    #[serde(default)]
+    pub ledger_texts_key_index_deferred: bool,
+    /// `edge_facts` secondary indexes (`V47_EDGE_INDEXES`) were dropped before
+    /// empty-table cold inserts and rebuilt once afterward.
+    #[serde(default)]
+    pub edge_facts_indexes_deferred: bool,
+    /// Both `ledger_rows` and `attribution_chunks`/`generation_summary_snapshots`
+    /// were populated in a single pass over `streamed_unresolved`.
+    #[serde(default)]
+    pub unresolved_stream_fused: bool,
+    /// Number of fallback SQL lookups against `paths` performed by `intern_ledger_texts`.
+    #[serde(default)]
+    pub ledger_texts_path_sql_lookups: usize,
+    /// `opts.precomputed_intel` was supplied by the caller instead of computed
+    /// inside the SQLite write transaction.
+    #[serde(default)]
+    pub precomputed_intel_supplied: bool,
+    /// `delta_file_state.edges_blob` was serialized from borrowed `EdgeRef<'_>`
+    /// slices without cloning `Vec<ResolvedEdge>`.
+    #[serde(default)]
+    pub delta_edges_zero_copy: bool,
 }
 
 /// What one generation write spent, charged to the relation that spent it.

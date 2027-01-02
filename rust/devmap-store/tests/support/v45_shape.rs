@@ -74,6 +74,55 @@ BEGIN
 END;
 ";
 
+macro_rules! v50_to_v49 {
+    () => {
+        "
+        PRAGMA foreign_keys = OFF;
+        DROP VIEW IF EXISTS generation_unresolved;
+        DROP VIEW IF EXISTS unresolved_texts;
+        DROP INDEX IF EXISTS idx_ledger_texts_key;
+        CREATE TABLE ledger_texts_v49 (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            shape_id  INTEGER NOT NULL REFERENCES ledger_text_shapes(id),
+            symbol_id INTEGER NOT NULL,
+            file_id   INTEGER NOT NULL,
+            UNIQUE (symbol_id, file_id, shape_id)
+        );
+        INSERT INTO ledger_texts_v49 (id, shape_id, symbol_id, file_id)
+        SELECT id, shape_id, symbol_id, file_id
+          FROM ledger_texts
+         ORDER BY id;
+        DROP TABLE ledger_texts;
+        ALTER TABLE ledger_texts_v49 RENAME TO ledger_texts;
+        CREATE VIEW unresolved_texts AS
+        SELECT t.id AS id,
+               CASE WHEN t.symbol_id = 0 THEN h.head
+                    ELSE h.head || (SELECT s.text FROM symbol_texts s WHERE s.id = t.symbol_id)
+                         || h.mid || (SELECT p.path FROM paths p WHERE p.id = t.file_id) || h.tail
+               END AS text
+          FROM ledger_texts t
+          LEFT JOIN ledger_text_shapes h ON h.id = t.shape_id;
+        CREATE VIEW generation_unresolved AS
+        SELECT g.id             AS generation_id,
+               u.unresolved_id  AS ordinal,
+               p.path           AS source_file,
+               u.source_symbol  AS source_symbol,
+               u.callee_name    AS callee_name,
+               r.text           AS reason,
+               c.text           AS classification,
+               u.receiver       AS receiver
+          FROM unresolved_rows u
+          JOIN generations g
+            ON g.id >= u.valid_from
+           AND (u.valid_to IS NULL OR g.id < u.valid_to)
+          JOIN paths p            ON p.id = u.source_file_id
+          JOIN unresolved_texts r ON r.id = u.reason_id
+          JOIN unresolved_texts c ON c.id = u.classification_id;
+        PRAGMA user_version = 49;
+"
+    };
+}
+
 macro_rules! v49_to_v48 {
     () => {
         "
@@ -306,6 +355,11 @@ PRAGMA user_version = 45;
     };
 }
 
+/// Undo `Store::migrate_to_v50`: restore `ledger_texts`'s `AUTOINCREMENT`
+/// primary key and inline `UNIQUE` constraint and drop `idx_ledger_texts_key`.
+#[allow(dead_code)]
+pub const REDUCE_V50_TO_V49: &str = v50_to_v49!();
+
 /// Undo `Store::migrate_to_v49`: materialise `generation_god_nodes` back into
 /// the v48 table and indexes, drop `god_node_reports` and `god_node_lists`, and
 /// drop `payload_nodes.is_test_scoped`.
@@ -325,4 +379,4 @@ pub const REDUCE_V47_TO_V45: &str = v47_to_v45!();
 
 /// All of the above, for a store at the current schema.
 #[allow(dead_code)]
-pub const REDUCE_TO_V45: &str = concat!(v49_to_v48!(), v48_to_v47!(), v47_to_v45!());
+pub const REDUCE_TO_V45: &str = concat!(v50_to_v49!(), v49_to_v48!(), v48_to_v47!(), v47_to_v45!());

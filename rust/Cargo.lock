@@ -464,6 +464,7 @@ dependencies = [
  "dc-glob",
  "devmap-extract",
  "devmap-resolve",
+ "rayon",
  "serde",
  "serde_json",
  "toml",

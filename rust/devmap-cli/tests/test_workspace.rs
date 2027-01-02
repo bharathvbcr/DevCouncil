@@ -51,6 +51,7 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
                 verify_every_row: false,
                 precomputed_intel: None,
                 delta_state: None,
+                ..Default::default()
             },
         )
         .unwrap();

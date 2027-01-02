@@ -311,8 +311,33 @@ pub struct PrecomputedGraphIntel {
     pub file_coupling: Vec<FileCouplingRecord>,
 }
 
-/// Compute all static graph-intelligence tables for a generation in one pass.
+/// Compute all static graph-intelligence tables for a generation in parallel
+/// using `rayon::join`.
 pub fn compute_precomputed_intel(
+    edges: &[ResolvedEdge],
+    known_files: &BTreeSet<&str>,
+    symbol_sizes: &[SymbolSizeRecord],
+) -> PrecomputedGraphIntel {
+    let (god_nodes, (circular_imports, file_coupling)) = rayon::join(
+        || compute_god_nodes(edges, symbol_sizes),
+        || {
+            rayon::join(
+                || compute_import_cycles(edges),
+                || compute_file_coupling(edges, known_files, symbol_sizes),
+            )
+        },
+    );
+    PrecomputedGraphIntel {
+        god_nodes,
+        circular_imports,
+        file_coupling,
+    }
+}
+
+/// Serial variant of [`compute_precomputed_intel`] for callers holding a
+/// non-reentrant lock (e.g. a SQLite connection mutex) that must not enter
+/// Rayon work-stealing.
+pub fn compute_precomputed_intel_serial(
     edges: &[ResolvedEdge],
     known_files: &BTreeSet<&str>,
     symbol_sizes: &[SymbolSizeRecord],
@@ -328,7 +353,34 @@ pub fn compute_precomputed_intel(
 }
 
 /// [`compute_precomputed_intel`] generalized over any [`devmap_resolve::interned::ResolutionView`].
-pub fn compute_precomputed_intel_view<R: devmap_resolve::interned::ResolutionView>(
+///
+/// Runs the god-node, import-cycle, and file-coupling passes in parallel via
+/// `rayon::join` with hash-based aggregation and deterministic final ordering.
+pub fn compute_precomputed_intel_view<R: devmap_resolve::interned::ResolutionView + Sync>(
+    resolution: &R,
+    known_files: &BTreeSet<&str>,
+    symbol_sizes: &[SymbolSizeRecord],
+) -> PrecomputedGraphIntel {
+    let (god_nodes, (circular_imports, file_coupling)) = rayon::join(
+        || compute_god_nodes_iter(resolution.edges_iter(), symbol_sizes),
+        || {
+            rayon::join(
+                || compute_import_cycles_iter(resolution.edges_iter()),
+                || compute_file_coupling_iter(resolution.edges_iter(), known_files, symbol_sizes),
+            )
+        },
+    );
+    PrecomputedGraphIntel {
+        god_nodes,
+        circular_imports,
+        file_coupling,
+    }
+}
+
+/// Serial variant of [`compute_precomputed_intel_view`] for callers holding a
+/// non-reentrant lock (e.g. a SQLite connection mutex) that must not enter
+/// Rayon work-stealing.
+pub fn compute_precomputed_intel_view_serial<R: devmap_resolve::interned::ResolutionView>(
     resolution: &R,
     known_files: &BTreeSet<&str>,
     symbol_sizes: &[SymbolSizeRecord],
@@ -431,9 +483,13 @@ fn compute_god_nodes_iter<'a>(
     edges: impl Iterator<Item = devmap_resolve::interned::EdgeRef<'a>>,
     symbol_sizes: &[SymbolSizeRecord],
 ) -> Vec<GodNode> {
+    use std::collections::{HashMap, HashSet};
     // Deduplicate `(source_symbol, target_symbol)` pairs so repeated calls
     // or paired import+call edges between the same two symbols count once.
-    let mut pairs: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
+    // HashSet during aggregation (freed immediately after tallying); final
+    // output is explicitly sorted by `(degree DESC, id ASC)` so bytes are
+    // deterministic (R4).
+    let mut pairs: HashSet<(&'a str, &'a str)> = HashSet::new();
     for edge in edges {
         if !is_metric_edge_ref(&edge) {
             continue;
@@ -445,20 +501,19 @@ fn compute_god_nodes_iter<'a>(
         pairs.insert((source, target));
     }
 
-    // BTreeMap, not HashMap: the ranking is emitted into an artifact whose
-    // bytes must be identical for two renderings of one generation (R4),
-    // and a degree tie broken by hash order is exactly how that fails.
-    let mut degree: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut fan_in: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut fan_out: BTreeMap<&str, u32> = BTreeMap::new();
+    // (degree, fan_in, fan_out) per symbol.
+    let mut counts: HashMap<&'a str, (u32, u32, u32)> = HashMap::with_capacity(pairs.len());
     for (source, target) in pairs {
-        *degree.entry(source).or_insert(0) += 1;
-        *degree.entry(target).or_insert(0) += 1;
-        *fan_out.entry(source).or_insert(0) += 1;
-        *fan_in.entry(target).or_insert(0) += 1;
+        let src = counts.entry(source).or_insert((0, 0, 0));
+        src.0 += 1;
+        src.2 += 1;
+        let tgt = counts.entry(target).or_insert((0, 0, 0));
+        tgt.0 += 1;
+        tgt.1 += 1;
     }
 
-    let mut size_by_id: BTreeMap<&str, (Option<u32>, usize)> = BTreeMap::new();
+    let mut size_by_id: HashMap<&str, (Option<u32>, usize)> =
+        HashMap::with_capacity(symbol_sizes.len());
     for rec in symbol_sizes {
         let byte_span = rec.byte_span();
         size_by_id
@@ -478,7 +533,7 @@ fn compute_god_nodes_iter<'a>(
     // Test files are excluded, not merely down-weighted. A shared fixture
     // or mock accumulates enormous fan-in and would crowd out every real
     // hub, which is the failure the Python original names in its docstring.
-    let mut ranked: Vec<(&str, u32)> = degree
+    let mut ranked: Vec<(&'a str, (u32, u32, u32))> = counts
         .into_iter()
         .filter(|(id, _)| !devmap_extract::languages::is_test_path(file_of(id)))
         .collect();
@@ -486,11 +541,13 @@ fn compute_god_nodes_iter<'a>(
     // cosmetic: without it a tie is resolved by whatever order the map
     // yielded, and the artifact's bytes change under a reader with nothing
     // about the repository having changed.
-    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    ranked.sort_unstable_by(|left, right| {
+        right.1 .0.cmp(&left.1 .0).then_with(|| left.0.cmp(right.0))
+    });
 
     ranked
         .into_iter()
-        .map(|(id, deg)| {
+        .map(|(id, (deg, fin, fout))| {
             let (body_nodes, byte_span) = match size_by_id.get(id) {
                 Some((nodes, bytes)) => (*nodes, Some(*bytes)),
                 None => (None, None),
@@ -500,8 +557,8 @@ fn compute_god_nodes_iter<'a>(
                 path: file_of(id).to_string(),
                 name: name_of(id).to_string(),
                 degree: deg,
-                fan_in: fan_in.get(id).copied().unwrap_or(0),
-                fan_out: fan_out.get(id).copied().unwrap_or(0),
+                fan_in: fin,
+                fan_out: fout,
                 body_nodes,
                 byte_span,
             }
@@ -520,12 +577,13 @@ fn compute_import_cycles(edges: &[ResolvedEdge]) -> Vec<ImportCycle> {
 fn compute_import_cycles_iter<'a>(
     edges: impl Iterator<Item = devmap_resolve::interned::EdgeRef<'a>>,
 ) -> Vec<ImportCycle> {
+    use std::collections::{HashMap, HashSet};
     // File-level import edges at or above `METRIC_FLOOR_MILLIS`. A
     // symbol-level edge cannot make a file cycle, and a self-import is not
     // one either.
-    let mut index_of: BTreeMap<&'a str, u32> = BTreeMap::new();
+    let mut index_of: HashMap<&'a str, u32> = HashMap::new();
     let mut names: Vec<&'a str> = Vec::new();
-    let mut pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut pairs: HashSet<(u32, u32)> = HashSet::new();
     for edge in edges {
         if edge.edge_kind != EdgeKind::Imports || !meets_metric_floor_conf(edge.confidence.0) {
             continue;
@@ -559,6 +617,7 @@ fn compute_import_cycles_iter<'a>(
         };
         pairs.insert((source_index, target_index));
     }
+    drop(index_of);
     let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
     for (source, target) in pairs {
         adjacency[source as usize].push(target);
@@ -610,11 +669,12 @@ fn compute_file_coupling_iter<'a>(
     known_files: &BTreeSet<&str>,
     symbol_sizes: &[SymbolSizeRecord],
 ) -> Vec<FileCouplingRecord> {
+    use std::collections::{HashMap, HashSet};
     // File-level coupling fan-in across metric-grade `Imports` and `Calls`,
     // deduplicated by `(source_file, target_file)`: a file that imports or
     // calls five symbols in another is one coupled file, not five.
-    let mut coupling_pairs: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
-    let mut call_pairs: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
+    let mut coupling_pairs: HashSet<(&'a str, &'a str)> = HashSet::new();
+    let mut call_pairs: HashSet<(&'a str, &'a str)> = HashSet::new();
     for edge in edges {
         if !is_metric_edge_ref(&edge) {
             continue;
@@ -631,16 +691,16 @@ fn compute_file_coupling_iter<'a>(
             call_pairs.insert((source, target));
         }
     }
-    let mut fan_in: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut fan_in: HashMap<&'a str, u32> = HashMap::new();
     for (_, target) in coupling_pairs {
         *fan_in.entry(target).or_insert(0) += 1;
     }
-    let mut call_fan_in: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut call_fan_in: HashMap<&'a str, u32> = HashMap::new();
     for (_, target) in call_pairs {
         *call_fan_in.entry(target).or_insert(0) += 1;
     }
 
-    let mut file_sizes: BTreeMap<&str, FileSizeStats> = BTreeMap::new();
+    let mut file_sizes: HashMap<&str, FileSizeStats> = HashMap::with_capacity(known_files.len());
     for rec in symbol_sizes {
         let stats = file_sizes.entry(rec.file_path.as_str()).or_default();
         stats.symbol_count += 1;
@@ -1138,5 +1198,121 @@ mod tests {
         );
         assert_eq!(intel.subsystem_cycles_total, 1);
         assert_eq!(intel.subsystem_cycles[0].subsystems, vec!["pkg/a", "pkg/b"]);
+    }
+
+    #[test]
+    fn parallel_compute_precomputed_intel_view_matches_serial_and_tie_breakers_byte_for_byte() {
+        let mut edges = Vec::new();
+        // Tied god-node degrees: sym_alpha and sym_beta both have equal degree.
+        for i in 0..4 {
+            let caller = format!("src/callers/c_{i}.rs::caller_{i}");
+            edges.push(call_edge(&caller, "src/core/beta.rs::sym_beta", 1.0));
+            edges.push(call_edge(&caller, "src/core/alpha.rs::sym_alpha", 1.0));
+        }
+        // Multiple import cycles of equal length (2) and longer length (3) to test tie-breakers.
+        edges.push(import_edge("pkg/z/one.py", "pkg/y/two.py"));
+        edges.push(import_edge("pkg/y/two.py", "pkg/z/one.py"));
+        edges.push(import_edge("pkg/a/one.py", "pkg/b/two.py"));
+        edges.push(import_edge("pkg/b/two.py", "pkg/a/one.py"));
+        edges.push(import_edge("pkg/m/1.py", "pkg/n/2.py"));
+        edges.push(import_edge("pkg/n/2.py", "pkg/o/3.py"));
+        edges.push(import_edge("pkg/o/3.py", "pkg/m/1.py"));
+        // File coupling edges across multiple files.
+        edges.push(call_edge(
+            "src/core/alpha.rs::sym_alpha",
+            "src/core/beta.rs::sym_beta",
+            1.0,
+        ));
+        edges.push(call_edge(
+            "src/core/beta.rs::sym_beta",
+            "src/core/alpha.rs::sym_alpha",
+            1.0,
+        ));
+
+        let known_files: BTreeSet<&str> = [
+            "src/core/beta.rs",
+            "src/core/alpha.rs",
+            "pkg/z/one.py",
+            "pkg/y/two.py",
+            "pkg/a/one.py",
+            "pkg/b/two.py",
+            "pkg/m/1.py",
+            "pkg/n/2.py",
+            "pkg/o/3.py",
+            "src/isolated.rs",
+        ]
+        .into_iter()
+        .collect();
+
+        let symbol_sizes = vec![
+            SymbolSizeRecord {
+                file_path: "src/core/alpha.rs".to_string(),
+                symbol_name: "sym_alpha".to_string(),
+                qualified_name: "sym_alpha".to_string(),
+                kind: devmap_extract::model::SymbolKind::Function,
+                span_start: 0,
+                span_end: 400,
+                is_exported: true,
+                body_nodes: Some(25),
+                is_test_scoped: false,
+            },
+            SymbolSizeRecord {
+                file_path: "src/core/beta.rs".to_string(),
+                symbol_name: "sym_beta".to_string(),
+                qualified_name: "sym_beta".to_string(),
+                kind: devmap_extract::model::SymbolKind::Function,
+                span_start: 0,
+                span_end: 480,
+                is_exported: true,
+                body_nodes: Some(30),
+                is_test_scoped: false,
+            },
+        ];
+
+        let par_slice = compute_precomputed_intel(&edges, &known_files, &symbol_sizes);
+        let ser_slice = compute_precomputed_intel_serial(&edges, &known_files, &symbol_sizes);
+
+        let resolution = devmap_resolve::model::ResolutionResult {
+            edges: edges.clone(),
+            unresolved: Vec::new(),
+            receiver_types: Default::default(),
+            reexport_chains: Default::default(),
+        };
+        let par_view = compute_precomputed_intel_view(&resolution, &known_files, &symbol_sizes);
+        let ser_view =
+            compute_precomputed_intel_view_serial(&resolution, &known_files, &symbol_sizes);
+
+        assert_eq!(par_slice, ser_slice);
+        assert_eq!(par_view, ser_view);
+        assert_eq!(par_slice, par_view);
+
+        // Verify deterministic god-node tie-breaker (degree DESC, id ASC)
+        assert!(par_view.god_nodes.len() >= 2);
+        assert_eq!(par_view.god_nodes[0].id, "src/core/alpha.rs::sym_alpha");
+        assert_eq!(par_view.god_nodes[1].id, "src/core/beta.rs::sym_beta");
+
+        // Verify deterministic import-cycle tie-breaker (len ASC, nodes ASC)
+        assert_eq!(par_view.circular_imports.len(), 3);
+        assert_eq!(
+            par_view.circular_imports[0].nodes,
+            vec!["pkg/a/one.py", "pkg/b/two.py"]
+        );
+        assert_eq!(
+            par_view.circular_imports[1].nodes,
+            vec!["pkg/y/two.py", "pkg/z/one.py"]
+        );
+        assert_eq!(
+            par_view.circular_imports[2].nodes,
+            vec!["pkg/m/1.py", "pkg/n/2.py", "pkg/o/3.py"]
+        );
+
+        // Verify file coupling follows known_files deterministic order
+        let expected_files: Vec<&str> = known_files.iter().copied().collect();
+        let actual_files: Vec<&str> = par_view
+            .file_coupling
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(actual_files, expected_files);
     }
 }

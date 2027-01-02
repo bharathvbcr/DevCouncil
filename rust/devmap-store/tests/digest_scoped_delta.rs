@@ -1328,7 +1328,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // FTS) each raised the store schema and kept the reader floor of v30. v48
     // moved the attribution buckets and raised it; v49 added
     // `payload_nodes.is_test_scoped`, shared the god-node lists, and kept the reader floor of v48.
-    assert_eq!(version, 49);
+    assert_eq!(version, 50);
     assert_eq!(floor, 48);
 
     let _ = fs::remove_dir_all(&dir);

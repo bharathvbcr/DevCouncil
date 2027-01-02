@@ -1302,6 +1302,52 @@ pub(crate) fn encode_zst_bincode<T: serde::Serialize>(value: &T) -> Result<Vec<u
         .map_err(|e| format!("zstd encoder finish failed: {e}"))
 }
 
+/// Zero-copy borrowed mirror of [`devmap_resolve::model::ResolvedEdge`].
+///
+/// Field names, order, and `skip_serializing_if` attributes MUST remain
+/// identical to `ResolvedEdge` so `bincodec` emits byte-for-byte identical
+/// wire bytes without cloning strings or `Arc<Resolution>`.
+#[cfg(feature = "parse")]
+#[derive(serde::Serialize)]
+struct BorrowedResolvedEdge<'a> {
+    source_file: &'a str,
+    target_file: &'a str,
+    source_symbol: &'a str,
+    target_symbol: &'a str,
+    edge_kind: devmap_extract::model::EdgeKind,
+    confidence: devmap_extract::model::Confidence,
+    resolution: Option<&'a devmap_resolve::model::Resolution>,
+    evidence: Option<devmap_resolve::model::Evidence>,
+    details: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_mode: Option<devmap_resolve::model::AccessMode>,
+}
+
+/// Serialize a slice of borrowed [`devmap_resolve::interned::EdgeRef`] entries
+/// into the exact same zstd-compressed bincode blob as `Vec<ResolvedEdge>`,
+/// avoiding per-edge heap allocations.
+#[cfg(feature = "parse")]
+pub(crate) fn encode_edge_refs_blob(
+    edges: &[devmap_resolve::interned::EdgeRef<'_>],
+) -> Result<Vec<u8>, String> {
+    let borrowed: Vec<BorrowedResolvedEdge<'_>> = edges
+        .iter()
+        .map(|e| BorrowedResolvedEdge {
+            source_file: e.source_file,
+            target_file: e.target_file,
+            source_symbol: e.source_symbol,
+            target_symbol: e.target_symbol,
+            edge_kind: e.edge_kind,
+            confidence: e.confidence,
+            resolution: e.resolution,
+            evidence: e.evidence,
+            details: e.details,
+            access_mode: e.access_mode,
+        })
+        .collect();
+    encode_zst_bincode(&borrowed)
+}
+
 #[cfg(feature = "parse")]
 fn decode_zst_bincode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     let decoder =
@@ -1749,22 +1795,7 @@ impl Store {
                         let file_edges = edges_by_file
                             .get(path.as_str())
                             .map_or(&[][..], Vec::as_slice);
-                        let owned_edges: Vec<ResolvedEdge> = file_edges
-                            .iter()
-                            .map(|e| ResolvedEdge {
-                                source_file: e.source_file.to_string(),
-                                target_file: e.target_file.to_string(),
-                                source_symbol: e.source_symbol.to_string(),
-                                target_symbol: e.target_symbol.to_string(),
-                                edge_kind: e.edge_kind,
-                                confidence: e.confidence,
-                                resolution: e.resolution.map(|r| std::sync::Arc::new(r.clone())),
-                                evidence: e.evidence,
-                                details: e.details.map(str::to_string),
-                                access_mode: e.access_mode,
-                            })
-                            .collect();
-                        let edges_blob = encode_zst_bincode(&owned_edges)?;
+                        let edges_blob = encode_edge_refs_blob(file_edges)?;
                         Ok((path, deps_blob, edges_blob, unresolved_blob))
                     })
                     .collect();
@@ -3054,5 +3085,79 @@ mod tests {
             assert_eq!(a.receiver, b.receiver);
             assert_eq!(b.site, None);
         }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn encode_edge_refs_blob_matches_owned_resolved_edge_bincode_byte_for_byte() {
+        use devmap_extract::model::{Confidence, EdgeKind};
+        use devmap_resolve::interned::EdgeRef;
+        use devmap_resolve::model::{
+            AccessMode, Evidence, Resolution, ResolutionKind, ResolutionSource, ResolvedEdge,
+        };
+        use std::sync::Arc;
+
+        let owned = vec![
+            ResolvedEdge {
+                source_file: "src/a.ts".to_string(),
+                target_file: "src/b.ts".to_string(),
+                source_symbol: "src/a.ts::foo".to_string(),
+                target_symbol: "src/b.ts::bar".to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence(1.0),
+                resolution: Some(Arc::new(Resolution::SameFile {
+                    target_symbol: "src/b.ts::bar".to_string(),
+                    target_file: "src/b.ts".to_string(),
+                })),
+                evidence: Some(Evidence {
+                    kind: ResolutionKind::ImportScoped,
+                    source: ResolutionSource::Resolver,
+                }),
+                details: Some("import bar".to_string()),
+                access_mode: None,
+            },
+            ResolvedEdge {
+                source_file: "src/a.ts".to_string(),
+                target_file: "src/c.ts".to_string(),
+                source_symbol: "src/a.ts::foo".to_string(),
+                target_symbol: "src/c.ts::STATE".to_string(),
+                edge_kind: EdgeKind::References,
+                confidence: Confidence(0.9),
+                resolution: Some(Arc::new(Resolution::SameFile {
+                    target_symbol: "src/c.ts::STATE".to_string(),
+                    target_file: "src/c.ts".to_string(),
+                })),
+                evidence: Some(Evidence {
+                    kind: ResolutionKind::UniqueGlobal,
+                    source: ResolutionSource::Resolver,
+                }),
+                details: None,
+                access_mode: Some(AccessMode::ReadWrite),
+            },
+            ResolvedEdge {
+                source_file: "src/a.ts".to_string(),
+                target_file: "src/b.ts".to_string(),
+                source_symbol: "src/a.ts::<file>".to_string(),
+                target_symbol: "src/b.ts::<file>".to_string(),
+                edge_kind: EdgeKind::Imports,
+                confidence: Confidence(1.0),
+                resolution: None,
+                evidence: None,
+                details: None,
+                access_mode: None,
+            },
+        ];
+
+        let refs: Vec<EdgeRef<'_>> = owned.iter().map(EdgeRef::from_resolved).collect();
+        let owned_bytes = encode_zst_bincode(&owned).expect("encode owned edges");
+        let borrowed_bytes = encode_edge_refs_blob(&refs).expect("encode borrowed edges");
+        assert_eq!(owned_bytes, borrowed_bytes);
+
+        let decoded: Vec<ResolvedEdge> =
+            decode_zst_bincode(&borrowed_bytes).expect("decode borrowed edges");
+        assert_eq!(
+            serde_json::to_string(&decoded).unwrap(),
+            serde_json::to_string(&owned).unwrap()
+        );
     }
 }

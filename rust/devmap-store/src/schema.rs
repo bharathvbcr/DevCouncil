@@ -2554,7 +2554,12 @@ SELECT g.id            AS generation_id,
   JOIN generations g
     ON g.id >= e.valid_from
    AND (e.valid_to IS NULL OR g.id < e.valid_to);
+"#;
 
+/// Secondary indexes on `edge_facts`. Empty-table cold writes drop them before
+/// bulk inserts and execute this batch once afterward to build each B-tree in
+/// a single sorted pass.
+pub const V47_EDGE_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_edge_rows_source ON edge_facts(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_edge_rows_target ON edge_facts(target_file_id);
 CREATE INDEX IF NOT EXISTS idx_edge_facts_source_symbol ON edge_facts(source_id, valid_to);
@@ -2838,7 +2843,71 @@ ALTER TABLE payload_nodes ADD COLUMN is_test_scoped INTEGER NOT NULL DEFAULT 0;
 /// into views. Excluded from index replay alongside [`RELATIONS_MOVED_BY_V47`].
 pub const RELATIONS_MOVED_BY_V49: &[&str] = &["generation_god_nodes"];
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 49;
+/// Schema 50: replace `ledger_texts`'s `AUTOINCREMENT` primary key and inline
+/// `UNIQUE (symbol_id, file_id, shape_id)` autoindex with `INTEGER PRIMARY KEY`
+/// plus an explicit named unique index ([`V50_LEDGER_TEXTS_INDEX`]) that
+/// empty-table cold builds can drop before bulk inserts and recreate in one
+/// sorted pass afterward.
+///
+/// Every column name, view definition (`unresolved_texts`), and foreign-key
+/// contract (`ledger_rows.reason_id`, `ledger_rows.classification_id`) is
+/// preserved verbatim, so `MIN_READER_SCHEMA_VERSION` stays at 48.
+pub const V50_LEDGER_TEXTS_REBUILD: &str = r#"
+DROP VIEW IF EXISTS generation_unresolved;
+DROP VIEW IF EXISTS unresolved_texts;
+DROP INDEX IF EXISTS idx_ledger_texts_key;
+
+CREATE TABLE ledger_texts_v50 (
+    id        INTEGER PRIMARY KEY,
+    shape_id  INTEGER NOT NULL REFERENCES ledger_text_shapes(id),
+    symbol_id INTEGER NOT NULL,
+    file_id   INTEGER NOT NULL
+);
+
+INSERT INTO ledger_texts_v50 (id, shape_id, symbol_id, file_id)
+SELECT id, shape_id, symbol_id, file_id
+  FROM ledger_texts
+ ORDER BY id;
+
+DROP TABLE ledger_texts;
+ALTER TABLE ledger_texts_v50 RENAME TO ledger_texts;
+
+CREATE VIEW unresolved_texts AS
+SELECT t.id AS id,
+       CASE WHEN t.symbol_id = 0 THEN h.head
+            ELSE h.head || (SELECT s.text FROM symbol_texts s WHERE s.id = t.symbol_id)
+                 || h.mid || (SELECT p.path FROM paths p WHERE p.id = t.file_id) || h.tail
+       END AS text
+  FROM ledger_texts t
+  LEFT JOIN ledger_text_shapes h ON h.id = t.shape_id;
+
+CREATE VIEW generation_unresolved AS
+SELECT g.id             AS generation_id,
+       u.unresolved_id  AS ordinal,
+       p.path           AS source_file,
+       u.source_symbol  AS source_symbol,
+       u.callee_name    AS callee_name,
+       r.text           AS reason,
+       c.text           AS classification,
+       u.receiver       AS receiver
+  FROM unresolved_rows u
+  JOIN generations g
+    ON g.id >= u.valid_from
+   AND (u.valid_to IS NULL OR g.id < u.valid_to)
+  JOIN paths p            ON p.id = u.source_file_id
+  JOIN unresolved_texts r ON r.id = u.reason_id
+  JOIN unresolved_texts c ON c.id = u.classification_id;
+"#;
+
+/// Named unique index on `ledger_texts(symbol_id, file_id, shape_id)` for
+/// Schema 50. Empty-table cold builds drop it before bulk inserts in
+/// `intern_ledger_texts` and execute this batch afterward.
+pub const V50_LEDGER_TEXTS_INDEX: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_texts_key
+    ON ledger_texts(symbol_id, file_id, shape_id);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 50;
 
 /// Numbers below [`CURRENT_SCHEMA_VERSION`] that no release wrote.
 ///
@@ -2910,6 +2979,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (47, 30),
     (48, 48),
     (49, 48),
+    (50, 48),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -3163,6 +3233,7 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     V47_LITERAL_INDEXES,
     V47_EDGE_TABLES,
     V47_EDGE_SWAP,
+    V47_EDGE_INDEXES,
     V47_PAYLOAD_VERSION_INDEX,
     // v48 holds the attribution buckets and dead lists once (see `Store::migrate_to_v48`).
     V48_TABLES,
@@ -3174,6 +3245,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     V49_TABLES,
     V49_GOD_NODES_SWAP,
     V49_GOD_NODES_INDEXES,
+    // v50 replaces `ledger_texts` AUTOINCREMENT + inline UNIQUE with a named
+    // deferrable unique index (`idx_ledger_texts_key`).
+    V50_LEDGER_TEXTS_INDEX,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

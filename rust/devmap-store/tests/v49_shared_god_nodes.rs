@@ -62,7 +62,7 @@ fn pipeline(
 
 #[test]
 fn unchanged_incremental_build_shares_god_node_list_and_prunes_cleanly() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 49);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 50);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 48);
 
     let dir = scratch("carry-forward");
@@ -327,7 +327,7 @@ fn v48_migrates_to_v49_with_exact_rank_and_view_parity() {
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 49);
+    assert_eq!(user_ver, 50);
     let floor: i32 = conn
         .query_row(
             "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
