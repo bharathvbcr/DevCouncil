@@ -440,17 +440,24 @@ func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallb
 	rec := payload.ReviewRecord
 	openBlockers, openMajors := openBlockersAndMajors(rec)
 	quorum := quorumOf(rec)
+	whole := reviewIsWhole(payload)
 	probe := sanitizeCode(string(rec.Isolation.Probe))
 	isolationDetail := clean.line(rec.Isolation.Detail, 240)
 
 	conclusion := "failure"
 	if rec.Verdict == dc.VerdictPassed && openBlockers == 0 && strings.TrimSpace(payload.Error) == "" && quorum.met() {
-		conclusion = "success"
+		if whole {
+			conclusion = "success"
+		} else {
+			conclusion = "action_required"
+		}
 	}
 
 	title := fmt.Sprintf("DevCouncil Manvi Review: %s (%d finding(s))", conclusion, len(rec.Findings))
 	if conclusion == "success" {
 		title = fmt.Sprintf("DevCouncil Manvi Review: passed (%d of %d reviewer(s) completed)", quorum.completed, quorum.total)
+	} else if conclusion == "action_required" {
+		title = fmt.Sprintf("DevCouncil Manvi Review: action required (incomplete coverage; %d of %d reviewer(s) completed)", quorum.completed, quorum.total)
 	} else if openBlockers > 0 {
 		title = fmt.Sprintf("DevCouncil Manvi Review: blocked (%d blocker finding(s))", openBlockers)
 	} else if !quorum.isolated && !quorum.enough() {
@@ -505,6 +512,23 @@ func buildCompletedManviReviewCheckRun(clean *reviewCleaner, payload ReviewCallb
 	if unplaced > 0 {
 		fmt.Fprintf(&b, "- **Without a line:** %d open finding(s) name no line, so they are only listed here\n", unplaced)
 	}
+
+	// Coverage comes before findings and the unbounded narrative summary so
+	// enforceMaxSummaryBytes never truncates coverage disclosures, and reports
+	// counts only so FilesOmitted/FilesSkipped cannot leak secret-named paths.
+	b.WriteString("\n#### Coverage\n\n")
+	if !whole {
+		b.WriteString("- **Coverage:** incomplete; findings may be missing and human review is needed\n")
+	}
+	if !prgate.ReviewersFinished(rec.Reviewers) {
+		b.WriteString("- **Reviewer completion:** not every reviewer run completed, so this review is incomplete\n")
+	}
+	if payload.FindingsOverCap > 0 || payload.ReviewersAtCap > 0 {
+		fmt.Fprintf(&b, "- **Over the limit:** %d finding(s) were left out and %d reviewer(s) reached the limit, so findings may be missing\n",
+			max(payload.FindingsOverCap, 0), max(payload.ReviewersAtCap, 0))
+	}
+	fmt.Fprintf(&b, "- **Files:** %d reviewed, %d not reviewed or only in part\n",
+		len(payload.FilesReviewed), len(payload.FilesOmitted)+len(payload.FilesSkipped))
 
 	if len(rec.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")

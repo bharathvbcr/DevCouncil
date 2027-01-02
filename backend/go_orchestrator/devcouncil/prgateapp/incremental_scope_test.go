@@ -299,9 +299,9 @@ func TestAReviewThatDoesNotCountNeitherAdvancesNorResolves(t *testing.T) {
 		"triage only":              {dc.IsolationPassed, []dc.ReviewerRun{triage}, "failure", "", false},
 		"triage and one reviewer":  {dc.IsolationPassed, []dc.ReviewerRun{triage, security}, "failure", "", false},
 		"triage, one of two":       {dc.IsolationPassed, []dc.ReviewerRun{triage, security, failed}, "failure", "", false},
-		"two of three":             {dc.IsolationPassed, []dc.ReviewerRun{security, correctness, failed}, "success", head1, false},
+		"two of three":             {dc.IsolationPassed, []dc.ReviewerRun{security, correctness, failed}, "action_required", head1, false},
 		"triage and two reviewers": {dc.IsolationPassed, []dc.ReviewerRun{triage, security, correctness}, "success", head2, true},
-		"failed triage, two more":  {dc.IsolationPassed, []dc.ReviewerRun{run(prgate.ManviTriagePersona, dc.ReviewerFailed), security, correctness}, "success", head1, false},
+		"failed triage, two more":  {dc.IsolationPassed, []dc.ReviewerRun{run(prgate.ManviTriagePersona, dc.ReviewerFailed), security, correctness}, "action_required", head1, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			change := func(h *incrementalHarness) func(*ReviewCallbackPayload) {
@@ -434,5 +434,176 @@ func TestHostedThreadsWithRepliesAndRefusedTokens(t *testing.T) {
 	n, err := prgate.ResolveAddressedThreads(t.Context(), adapter, adapter, "acme", "widget", 42, nil, prgate.ThreadReconciliationScope{FullPR: true})
 	if n != 0 || mutations != 1 || err == nil || !strings.Contains(err.Error(), "thread one:") || !strings.Contains(err.Error(), "2 more thread(s) not tried") {
 		t.Errorf("resolved %d with %d mutations: %v", n, mutations, err)
+	}
+}
+
+func TestIncompleteCoverageCheckRunFailsClosedWithActionRequired(t *testing.T) {
+	run := func(persona string, status dc.ReviewerStatus) dc.ReviewerRun {
+		return dc.ReviewerRun{ID: persona, Persona: persona, Model: "m", Status: status}
+	}
+	security := run("security", dc.ReviewerCompleted)
+	correctness := run("correctness", dc.ReviewerCompleted)
+	failedReviewer := run("tests", dc.ReviewerFailed)
+	failedTriage := run(prgate.ManviTriagePersona, dc.ReviewerFailed)
+
+	for name, tc := range map[string]struct {
+		change         func(*incrementalHarness, *ReviewCallbackPayload)
+		wantSummarySub []string
+	}{
+		"files omitted": {
+			change: func(_ *incrementalHarness, p *ReviewCallbackPayload) {
+				p.FilesReviewed = []string{"file01.go", "file02.go"}
+				p.FilesOmitted = []OmittedFile{{Path: "big.go", Reason: "budget"}}
+			},
+			wantSummarySub: []string{
+				"#### Coverage",
+				"- **Coverage:** incomplete; findings may be missing and human review is needed",
+				"- **Files:** 2 reviewed, 1 not reviewed or only in part",
+			},
+		},
+		"files skipped": {
+			change: func(_ *incrementalHarness, p *ReviewCallbackPayload) {
+				p.FilesReviewed = []string{"file01.go"}
+				p.FilesSkipped = []string{"gen1.go", "gen2.go"}
+			},
+			wantSummarySub: []string{
+				"#### Coverage",
+				"- **Coverage:** incomplete; findings may be missing and human review is needed",
+				"- **Files:** 1 reviewed, 2 not reviewed or only in part",
+			},
+		},
+		"findings over cap": {
+			change: func(_ *incrementalHarness, p *ReviewCallbackPayload) {
+				p.FindingsOverCap = 12
+			},
+			wantSummarySub: []string{
+				"#### Coverage",
+				"- **Coverage:** incomplete; findings may be missing and human review is needed",
+				"- **Over the limit:** 12 finding(s) were left out and 0 reviewer(s) reached the limit, so findings may be missing",
+				"- **Files:** 1 reviewed, 0 not reviewed or only in part",
+			},
+		},
+		"reviewers at cap": {
+			change: func(_ *incrementalHarness, p *ReviewCallbackPayload) {
+				p.ReviewersAtCap = 2
+			},
+			wantSummarySub: []string{
+				"#### Coverage",
+				"- **Coverage:** incomplete; findings may be missing and human review is needed",
+				"- **Over the limit:** 0 finding(s) were left out and 2 reviewer(s) reached the limit, so findings may be missing",
+				"- **Files:** 1 reviewed, 0 not reviewed or only in part",
+			},
+		},
+		"failed third reviewer with quorum met": {
+			change: func(h *incrementalHarness, p *ReviewCallbackPayload) {
+				p.ReviewRecord.Reviewers = []dc.ReviewerRun{security, correctness, failedReviewer}
+				if err := p.ReviewRecord.Sign("worker-1", h.priv); err != nil {
+					h.t.Fatal(err)
+				}
+			},
+			wantSummarySub: []string{
+				"#### Coverage",
+				"- **Coverage:** incomplete; findings may be missing and human review is needed",
+				"- **Reviewer completion:** not every reviewer run completed",
+				"- **Files:** 1 reviewed, 0 not reviewed or only in part",
+			},
+		},
+		"failed triage run with quorum met": {
+			change: func(h *incrementalHarness, p *ReviewCallbackPayload) {
+				p.ReviewRecord.Reviewers = []dc.ReviewerRun{failedTriage, security, correctness}
+				if err := p.ReviewRecord.Sign("worker-1", h.priv); err != nil {
+					h.t.Fatal(err)
+				}
+			},
+			wantSummarySub: []string{
+				"#### Coverage",
+				"- **Coverage:** incomplete; findings may be missing and human review is needed",
+				"- **Reviewer completion:** not every reviewer run completed",
+				"- **Files:** 1 reviewed, 0 not reviewed or only in part",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newIncrementalHarness(t)
+			check := h.finish(h.push("opened", mainBase, head1), dc.VerdictPassed, nil, func(p *ReviewCallbackPayload) {
+				// Use an oversized summary to ensure coverage disclosures appear before
+				// payload.Summary and are never truncated by enforceMaxSummaryBytes.
+				p.Summary = strings.Repeat("verbose narrative line.\n", 4000)
+				tc.change(h, p)
+			})
+			if check.Conclusion != "action_required" {
+				t.Errorf("conclusion = %q, want %q", check.Conclusion, "action_required")
+			}
+			if !strings.Contains(strings.ToLower(check.Output.Title), "incomplete coverage") {
+				t.Errorf("title = %q, want incomplete coverage indicator", check.Output.Title)
+			}
+			for _, want := range tc.wantSummarySub {
+				if !strings.Contains(check.Output.Summary, want) {
+					t.Errorf("summary lacks %q:\n%s", want, check.Output.Summary)
+				}
+			}
+			covIdx := strings.Index(check.Output.Summary, "#### Coverage")
+			sumIdx := strings.Index(check.Output.Summary, "#### Summary")
+			if covIdx < 0 || sumIdx < 0 || covIdx > sumIdx {
+				t.Errorf("expected #### Coverage before #### Summary (cov=%d, sum=%d)", covIdx, sumIdx)
+			}
+		})
+	}
+}
+
+func TestCheckRunNeverLeaksSecretPathsFromOmittedOrSkippedFiles(t *testing.T) {
+	h := newIncrementalHarness(t)
+	check := h.finish(h.push("opened", mainBase, head1), dc.VerdictPassed, nil, func(p *ReviewCallbackPayload) {
+		p.FilesReviewed = []string{"file01.go"}
+		p.FilesOmitted = []OmittedFile{
+			{Path: ".env.production", Reason: "secret"},
+			{Path: "secrets/signing.key", Reason: "budget"},
+		}
+		p.FilesSkipped = []string{".env.local", "config/prod.pem"}
+	})
+	if check.Conclusion != "action_required" {
+		t.Errorf("conclusion = %q, want action_required", check.Conclusion)
+	}
+	if want := "- **Files:** 1 reviewed, 4 not reviewed or only in part"; !strings.Contains(check.Output.Summary, want) {
+		t.Errorf("summary lacks %q:\n%s", want, check.Output.Summary)
+	}
+	published := check.Output.Title + "\n" + check.Output.Summary + "\n" + check.Output.Text
+	for _, ann := range check.Output.Annotations {
+		published += "\n" + ann.Path + " " + ann.Title + " " + ann.Message
+	}
+	for _, secret := range []string{".env.production", "secrets/signing.key", ".env.local", "config/prod.pem"} {
+		if strings.Contains(published, secret) {
+			t.Errorf("Check Run output leaked secret path %q:\n%s", secret, published)
+		}
+	}
+}
+
+func TestWholeCleanReviewConcludesSuccessWithFileCountsAndNoGapWarnings(t *testing.T) {
+	h := newIncrementalHarness(t)
+	check := h.finish(h.push("opened", mainBase, head1), dc.VerdictPassed, nil, func(p *ReviewCallbackPayload) {
+		p.FilesReviewed = []string{"file01.go", "file02.go", "file03.go"}
+	})
+	if check.Conclusion != "success" {
+		t.Errorf("conclusion = %q, want success", check.Conclusion)
+	}
+	if !strings.Contains(check.Output.Title, "passed (2 of 2 reviewer(s) completed)") {
+		t.Errorf("title = %q, want passed title", check.Output.Title)
+	}
+	for _, want := range []string{
+		"#### Coverage",
+		"- **Files:** 3 reviewed, 0 not reviewed or only in part",
+	} {
+		if !strings.Contains(check.Output.Summary, want) {
+			t.Errorf("summary lacks %q:\n%s", want, check.Output.Summary)
+		}
+	}
+	for _, forbid := range []string{
+		"- **Coverage:** incomplete",
+		"- **Reviewer completion:**",
+		"- **Over the limit:**",
+	} {
+		if strings.Contains(check.Output.Summary, forbid) {
+			t.Errorf("clean whole review summary should not contain %q:\n%s", forbid, check.Output.Summary)
+		}
 	}
 }
