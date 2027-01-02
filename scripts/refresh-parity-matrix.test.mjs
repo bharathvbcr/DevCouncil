@@ -11,10 +11,14 @@ import {
 import {
   PINNED_PEERS,
   buildCanonicalManifest,
+  buildPeerStagesConfig,
+  detectCorpusProbe,
+  normalizePeerStagesRun,
   normalizeVersion,
   refreshParityMatrixData,
   renderCompetitionReport,
 } from "./refresh-parity-matrix.mjs";
+import { validateManifest } from "./gen-benchmark-docs.mjs";
 
 const checkedInData = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
 
@@ -103,14 +107,29 @@ function makeSampleManifest() {
   });
 }
 
-test("PINNED_PEERS defines all 5 local_graph peers with valid SHA-256 digests", () => {
-  const expectedPeers = ["codegraph", "codebase-memory-mcp", "graphify", "gitnexus", "gortex"];
-  assert.deepEqual(Object.keys(PINNED_PEERS), expectedPeers);
+test("PINNED_PEERS defines all 5 local_graph peers at current versions with valid SHA-256 digests", () => {
+  const expectedVersions = {
+    codegraph: "1.6.7",
+    "codebase-memory-mcp": "0.13.0",
+    graphify: "0.9.133",
+    gitnexus: "1.6.12",
+    gortex: "0.64.14",
+  };
+  assert.deepEqual(Object.keys(PINNED_PEERS), Object.keys(expectedVersions));
   for (const [id, spec] of Object.entries(PINNED_PEERS)) {
-    assert.ok(spec.version, `${id} missing version`);
+    assert.equal(spec.version, expectedVersions[id], `${id} version mismatch`);
     assert.ok(spec.url && spec.url.startsWith("https://"), `${id} missing https url`);
     assert.match(spec.sha256, /^[0-9a-f]{64}$/, `${id} sha256 must be 64-char hex`);
   }
+});
+
+test("refresh-parity-matrix.mjs delegates to peer_stages.py without Gortex wrapper or host home cache reads", () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, "scripts", "refresh-parity-matrix.mjs"), "utf8");
+  assert.ok(src.includes("peer_stages.py"), "expected delegation to benchmarks/peer_stages.py");
+  assert.ok(!src.includes("os.homedir()"), "must not read host home directory");
+  assert.ok(!src.includes("daemon start --detach"), "must not inject Gortex daemon-start wrapper");
+  assert.ok(!src.includes('"daemon", "stop"'), "must not run global gortex daemon stop");
+  assert.ok(!src.includes("measureColdPeakRssMib"), "legacy measureColdPeakRssMib must be removed");
 });
 
 test("normalizeVersion extracts clean version tokens from CLI banners", () => {
@@ -255,7 +274,7 @@ test("each stage names its own number of rounds", () => {
   );
   assert.match(
     cellOf(after, "devmap", "index_build_incremental_time").summary,
-    /^2\.10 s cold \(min of 5\), 0\.08 s undo of an edit \(min of 10\), 0\.55 s 1-file edit \(min of 10\) on DevCouncil/
+    /^2\.10 s cold \(min of 5\), 0\.08 s unchanged refresh \(min of 10\), 0\.55 s 1-file edit \(min of 10\) on DevCouncil/
   );
 });
 
@@ -317,10 +336,183 @@ test("renderCompetitionReport outputs reproducible markdown with binary digests 
   const manifest = makeSampleManifest();
   const report = renderCompetitionReport(manifest);
   assert.ok(report.includes("# DevMap Parity Refresh Benchmark Run (`20261221-parity-refresh`)"));
+  assert.ok(report.includes("| Corpus | Tool | Cold Build | Unchanged Refresh | 1-File Edit | Query Search | Store (MiB) | Peak RSS (MiB) |"));
+  assert.ok(!report.includes("Undo of an Edit"));
   assert.ok(report.includes("CodeGraph"));
   assert.ok(report.includes("codebase-memory-mcp"));
   assert.ok(report.includes("Graphify"));
   assert.ok(report.includes("GitNexus"));
   assert.ok(report.includes("Gortex"));
   assert.ok(report.includes("a".repeat(64)));
+});
+
+test("detectCorpusProbe and buildPeerStagesConfig build a valid peer_stages.py config for DevCouncil", () => {
+  const probe = detectCorpusProbe(REPO_ROOT, [
+    "rust/dc-compat/src/lib.rs",
+    "rust/dc-compat/src/main.rs",
+  ]);
+  assert.equal(probe.language, "rust");
+  assert.equal(probe.query_file, "rust/dc-compat/src/lib.rs");
+  assert.equal(probe.query_symbol, "manifest_digest");
+  assert.equal(probe.probe_file, "rust/dc-compat/src/main.rs");
+  assert.deepEqual(probe.query_callers, [["rust/dc-compat/src/main.rs", "run"]]);
+
+  const cfg = buildPeerStagesConfig({
+    devmapBin: "/tmp/bin/devmap",
+    devmapVersion: "devmap 0.2.5 (store schema 48, build abcdef12)",
+    devmapStoreSchema: 48,
+    peerBins: {
+      codegraph: "/tmp/peers/codegraph",
+      cbm: "/tmp/peers/codebase-memory-mcp",
+      graphify: "/tmp/peers/graphify",
+      gitnexus: "/tmp/peers/gitnexus",
+      gortex: "/tmp/peers/gortex",
+    },
+    corpusName: "DevCouncil",
+    targetRepoPath: REPO_ROOT,
+    targetRev: "deadbeef".repeat(5),
+    trackedFiles: 2150,
+    corpusProbe: probe,
+  });
+
+  assert.deepEqual(Object.keys(cfg.tools), ["devmap", "codegraph", "cbm", "graphify", "gitnexus", "gortex"]);
+  assert.equal(cfg.tools.devmap.label, "DevMap 0.2.5 (schema 48)");
+  assert.equal(cfg.tools.cbm.version, "0.13.0");
+  assert.equal(cfg.tools.gortex.version, "0.64.14");
+  assert.equal(cfg.tools.gortex.interface, "CLI + MCP, resident daemon");
+  assert.equal(cfg.repositories.length, 1);
+  assert.equal(cfg.repositories[0].name, "DevCouncil");
+  assert.equal(cfg.repositories[0].language, "rust");
+  assert.equal(cfg.repositories[0].query_symbol, "manifest_digest");
+  assert.equal(cfg.repositories[0].probe_file, "rust/dc-compat/src/main.rs");
+});
+
+test("normalizePeerStagesRun preserves cbm/gortex peak RSS, unchanged refresh, and derived languages on failed checks", () => {
+  const peerSummary = {
+    schema_version: 1,
+    run_id: "20270102-parity-refresh",
+    run_date: "2027-01-02",
+    session_id: "20270102-parity-refresh",
+    title: "DevMap 0.2.5 (schema 48) vs pinned local_graph peers",
+    report_path: "REPORT.md",
+    raw_paths: ["provenance.json", "samples.json"],
+    host: "Linux 6.18 x86_64, 4 cores, 15.7 GiB RAM",
+    repeat_count: 2,
+    interleaved: true,
+    primary_statistic: "min",
+    tools: {
+      devmap: { label: "DevMap 0.2.5 (schema 48)", version: "0.2.5", interface: "CLI + MCP", sha256: "a".repeat(64) },
+      cbm: { label: "codebase-memory-mcp", version: "0.13.0", interface: "CLI + MCP, resident daemon", sha256: "b".repeat(64) },
+      gortex: { label: "Gortex", version: "0.64.14", interface: "CLI + MCP, resident daemon", sha256: "c".repeat(64) },
+      gitnexus: { label: "GitNexus", version: "1.6.12", interface: "CLI + MCP", sha256: "d".repeat(64) },
+    },
+    corpora: [{ name: "DevCouncil", commit: "abcdef12", files: 2150 }],
+    metrics: [
+      { corpus: "DevCouncil", stage: "cold", tool: "devmap", unit: "s", n: 2, min: 1.5, median: 1.6, max: 1.7, peak_rss_mib: 197.1, store_mib: 16.62 },
+      { corpus: "DevCouncil", stage: "refresh", tool: "devmap", unit: "s", n: 2, min: 0.04, median: 0.05, max: 0.06 },
+      { corpus: "DevCouncil", stage: "edit", tool: "devmap", unit: "ms", n: 2, min: 280.0, median: 290.0, max: 300.0 },
+      { corpus: "DevCouncil", stage: "query_search", tool: "devmap", unit: "ms", n: 2, min: 34.0, median: 35.0, max: 36.0 },
+      { corpus: "DevCouncil", stage: "cold", tool: "cbm", unit: "s", n: 2, min: 3.1, median: 3.2, max: 3.3, peak_rss_mib: 188.5, store_mib: 26.62 },
+      { corpus: "DevCouncil", stage: "refresh", tool: "cbm", unit: "s", n: 2, min: 1.4, median: 1.45, max: 1.5 },
+      { corpus: "DevCouncil", stage: "edit", tool: "cbm", unit: "ms", n: 2, min: 2430.0, median: 2500.0, max: 2570.0 },
+      { corpus: "DevCouncil", stage: "query_search", tool: "cbm", unit: "ms", n: 2, min: 682.0, median: 685.0, max: 688.0 },
+      { corpus: "DevCouncil", stage: "cold", tool: "gortex", unit: "s", n: 2, min: 7.4, median: 7.8, max: 8.2, peak_rss_mib: 805.1, store_mib: 105.74 },
+      { corpus: "DevCouncil", stage: "refresh", tool: "gortex", unit: "s", n: 2, min: 0.12, median: 0.13, max: 0.14 },
+      { corpus: "DevCouncil", stage: "restore", tool: "gortex", unit: "s", n: 2, min: 0.99, median: 1.0, max: 1.01 },
+      { corpus: "DevCouncil", stage: "edit", tool: "gortex", unit: "ms", n: 2, min: 392.0, median: 400.0, max: 408.0 },
+      { corpus: "DevCouncil", stage: "query_search", tool: "gortex", unit: "ms", n: 2, min: 180.0, median: 190.0, max: 200.0 },
+    ],
+    notes: ["Executed via benchmarks/peer_stages.py."],
+  };
+
+  const samples = [
+    { repo: "DevCouncil", tool: "devmap", rep: 0, stage: "query_search", wall_ms: 34, verified: true },
+    { repo: "DevCouncil", tool: "devmap", rep: 1, stage: "query_search", wall_ms: 36, verified: true },
+    { repo: "DevCouncil", tool: "devmap", rep: 0, stage: "edit", wall_ms: 280, verified: true },
+    { repo: "DevCouncil", tool: "devmap", rep: 1, stage: "edit", wall_ms: 300, verified: true },
+    { repo: "DevCouncil", tool: "cbm", rep: 0, stage: "query_search", wall_ms: 682, verified: true },
+    { repo: "DevCouncil", tool: "cbm", rep: 1, stage: "query_search", wall_ms: 688, verified: true },
+    { repo: "DevCouncil", tool: "cbm", rep: 0, stage: "edit", wall_ms: 2430, verified: true },
+    { repo: "DevCouncil", tool: "cbm", rep: 1, stage: "edit", wall_ms: 2570, verified: true },
+    { repo: "DevCouncil", tool: "gortex", rep: 0, stage: "query_search", wall_ms: 180, verified: true },
+    { repo: "DevCouncil", tool: "gortex", rep: 1, stage: "query_search", wall_ms: 200, verified: true },
+    { repo: "DevCouncil", tool: "gortex", rep: 0, stage: "edit", wall_ms: 392, verified: true },
+    { repo: "DevCouncil", tool: "gortex", rep: 1, stage: "edit", wall_ms: 408, verified: true },
+    { repo: "DevCouncil", tool: "gitnexus", rep: 0, stage: "cold", wall_ms: 180000, verified: false, error: "timeout" },
+    { repo: "DevCouncil", tool: "gitnexus", rep: 1, stage: "cold", wall_ms: 180000, verified: false, error: "timeout" },
+  ];
+
+  const provenance = {
+    binaries: {
+      gortex: { "*": { version: "gortex v0.64.14+9c9e5c224", sha256: "c".repeat(64) } },
+    },
+  };
+
+  const unverified = [
+    { corpus: "DevCouncil", stage: "cold", tool: "gitnexus", verified_reps: 0, reps: 2, status: "unverified", reason: "timeout" },
+  ];
+
+  const manifest = normalizePeerStagesRun({
+    runId: "20270102-parity-refresh",
+    runDate: "2027-01-02",
+    peerSummary,
+    samples,
+    provenance,
+    unverified,
+    corpusLanguages: { DevCouncil: "rust" },
+  });
+
+  assert.doesNotThrow(() => validateManifest(manifest, "20270102-parity-refresh"));
+  assert.equal(manifest.tools.gortex.version, "gortex v0.64.14+9c9e5c224");
+
+  const cbmCold = manifest.metrics.find((m) => m.tool === "cbm" && m.stage === "cold");
+  const gortexCold = manifest.metrics.find((m) => m.tool === "gortex" && m.stage === "cold");
+  assert.equal(cbmCold?.peak_rss_mib, 188.5);
+  assert.equal(gortexCold?.peak_rss_mib, 805.1);
+  assert.equal(gortexCold?.store_mib, 105.74);
+
+  // restore must be excluded and edit converted to seconds
+  assert.equal(manifest.metrics.some((m) => m.stage === "restore"), false);
+  const gortexEdit = manifest.metrics.find((m) => m.tool === "gortex" && m.stage === "edit");
+  assert.equal(gortexEdit?.unit, "s");
+  assert.equal(gortexEdit?.min, 0.392);
+
+  // Derived accuracy and language coverage
+  assert.deepEqual(manifest.accuracy.cbm, {
+    defs_passed: 2,
+    defs_total: 2,
+    edit_passed: 2,
+    edit_total: 2,
+    languages: ["Rust"],
+  });
+  assert.deepEqual(manifest.accuracy.gitnexus, {
+    defs_passed: 0,
+    defs_total: 0,
+    edit_passed: 0,
+    edit_total: 0,
+    languages: [],
+  });
+
+  const report = renderCompetitionReport(manifest);
+  assert.ok(report.includes("| Corpus | Tool | Cold Build | Unchanged Refresh | 1-File Edit | Query Search | Store (MiB) | Peak RSS (MiB) |"));
+  assert.ok(report.includes("| codebase-memory-mcp | 2/2 | 2/2 | Rust |"));
+  assert.ok(report.includes("| GitNexus | 0/0 | 0/0 | — |"));
+  assert.ok(report.includes("## Unverified Cells"));
+  assert.ok(report.includes("| DevCouncil | gitnexus | cold | 0/2 | timeout |"));
+
+  // Unverified cell for failed 0/0 peer stays unverified while verified peer updates with unchanged refresh wording
+  const unverifiedGitNexus = {
+    tool_id: "gitnexus",
+    dimension_id: "index_build_incremental_time",
+    status: "unverified",
+    verification_path: "peer_stages",
+    blocker_reason: "never measured",
+  };
+  const oldGortex = measuredCell("gortex", "index_build_incremental_time", EARLIER_REFRESH_REF, "old");
+  const refreshed = refresh(matrixWith([unverifiedGitNexus, oldGortex]), { manifest });
+  assert.deepEqual(cellOf(refreshed, "gitnexus", "index_build_incremental_time"), unverifiedGitNexus);
+  assert.match(
+    cellOf(refreshed, "gortex", "index_build_incremental_time").summary,
+    /7\.40 s cold \(min of 2\), 0\.12 s unchanged refresh \(min of 2\), 0\.39 s 1-file edit \(min of 2\) on DevCouncil/
+  );
 });
