@@ -149,8 +149,9 @@ func TestCmdStringRefusesNestedPowerShell(t *testing.T) {
 			t.Errorf("%q: %+v, %v; want its writes opaque", command, set, err)
 		}
 	}
-	// Non-cmd uses of pwsh keep their current behavior (not claimed by the cmd model).
-	if set, err := RedirectWrites("pwsh -v"); err != nil || set.Opaque {
-		t.Errorf("non-cmd pwsh: %+v, %v; want not opaque", set, err)
+	// Non-command-position mentions of pwsh are neither claimed by the cmd model
+	// nor treated as direct PowerShell invocations.
+	if set, err := RedirectWrites("echo pwsh -v"); err != nil || set.Opaque {
+		t.Errorf("non-command-position pwsh: %+v, %v; want not opaque", set, err)
 	}
 }
