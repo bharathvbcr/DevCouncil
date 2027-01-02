@@ -1,6 +1,7 @@
 package durablelog
 
 import (
+	"encoding/base64"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -127,5 +128,60 @@ func TestRedactIsIdempotentAcrossRules(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestRedactDelegatedShadowDecodersAndBase64Bypasses(t *testing.T) {
+	ghpTail := "0123456789abcdefghijklmnopqrstuvwxyzAB"
+	b64GHP := base64.StdEncoding.EncodeToString([]byte("ghp" + "_" + ghpTail))
+	openaiTail := "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm"
+
+	cases := []struct {
+		name  string
+		input string
+		leak  string
+	}{
+		{
+			name:  "bypass-json-escaped-slash-dsn",
+			input: `{"dsn":"postgres:\/` + `\/admin:s3cr3tP4ssw0rd@db.internal:5432\/prod"}`,
+			leak:  "s3cr3tP4ssw0rd",
+		},
+		{
+			name:  "bypass-hex-escape-ghp",
+			input: `{"val":"ghp\x` + `5f` + ghpTail + `"}`,
+			leak:  ghpTail,
+		},
+		{
+			name:  "bypass-html-entity-dec-ghp",
+			input: `<p>ghp&#` + `95;` + ghpTail + `</p>`,
+			leak:  ghpTail,
+		},
+		{
+			name:  "bypass-html-entity-hex-ghp",
+			input: `<p>ghp&#x` + `5f;` + ghpTail + `</p>`,
+			leak:  ghpTail,
+		},
+		{
+			name:  "bypass-triple-url-encoded-openai",
+			input: "https://api.example.com/?k=sk%25" + "252Dproj%25" + "252D" + openaiTail,
+			leak:  openaiTail,
+		},
+		{
+			name:  "bypass-base64-ghp",
+			input: "payload=" + b64GHP,
+			leak:  b64GHP,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := Redact(tc.input)
+			if strings.Contains(out, tc.leak) {
+				t.Fatalf("Redact(%q) leaked %q in %q", tc.input, tc.leak, out)
+			}
+			if again := Redact(out); again != out {
+				t.Fatalf("Redact not idempotent: got %q, want %q", again, out)
+			}
+		})
 	}
 }

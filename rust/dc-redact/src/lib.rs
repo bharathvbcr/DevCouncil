@@ -1988,10 +1988,19 @@ fn has_quoted_join(line: &str, dead: &Dead) -> bool {
 }
 
 /// Maximum iterative decoding passes applied by [`build_shadow_view`].
-/// Capping at two passes handles single-layer encodings (`%XX`, `\uXXXX`) and
-/// composed encodings (`\u00252D` -> `%2D` -> `-`, `%252D` -> `%2D` -> `-`)
-/// while preventing quadratic or exponential work on adversarial `%25` chains.
-const MAX_DECODE_PASSES: usize = 2;
+/// Capping at three passes handles single-layer encodings (`%XX`, `\uXXXX`,
+/// `\/`, `\xXX`, `&#DDD;`, `&#xHHH;`), double-layer encodings, and triple
+/// URL-encoded secrets (`%25252D` -> `%252D` -> `%2D` -> `-`) while preventing
+/// quadratic or exponential work on adversarial `%25` chains.
+const MAX_DECODE_PASSES: usize = 3;
+
+/// Minimum contiguous standard Base64 token length scanned for embedded
+/// secrets.
+const MIN_BASE64_TOKEN_LEN: usize = 20;
+
+/// Maximum contiguous standard Base64 token length decoded per candidate to
+/// bound CPU and memory on adversarial or binary inputs.
+const MAX_BASE64_TOKEN_LEN: usize = 4096;
 
 /// One contiguous slice of a [`ShadowStep`]'s output and where it came from
 /// in the step's input.
@@ -2530,19 +2539,89 @@ fn decode_json_unicode_at(bytes: &[u8], i: usize) -> Option<(char, usize)> {
     char::from_u32(code as u32).map(|ch| (ch, 6))
 }
 
+/// Attempts to decode an RFC 8259 JSON slash escape (`\/` -> `/`) at
+/// `bytes[i]`, returning `(decoded_char, consumed_src_bytes)`.
+fn decode_json_slash_at(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+    if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'/' {
+        Some(('/', 2))
+    } else {
+        None
+    }
+}
+
+/// Attempts to decode a C/Python ASCII hex escape (`\xXX`) at `bytes[i]`,
+/// returning `(decoded_char, consumed_src_bytes)`.
+fn decode_hex_escape_at(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+    if i + 3 >= bytes.len() || bytes[i] != b'\\' || bytes[i + 1] != b'x' {
+        return None;
+    }
+    let b0 = parse_hex_u8(bytes[i + 2], bytes[i + 3])?;
+    (b0 < 0x80).then_some((b0 as char, 4))
+}
+
+/// Attempts to decode a decimal (`&#DDD;`) or hexadecimal (`&#xHHH;` /
+/// `&#XHHH;`) HTML character reference at `bytes[i]`, returning
+/// `(decoded_char, consumed_src_bytes)`. Rejects NUL, surrogate code points,
+/// and out-of-range Unicode scalars.
+fn decode_html_entity_at(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+    const MAX_HTML_ENTITY_DIGITS: usize = 8;
+    if i + 3 >= bytes.len() || bytes[i] != b'&' || bytes[i + 1] != b'#' {
+        return None;
+    }
+    let (is_hex, mut j) = if matches!(bytes[i + 2], b'x' | b'X') {
+        (true, i + 3)
+    } else {
+        (false, i + 2)
+    };
+    let digits_start = j;
+    let mut code: u32 = 0;
+    while j < bytes.len() && j - digits_start < MAX_HTML_ENTITY_DIGITS {
+        let b = bytes[j];
+        let digit = if is_hex {
+            hex_val(b)
+        } else if b.is_ascii_digit() {
+            Some(b - b'0')
+        } else {
+            None
+        };
+        let Some(d) = digit else {
+            break;
+        };
+        code = code.saturating_mul(if is_hex { 16 } else { 10 }) + u32::from(d);
+        if code > 0x10_FFFF {
+            return None;
+        }
+        j += 1;
+    }
+    if j == digits_start || j >= bytes.len() || bytes[j] != b';' || code == 0 {
+        return None;
+    }
+    char::from_u32(code).map(|ch| (ch, j + 1 - i))
+}
+
+/// Attempts to decode a single supported escape sequence (`%XX`, `\uXXXX`,
+/// `\xXX`, `\/`, `&#DDD;`, `&#xHHH;`) at `bytes[i]`.
+fn decode_escape_at(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+    match bytes[i] {
+        b'%' => decode_percent_at(bytes, i),
+        b'\\' => decode_json_unicode_at(bytes, i)
+            .or_else(|| decode_hex_escape_at(bytes, i))
+            .or_else(|| decode_json_slash_at(bytes, i)),
+        b'&' => decode_html_entity_at(bytes, i),
+        _ => None,
+    }
+}
+
 /// Fast check before allocating: does `src` contain at least one decodable
-/// `%XX` or `\uXXXX` sequence?
+/// `%XX`, `\uXXXX`, `\xXX`, `\/`, or numeric HTML entity sequence?
 fn has_decodable_escape(src: &str) -> bool {
     let bytes = src.as_bytes();
-    if !bytes.contains(&b'%') && !bytes.contains(&b'\\') {
+    if !bytes.contains(&b'%') && !bytes.contains(&b'\\') && !bytes.contains(&b'&') {
         return false;
     }
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && decode_percent_at(bytes, i).is_some() {
-            return true;
-        }
-        if bytes[i] == b'\\' && decode_json_unicode_at(bytes, i).is_some() {
+        if decode_escape_at(bytes, i).is_some() {
             return true;
         }
         i += 1;
@@ -2550,8 +2629,9 @@ fn has_decodable_escape(src: &str) -> bool {
     false
 }
 
-/// Single linear pass decoding `%XX` and `\uXXXX` escapes with exact offset
-/// mapping. Returns `None` when `src` contains no decodable escape.
+/// Single linear pass decoding `%XX`, `\uXXXX`, `\xXX`, `\/`, and numeric HTML
+/// character references with exact offset mapping. Returns `None` when `src`
+/// contains no decodable escape.
 fn decode_escapes_step(src: &str) -> Option<(String, ShadowStep)> {
     if !has_decodable_escape(src) {
         return None;
@@ -2562,14 +2642,7 @@ fn decode_escapes_step(src: &str) -> Option<(String, ShadowStep)> {
     let mut i = 0;
     let mut plain_start = 0;
     while i < bytes.len() {
-        let decoded = if bytes[i] == b'%' {
-            decode_percent_at(bytes, i)
-        } else if bytes[i] == b'\\' {
-            decode_json_unicode_at(bytes, i)
-        } else {
-            None
-        };
-        if let Some((ch, consumed)) = decoded {
+        if let Some((ch, consumed)) = decode_escape_at(bytes, i) {
             if plain_start < i {
                 let dst_start = dst.len();
                 dst.push_str(&src[plain_start..i]);
@@ -2602,7 +2675,7 @@ fn decode_escapes_step(src: &str) -> Option<(String, ShadowStep)> {
 
 /// Builds the unified [`ShadowView`] for `line` by composing optional same-line
 /// quoted literal joining and up to [`MAX_DECODE_PASSES`] bounded passes of
-/// URL percent-decoding and JSON Unicode unescaping.
+/// URL percent-decoding, JSON/hex unescaping, and numeric HTML entity decoding.
 ///
 /// Returns `None` when no transform applies, so plain lines allocate nothing
 /// and incur only fast byte checks.
@@ -2634,6 +2707,98 @@ fn build_shadow_view(line: &str) -> Option<ShadowView> {
         has_join,
         has_decoding,
     })
+}
+
+#[inline]
+fn is_std_base64_body_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')
+}
+
+/// Returns the end of a contiguous standard Base64 candidate run starting at
+/// `start`. Trailing `=` or `==` padding is included only when not followed
+/// by another Base64 body byte, so `key=value` splits before `=`.
+fn base64_run_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && is_std_base64_body_byte(bytes[end]) {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] == b'=' {
+        let mut eq_end = end;
+        while eq_end < bytes.len() && bytes[eq_end] == b'=' {
+            eq_end += 1;
+        }
+        let eq_len = eq_end - end;
+        let next = bytes.get(eq_end).copied();
+        if eq_len <= 2 && !next.is_some_and(is_std_base64_body_byte) {
+            end = eq_end;
+        }
+    }
+    end
+}
+
+/// Decodes a bounded standard Base64 token (`20..=4096` bytes) if and only if
+/// it is valid Base64 whose decoded bytes are non-empty printable UTF-8
+/// (allowing `\t`, `\n`, `\r` and rejecting NUL and control characters).
+fn decode_printable_base64(token: &str) -> Option<String> {
+    if !(MIN_BASE64_TOKEN_LEN..=MAX_BASE64_TOKEN_LEN).contains(&token.len()) {
+        return None;
+    }
+    let body = token.trim_end_matches('=');
+    let pad = token.len() - body.len();
+    if body.len() < 4 || pad > 2 || body.len() % 4 == 1 {
+        return None;
+    }
+    if pad > 0 && !(body.len() + pad).is_multiple_of(4) {
+        return None;
+    }
+    let raw = decode_base64(token)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
+    if !text
+        .chars()
+        .all(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
+    {
+        return None;
+    }
+    Some(text)
+}
+
+/// Scans contiguous standard Base64 runs of `20..=4096` bytes in `line`,
+/// decodes printable UTF-8 candidates once (no recursive Base64 or shadow
+/// decoding), and invokes `on_hit` with `(name, orig_span, decoded_match, keep)`
+/// for every detection. Returning `false` from `on_hit` stops scanning early.
+fn scan_base64_tokens(
+    line: &str,
+    options: ScanOptions,
+    mut on_hit: impl FnMut(&'static str, std::ops::Range<usize>, &str, usize) -> bool,
+) {
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !is_std_base64_body_byte(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let end = base64_run_end(bytes, at);
+        let run_len = end - at;
+        if (MIN_BASE64_TOKEN_LEN..=MAX_BASE64_TOKEN_LEN).contains(&run_len)
+            && let Some(decoded) = decode_printable_base64(&line[at..end])
+        {
+            let mut stop = false;
+            for (name, span, keep) in detections(&decoded, options) {
+                if !on_hit(name, at..end, &decoded[span], keep) {
+                    stop = true;
+                    break;
+                }
+            }
+            if stop {
+                return;
+            }
+        }
+        at = end;
+    }
 }
 
 /// Every credential on `line`, from both tables, as (name, span, bytes kept).
@@ -5066,16 +5231,44 @@ pub fn find_secret_with_options(line: &str, options: ScanOptions) -> Option<Secr
             redacted: redact(&line[span], keep),
         });
     }
+    let mut b64_hit: Option<SecretMatch> = None;
+    scan_base64_tokens(line, options, |name, _span, decoded_match, keep| {
+        b64_hit = Some(SecretMatch {
+            name,
+            redacted: redact(decoded_match, keep),
+        });
+        false
+    });
+    if b64_hit.is_some() {
+        return b64_hit;
+    }
     // Nothing on the original line. Scan the unified shadow view (same-line
-    // quoted joins and bounded URL/JSON decoding).
+    // quoted joins and bounded URL/JSON/hex/HTML decoding).
     let shadow = build_shadow_view(line)?;
     let boundary = |p: usize| shadow.is_piece_start(p);
-    detections_at(&shadow.shadow, &boundary, options)
-        .find(|(_, span, _)| shadow.accepts(span))
-        .map(|(name, span, keep)| SecretMatch {
+    if let Some((name, span, keep)) =
+        detections_at(&shadow.shadow, &boundary, options).find(|(_, span, _)| shadow.accepts(span))
+    {
+        return Some(SecretMatch {
             name,
             redacted: redact(&shadow.shadow[span], keep),
-        })
+        });
+    }
+    scan_base64_tokens(
+        &shadow.shadow,
+        options,
+        |name, span, decoded_match, keep| {
+            if !shadow.accepts(&span) {
+                return true;
+            }
+            b64_hit = Some(SecretMatch {
+                name,
+                redacted: redact(decoded_match, keep),
+            });
+            false
+        },
+    );
+    b64_hit
 }
 
 /// Redacts vendor-shaped credentials in an arbitrary string.
@@ -5223,6 +5416,13 @@ fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
         }
         hits.push((span, keep, false));
     }
+    scan_base64_tokens(text, options, |name, span, _decoded_match, _keep| {
+        if let Some(tally) = tally.as_deref_mut() {
+            tally.kinds.insert(name);
+        }
+        hits.push((span, 0, false));
+        true
+    });
     let shadow = build_shadow_view(text);
     if let Some(shadow) = &shadow {
         let boundary = |p: usize| shadow.is_piece_start(p);
@@ -5244,6 +5444,31 @@ fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
                     return redact(text, 0);
                 }
             }
+        }
+        let mut unmappable = false;
+        scan_base64_tokens(&shadow.shadow, options, |name, span, _decoded_match, _| {
+            if !shadow.accepts(&span) {
+                return true;
+            }
+            if let Some(tally) = tally.as_deref_mut() {
+                tally.kinds.insert(name);
+            }
+            match shadow.orig_range(&span) {
+                Some(orig) if orig.end <= text.len() => {
+                    hits.push((orig, 0, false));
+                    true
+                }
+                _ => {
+                    unmappable = true;
+                    false
+                }
+            }
+        });
+        if unmappable {
+            if let Some(tally) = tally {
+                tally.spans += 1;
+            }
+            return redact(text, 0);
         }
     }
     // Preserve byte offsets until every family has been checked. Sorting and
@@ -5311,12 +5536,35 @@ pub fn contains_secret(text: &str) -> bool {
 /// [`contains_secret`] with explicit [`ScanOptions`].
 pub fn contains_secret_with_options(text: &str, options: ScanOptions) -> bool {
     text.lines().any(|line| {
-        detections(line, options).next().is_some()
-            || build_shadow_view(line).is_some_and(|shadow| {
-                let boundary = |p: usize| shadow.is_piece_start(p);
-                detections_at(&shadow.shadow, &boundary, options)
-                    .any(|(_, span, _)| shadow.accepts(&span))
-            })
+        if detections(line, options).next().is_some() {
+            return true;
+        }
+        let mut found = false;
+        scan_base64_tokens(line, options, |_, _, _, _| {
+            found = true;
+            false
+        });
+        if found {
+            return true;
+        }
+        build_shadow_view(line).is_some_and(|shadow| {
+            let boundary = |p: usize| shadow.is_piece_start(p);
+            if detections_at(&shadow.shadow, &boundary, options)
+                .any(|(_, span, _)| shadow.accepts(&span))
+            {
+                return true;
+            }
+            let mut shadow_b64 = false;
+            scan_base64_tokens(&shadow.shadow, options, |_, span, _, _| {
+                if shadow.accepts(&span) {
+                    shadow_b64 = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            shadow_b64
+        })
     })
 }
 
@@ -8880,5 +9128,163 @@ mod redaction_tests {
                 full.spans > 0
             );
         }
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn extended_shadow_decoders_and_base64_scanner_block_all_six_bypasses() {
+        let ghp_plain = fixture("ghp¦_0123456789abcdefghijklmnopqrstuvwxyzAB");
+        let b64_ghp = encode_base64(ghp_plain.as_bytes());
+        let cases: [(&str, String, &str); 6] = [
+            (
+                "bypass-json-escaped-slash-dsn",
+                fixture(r#"{"dsn":"postgres:\/¦\/admin:s3cr3tP4ssw0rd@db.internal:5432\/prod"}"#)
+                    .to_string(),
+                "s3cr3tP4ssw0rd",
+            ),
+            (
+                "bypass-hex-escape-ghp",
+                fixture(r#"{"val":"ghp\x¦5f0123456789abcdefghijklmnopqrstuvwxyzAB"}"#).to_string(),
+                "0123456789abcdefghijklmnopqrstuvwxyzAB",
+            ),
+            (
+                "bypass-html-entity-dec-ghp",
+                fixture("<p>ghp&#¦95;0123456789abcdefghijklmnopqrstuvwxyzAB</p>").to_string(),
+                "0123456789abcdefghijklmnopqrstuvwxyzAB",
+            ),
+            (
+                "bypass-html-entity-hex-ghp",
+                fixture("<p>ghp&#x¦5f;0123456789abcdefghijklmnopqrstuvwxyzAB</p>").to_string(),
+                "0123456789abcdefghijklmnopqrstuvwxyzAB",
+            ),
+            (
+                "bypass-triple-url-encoded-openai",
+                fixture(
+                    "https://api.example.com/?k=sk%25¦252Dproj%25¦252DFx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm",
+                )
+                .to_string(),
+                "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm",
+            ),
+            (
+                "bypass-base64-ghp",
+                format!("payload={b64_ghp}"),
+                &b64_ghp,
+            ),
+        ];
+
+        for (label, input, leak) in &cases {
+            assert!(
+                contains_secret(input),
+                "{label}: contains_secret returned false for {input:?}"
+            );
+            assert!(
+                find_secret(input).is_some(),
+                "{label}: find_secret returned None for {input:?}"
+            );
+            let out = redact_secrets(input);
+            assert!(
+                !out.contains(leak),
+                "{label}: leaked secret fragment {leak:?} in {out:?}"
+            );
+            assert!(
+                !contains_secret(&out),
+                "{label}: redacted output still triggers contains_secret: {out:?}"
+            );
+            assert_eq!(
+                redact_secrets(&out),
+                out,
+                "{label}: redaction is not idempotent"
+            );
+        }
+
+        // Exact span preservation on JSON-escaped slash DSN: surrounding JSON structure survives.
+        let dsn_out = redact_secrets(&cases[0].1);
+        assert!(
+            dsn_out.starts_with(r#"{"dsn":"postgres:\/\/admin:"#)
+                && dsn_out.ends_with(r#"@db.internal:5432\/prod"}"#),
+            "unexpected DSN redaction span: {dsn_out:?}"
+        );
+
+        // Exact span preservation on Base64 token: surrounding prefix survives.
+        let b64_out = redact_secrets(&cases[5].1);
+        assert!(
+            b64_out.starts_with("payload="),
+            "unexpected Base64 redaction span: {b64_out:?}"
+        );
+    }
+
+    #[test]
+    fn extended_decoders_and_base64_scanner_preserve_benign_and_invalid_inputs() {
+        let benign_b64 = encode_base64(b"hello world, this is a benign log payload!");
+        let binary_b64 = encode_base64(&[
+            0x00, 0x01, 0x02, 0xFF, 0xFE, 0x07, 0x1B, 0x7F, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0,
+            0xE0, 0xF0,
+        ]);
+        let oversized_b64 = "A".repeat(MAX_BASE64_TOKEN_LEN + 64);
+        let benign_cases = [
+            r#"{"path":"https:\/\/example.com\/docs\/v1\/index.html"}"#.to_string(),
+            r#"note=\x48\x65\x6c\x6c\x6f \xZZ \xff"#.to_string(),
+            "<p>a &amp; b &#65; &#x42; &#0; &#55296; &#xD800; &#xDFFF; &#1114112; &#x110000; &#; &#x; &#999999999;</p>".to_string(),
+            "https://example.com/?q=hello%252520world&page=2".to_string(),
+            format!("note={benign_b64}"),
+            format!("blob={binary_b64}"),
+            format!("huge={oversized_b64}"),
+            "plain log line without any escapes or long base64 tokens".to_string(),
+        ];
+
+        for line in &benign_cases {
+            assert!(
+                !contains_secret(line),
+                "false positive in contains_secret for {line:?}"
+            );
+            assert!(
+                find_secret(line).is_none(),
+                "false positive in find_secret for {line:?}"
+            );
+            assert_eq!(
+                redact_secrets(line),
+                *line,
+                "false positive rewrite in redact_secrets for {line:?}"
+            );
+        }
+
+        // Invalid HTML entities and surrogates must not decode.
+        assert_eq!(decode_html_entity_at(b"&#0;", 0), None);
+        assert_eq!(decode_html_entity_at(b"&#55296;", 0), None);
+        assert_eq!(decode_html_entity_at(b"&#xD800;", 0), None);
+        assert_eq!(decode_html_entity_at(b"&#xDFFF;", 0), None);
+        assert_eq!(decode_html_entity_at(b"&#1114112;", 0), None);
+        assert_eq!(decode_html_entity_at(b"&#95;", 0), Some(('_', 5)));
+        assert_eq!(decode_html_entity_at(b"&#x5f;", 0), Some(('_', 6)));
+        assert_eq!(decode_html_entity_at(b"&#X5F;", 0), Some(('_', 6)));
+        assert_eq!(decode_hex_escape_at(b"\\x5f", 0), Some(('_', 4)));
+        assert_eq!(decode_hex_escape_at(b"\\xff", 0), None);
+        assert_eq!(decode_json_slash_at(b"\\/", 0), Some(('/', 2)));
+        assert!(decode_printable_base64(&binary_b64).is_none());
+        assert!(decode_printable_base64(&oversized_b64).is_none());
     }
 }
