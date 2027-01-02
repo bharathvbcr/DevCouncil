@@ -569,7 +569,7 @@ verification:
     min_ratio: 0.5
   rigor:
     enabled: true
-    stub_detection: hard
+    stub_detection: always
 `
 	writeCfg(t, root, body)
 	snap := Load(root)
@@ -615,4 +615,88 @@ func TestRetiredHookGateModeIsRefusedWithPathKeyAndLine(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestStubDetectionRejectsHardAndAcceptsAlwaysOrOmitted(t *testing.T) {
+	t.Run("rejects hard with path key line value and remediation", func(t *testing.T) {
+		body := "gates:\n  mode: off\nverification:\n  rigor:\n    stub_detection: hard\n"
+
+		layer, err := flags.ParseConfigLayer(strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("ParseConfigLayer: %v", err)
+		}
+		cfgPath := "/tmp/repo/.devcouncil/config.yaml"
+		_, err = ParseVerificationLayer(cfgPath, layer)
+		if err == nil {
+			t.Fatal("ParseVerificationLayer accepted verification.rigor.stub_detection: hard")
+		}
+		for _, want := range []string{cfgPath, ":5:", "verification.rigor.stub_detection", `"hard"`, `"always"`, "remove"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("ParseVerificationLayer error %q does not contain %q", err.Error(), want)
+			}
+		}
+
+		root := t.TempDir()
+		writeCfg(t, root, body)
+		expectedPath := filepath.Join(root, ".devcouncil", "config.yaml")
+		for _, snap := range []Snapshot{Load(root), Resolve(root)} {
+			if snap.VerificationMode != ModeEnforce {
+				t.Errorf("VerificationMode = %q, want %q (snap=%+v)", snap.VerificationMode, ModeEnforce, snap)
+			}
+			if snap.VerificationOrigin != OriginInvalid {
+				t.Errorf("VerificationOrigin = %q, want %q (snap=%+v)", snap.VerificationOrigin, OriginInvalid, snap)
+			}
+			if snap.Error == "" {
+				t.Fatalf("Load/Resolve accepted verification.rigor.stub_detection: hard (snap=%+v)", snap)
+			}
+			for _, want := range []string{expectedPath, ":5:", "verification.rigor.stub_detection", `"hard"`, `"always"`, "remove"} {
+				if !strings.Contains(snap.Error, want) {
+					t.Errorf("snap.Error %q does not contain %q", snap.Error, want)
+				}
+			}
+		}
+	})
+
+	t.Run("accepts always case-insensitively and omitted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			body    string
+			wantSet bool
+			wantVal string
+		}{
+			{
+				name:    "lowercase always",
+				body:    "verification:\n  rigor:\n    stub_detection: always\n",
+				wantSet: true,
+				wantVal: "always",
+			},
+			{
+				name:    "uppercase ALWAYS",
+				body:    "verification:\n  rigor:\n    stub_detection: ALWAYS\n",
+				wantSet: true,
+				wantVal: "always",
+			},
+			{
+				name:    "omitted",
+				body:    "verification:\n  rigor:\n    enabled: true\n",
+				wantSet: false,
+				wantVal: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				layer, err := flags.ParseConfigLayer(strings.NewReader(tc.body))
+				if err != nil {
+					t.Fatalf("ParseConfigLayer: %v", err)
+				}
+				parsed, err := ParseVerificationLayer("/tmp/repo/.devcouncil/config.yaml", layer)
+				if err != nil {
+					t.Fatalf("ParseVerificationLayer rejected %s: %v", tc.name, err)
+				}
+				if parsed.RigorStubDetectionSet != tc.wantSet || parsed.RigorStubDetection != tc.wantVal {
+					t.Errorf("RigorStubDetection = (%q, set=%v), want (%q, set=%v)",
+						parsed.RigorStubDetection, parsed.RigorStubDetectionSet, tc.wantVal, tc.wantSet)
+				}
+			})
+		}
+	})
 }
