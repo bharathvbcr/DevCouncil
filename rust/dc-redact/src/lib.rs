@@ -8819,6 +8819,171 @@ mod redaction_tests {
     }
 
     #[test]
+    fn strict_egress_redacts_all_elements_in_json_header_arrays() {
+        let cases: &[(&str, &str, &[&str], &str)] = &[
+            (
+                "2-element authorization array",
+                fixture(
+                    "{\"Authori¦zation\":[\"Opaque secret1\",\"Opaque secret2\"],\"next\":\"keep\"}",
+                ),
+                &["secret1", "secret2"],
+                "\"],\"next\":\"keep\"}",
+            ),
+            (
+                "3-element authorization array",
+                fixture(
+                    "{\"Authori¦zation\":[\"Opaque alpha1\",\"Custom beta2\",\"Raw gamma3\"],\"next\":\"keep\"}",
+                ),
+                &["alpha1", "beta2", "gamma3"],
+                "\"],\"next\":\"keep\"}",
+            ),
+            (
+                "2-element cookie array",
+                fixture("{\"Coo¦kie\":[\"sid=cookie1\",\"csrf=cookie2\"],\"next\":\"keep\"}"),
+                &["cookie1", "cookie2"],
+                "\"],\"next\":\"keep\"}",
+            ),
+            (
+                "3-element set-cookie array",
+                fixture(
+                    "{\"Set-Coo¦kie\":[\"sid=sc1; HttpOnly\",\"csrf=sc2; Path=/\",\"pref=sc3; SameSite=Lax\"],\"next\":\"keep\"}",
+                ),
+                &["sc1", "sc2", "sc3"],
+                "\"],\"next\":\"keep\"}",
+            ),
+            (
+                "escaped JSON authorization array",
+                fixture(
+                    "{\"a\":\"{\\\"Authori¦zation\\\":[\\\"Opaque esc1\\\",\\\"Opaque esc2\\\"],\\\"next\\\":\\\"keep\\\"}\"}",
+                ),
+                &["esc1", "esc2"],
+                "\\\"],\\\"next\\\":\\\"keep\\\"}\"}",
+            ),
+            (
+                "escaped JSON cookie array",
+                fixture(
+                    "{\"a\":\"{\\\"Coo¦kie\\\":[\\\"sid=escc1\\\",\\\"csrf=escc2\\\"],\\\"next\\\":\\\"keep\\\"}\"}",
+                ),
+                &["escc1", "escc2"],
+                "\\\"],\\\"next\\\":\\\"keep\\\"}\"}",
+            ),
+            (
+                "escaped JSON set-cookie array",
+                fixture(
+                    "{\"a\":\"{\\\"Set-Coo¦kie\\\":[\\\"sid=escsc1; HttpOnly\\\",\\\"csrf=escsc2; Path=/\\\"],\\\"next\\\":\\\"keep\\\"}\"}",
+                ),
+                &["escsc1", "escsc2"],
+                "\\\"],\\\"next\\\":\\\"keep\\\"}\"}",
+            ),
+            (
+                "double-escaped JSON authorization array",
+                fixture(
+                    "{\"a\":\"{\\\"b\\\":\\\"{\\\\\\\"Authori¦zation\\\\\\\":[\\\\\\\"Opaque desc1\\\\\\\",\\\\\\\"Opaque desc2\\\\\\\"],\\\\\\\"next\\\\\\\":\\\\\\\"keep\\\\\\\"}\\\"}\"}",
+                ),
+                &["desc1", "desc2"],
+                "\\\\\\\"],\\\\\\\"next\\\\\\\":\\\\\\\"keep\\\\\\\"}\\\"}\"}",
+            ),
+            (
+                "double-escaped JSON cookie array",
+                fixture(
+                    "{\"a\":\"{\\\"b\\\":\\\"{\\\\\\\"Coo¦kie\\\\\\\":[\\\\\\\"sid=descc1\\\\\\\",\\\\\\\"csrf=descc2\\\\\\\"],\\\\\\\"next\\\\\\\":\\\\\\\"keep\\\\\\\"}\\\"}\"}",
+                ),
+                &["descc1", "descc2"],
+                "\\\\\\\"],\\\\\\\"next\\\\\\\":\\\\\\\"keep\\\\\\\"}\\\"}\"}",
+            ),
+            (
+                "mixed redacted and raw authorization array",
+                fixture(
+                    "{\"Authori¦zation\":[\"<redacted>\",\"Opaque raw2\",\"Bea¦rer ghp_… (40 chars)\",\"Opaque raw4\"],\"next\":\"keep\"}",
+                ),
+                &["raw2", "raw4"],
+                "\"],\"next\":\"keep\"}",
+            ),
+            (
+                "authorization array with null entries",
+                fixture(
+                    "{\"Authori¦zation\":[null,\"Opaque after_null\",null,\"Opaque last_one\"],\"next\":\"keep\"}",
+                ),
+                &["after_null", "last_one"],
+                "\"],\"next\":\"keep\"}",
+            ),
+            (
+                "set-cookie array with attribute-only and already-redacted entries",
+                fixture(
+                    "{\"Set-Coo¦kie\":[\"Path=/; HttpOnly\",\"sid=real_sc1; HttpOnly\",\"csrf=ab… (12 chars); Path=/\",\"tok=real_sc2\"],\"next\":\"keep\"}",
+                ),
+                &["real_sc1", "real_sc2"],
+                "\"],\"next\":\"keep\"}",
+            ),
+            (
+                "truncated unescaped array stops at line end",
+                fixture("{\"Authori¦zation\":[\"Opaque trunc1\",\"Opaque trunc2"),
+                &["trunc1", "trunc2"],
+                "chars)",
+            ),
+            (
+                "truncated escaped array preserves outer trailing JSON field",
+                fixture(
+                    "{\"a\":\"{\\\"Authori¦zation\\\":[\\\"Opaque etrunc1\\\",\\\"Opaque etrunc2\",\"next\":\"keep\"}",
+                ),
+                &["etrunc1", "etrunc2"],
+                "\",\"next\":\"keep\"}",
+            ),
+        ];
+
+        for &(label, input, needles, tail) in cases {
+            let out = assert_strict_withholds(label, input, needles[0]);
+            for &needle in &needles[1..] {
+                assert!(
+                    !out.contains(needle),
+                    "{label}: leaked {needle:?} in {out:?}"
+                );
+            }
+            assert!(out.ends_with(tail), "{label}: lost its tail: {out:?}");
+        }
+
+        // Mixed-array preserved elements stay intact.
+        let mixed = fixture(
+            "{\"Authori¦zation\":[\"<redacted>\",\"Opaque raw2\",\"Bea¦rer ghp_… (40 chars)\"],\"next\":\"keep\"}",
+        );
+        let mixed_out = redact_secrets_with_mode(mixed, STRICT);
+        assert!(mixed_out.contains("\"<redacted>\""), "{mixed_out:?}");
+        assert!(
+            mixed_out.contains(fixture("\"Bea¦rer ghp_… (40 chars)\"")),
+            "{mixed_out:?}"
+        );
+        assert!(!mixed_out.contains("raw2"), "{mixed_out:?}");
+
+        let attr_mixed = fixture(
+            "{\"Set-Coo¦kie\":[\"Path=/; HttpOnly\",\"sid=real_sc1; HttpOnly\"],\"next\":\"keep\"}",
+        );
+        let attr_out = redact_secrets_with_mode(attr_mixed, STRICT);
+        assert!(attr_out.contains("\"Path=/; HttpOnly\""), "{attr_out:?}");
+        assert!(!attr_out.contains("real_sc1"), "{attr_out:?}");
+
+        // Empty arrays, null-only arrays, and attribute-only arrays are left untouched.
+        for clean in [
+            fixture("{\"Authori¦zation\":[],\"next\":\"keep\"}"),
+            fixture("{\"Coo¦kie\":[],\"next\":\"keep\"}"),
+            fixture("{\"Set-Coo¦kie\":[],\"next\":\"keep\"}"),
+            fixture("{\"Authori¦zation\":[null],\"next\":\"keep\"}"),
+            fixture("{\"Set-Coo¦kie\":[\"Path=/; HttpOnly\"],\"next\":\"keep\"}"),
+            fixture("{\"a\":\"{\\\"Authori¦zation\\\":[],\\\"next\\\":\\\"keep\\\"}\"}"),
+            fixture("{\"a\":\"{\\\"Coo¦kie\\\":[null],\\\"next\\\":\\\"keep\\\"}\"}"),
+        ] {
+            assert_eq!(
+                redact_secrets_with_mode(clean, STRICT),
+                clean,
+                "strict changed {clean:?}"
+            );
+            assert!(
+                !contains_secret_with_mode(clean, STRICT),
+                "strict flagged {clean:?}"
+            );
+        }
+    }
+
+    #[test]
     fn strict_egress_marker_excuse_covers_one_marker_not_what_precedes_it() {
         let cases = [
             (
