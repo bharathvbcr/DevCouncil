@@ -320,6 +320,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                     return_type: None,
                     php_namespace: None,
                     is_test_scoped: false,
+                    is_declaration: false,
                 });
             } else {
                 truncated += 1;

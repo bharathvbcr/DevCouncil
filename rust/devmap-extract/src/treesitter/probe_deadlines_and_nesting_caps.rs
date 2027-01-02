@@ -338,6 +338,7 @@ fn post_walk_passes_honor_expired_deadline() {
         return_type: None,
         php_namespace: None,
         is_test_scoped: false,
+        is_declaration: false,
     }];
 
     // 1. rust_crate_private_scopes stops and latches WALK_OVERRAN when deadline expired

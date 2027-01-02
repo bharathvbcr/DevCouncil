@@ -35,6 +35,7 @@ pub(super) fn unparsed_extraction(
             return_type: None,
             php_namespace: None,
             is_test_scoped: is_test_file,
+            is_declaration: false,
         }],
         imports: Vec::new(),
         calls: Vec::new(),
@@ -183,6 +184,7 @@ pub(super) fn unavailable_extraction(
         return_type: None,
         php_namespace: None,
         is_test_scoped: is_test_file,
+        is_declaration: false,
     });
     symbols.extend(scan.symbols);
     if is_test_file {

@@ -83,6 +83,9 @@ pub(crate) struct Declaration {
     /// Optional qualified-name leaf spelling when it differs from the bare
     /// `name` (e.g. Objective-C `-run` / `+run` where `name` stays `"run"`).
     pub qualified_leaf: Option<String>,
+    /// Whether this declaration is a forward/interface prototype rather than a
+    /// definition (e.g. a C/C++ header `function_declarator` prototype).
+    pub is_declaration: bool,
 }
 
 impl Declaration {
@@ -103,6 +106,7 @@ impl Declaration {
             owner: owner.filter(|owner| !owner.is_empty()),
             name,
             qualified_leaf: None,
+            is_declaration: false,
         })
     }
 
@@ -114,6 +118,11 @@ impl Declaration {
     pub(crate) fn with_qualified_leaf(mut self, leaf: impl Into<String>) -> Self {
         let leaf = leaf.into();
         self.qualified_leaf = (!leaf.is_empty()).then_some(leaf);
+        self
+    }
+
+    pub(crate) fn with_is_declaration(mut self, is_declaration: bool) -> Self {
+        self.is_declaration = is_declaration;
         self
     }
 

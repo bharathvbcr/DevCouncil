@@ -68,6 +68,7 @@ pub(super) fn extract_node(
                             return_type: None,
                             php_namespace: None,
                             is_test_scoped: false,
+                            is_declaration: false,
                         });
                     }
                 }
@@ -144,6 +145,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -183,6 +185,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -390,6 +393,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -534,6 +538,7 @@ pub(super) fn extract_node(
                                 return_type: None,
                                 php_namespace: None,
                                 is_test_scoped: false,
+                                is_declaration: false,
                             });
                         }
                     }
@@ -713,6 +718,7 @@ pub(super) fn extract_node(
                             return_type: None,
                             php_namespace: None,
                             is_test_scoped: false,
+                            is_declaration: false,
                         });
                     }
                 }
@@ -805,6 +811,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -825,6 +832,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -853,6 +861,7 @@ pub(super) fn extract_node(
                                     return_type: None,
                                     php_namespace: None,
                                     is_test_scoped: false,
+                                    is_declaration: false,
                                 });
                             }
                         }
@@ -919,6 +928,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -939,6 +949,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -1123,6 +1134,7 @@ pub(super) fn extract_node(
                                 return_type: None,
                                 php_namespace: None,
                                 is_test_scoped: false,
+                                is_declaration: false,
                             });
                             Some(name)
                         }
@@ -1490,6 +1502,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -1637,6 +1650,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -1661,6 +1675,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -1691,6 +1706,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -2009,6 +2025,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -2044,6 +2061,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                     if let Some(interface) = interface {
                         let mut cursor = interface.walk();
@@ -2077,6 +2095,7 @@ pub(super) fn extract_node(
                                 return_type: None,
                                 php_namespace: None,
                                 is_test_scoped: false,
+                                is_declaration: false,
                             });
                         }
                     }
@@ -2123,6 +2142,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -2255,6 +2275,7 @@ pub(super) fn extract_node(
                         return_type: None,
                         php_namespace: None,
                         is_test_scoped: false,
+                        is_declaration: false,
                     });
                 }
             }
@@ -2292,10 +2313,28 @@ pub(super) fn extract_node(
             // grammar's expression reading made of it is not a declaration.
             if let Some(declaration) = crate::langdecl::declaration_of(lang, node, source)
                 .filter(|_| !in_charged_region(node))
+                .filter(|decl| {
+                    !decl.is_declaration || (c_family && is_c_header_path(file_symbol_name))
+                })
             {
                 let qualified = declaration.qualified(file_symbol_name);
                 let name = declaration.name.clone();
-                if declaration.declared_kind == SymbolKind::Function
+                let emitted_span = if declaration.is_declaration {
+                    c_prototype_declaration_statement(node)
+                        .filter(|decl_stmt| {
+                            let mut cur = decl_stmt.walk();
+                            decl_stmt
+                                .children_by_field_name("declarator", &mut cur)
+                                .count()
+                                == 1
+                        })
+                        .map(node_span)
+                        .unwrap_or_else(|| span.clone())
+                } else {
+                    span.clone()
+                };
+                if !declaration.is_declaration
+                    && declaration.declared_kind == SymbolKind::Function
                     && is_metal_path(file_symbol_name)
                 {
                     if let Some(reason) = metal_shader_entry_reason_of(node, source) {
@@ -2306,7 +2345,10 @@ pub(super) fn extract_node(
                         });
                     }
                 }
-                if c_family && declaration.declared_kind == SymbolKind::Function {
+                if !declaration.is_declaration
+                    && c_family
+                    && declaration.declared_kind == SymbolKind::Function
+                {
                     if let Some(reason) =
                         c_family_entry_point_reason(node, source, file_symbol_name, &name)
                     {
@@ -2320,20 +2362,22 @@ pub(super) fn extract_node(
                 // Reading visibility is what makes an exemption necessary: until
                 // a symbol can report `is_exported = false` nothing could ever
                 // be dead, so nothing needed exempting.
-                if let Some((wiring_kind, reason)) =
-                    crate::langdecl::exemption(lang, node, source, &declaration)
-                {
-                    wiring.push(WiringAnnotation {
-                        kind: wiring_kind,
-                        target_symbol: qualified.clone(),
-                        details: reason.to_string(),
-                    });
+                if !declaration.is_declaration {
+                    if let Some((wiring_kind, reason)) =
+                        crate::langdecl::exemption(lang, node, source, &declaration)
+                    {
+                        wiring.push(WiringAnnotation {
+                            kind: wiring_kind,
+                            target_symbol: qualified.clone(),
+                            details: reason.to_string(),
+                        });
+                    }
                 }
                 symbols.push(ExtractedSymbol {
                     name,
                     qualified_name: qualified,
                     kind: declaration.emitted_kind(),
-                    span: span.clone(),
+                    span: emitted_span,
                     is_exported: crate::langdecl::is_exported_of(
                         lang,
                         node,
@@ -2358,8 +2402,9 @@ pub(super) fn extract_node(
                     return_type: None,
                     php_namespace: None,
                     is_test_scoped: false,
+                    is_declaration: declaration.is_declaration,
                 });
-                if c_family {
+                if c_family && !declaration.is_declaration {
                     for extra in c_family_extra_declarations(node, source) {
                         let extra_qualified = extra.qualified(file_symbol_name);
                         let extra_exported = crate::langdecl::is_exported_of(
@@ -2383,6 +2428,7 @@ pub(super) fn extract_node(
                             return_type: None,
                             php_namespace: None,
                             is_test_scoped: false,
+                            is_declaration: false,
                         });
                     }
                 }
@@ -2390,7 +2436,8 @@ pub(super) fn extract_node(
                 // declared type is the only typed binding available when the
                 // function did not construct the value. Without it, C-family
                 // method calls on parameters (`s.compute(1)`) stay uninferred.
-                if binds_param_types_in_generic_arm(lang)
+                if !declaration.is_declaration
+                    && binds_param_types_in_generic_arm(lang)
                     && declaration.declared_kind == SymbolKind::Function
                 {
                     for (param, type_name, qualifier) in param_type_bindings(node, source, lang) {

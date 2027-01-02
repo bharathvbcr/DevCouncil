@@ -986,6 +986,15 @@ pub struct ExtractedSymbol {
     /// Symbols inside `#[cfg(not(test))]` blocks are explicitly NOT test-scoped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_test_scoped: bool,
+    /// Whether this symbol is a forward/interface declaration rather than a
+    /// definition (e.g. a C/C++ header function prototype).
+    ///
+    /// Declaration symbols carry normal source spans so edits on header lines
+    /// attribute directly to them, while resolution and liveness treat them as
+    /// interface declarations linked to definitions via `EdgeKind::Defines`
+    /// rather than competing definitions or dead-code candidates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_declaration: bool,
 }
 
 /// Later `#[cfg]` copy of `base`, spelled `base@<start_byte>`.
@@ -5046,6 +5055,7 @@ mod go_interface_exemption_tests {
             return_type: None,
             php_namespace: None,
             is_test_scoped: false,
+            is_declaration: false,
         }
     }
 
@@ -5327,6 +5337,7 @@ mod go_interface_exemption_tests {
             return_type: Some("int".to_string()),
             php_namespace: None,
             is_test_scoped: false,
+            is_declaration: false,
         });
         extraction.references.push(ExtractedReference {
             name: "Base".to_string(),

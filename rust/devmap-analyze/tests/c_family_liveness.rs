@@ -317,3 +317,42 @@ fn an_unlisted_language_publishes_its_confident_rows_below_the_act_on_tier() {
         )
     );
 }
+
+#[test]
+fn header_prototypes_never_inflate_dead_code_or_downgrade_callers() {
+    let reports = reports(&[
+        (
+            "api.h",
+            "int public_api(int x);\nint external_only(int y);\n",
+        ),
+        (
+            "impl.c",
+            "#include \"api.h\"\n\
+             int public_api(int x) { return x + 1; }\n\
+             static int unused_helper(int x) { return x * 2; }\n",
+        ),
+        (
+            "caller.c",
+            "#include \"api.h\"\n\
+             int main(void) { return public_api(1) + external_only(2); }\n",
+        ),
+    ]);
+
+    // Header prototype symbols themselves must never appear in dead-code reports.
+    let header_rows: Vec<_> = reports.iter().filter(|r| r.file_path == "api.h").collect();
+    assert!(
+        header_rows.is_empty(),
+        "header prototype symbols must not appear in dead-code reports: {header_rows:?}"
+    );
+
+    // `public_api` is called via `#include` -> `ImportScoped` (not ambiguous!)
+    // and must NOT be reported dead or downgraded to `only_ambiguous_callers`.
+    assert!(
+        report_for(&reports, "public_api").is_none(),
+        "called public_api must be live, not dead or only_ambiguous_callers: {:?}",
+        report_for(&reports, "public_api")
+    );
+
+    // Uncalled `static` internal helper is still accurately reported dead.
+    assert_control_is_reported(&reports, "unused_helper");
+}

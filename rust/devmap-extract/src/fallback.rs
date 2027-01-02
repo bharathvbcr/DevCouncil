@@ -397,6 +397,7 @@ pub fn scan_declarations_in(language: &str, file_path: &str, source: &str) -> Fa
                 return_type: None,
                 php_namespace: None,
                 is_test_scoped: false,
+                is_declaration: false,
             });
             // First matching pattern wins for a given line; the tables are
             // ordered from most to least specific.

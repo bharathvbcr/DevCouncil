@@ -235,6 +235,7 @@ impl<'a> Collector<'a> {
             return_type: None,
             php_namespace: None,
             is_test_scoped: false,
+            is_declaration: false,
         });
     }
 

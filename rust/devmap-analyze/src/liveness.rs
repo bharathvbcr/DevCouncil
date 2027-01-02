@@ -4392,7 +4392,8 @@ fn symbol_exemption_index<'a, R: ResolutionView>(
             };
 
         for sym in &ext.symbols {
-            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
+            if is_never_dead_candidate(sym.kind) || sym.is_declaration || sym.name.starts_with('_')
+            {
                 continue;
             }
             let identity = dead_symbol_identity(sym, &ext.file_path);
@@ -4907,6 +4908,7 @@ pub(crate) fn corpus_symbol_eligibility<R: ResolutionView>(
         for sym in &ext.symbols {
             let identity = guards.canonical_identity(sym.qualified_name.as_str());
             if is_never_dead_candidate(sym.kind)
+                || sym.is_declaration
                 || sym.name.starts_with('_')
                 || guards.is_file_exempt
                 || guards.file_is_call_blind
@@ -5127,8 +5129,9 @@ fn analyze_liveness_inner<R: ResolutionView>(
         for sym in &ext.symbols {
             // `starts_with("__")` was also tested here and is subsumed by the
             // single-underscore check — dead code that no mutant could kill.
-            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
-                continue; // See `is_never_dead_candidate`; plus underscore-private
+            if is_never_dead_candidate(sym.kind) || sym.is_declaration || sym.name.starts_with('_')
+            {
+                continue; // See `is_never_dead_candidate`; plus header declarations & underscore-private
             }
             let canonical = guards.canonical_identity(sym.qualified_name.as_str());
             if canonical != sym.qualified_name.as_str() {
@@ -5701,6 +5704,7 @@ mod tests {
             return_type: None,
             php_namespace: None,
             is_test_scoped: false,
+            is_declaration: false,
         }
     }
 

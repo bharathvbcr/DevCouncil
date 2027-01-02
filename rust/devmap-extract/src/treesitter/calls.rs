@@ -1488,6 +1488,7 @@ pub(super) fn rust_expand_local_macros(
                             return_type: None,
                             php_namespace: None,
                             is_test_scoped: false,
+                            is_declaration: false,
                         });
                     }
                     let mut found = Vec::new();

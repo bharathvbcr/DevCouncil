@@ -34,6 +34,7 @@ fn symbol(file: &str, name: &str, start: usize, end: usize) -> ExtractedSymbol {
         return_type: None,
         php_namespace: None,
         is_test_scoped: false,
+        is_declaration: false,
     }
 }
 

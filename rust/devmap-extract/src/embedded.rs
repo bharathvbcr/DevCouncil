@@ -1171,6 +1171,7 @@ fn declare_snippet(
         return_type: None,
         php_namespace: None,
         is_test_scoped: false,
+        is_declaration: false,
     });
     if let Some(component) = component_parent(node, source) {
         extraction.wiring.push(crate::model::WiringAnnotation {
