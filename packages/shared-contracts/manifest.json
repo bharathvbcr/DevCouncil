@@ -1,11 +1,11 @@
 {
   "package": "@bharathvbcr/shared-contracts",
   "version": "1.2.0",
-  "digest": "0603a888fe11df5ca7128fbeee09b66a084574b4e79787373b71b516ca3caaa6",
+  "digest": "09175ff6bf1957f01695118fceeb96b0e3aa70857869e017d0e322cebdb59852",
   "files": {
     "devmap-tools.json": "1b3f3e78f709a56f62d50d60e9bc3e6456bb65a9ad18f54b0cd57f126f7714ba",
-    "release-train/v1.json": "a251411d2525684d59f67f95a7bbd761be0c1a68db6a67809b8a86e98969d0e0",
-    "schema-versions/v1.json": "67a61487514c43468af290f794cae3e09f661964f831aee4e583d18bbfd1f816",
+    "release-train/v1.json": "ff11f1d0b5de16766ec6367257a1aa29dd95500c0e713407861b1d9cc9157be5",
+    "schema-versions/v1.json": "491dfbd9ea5fdd90e978efa9254d1dac4f0d1d58c706ec4e39601319d591926f",
     "serve.ops.schema.json": "0f84675ad6c08ddbd52fae8c5e298f9913fe7b38e52c52657f80c32947d80778"
   }
 }
