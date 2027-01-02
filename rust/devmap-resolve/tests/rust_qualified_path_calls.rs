@@ -1055,3 +1055,329 @@ fn a_qualified_call_does_not_bind_to_an_enum_or_trait() {
         call_edges(&result, "::Service")
     );
 }
+
+#[test]
+fn a_crate_path_factory_call_types_a_chained_method() {
+    let (_, result) = resolve(&[
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod factory;\npub mod caller;\npub mod decoy;\n",
+        ),
+        (
+            "crates/thing/src/factory.rs",
+            "pub struct Client;\n\
+             impl Client {\n    pub fn send(&self) {}\n}\n\
+             pub fn make_client() -> Client {\n    Client\n}\n",
+        ),
+        (
+            "crates/thing/src/caller.rs",
+            "pub fn run() {\n    crate::factory::make_client().send();\n}\n",
+        ),
+        (
+            "crates/thing/src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n}\n",
+        ),
+    ]);
+
+    let edges = call_edges(&result, "Client.send");
+    assert_eq!(
+        edges.len(),
+        1,
+        "`crate::factory::make_client().send()` should resolve through factory return type; got {edges:?}"
+    );
+    assert_eq!(edges[0].source_file, "crates/thing/src/caller.rs");
+    assert_eq!(edges[0].target_file, "crates/thing/src/factory.rs");
+    assert!(
+        classes_of(&result, "send").is_empty(),
+        "resolved chained method should not remain unresolved: {:?}",
+        classes_of(&result, "send")
+    );
+}
+
+#[test]
+fn a_private_module_factory_call_does_not_type_a_chained_method() {
+    let (_, result) = resolve(&[
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod secret;\npub mod caller;\npub mod decoy;\n",
+        ),
+        (
+            "crates/thing/src/secret.rs",
+            "pub struct Client;\n\
+             impl Client {\n    pub fn send(&self) {}\n}\n\
+             fn hidden_factory() -> Client {\n    Client\n}\n",
+        ),
+        (
+            "crates/thing/src/caller.rs",
+            "pub fn run() {\n    crate::secret::hidden_factory().send();\n}\n",
+        ),
+        (
+            "crates/thing/src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n}\n",
+        ),
+    ]);
+
+    assert!(
+        call_edges(&result, "hidden_factory").is_empty(),
+        "private sibling factory must stay unresolved; got {:?}",
+        call_edges(&result, "hidden_factory")
+    );
+    assert!(
+        call_edges(&result, "Client.send").is_empty(),
+        "chained method on private sibling factory must not resolve; got {:?}",
+        call_edges(&result, "Client.send")
+    );
+}
+
+#[test]
+fn a_crate_path_result_factory_unwraps_only_with_try_operator() {
+    let (_, result) = resolve(&[
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod factory;\npub mod caller;\npub mod decoy;\n",
+        ),
+        (
+            "crates/thing/src/factory.rs",
+            "pub struct Client;\n\
+             impl Client {\n    pub fn send(&self) {}\n    pub fn ping(&self) {}\n}\n\
+             pub fn try_make_client() -> Result<Client, ()> {\n    Ok(Client)\n}\n",
+        ),
+        (
+            "crates/thing/src/caller.rs",
+            "pub fn run() -> Result<(), ()> {\n\
+                 crate::factory::try_make_client()?.send();\n\
+                 crate::factory::try_make_client().ping();\n\
+                 Ok(())\n\
+             }\n",
+        ),
+        (
+            "crates/thing/src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n    pub fn ping(&self) {}\n}\n",
+        ),
+    ]);
+
+    let send_edges = call_edges(&result, "Client.send");
+    assert_eq!(
+        send_edges.len(),
+        1,
+        "`crate::factory::try_make_client()?.send()` should unwrap Result via `?`; got {send_edges:?}"
+    );
+    assert!(
+        call_edges(&result, "Client.ping").is_empty(),
+        "`crate::factory::try_make_client().ping()` without `?` must not unwrap Result; got {:?}",
+        call_edges(&result, "Client.ping")
+    );
+}
+
+#[test]
+fn a_structured_receiver_chain_resolves_rust_module_factory_roots() {
+    use devmap_extract::model::{ReceiverChain, ReceiverChainStep, ReceiverChainStepKind};
+
+    let mut extractions: Vec<Extraction> = [
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod factory;\npub mod secret;\npub mod caller;\npub mod decoy;\n",
+        ),
+        (
+            "crates/thing/src/factory.rs",
+            "pub struct Session;\n\
+             impl Session {\n    pub fn commit(&self) {}\n}\n\
+             pub struct Client;\n\
+             impl Client {\n    pub fn session(&self) -> Session { Session }\n    pub fn send(&self) {}\n    pub fn flush(&self) {}\n    pub fn ping(&self) {}\n}\n\
+             pub fn make_client() -> Client {\n    Client\n}\n\
+             pub fn try_make_client() -> Result<Client, ()> {\n    Ok(Client)\n}\n",
+        ),
+        (
+            "crates/thing/src/secret.rs",
+            "use crate::factory::Client;\n\
+             fn hidden_factory() -> Client {\n    Client\n}\n",
+        ),
+        (
+            "crates/thing/src/caller.rs",
+            "pub fn run() {\n\
+                 crate::factory::make_client().send();\n\
+                 crate::factory::make_client().session().commit();\n\
+                 crate::factory::try_make_client()?.flush();\n\
+                 crate::factory::try_make_client().ping();\n\
+                 crate::secret::hidden_factory().ping();\n\
+             }\n",
+        ),
+        (
+            "crates/thing/src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n    pub fn flush(&self) {}\n    pub fn commit(&self) {}\n    pub fn ping(&self) {}\n}\n",
+        ),
+    ]
+    .iter()
+    .map(|(path, source)| extract_file(path, source))
+    .collect();
+
+    // Populate structured ReceiverChain on the caller's chained method calls so
+    // `resolve_structured_receiver_chain` handles them directly.
+    let caller_ext = extractions
+        .iter_mut()
+        .find(|ext| ext.file_path == "crates/thing/src/caller.rs")
+        .expect("caller extraction");
+    let mut populated = 0usize;
+    for call in &mut caller_ext.calls {
+        match (call.callee_name.as_str(), call.receiver_expr.as_deref()) {
+            ("send", Some("crate::factory.make_client")) => {
+                call.receiver_chain = Some(ReceiverChain::value_chain(vec![
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::Root,
+                        name: "crate::factory".to_string(),
+                    },
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::MethodCall,
+                        name: "make_client".to_string(),
+                    },
+                ]));
+                populated += 1;
+            }
+            ("commit", Some("crate::factory.make_client.session")) => {
+                call.receiver_chain = Some(ReceiverChain::value_chain(vec![
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::Root,
+                        name: "crate::factory".to_string(),
+                    },
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::MethodCall,
+                        name: "make_client".to_string(),
+                    },
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::MethodCall,
+                        name: "session".to_string(),
+                    },
+                ]));
+                populated += 1;
+            }
+            ("flush", Some("crate::factory.try_make_client?")) => {
+                call.receiver_chain = Some(ReceiverChain::value_chain(vec![
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::Root,
+                        name: "crate::factory".to_string(),
+                    },
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::MethodCall,
+                        name: "try_make_client?".to_string(),
+                    },
+                ]));
+                populated += 1;
+            }
+            ("ping", Some("crate::factory.try_make_client")) => {
+                call.receiver_chain = Some(ReceiverChain::value_chain(vec![
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::Root,
+                        name: "crate::factory".to_string(),
+                    },
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::MethodCall,
+                        name: "try_make_client".to_string(),
+                    },
+                ]));
+                populated += 1;
+            }
+            ("ping", Some("crate::secret.hidden_factory")) => {
+                call.receiver_chain = Some(ReceiverChain::value_chain(vec![
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::Root,
+                        name: "crate::secret".to_string(),
+                    },
+                    ReceiverChainStep {
+                        kind: ReceiverChainStepKind::MethodCall,
+                        name: "hidden_factory".to_string(),
+                    },
+                ]));
+                populated += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        populated, 5,
+        "all five chained calls should be populated with ReceiverChain"
+    );
+
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+
+    assert_eq!(
+        call_edges(&result, "Client.send").len(),
+        1,
+        "`crate::factory::make_client().send()` should resolve through structured chain root dispatch"
+    );
+    assert_eq!(
+        call_edges(&result, "Session.commit").len(),
+        1,
+        "`crate::factory::make_client().session().commit()` should advance past root factory hop to downstream method hop"
+    );
+    assert_eq!(
+        call_edges(&result, "Client.flush").len(),
+        1,
+        "`crate::factory::try_make_client()?.flush()` should unwrap Result when step records `?`"
+    );
+    assert!(
+        call_edges(&result, "Client.ping").is_empty(),
+        "un-unwrapped Result factory and private sibling factory must not resolve; got {:?}",
+        call_edges(&result, "Client.ping")
+    );
+}
+
+#[test]
+fn a_structured_receiver_chain_preserves_rust_static_type_roots() {
+    use devmap_extract::model::{ReceiverChain, ReceiverChainStep, ReceiverChainStepKind};
+
+    let mut extractions: Vec<Extraction> = [
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod factory;\npub mod caller;\npub mod decoy;\n",
+        ),
+        (
+            "crates/thing/src/factory.rs",
+            "pub struct Client;\n\
+             impl Client {\n    pub fn create() -> Client { Client }\n    pub fn send(&self) {}\n}\n",
+        ),
+        (
+            "crates/thing/src/caller.rs",
+            "pub fn run() {\n    Client::create().send();\n}\n",
+        ),
+        (
+            "crates/thing/src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n}\n",
+        ),
+    ]
+    .iter()
+    .map(|(path, source)| extract_file(path, source))
+    .collect();
+
+    let caller_ext = extractions
+        .iter_mut()
+        .find(|ext| ext.file_path == "crates/thing/src/caller.rs")
+        .expect("caller extraction");
+    let send_call = caller_ext
+        .calls
+        .iter_mut()
+        .find(|call| call.callee_name == "send")
+        .expect("send call");
+    send_call.receiver_chain = Some(ReceiverChain::value_chain(vec![
+        ReceiverChainStep {
+            kind: ReceiverChainStepKind::Root,
+            name: "Client".to_string(),
+        },
+        ReceiverChainStep {
+            kind: ReceiverChainStepKind::MethodCall,
+            name: "create".to_string(),
+        },
+    ]));
+
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+
+    assert_eq!(
+        call_edges(&result, "Client.send").len(),
+        1,
+        "uppercase Rust static type root `Client::create().send()` should fall through to static type dispatch; got {:?}",
+        call_edges(&result, "Client.send")
+    );
+}
