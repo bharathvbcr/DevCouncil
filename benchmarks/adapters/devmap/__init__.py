@@ -50,9 +50,14 @@ class DevMapPlugin(PeerAdapterPlugin):
             cwd=ctx.root,
         )
 
-    def search_command(self, ctx: PeerContext, query: str) -> CommandSpec:
+    def search_command(
+        self, ctx: PeerContext, query: str, path_prefix: str | None = None
+    ) -> CommandSpec:
+        argv = [ctx.binary, "--db", str(ctx.db), "--json", "search", query, "--budget", "10000"]
+        if path_prefix:
+            argv.extend(["--path", path_prefix])
         return CommandSpec(
-            argv=[ctx.binary, "--db", str(ctx.db), "--json", "search", query, "--budget", "10000"],
+            argv=argv,
             cwd=ctx.root,
         )
 
