@@ -343,6 +343,10 @@ impl Default for FederatedCloneOptions {
 pub struct FederatedCloneReport {
     pub workspace_path: String,
     pub root_confinement: RootConfinement,
+    /// Present when the working trees were not walked, so an edit made since
+    /// a store's last build with nothing watching it reads as healthy here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_freshness: Option<FederatedSourceFreshness>,
     pub repos_total: usize,
     pub repos_queried: usize,
     pub repos_degraded: Vec<FederatedDegradedRepo>,
@@ -449,6 +453,10 @@ fn is_zero_usize(value: &usize) -> bool {
 pub struct FederatedDeadReport {
     pub workspace_path: String,
     pub root_confinement: RootConfinement,
+    /// Present when the working trees were not walked, so an edit made since
+    /// a store's last build with nothing watching it reads as healthy here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_freshness: Option<FederatedSourceFreshness>,
     pub repos_total: usize,
     pub repos_queried: usize,
     pub repos_degraded: Vec<FederatedDegradedRepo>,
@@ -872,6 +880,8 @@ pub struct OpenedWorkspace {
     bound: WorkspaceBound,
     /// The manifest this was loaded from; empty for an in-memory registry.
     manifest_path: PathBuf,
+    #[cfg(test)]
+    walk_tree_opens: std::sync::atomic::AtomicUsize,
 }
 
 /// How long a workspace answer may spend, and what ends it early.
@@ -1009,6 +1019,8 @@ impl OpenedWorkspace {
             root_confinement,
             bound: WorkspaceBound::default(),
             manifest_path: PathBuf::new(),
+            #[cfg(test)]
+            walk_tree_opens: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1123,6 +1135,11 @@ impl OpenedWorkspace {
         entry: &WorkspaceEntry,
         freshness: Freshness,
     ) -> std::result::Result<OpenedRepo, FederatedDegradedRepo> {
+        #[cfg(test)]
+        if freshness == Freshness::WalkTree {
+            self.walk_tree_opens
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(why) = self.bound.spent() {
             return Err(FederatedDegradedRepo {
                 repo: entry.spec.name.clone(),
@@ -3428,7 +3445,8 @@ fn federate_impact_in_with_bounds(
                     }
                 }
                 QueriedRepo::Live { .. } => {
-                    if let Ok(opened) = workspace.open_entry(entry) {
+                    if let Ok(opened) = workspace.open_entry_with(entry, Freshness::GenerationOnly)
+                    {
                         let mut by_callee: BTreeMap<
                             String,
                             Vec<crate::workspace_index::IntraRepoCallEdge>,
@@ -3523,7 +3541,7 @@ fn federate_impact_in_with_bounds(
             let Some(ws_entry) = workspace.entries.iter().find(|e| e.spec.name == repo_name) else {
                 continue;
             };
-            let opened = match workspace.open_entry(ws_entry) {
+            let opened = match workspace.open_entry_with(ws_entry, Freshness::GenerationOnly) {
                 Ok(opened) => opened,
                 Err(refused) => {
                     expansion_store_errors.push(format!(
@@ -4099,7 +4117,7 @@ pub fn federate_clones_in_with_options(
                 });
                 continue;
             }
-            let opened = match workspace.open_entry(entry) {
+            let opened = match workspace.open_entry_with(entry, Freshness::GenerationOnly) {
                 Ok(opened) => opened,
                 Err(refused) => {
                     repos_queried = repos_queried.saturating_sub(1);
@@ -4312,6 +4330,7 @@ pub fn federate_clones_in_with_options(
     Ok(FederatedCloneReport {
         workspace_path: workspace_path.display().to_string(),
         root_confinement: workspace.root_confinement.clone(),
+        source_freshness: workspace.source_freshness(),
         repos_total: workspace.repos_total(),
         repos_queried,
         repos_degraded,
@@ -4331,11 +4350,16 @@ pub fn federate_clones_in_with_options(
 /// before refusing component and unwired passes to keep peak memory under 1.5 GB.
 const SUPERGRAPH_MAX_EDGES: usize = 2_000_000;
 
+/// Default maximum number of repositories concurrently executing Phase 2
+/// supergraph edge loading and SCC condensation in `federate_dead_in_with_limits`.
+const DEFAULT_SUPERGRAPH_CONCURRENCY: usize = 1;
+
 /// Memory and graph ceilings for ephemeral workspace supergraph assembly.
 #[derive(Debug, Clone, Copy)]
 struct SupergraphLimits {
     max_nodes: usize,
     max_edges: usize,
+    max_concurrent_repos: usize,
 }
 
 impl Default for SupergraphLimits {
@@ -4343,7 +4367,54 @@ impl Default for SupergraphLimits {
         Self {
             max_nodes: devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES,
             max_edges: SUPERGRAPH_MAX_EDGES,
+            max_concurrent_repos: DEFAULT_SUPERGRAPH_CONCURRENCY,
         }
+    }
+}
+
+/// Counting semaphore bounding concurrent heavy Phase 2 supergraph workers.
+struct SupergraphSemaphore {
+    available: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+struct SupergraphPermit<'a> {
+    sem: &'a SupergraphSemaphore,
+}
+
+impl SupergraphSemaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            available: std::sync::Mutex::new(permits.max(1)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> SupergraphPermit<'_> {
+        let mut avail = self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *avail == 0 {
+            avail = self
+                .cv
+                .wait(avail)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *avail -= 1;
+        SupergraphPermit { sem: self }
+    }
+}
+
+impl Drop for SupergraphPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self
+            .sem
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *avail += 1;
+        self.sem.cv.notify_one();
     }
 }
 
@@ -4692,7 +4763,9 @@ fn federate_dead_in_with_limits(
         candidates: Vec<(String, String, String)>,
         exempt_rows: Vec<(String, String, Option<String>)>,
         internal_dead_symbols: Vec<FederatedInternalDeadSymbol>,
-        supergraph: DeadSupergraphPart,
+        inbound_boundary: BTreeSet<String>,
+        outbound_boundary: BTreeSet<String>,
+        per_repo_refused: Option<String>,
     }
 
     enum DeadRepoOutcome {
@@ -4719,8 +4792,12 @@ fn federate_dead_in_with_limits(
         Examined(Box<DeadRepoExamined>),
     }
 
+    // Phase 1: parallel lightweight scan across repositories collecting
+    // `dead_rows`, `scan_files`, and symbol metadata without buffering
+    // `local_extractions` or calling `latest_edges(0.0)`.
     let outcomes = workspace.map_entries_parallel(|entry| {
         if let Some(why) = workspace.bound.spent() {
+            supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
             return DeadRepoOutcome::StoppedBeforeOpen {
                 repo: entry.spec.name.clone(),
                 root: entry.spec.root.display().to_string(),
@@ -4731,9 +4808,13 @@ fn federate_dead_in_with_limits(
         let opened = match workspace.open_entry(entry) {
             Ok(opened) => opened,
             Err(refused) => {
+                let budget_why = workspace.bound.spent();
+                if budget_why.is_some() {
+                    supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 return DeadRepoOutcome::Refused {
                     refused,
-                    budget_why: workspace.bound.spent(),
+                    budget_why,
                 };
             }
         };
@@ -4795,13 +4876,11 @@ fn federate_dead_in_with_limits(
             .ok();
 
         // Pre-check per-repository generation symbol/edge counts against local
-        // caps before materializing payloads. Combined multi-repo totals are no
-        // longer capped because each repo is condensed into a compact quotient
-        // summary inside its worker before merging.
+        // caps before Phase 2 materializes heavy edge and extraction payloads.
         let mut per_repo_refused: Option<String> = None;
-        let mut keep_supergraph = !supergraph_aborted.load(std::sync::atomic::Ordering::Relaxed)
-            && workspace.bound.spent().is_none();
-        if keep_supergraph {
+        if !supergraph_aborted.load(std::sync::atomic::Ordering::Relaxed)
+            && workspace.bound.spent().is_none()
+        {
             if let Some((node_count, edge_count)) = gen_counts {
                 if node_count > limits.max_nodes {
                     per_repo_refused = Some(format!(
@@ -4809,20 +4888,18 @@ fn federate_dead_in_with_limits(
                         entry.spec.name, limits.max_nodes
                     ));
                     supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    keep_supergraph = false;
                 } else if edge_count > limits.max_edges {
                     per_repo_refused = Some(format!(
                         "repository `{}` graph exceeded {} edges (memory ceiling), so no component or unwired scan ran",
                         entry.spec.name, limits.max_edges
                     ));
                     supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    keep_supergraph = false;
                 }
             }
         }
 
-        // Stream extractions one file at a time so full `Vec<Extraction>`
-        // payloads are never held in memory across repositories.
+        // Stream extractions one file at a time without buffering full
+        // `Vec<Extraction>` payloads in Phase 1.
         let mut repo_symbol_count = 0usize;
         let mut repo_dynamic_imports = 0usize;
         let mut inbound_boundary: BTreeSet<String> = BTreeSet::new();
@@ -4834,23 +4911,29 @@ fn federate_dead_in_with_limits(
         let mut repo_symbol_kinds: Vec<(String, String)> = Vec::new();
         let mut repo_symbol_kinds_bare: Vec<(String, String, String)> = Vec::new();
         let mut repo_exported_seeds: Vec<(String, String)> = Vec::new();
-        let mut local_extractions: Vec<devmap_extract::model::Extraction> = Vec::new();
+
+        let need_file_languages = !validated_languages.is_empty();
+        let need_symbol_kinds = !validated_kinds.is_empty();
 
         let visit_res = workspace.visit_extractions(&opened, |ext| {
             let lang_lower = ext.language.to_ascii_lowercase();
-            repo_file_languages.push((ext.file_path.clone(), lang_lower.clone()));
+            if need_file_languages {
+                repo_file_languages.push((ext.file_path.clone(), lang_lower.clone()));
+            }
             repo_file_lang_map.insert(ext.file_path.clone(), lang_lower);
 
             for sym in &ext.symbols {
                 if sym.kind != devmap_extract::model::SymbolKind::File {
                     repo_symbol_count += 1;
-                    let kind_str = sym.kind.as_str().to_string();
-                    repo_symbol_kinds.push((sym.qualified_name.clone(), kind_str.clone()));
-                    repo_symbol_kinds_bare.push((
-                        ext.file_path.clone(),
-                        sym.name.clone(),
-                        kind_str,
-                    ));
+                    if need_symbol_kinds {
+                        let kind_str = sym.kind.as_str().to_string();
+                        repo_symbol_kinds.push((sym.qualified_name.clone(), kind_str.clone()));
+                        repo_symbol_kinds_bare.push((
+                            ext.file_path.clone(),
+                            sym.name.clone(),
+                            kind_str,
+                        ));
+                    }
                     if sym.is_exported {
                         inbound_boundary
                             .insert(namespace_symbol(&entry.spec.name, &sym.qualified_name));
@@ -4880,19 +4963,6 @@ fn federate_dead_in_with_limits(
             }
             repo_dynamic_imports += dyn_count;
             scan_files.push(file);
-
-            if keep_supergraph {
-                if supergraph_aborted.load(std::sync::atomic::Ordering::Relaxed) {
-                    keep_supergraph = false;
-                    local_extractions.clear();
-                } else {
-                    let compact = ext.into_liveness_projection();
-                    local_extractions.push(namespace_extraction_for_supergraph(
-                        &entry.spec.name,
-                        compact,
-                    ));
-                }
-            }
             // Full `Extraction` is dropped here at the end of each streamed row.
         });
 
@@ -4921,6 +4991,14 @@ fn federate_dead_in_with_limits(
                 },
                 budget_why,
             };
+        }
+
+        if per_repo_refused.is_none() && repo_symbol_count > limits.max_nodes {
+            per_repo_refused = Some(format!(
+                "repository `{}` call graph exceeded {} distinct symbols, so no component scan ran",
+                entry.spec.name, limits.max_nodes
+            ));
+            supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
         // Partition dead_rows into exported candidates, internal dead symbols,
@@ -4960,147 +5038,8 @@ fn federate_dead_in_with_limits(
             }
         }
 
-        // Compute per-repository SCC condensation summary and compact unwired
-        // summary while within per-repo caps and budget, then immediately drop
-        // `local_extractions` and `stored_edges` before returning from the worker.
-        let supergraph = if let Some(reason) = per_repo_refused {
-            local_extractions.clear();
-            DeadSupergraphPart::Refused(reason)
-        } else if let Some(why) = workspace.bound.spent() {
-            supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-            local_extractions.clear();
-            DeadSupergraphPart::BudgetStopped(format!(
-                "supergraph assembly stopped early: {why} before reading edges for {}",
-                entry.spec.name
-            ))
-        } else if !keep_supergraph
-            || supergraph_aborted.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            local_extractions.clear();
-            DeadSupergraphPart::SkippedAborted
-        } else if repo_symbol_count > limits.max_nodes {
-            supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-            local_extractions.clear();
-            DeadSupergraphPart::Refused(format!(
-                "repository `{}` call graph exceeded {} distinct symbols, so no component scan ran",
-                entry.spec.name, limits.max_nodes
-            ))
-        } else {
-            match opened.store.latest_edges(0.0) {
-                Ok(stored_edges) => {
-                    if stored_edges.len() > limits.max_edges {
-                        supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                        local_extractions.clear();
-                        DeadSupergraphPart::Refused(format!(
-                            "repository `{}` graph exceeded {} edges (memory ceiling), so no component or unwired scan ran",
-                            entry.spec.name, limits.max_edges
-                        ))
-                    } else {
-                        let mut local_edges = Vec::with_capacity(stored_edges.len());
-                        let mut decode_err: Option<String> = None;
-                        for stored in stored_edges {
-                            match stored_edge_to_namespaced_resolved(&entry.spec.name, stored) {
-                                Ok(resolved) => local_edges.push(resolved),
-                                Err(err) => {
-                                    decode_err = Some(format!(
-                                        "stored edges for {} could not be decoded: {err}",
-                                        entry.spec.name
-                                    ));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(reason) = decode_err {
-                            supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                            local_extractions.clear();
-                            DeadSupergraphPart::EdgeDecodeFailed(reason)
-                        } else {
-                            local_edges.sort_by(|a, b| {
-                                (
-                                    &a.source_file,
-                                    &a.target_file,
-                                    &a.source_symbol,
-                                    &a.target_symbol,
-                                    a.edge_kind as u8,
-                                )
-                                    .cmp(&(
-                                        &b.source_file,
-                                        &b.target_file,
-                                        &b.source_symbol,
-                                        &b.target_symbol,
-                                        b.edge_kind as u8,
-                                    ))
-                            });
-                            local_edges.dedup_by(|a, b| {
-                                a.source_file == b.source_file
-                                    && a.target_file == b.target_file
-                                    && a.source_symbol == b.source_symbol
-                                    && a.target_symbol == b.target_symbol
-                                    && a.edge_kind == b.edge_kind
-                            });
-
-                            let (repo_unwired_files, repo_unwired_edges) =
-                                devmap_analyze::extract_unwired_repo_summary(
-                                    &local_extractions,
-                                    &local_edges,
-                                );
-
-                            let local_resolution = devmap_resolve::model::ResolutionResult {
-                                edges: local_edges,
-                                receiver_types: BTreeMap::new(),
-                                reexport_chains: BTreeMap::new(),
-                                unresolved: Vec::new(),
-                            };
-                            let local_exempt = devmap_analyze::exempt_symbol_names(
-                                &local_extractions,
-                                &local_resolution,
-                            );
-                            let unresolved_names = BTreeSet::new();
-                            let summary = devmap_analyze::summarize_repo_scc(
-                                &entry.spec.name,
-                                &local_extractions,
-                                &local_resolution,
-                                &local_exempt,
-                                &unresolved_names,
-                                &inbound_boundary,
-                                &outbound_boundary,
-                                limits.max_nodes,
-                            );
-                            drop(local_resolution);
-                            drop(local_extractions);
-                            if summary.refused_oversized_graph {
-                                supergraph_aborted
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                                let reason = summary.refused_reason.unwrap_or_else(|| {
-                                    format!(
-                                        "repository `{}` call graph exceeded {} distinct symbols, so no component scan ran",
-                                        entry.spec.name, limits.max_nodes
-                                    )
-                                });
-                                DeadSupergraphPart::Refused(reason)
-                            } else {
-                                DeadSupergraphPart::Ready {
-                                    scc_summary: Box::new(summary),
-                                    unwired_files: repo_unwired_files,
-                                    unwired_edges: repo_unwired_edges,
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    local_extractions.clear();
-                    DeadSupergraphPart::EdgeReadFailed(format!(
-                        "stored edges for {} could not be read: {err}",
-                        entry.spec.name
-                    ))
-                }
-            }
-        };
-
         let resolved_root = opened.resolved_root.clone();
-        // Explicitly drop the opened store before returning worker results.
+        // Explicitly drop the opened store before returning Phase 1 results.
         drop(opened);
 
         DeadRepoOutcome::Examined(Box::new(DeadRepoExamined {
@@ -5117,11 +5056,14 @@ fn federate_dead_in_with_limits(
             candidates: repo_candidates,
             exempt_rows: repo_exempt_rows,
             internal_dead_symbols: repo_internal_dead,
-            supergraph,
+            inbound_boundary,
+            outbound_boundary,
+            per_repo_refused,
         }))
     });
 
-    // Merge worker outcomes in deterministic manifest order.
+    // Merge Phase 1 outcomes in deterministic manifest order and collect
+    // examined repositories eligible for Phase 2 supergraph summarization.
     let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
     let mut repos_unexamined: Vec<String> = Vec::new();
     let mut queried: Vec<(String, PathBuf, Vec<DeadScanFile>)> = Vec::new();
@@ -5152,10 +5094,11 @@ fn federate_dead_in_with_limits(
     let mut unwired_edges: Vec<(String, String)> = Vec::new();
     let mut supergraph_refused_reason: Option<String> = None;
     let mut supergraph_budget_reason: Option<String> = None;
+    let mut phase2_jobs: Vec<(usize, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
 
     let mut skipped_dynamic_imports: usize = 0;
 
-    for outcome in outcomes {
+    for (entry_idx, outcome) in outcomes.into_iter().enumerate() {
         match outcome {
             DeadRepoOutcome::StoppedBeforeOpen { repo, root, why } => {
                 if supergraph_budget_reason.is_none() {
@@ -5163,9 +5106,6 @@ fn federate_dead_in_with_limits(
                         "supergraph assembly stopped early: {why} before all repositories were examined"
                     ));
                 }
-                repo_scc_summaries.clear();
-                unwired_files.clear();
-                unwired_edges.clear();
                 repos_unexamined.push(repo.clone());
                 repos_degraded.push(FederatedDegradedRepo {
                     repo,
@@ -5186,9 +5126,6 @@ fn federate_dead_in_with_limits(
                             "supergraph assembly stopped early: {why} before all repositories were examined"
                         ));
                     }
-                    repo_scc_summaries.clear();
-                    unwired_files.clear();
-                    unwired_edges.clear();
                 }
                 repos_unexamined.push(refused.repo.clone());
                 repos_degraded.push(refused);
@@ -5219,9 +5156,6 @@ fn federate_dead_in_with_limits(
                             "supergraph assembly stopped early: {why} while reading extractions"
                         ));
                     }
-                    repo_scc_summaries.clear();
-                    unwired_files.clear();
-                    unwired_edges.clear();
                 }
                 repos_unexamined.push(repo);
                 repos_degraded.push(degraded);
@@ -5241,7 +5175,9 @@ fn federate_dead_in_with_limits(
                     candidates: repo_candidates,
                     exempt_rows: repo_exempt,
                     internal_dead_symbols: repo_internal,
-                    supergraph,
+                    inbound_boundary,
+                    outbound_boundary,
+                    per_repo_refused,
                 } = *examined;
                 if let Some(stale) = staleness {
                     repos_degraded.push(stale);
@@ -5270,44 +5206,296 @@ fn federate_dead_in_with_limits(
                 }
                 internal_dead_symbols.extend(repo_internal);
 
-                // Accumulate compact per-repository SCC and unwired summaries
-                // in deterministic manifest order.
-                if supergraph_refused_reason.is_none() && supergraph_budget_reason.is_none() {
-                    match supergraph {
-                        DeadSupergraphPart::Ready {
-                            scc_summary,
-                            unwired_files: repo_unwired_files,
-                            unwired_edges: repo_unwired_edges,
-                        } => {
-                            repo_scc_summaries.push(*scc_summary);
-                            unwired_files.extend(repo_unwired_files);
-                            unwired_edges.extend(repo_unwired_edges);
-                        }
-                        DeadSupergraphPart::SkippedAborted => {
-                            // Another repository already tripped refusal or budget;
-                            // its concrete reason is recorded when its outcome is merged.
-                            repo_scc_summaries.clear();
-                            unwired_files.clear();
-                            unwired_edges.clear();
-                        }
-                        DeadSupergraphPart::Refused(reason)
-                        | DeadSupergraphPart::EdgeReadFailed(reason)
-                        | DeadSupergraphPart::EdgeDecodeFailed(reason) => {
-                            supergraph_refused_reason = Some(reason);
-                            repo_scc_summaries.clear();
-                            unwired_files.clear();
-                            unwired_edges.clear();
-                        }
-                        DeadSupergraphPart::BudgetStopped(reason) => {
-                            supergraph_budget_reason = Some(reason);
-                            repo_scc_summaries.clear();
-                            unwired_files.clear();
-                            unwired_edges.clear();
-                        }
+                if let Some(reason) = per_repo_refused {
+                    if supergraph_refused_reason.is_none() && supergraph_budget_reason.is_none() {
+                        supergraph_refused_reason = Some(reason);
                     }
+                } else {
+                    phase2_jobs.push((entry_idx, inbound_boundary, outbound_boundary));
                 }
 
                 queried.push((repo, resolved_root, scan_files));
+            }
+        }
+    }
+
+    // Phase 2: execute supergraph edge loading, unwired extraction, and
+    // `summarize_repo_scc` under a bounded concurrency permit (default 1
+    // concurrent heavy repo), re-opening each store with
+    // `Freshness::GenerationOnly` and dropping `opened`, `local_extractions`,
+    // and `local_resolution` before releasing the permit.
+    if supergraph_refused_reason.is_none()
+        && supergraph_budget_reason.is_none()
+        && !supergraph_aborted.load(std::sync::atomic::Ordering::Relaxed)
+        && !phase2_jobs.is_empty()
+    {
+        let concurrency = limits.max_concurrent_repos.max(1);
+        let semaphore = SupergraphSemaphore::new(concurrency);
+        let run_phase2_job = |(entry_idx, inbound_boundary, outbound_boundary): &(
+            usize,
+            BTreeSet<String>,
+            BTreeSet<String>,
+        )|
+         -> DeadSupergraphPart {
+            let entry = &workspace.entries[*entry_idx];
+            if supergraph_aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                return DeadSupergraphPart::SkippedAborted;
+            }
+            if let Some(why) = workspace.bound.spent() {
+                supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                return DeadSupergraphPart::BudgetStopped(format!(
+                    "supergraph assembly stopped early: {why} before reading edges for {}",
+                    entry.spec.name
+                ));
+            }
+
+            let permit = semaphore.acquire();
+            if supergraph_aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(permit);
+                return DeadSupergraphPart::SkippedAborted;
+            }
+            if let Some(why) = workspace.bound.spent() {
+                supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                drop(permit);
+                return DeadSupergraphPart::BudgetStopped(format!(
+                    "supergraph assembly stopped early: {why} before reading edges for {}",
+                    entry.spec.name
+                ));
+            }
+
+            let opened = match workspace.open_entry_with(entry, Freshness::GenerationOnly) {
+                Ok(opened) => opened,
+                Err(refused) => {
+                    supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    drop(permit);
+                    return DeadSupergraphPart::EdgeReadFailed(format!(
+                        "store for {} could not be re-opened for supergraph assembly: {}",
+                        entry.spec.name, refused.degraded_reason
+                    ));
+                }
+            };
+
+            let stored_edges = match opened.store.latest_edges(0.0) {
+                Ok(edges) => edges,
+                Err(err) => {
+                    supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    drop(opened);
+                    drop(permit);
+                    return DeadSupergraphPart::EdgeReadFailed(format!(
+                        "stored edges for {} could not be read: {err}",
+                        entry.spec.name
+                    ));
+                }
+            };
+
+            if stored_edges.len() > limits.max_edges {
+                supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                drop(stored_edges);
+                drop(opened);
+                drop(permit);
+                return DeadSupergraphPart::Refused(format!(
+                        "repository `{}` graph exceeded {} edges (memory ceiling), so no component or unwired scan ran",
+                        entry.spec.name, limits.max_edges
+                    ));
+            }
+
+            let mut local_edges = Vec::with_capacity(stored_edges.len());
+            let mut decode_err: Option<String> = None;
+            for stored in stored_edges {
+                match stored_edge_to_namespaced_resolved(&entry.spec.name, stored) {
+                    Ok(resolved) => local_edges.push(resolved),
+                    Err(err) => {
+                        decode_err = Some(format!(
+                            "stored edges for {} could not be decoded: {err}",
+                            entry.spec.name
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = decode_err {
+                supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                drop(local_edges);
+                drop(opened);
+                drop(permit);
+                return DeadSupergraphPart::EdgeDecodeFailed(reason);
+            }
+
+            local_edges.sort_by(|a, b| {
+                (
+                    &a.source_file,
+                    &a.target_file,
+                    &a.source_symbol,
+                    &a.target_symbol,
+                    a.edge_kind as u8,
+                )
+                    .cmp(&(
+                        &b.source_file,
+                        &b.target_file,
+                        &b.source_symbol,
+                        &b.target_symbol,
+                        b.edge_kind as u8,
+                    ))
+            });
+            local_edges.dedup_by(|a, b| {
+                a.source_file == b.source_file
+                    && a.target_file == b.target_file
+                    && a.source_symbol == b.source_symbol
+                    && a.target_symbol == b.target_symbol
+                    && a.edge_kind == b.edge_kind
+            });
+
+            let mut local_extractions: Vec<devmap_extract::model::Extraction> = Vec::new();
+            let visit_res = workspace.visit_extractions(&opened, |ext| {
+                let compact = ext.into_liveness_projection();
+                local_extractions.push(namespace_extraction_for_supergraph(
+                    &entry.spec.name,
+                    compact,
+                ));
+            });
+            // Drop `opened` immediately after reading edges and extractions so SQLite
+            // caches are released before SCC condensation.
+            drop(opened);
+
+            if let Err(unread) = visit_res {
+                supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                drop(local_extractions);
+                drop(local_edges);
+                drop(permit);
+                return match unread {
+                    ExtractionsUnread::Stopped(why) => DeadSupergraphPart::BudgetStopped(format!(
+                        "supergraph assembly stopped early: {why} while reading extractions for {}",
+                        entry.spec.name
+                    )),
+                    ExtractionsUnread::Failed(err) => DeadSupergraphPart::EdgeReadFailed(format!(
+                        "stored extractions for {} could not be decoded: {err}",
+                        entry.spec.name
+                    )),
+                };
+            }
+
+            let (repo_unwired_files, repo_unwired_edges) =
+                devmap_analyze::extract_unwired_repo_summary(&local_extractions, &local_edges);
+
+            let local_resolution = devmap_resolve::model::ResolutionResult {
+                edges: local_edges,
+                receiver_types: BTreeMap::new(),
+                reexport_chains: BTreeMap::new(),
+                unresolved: Vec::new(),
+            };
+            let local_exempt =
+                devmap_analyze::exempt_symbol_names(&local_extractions, &local_resolution);
+            let unresolved_names = BTreeSet::new();
+            let summary = devmap_analyze::summarize_repo_scc(
+                &entry.spec.name,
+                &local_extractions,
+                &local_resolution,
+                &local_exempt,
+                &unresolved_names,
+                inbound_boundary,
+                outbound_boundary,
+                limits.max_nodes,
+            );
+            // Explicitly release heavy per-repo buffers before dropping the permit.
+            drop(local_resolution);
+            drop(local_extractions);
+            drop(permit);
+
+            if summary.refused_oversized_graph {
+                supergraph_aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                let reason = summary.refused_reason.unwrap_or_else(|| {
+                        format!(
+                            "repository `{}` call graph exceeded {} distinct symbols, so no component scan ran",
+                            entry.spec.name, limits.max_nodes
+                        )
+                    });
+                DeadSupergraphPart::Refused(reason)
+            } else {
+                DeadSupergraphPart::Ready {
+                    scc_summary: Box::new(summary),
+                    unwired_files: repo_unwired_files,
+                    unwired_edges: repo_unwired_edges,
+                }
+            }
+        };
+
+        let phase2_workers = workspace_worker_count(phase2_jobs.len()).min(concurrency);
+        let phase2_parts: Vec<DeadSupergraphPart> = if phase2_workers <= 1 {
+            phase2_jobs.iter().map(&run_phase2_job).collect()
+        } else {
+            let job_count = phase2_jobs.len();
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let batches: Vec<Vec<(usize, DeadSupergraphPart)>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(phase2_workers);
+                for _ in 0..phase2_workers {
+                    handles.push(scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= job_count {
+                                break;
+                            }
+                            local.push((idx, run_phase2_job(&phase2_jobs[idx])));
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| match handle.join() {
+                        Ok(batch) => batch,
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    })
+                    .collect()
+            });
+            let mut ordered: Vec<Option<DeadSupergraphPart>> =
+                (0..job_count).map(|_| None).collect();
+            for batch in batches {
+                for (idx, part) in batch {
+                    ordered[idx] = Some(part);
+                }
+            }
+            ordered
+                .into_iter()
+                .map(|slot| slot.expect("every Phase 2 supergraph job is visited once"))
+                .collect()
+        };
+
+        // Accumulate compact per-repository SCC and unwired summaries in
+        // deterministic manifest order.
+        for supergraph in phase2_parts {
+            if supergraph_refused_reason.is_some() || supergraph_budget_reason.is_some() {
+                break;
+            }
+            match supergraph {
+                DeadSupergraphPart::Ready {
+                    scc_summary,
+                    unwired_files: repo_unwired_files,
+                    unwired_edges: repo_unwired_edges,
+                } => {
+                    repo_scc_summaries.push(*scc_summary);
+                    unwired_files.extend(repo_unwired_files);
+                    unwired_edges.extend(repo_unwired_edges);
+                }
+                DeadSupergraphPart::SkippedAborted => {
+                    repo_scc_summaries.clear();
+                    unwired_files.clear();
+                    unwired_edges.clear();
+                }
+                DeadSupergraphPart::Refused(reason)
+                | DeadSupergraphPart::EdgeReadFailed(reason)
+                | DeadSupergraphPart::EdgeDecodeFailed(reason) => {
+                    supergraph_refused_reason = Some(reason);
+                    repo_scc_summaries.clear();
+                    unwired_files.clear();
+                    unwired_edges.clear();
+                }
+                DeadSupergraphPart::BudgetStopped(reason) => {
+                    supergraph_budget_reason = Some(reason);
+                    repo_scc_summaries.clear();
+                    unwired_files.clear();
+                    unwired_edges.clear();
+                }
             }
         }
     }
@@ -6029,6 +6217,7 @@ fn federate_dead_in_with_limits(
     Ok(FederatedDeadReport {
         workspace_path: workspace_path.display().to_string(),
         root_confinement: workspace.root_confinement.clone(),
+        source_freshness: workspace.source_freshness(),
         repos_total: workspace.repos_total(),
         repos_queried,
         repos_degraded,
@@ -7773,6 +7962,7 @@ def assert_invoice_totals(rows, expected, tolerance):
             SupergraphLimits {
                 max_nodes: 1,
                 max_edges: SUPERGRAPH_MAX_EDGES,
+                ..SupergraphLimits::default()
             },
         )
         .unwrap();
@@ -7818,6 +8008,334 @@ def assert_invoice_totals(rows, expected, tolerance):
         assert_eq!(timed_out.repos_unexamined.len(), 2);
         assert!(timed_out.walk_incomplete.is_some());
         assert!(!timed_out.walk_incomplete_reasons.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn no_duplicate_walk_tree_opens_in_clones_impact_and_dead() {
+        let root = scratch("no-dup-walk-tree");
+        let lib_repo = root.join("lib-repo");
+        let app_repo = root.join("app-repo");
+        std::fs::create_dir_all(lib_repo.join("src")).unwrap();
+        std::fs::create_dir_all(app_repo.join("src")).unwrap();
+
+        let index_repo = |dir: &Path| {
+            let db_path = devmap_extract::paths::store_path(dir);
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let store = Store::open(&db_path).unwrap();
+            let exts = devmap_extract::extract_tree(dir).unwrap();
+            let res = devmap_resolve::Resolver::new().resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_opts(
+                    &exts,
+                    &res,
+                    &analysis,
+                    devmap_store::GenerationWriteOpts {
+                        repo_root: Some(dir.display().to_string()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+
+        std::fs::write(lib_repo.join("package.json"), r#"{"name": "@dup/lib"}"#).unwrap();
+        std::fs::write(
+            lib_repo.join("src/index.ts"),
+            "export function sharedKernel(a: number, b: number): number {\n\
+                 const sum = a + b;\n\
+                 const prod = a * b;\n\
+                 return sum + prod;\n\
+             }\n\
+             export function unusedExport(): number { return 42; }\n",
+        )
+        .unwrap();
+        index_repo(&lib_repo);
+
+        std::fs::write(app_repo.join("package.json"), r#"{"name": "@dup/app"}"#).unwrap();
+        std::fs::write(
+            app_repo.join("src/main.ts"),
+            "import { sharedKernel } from '@dup/lib';\n\
+             export function duplicateKernel(a: number, b: number): number {\n\
+                 const sum = a + b;\n\
+                 const prod = a * b;\n\
+                 return sum + prod;\n\
+             }\n\
+             function innerCaller(): number {\n\
+                 return sharedKernel(1, 2);\n\
+             }\n\
+             export function outerCaller(): number {\n\
+                 return innerCaller();\n\
+             }\n",
+        )
+        .unwrap();
+        index_repo(&app_repo);
+
+        let ws_path = root.join("workspace.json");
+        std::fs::write(
+            &ws_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {"name": "lib-repo", "root": lib_repo},
+                    {"name": "app-repo", "root": app_repo},
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. federate clones: Pass 1 walks each repo once (2 total); Pass 2 must NOT re-walk.
+        let ws_clones = OpenedWorkspace::from_manifest(
+            &ws_path,
+            &FederateOptions::default(),
+            Freshness::WalkTree,
+        )
+        .unwrap();
+        let clones_report =
+            federate_clones_in_with_options(&ws_clones, FederatedCloneOptions::default()).unwrap();
+        assert_eq!(clones_report.repos_queried, 2);
+        assert_eq!(
+            ws_clones
+                .walk_tree_opens
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "federate clones Pass 2 must re-open with GenerationOnly (no duplicate WalkTree)"
+        );
+
+        // 2. federate impact with intra_repo_hops=2: Step 1 walks each repo once (2 total);
+        //    Step 2b and Step 2c must NOT re-walk.
+        let ws_impact = OpenedWorkspace::from_manifest(
+            &ws_path,
+            &FederateOptions::default(),
+            Freshness::WalkTree,
+        )
+        .unwrap();
+        let impact_report =
+            federate_impact_in_with_hops(&ws_impact, "sharedKernel", None, 200, 2).unwrap();
+        assert!(
+            !impact_report.hits.is_empty(),
+            "expected cross-repo impact hits to exercise Step 2b and Step 2c"
+        );
+        assert_eq!(
+            ws_impact
+                .walk_tree_opens
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "federate impact Step 2b/2c must re-open with GenerationOnly (no duplicate WalkTree)"
+        );
+
+        // 3. federate dead: Phase 1 walks each repo once (2 total); Phase 2 must NOT re-walk.
+        let ws_dead = OpenedWorkspace::from_manifest(
+            &ws_path,
+            &FederateOptions::default(),
+            Freshness::WalkTree,
+        )
+        .unwrap();
+        let dead_report = federate_dead_in_filtered(&ws_dead, None, 200, None).unwrap();
+        assert_eq!(dead_report.repos_queried, 2);
+        assert_eq!(
+            ws_dead
+                .walk_tree_opens
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "federate dead Phase 2 must re-open with GenerationOnly (no duplicate WalkTree)"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn parity_across_freshness_modes_and_phase2_concurrency_permits() {
+        let root = scratch("federate-parity");
+        let lib_repo = root.join("lib-repo");
+        let mid_repo = root.join("mid-repo");
+        let app_repo = root.join("app-repo");
+        std::fs::create_dir_all(lib_repo.join("src")).unwrap();
+        std::fs::create_dir_all(mid_repo.join("src")).unwrap();
+        std::fs::create_dir_all(app_repo.join("src")).unwrap();
+
+        let index_repo = |dir: &Path| {
+            let db_path = devmap_extract::paths::store_path(dir);
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let store = Store::open(&db_path).unwrap();
+            let exts = devmap_extract::extract_tree(dir).unwrap();
+            let res = devmap_resolve::Resolver::new().resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_opts(
+                    &exts,
+                    &res,
+                    &analysis,
+                    devmap_store::GenerationWriteOpts {
+                        repo_root: Some(dir.display().to_string()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+
+        std::fs::write(lib_repo.join("package.json"), r#"{"name": "@par/lib"}"#).unwrap();
+        std::fs::write(
+            lib_repo.join("src/index.ts"),
+            "export function sharedKernel(a: number, b: number): number {\n\
+                 const sum = a + b;\n\
+                 const prod = a * b;\n\
+                 return sum + prod;\n\
+             }\n\
+             export function unusedLibExport(): number { return 10; }\n\
+             function cycleA(): number { return cycleB(); }\n\
+             function cycleB(): number { return cycleA(); }\n",
+        )
+        .unwrap();
+        index_repo(&lib_repo);
+
+        std::fs::write(mid_repo.join("package.json"), r#"{"name": "@par/mid"}"#).unwrap();
+        std::fs::write(
+            mid_repo.join("src/helper.ts"),
+            "import { sharedKernel } from '@par/lib';\n\
+             export function midWrapper(x: number): number {\n\
+                 return sharedKernel(x, x + 1);\n\
+             }\n\
+             function midDeadInternal(): number { return 99; }\n",
+        )
+        .unwrap();
+        index_repo(&mid_repo);
+
+        std::fs::write(app_repo.join("package.json"), r#"{"name": "@par/app"}"#).unwrap();
+        std::fs::write(
+            app_repo.join("src/main.ts"),
+            "import { sharedKernel } from '@par/lib';\n\
+             import { midWrapper } from '@par/mid';\n\
+             export function duplicateKernel(a: number, b: number): number {\n\
+                 const sum = a + b;\n\
+                 const prod = a * b;\n\
+                 return sum + prod;\n\
+             }\n\
+             function innerCaller(): number {\n\
+                 return sharedKernel(1, 2) + midWrapper(3);\n\
+             }\n\
+             export function outerCaller(): number {\n\
+                 return innerCaller();\n\
+             }\n",
+        )
+        .unwrap();
+        index_repo(&app_repo);
+
+        let ws_path = root.join("workspace.json");
+        std::fs::write(
+            &ws_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {"name": "lib-repo", "root": lib_repo},
+                    {"name": "mid-repo", "root": mid_repo},
+                    {"name": "app-repo", "root": app_repo},
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ws_gen = OpenedWorkspace::from_manifest(
+            &ws_path,
+            &FederateOptions::default(),
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+        let ws_walk = OpenedWorkspace::from_manifest(
+            &ws_path,
+            &FederateOptions::default(),
+            Freshness::WalkTree,
+        )
+        .unwrap();
+
+        let strip_freshness = |mut v: serde_json::Value| {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("source_freshness");
+            }
+            v
+        };
+
+        // 1. Clones parity: GenerationOnly vs WalkTree
+        let clones_gen =
+            federate_clones_in_with_options(&ws_gen, FederatedCloneOptions::default()).unwrap();
+        let clones_walk =
+            federate_clones_in_with_options(&ws_walk, FederatedCloneOptions::default()).unwrap();
+        assert!(clones_gen.source_freshness.is_some());
+        assert!(clones_walk.source_freshness.is_none());
+        assert_eq!(
+            strip_freshness(serde_json::to_value(&clones_gen).unwrap()),
+            strip_freshness(serde_json::to_value(&clones_walk).unwrap()),
+            "clones output must be identical across GenerationOnly and WalkTree"
+        );
+
+        // 2. Impact parity: GenerationOnly vs WalkTree (with intra_repo_hops=2)
+        let impact_gen =
+            federate_impact_in_with_hops(&ws_gen, "sharedKernel", None, 200, 2).unwrap();
+        let impact_walk =
+            federate_impact_in_with_hops(&ws_walk, "sharedKernel", None, 200, 2).unwrap();
+        assert!(impact_gen.source_freshness.is_some());
+        assert!(impact_walk.source_freshness.is_none());
+        assert_eq!(
+            strip_freshness(serde_json::to_value(&impact_gen).unwrap()),
+            strip_freshness(serde_json::to_value(&impact_walk).unwrap()),
+            "impact output must be identical across GenerationOnly and WalkTree"
+        );
+
+        // 3. Dead parity: GenerationOnly vs WalkTree, and 1-permit vs 4-permit Phase 2
+        let dead_gen_p1 = federate_dead_in_with_limits(
+            &ws_gen,
+            None,
+            200,
+            None,
+            SupergraphLimits {
+                max_concurrent_repos: 1,
+                ..SupergraphLimits::default()
+            },
+        )
+        .unwrap();
+        let dead_gen_p4 = federate_dead_in_with_limits(
+            &ws_gen,
+            None,
+            200,
+            None,
+            SupergraphLimits {
+                max_concurrent_repos: 4,
+                ..SupergraphLimits::default()
+            },
+        )
+        .unwrap();
+        let dead_walk_p1 = federate_dead_in_with_limits(
+            &ws_walk,
+            None,
+            200,
+            None,
+            SupergraphLimits {
+                max_concurrent_repos: 1,
+                ..SupergraphLimits::default()
+            },
+        )
+        .unwrap();
+        assert!(dead_gen_p1.source_freshness.is_some());
+        assert!(dead_walk_p1.source_freshness.is_none());
+        assert_eq!(
+            serde_json::to_value(&dead_gen_p1).unwrap(),
+            serde_json::to_value(&dead_gen_p4).unwrap(),
+            "dead output must be identical across single-permit and multi-permit Phase 2"
+        );
+        assert_eq!(
+            strip_freshness(serde_json::to_value(&dead_gen_p1).unwrap()),
+            strip_freshness(serde_json::to_value(&dead_walk_p1).unwrap()),
+            "dead output must be identical across GenerationOnly and WalkTree"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

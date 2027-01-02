@@ -1,0 +1,276 @@
+{
+  "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+  "machine": "x86_64",
+  "cpu_count": 4,
+  "rounds": 2,
+  "corpus": {
+    "repo_count": 4,
+    "total_files": 14452,
+    "total_symbols": 346441,
+    "total_edges": 1464490,
+    "total_db_bytes": 1639202816,
+    "repos": [
+      {
+        "name": "DevCouncil",
+        "head": "aa5cb13e4",
+        "files": 3869,
+        "symbols": 78079,
+        "edges": 339361,
+        "db_bytes": 452247552
+      },
+      {
+        "name": "Gusset",
+        "head": "59e94bf95",
+        "files": 602,
+        "symbols": 8442,
+        "edges": 33972,
+        "db_bytes": 41926656
+      },
+      {
+        "name": "Manvi",
+        "head": "5ea7de22b",
+        "files": 3602,
+        "symbols": 54902,
+        "edges": 279441,
+        "db_bytes": 276398080
+      },
+      {
+        "name": "WayLode",
+        "head": "af9ce086a",
+        "files": 6379,
+        "symbols": 205018,
+        "edges": 811716,
+        "db_bytes": 868630528
+      }
+    ]
+  },
+  "noise_floor_version_cmd": {
+    "a": {
+      "min_ms": 10.41,
+      "median_ms": 10.56,
+      "spread_ms": 2.36
+    },
+    "b": {
+      "min_ms": 10.42,
+      "median_ms": 11.27,
+      "spread_ms": 1.4
+    }
+  },
+  "results": [
+    {
+      "case": "federate_status_default",
+      "parity_ok": true,
+      "a": {
+        "n": 2,
+        "wall_ms_samples": [
+          46.99,
+          47.49
+        ],
+        "wall_ms_min": 46.99,
+        "wall_ms_median": 47.24,
+        "wall_ms_max": 47.49,
+        "wall_ms_spread": 0.5,
+        "rss_mib_samples": [
+          19.79,
+          19.93
+        ],
+        "rss_mib_min": 19.79,
+        "rss_mib_median": 19.86,
+        "rss_mib_max": 19.93
+      },
+      "b": {
+        "n": 2,
+        "wall_ms_samples": [
+          36.97,
+          36.27
+        ],
+        "wall_ms_min": 36.27,
+        "wall_ms_median": 36.62,
+        "wall_ms_max": 36.97,
+        "wall_ms_spread": 0.7,
+        "rss_mib_samples": [
+          22.95,
+          23.39
+        ],
+        "rss_mib_min": 22.95,
+        "rss_mib_median": 23.17,
+        "rss_mib_max": 23.39
+      },
+      "delta_min_ms": -10.72,
+      "delta_median_ms": -10.62,
+      "delta_rss_mib_max": 3.46
+    },
+    {
+      "case": "federate_impact_hops2_check_freshness",
+      "parity_ok": true,
+      "a": {
+        "n": 2,
+        "wall_ms_samples": [
+          3343.11,
+          2924.88
+        ],
+        "wall_ms_min": 2924.88,
+        "wall_ms_median": 3134.0,
+        "wall_ms_max": 3343.11,
+        "wall_ms_spread": 418.22,
+        "rss_mib_samples": [
+          254.44,
+          253.03
+        ],
+        "rss_mib_min": 253.03,
+        "rss_mib_median": 253.73,
+        "rss_mib_max": 254.44
+      },
+      "b": {
+        "n": 2,
+        "wall_ms_samples": [
+          2419.98,
+          2431.97
+        ],
+        "wall_ms_min": 2419.98,
+        "wall_ms_median": 2425.97,
+        "wall_ms_max": 2431.97,
+        "wall_ms_spread": 11.99,
+        "rss_mib_samples": [
+          218.18,
+          215.06
+        ],
+        "rss_mib_min": 215.06,
+        "rss_mib_median": 216.62,
+        "rss_mib_max": 218.18
+      },
+      "delta_min_ms": -504.9,
+      "delta_median_ms": -708.03,
+      "delta_rss_mib_max": -36.26
+    },
+    {
+      "case": "federate_clones_default",
+      "parity_ok": true,
+      "a": {
+        "n": 2,
+        "wall_ms_samples": [
+          5534.72,
+          5298.96
+        ],
+        "wall_ms_min": 5298.96,
+        "wall_ms_median": 5416.84,
+        "wall_ms_max": 5534.72,
+        "wall_ms_spread": 235.76,
+        "rss_mib_samples": [
+          410.04,
+          410.54
+        ],
+        "rss_mib_min": 410.04,
+        "rss_mib_median": 410.29,
+        "rss_mib_max": 410.54
+      },
+      "b": {
+        "n": 2,
+        "wall_ms_samples": [
+          1605.56,
+          1609.2
+        ],
+        "wall_ms_min": 1605.56,
+        "wall_ms_median": 1607.38,
+        "wall_ms_max": 1609.2,
+        "wall_ms_spread": 3.64,
+        "rss_mib_samples": [
+          219.8,
+          219.49
+        ],
+        "rss_mib_min": 219.49,
+        "rss_mib_median": 219.64,
+        "rss_mib_max": 219.8
+      },
+      "delta_min_ms": -3693.4,
+      "delta_median_ms": -3809.46,
+      "delta_rss_mib_max": -190.74
+    },
+    {
+      "case": "federate_clones_check_freshness",
+      "parity_ok": true,
+      "a": {
+        "n": 2,
+        "wall_ms_samples": [
+          5281.46,
+          5287.47
+        ],
+        "wall_ms_min": 5281.46,
+        "wall_ms_median": 5284.46,
+        "wall_ms_max": 5287.47,
+        "wall_ms_spread": 6.01,
+        "rss_mib_samples": [
+          421.09,
+          425.76
+        ],
+        "rss_mib_min": 421.09,
+        "rss_mib_median": 423.42,
+        "rss_mib_max": 425.76
+      },
+      "b": {
+        "n": 2,
+        "wall_ms_samples": [
+          3168.1,
+          3287.83
+        ],
+        "wall_ms_min": 3168.1,
+        "wall_ms_median": 3227.97,
+        "wall_ms_max": 3287.83,
+        "wall_ms_spread": 119.73,
+        "rss_mib_samples": [
+          397.47,
+          404.57
+        ],
+        "rss_mib_min": 397.47,
+        "rss_mib_median": 401.02,
+        "rss_mib_max": 404.57
+      },
+      "delta_min_ms": -2113.36,
+      "delta_median_ms": -2056.49,
+      "delta_rss_mib_max": -21.19
+    },
+    {
+      "case": "federate_dead_default",
+      "parity_ok": true,
+      "a": {
+        "n": 2,
+        "wall_ms_samples": [
+          26965.79,
+          24947.82
+        ],
+        "wall_ms_min": 24947.82,
+        "wall_ms_median": 25956.8,
+        "wall_ms_max": 26965.79,
+        "wall_ms_spread": 2017.97,
+        "rss_mib_samples": [
+          3423.22,
+          3426.69
+        ],
+        "rss_mib_min": 3423.22,
+        "rss_mib_median": 3424.96,
+        "rss_mib_max": 3426.69
+      },
+      "b": {
+        "n": 2,
+        "wall_ms_samples": [
+          39559.4,
+          39752.38
+        ],
+        "wall_ms_min": 39559.4,
+        "wall_ms_median": 39655.89,
+        "wall_ms_max": 39752.38,
+        "wall_ms_spread": 192.98,
+        "rss_mib_samples": [
+          2300.13,
+          2298.2
+        ],
+        "rss_mib_min": 2298.2,
+        "rss_mib_median": 2299.17,
+        "rss_mib_max": 2300.13
+      },
+      "delta_min_ms": 14611.58,
+      "delta_median_ms": 13699.09,
+      "delta_rss_mib_max": -1126.56
+    }
+  ]
+}
