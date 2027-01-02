@@ -34,62 +34,69 @@ export const PINNED_PEERS = {
     toolId: "codegraph",
     benchKey: "codegraph",
     label: "CodeGraph",
-    version: "1.6.0",
-    tag: "v1.6.0",
+    version: "1.6.7",
+    tag: "v1.6.7",
     installType: "tarball",
     binaryName: "codegraph",
-    url: "https://github.com/colbymchenry/codegraph/releases/download/v1.6.0/codegraph-linux-x64.tar.gz",
-    sha256: "de3391f79ed42622d937e6cd5b7642a7ea8bb7d1473607e80b879ba73ef216b0",
-    sourceUrl: "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.0",
+    url: "https://github.com/colbymchenry/codegraph/releases/download/v1.6.7/codegraph-linux-x64.tar.gz",
+    sha256: "55910bef8053997c5ffd0224e87d6543a498f0ad7ac320458fb33df662217a16",
+    sourceUrl: "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.7",
   },
   "codebase-memory-mcp": {
     toolId: "codebase-memory-mcp",
     benchKey: "cbm",
     label: "codebase-memory-mcp",
-    version: "0.10.8",
-    tag: "v0.10.8",
+    version: "0.13.0",
+    tag: "v0.13.0",
     installType: "tarball",
     binaryName: "codebase-memory-mcp",
-    url: "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.10.8/codebase-memory-mcp-linux-amd64-portable.tar.gz",
-    sha256: "6eef49652bc0c7820f43114125044d40bf7f4d97c11b2592f6b0f6a307702325",
-    sourceUrl: "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8",
+    url: "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.13.0/codebase-memory-mcp-linux-amd64-portable.tar.gz",
+    sha256: "1d5faa15a19db9237fc5ccba5820f9c8c097b9e5001e28e99df7af98614c7681",
+    sourceUrl: "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.13.0",
   },
   graphify: {
     toolId: "graphify",
     benchKey: "graphify",
     label: "Graphify",
-    version: "0.9.59",
-    tag: "0.9.59",
+    version: "0.9.133",
+    tag: "0.9.133",
     installType: "pypi_wheel",
     binaryName: "graphify",
-    url: "https://files.pythonhosted.org/packages/46/0d/f0751c567c14c047f17f884ae628759242b634eb1603b1ddd5905e5390a8/graphifyy-0.9.59-py3-none-any.whl",
-    sha256: "c7c4625c70a61fdb386d27920976c4f9a3824bc841da796cd819165e0213a540",
-    sourceUrl: "https://pypi.org/project/graphifyy/0.9.59/",
+    url: "https://files.pythonhosted.org/packages/cc/d5/85f65599d3631f459e1ebd9b933aa3d80eb585f8bea33f7e8c7360cd8998/graphifyy-0.9.133-py3-none-any.whl",
+    sha256: "ad28346253898d79d75c36bd7a9ec8090482e5a01dc3683bcc3076f43a20b662",
+    sourceUrl: "https://pypi.org/project/graphifyy/0.9.133/",
   },
   gitnexus: {
     toolId: "gitnexus",
     benchKey: "gitnexus",
     label: "GitNexus",
-    version: "1.6.9",
-    tag: "v1.6.9",
+    version: "1.6.12",
+    tag: "v1.6.12",
     installType: "npm_tarball",
     binaryName: "gitnexus",
-    url: "https://registry.npmjs.org/gitnexus/-/gitnexus-1.6.9.tgz",
-    sha256: "43292fbeedd5b57b6259a03ac1ec24d672b5ccfeb94558ed02aec874aa825db3",
-    sourceUrl: "https://github.com/abhigyanpatwari/GitNexus/releases/tag/v1.6.9",
+    url: "https://registry.npmjs.org/gitnexus/-/gitnexus-1.6.12.tgz",
+    sha256: "96391a6d66d448bf0978084951e9cee37e543b75e445cf9ad2cd1358d7d141e1",
+    sourceUrl: "https://github.com/abhigyanpatwari/GitNexus/releases/tag/v1.6.12",
   },
   gortex: {
     toolId: "gortex",
     benchKey: "gortex",
     label: "Gortex",
-    version: "0.64.3",
-    tag: "v0.64.3",
+    version: "0.64.14",
+    tag: "v0.64.14",
     installType: "tarball",
     binaryName: "gortex",
-    url: "https://github.com/zzet/gortex/releases/download/v0.64.3/gortex_linux_amd64.tar.gz",
-    sha256: "0c68a6f0702d2555169707528a50bb67fc75bc058493df30b02abf1dab54b85e",
-    sourceUrl: "https://github.com/zzet/gortex/releases/tag/v0.64.3",
+    url: "https://github.com/zzet/gortex/releases/download/v0.64.14/gortex_linux_amd64.tar.gz",
+    sha256: "b7afa946a6411108de6edcc61a614b93078d8aa1a891c6582d90a69b4e391ff9",
+    sourceUrl: "https://github.com/zzet/gortex/releases/tag/v0.64.14",
   },
+};
+
+const LANGUAGE_LABELS = {
+  rust: "Rust",
+  go: "Go",
+  typescript: "TypeScript",
+  python: "Python",
 };
 
 export const BENCH_KEY_TO_TOOL_ID = {
@@ -168,6 +175,12 @@ export function buildCanonicalManifest(opts) {
   if (opts.loadGate) {
     manifest.load_gate = opts.loadGate;
   }
+  if (Array.isArray(opts.notes) && opts.notes.length > 0) {
+    manifest.notes = opts.notes;
+  }
+  if (Array.isArray(opts.unverified) && opts.unverified.length > 0) {
+    manifest.unverified = opts.unverified;
+  }
   validateManifest(manifest, opts.runId);
   return manifest;
 }
@@ -226,7 +239,7 @@ export function renderCompetitionReport(manifest) {
   }
 
   lines.push("", "## Timing, Query Latency, Store Size & Peak RSS", "");
-  lines.push("| Corpus | Tool | Cold Build | Undo of an Edit | 1-File Edit | Query Search | Store (MiB) | Peak RSS (MiB) |");
+  lines.push("| Corpus | Tool | Cold Build | Unchanged Refresh | 1-File Edit | Query Search | Store (MiB) | Peak RSS (MiB) |");
   lines.push("|---|---|---|---|---|---|---:|---:|");
   for (const c of manifest.corpora) {
     for (const [toolKey, info] of Object.entries(manifest.tools)) {
@@ -253,10 +266,23 @@ export function renderCompetitionReport(manifest) {
     lines.push("|---|---:|---:|---|");
     for (const [toolKey, acc] of Object.entries(manifest.accuracy)) {
       const label = manifest.tools[toolKey]?.label ?? toolKey;
-      const langs = Array.isArray(acc.languages) ? acc.languages.join(", ") : "—";
+      const langs = Array.isArray(acc.languages) && acc.languages.length > 0 ? acc.languages.join(", ") : "—";
       lines.push(
         `| ${label} | ${acc.defs_passed ?? 0}/${acc.defs_total ?? 0} | ${acc.edit_passed ?? 0}/${acc.edit_total ?? 0} | ${langs} |`
       );
+    }
+  }
+
+  if (Array.isArray(manifest.unverified)) {
+    const failed = manifest.unverified.filter((u) => u && u.status === "unverified");
+    if (failed.length > 0) {
+      lines.push("", "## Unverified Cells", "");
+      lines.push("| Corpus | Tool | Stage | Verified Reps | Reason |");
+      lines.push("|---|---|---|---:|---|");
+      for (const u of failed) {
+        const reason = String(u.reason ?? "").replace(/\s+/g, " ").replace(/\|/g, "\\|").slice(0, 200);
+        lines.push(`| ${u.corpus} | ${u.tool} | ${u.stage} | ${u.verified_reps}/${u.reps} | ${reason} |`);
+      }
     }
   }
 
@@ -279,9 +305,12 @@ function buildTimingSummary(metrics, corpusName, toolKey, repeatCount, extraNote
   const parts = [];
   // Cold builds, refreshes and edits run a different number of rounds, and
   // DevMap's rounds add up over every peer's session, so each names its own.
-  const timed = (m, what) => `${m.min.toFixed(2)} s ${what} (min of ${m.n ?? repeatCount})`;
+  const timed = (m, what) => {
+    const secs = m.unit === "ms" ? m.min / 1000 : m.min;
+    return `${secs.toFixed(2)} s ${what} (min of ${m.n ?? repeatCount})`;
+  };
   if (cold) parts.push(timed(cold, "cold"));
-  if (refresh) parts.push(timed(refresh, "undo of an edit"));
+  if (refresh) parts.push(timed(refresh, "unchanged refresh"));
   if (edit) parts.push(timed(edit, "1-file edit"));
   if (parts.length === 0) return null;
   return `${parts.join(", ")} on ${corpusName}${extraNote ? ` (${extraNote})` : ""}`;
@@ -292,7 +321,12 @@ function buildTimingSummary(metrics, corpusName, toolKey, repeatCount, extraNote
  */
 function buildQuerySummary(metrics, corpusName, toolKey, extraNote = "") {
   const search = metrics.find((m) => m.corpus === corpusName && m.tool === toolKey && m.stage === "query_search");
-  const callers = metrics.find((m) => m.corpus === corpusName && m.tool === toolKey && m.stage === "query_callers");
+  const callers = metrics.find(
+    (m) =>
+      m.corpus === corpusName &&
+      m.tool === toolKey &&
+      (m.stage === "query_callers" || m.stage === "callers")
+  );
   const parts = [];
   if (search) parts.push(`${search.min.toFixed(1)}-${search.max.toFixed(1)} ms search (med ${search.median.toFixed(1)} ms)`);
   if (callers) parts.push(`${callers.min.toFixed(1)}-${callers.max.toFixed(1)} ms callers (med ${callers.median.toFixed(1)} ms)`);
@@ -577,33 +611,7 @@ export function installPinnedPeers(peersDir) {
         throw new Error(`Could not locate binary "${spec.binaryName}" after extracting ${archivePath}`);
       }
       fs.chmodSync(bin, 0o755);
-      if (peerId === "gortex") {
-        const wrapperPath = path.join(binDir, spec.binaryName);
-        fs.writeFileSync(
-          wrapperPath,
-          [
-            "#!/usr/bin/env bash",
-            "set -euo pipefail",
-            'if [[ "${1:-}" == "--version" ]]; then',
-            `  "${bin}" version | head -n 1`,
-            "  exit 0",
-            "fi",
-            'if [[ "${1:-}" == "call" && "${2:-}" == "reindex_repository" ]]; then',
-            `  if ! "${bin}" status >/dev/null 2>&1; then`,
-            `    "${bin}" daemon start --detach >/dev/null 2>&1 || true`,
-            "    sleep 1",
-            "  fi",
-            `  "${bin}" track "$(pwd)" >/dev/null 2>&1 || true`,
-            "fi",
-            `exec "${bin}" "$@"`,
-            "",
-          ].join("\n"),
-          { mode: 0o755 }
-        );
-        installed[spec.benchKey] = wrapperPath;
-      } else {
-        installed[spec.benchKey] = bin;
-      }
+      installed[spec.benchKey] = bin;
     } else if (spec.installType === "pypi_wheel") {
       const venvDir = path.join(peersDir, "venvs", peerId);
       if (!fs.existsSync(path.join(venvDir, "bin", spec.binaryName))) {
@@ -666,101 +674,267 @@ export function installPinnedPeers(peersDir) {
 }
 
 /**
- * Computes min / median / max for a non-empty numeric array.
- * @param {number[]} values
+ * Returns the canonical interface description for a benchmark tool key.
+ * @param {string} toolKey
+ * @returns {string}
  */
-function stats(values) {
-  const sorted = values.slice().sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  const median =
-    sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+function toolInterface(toolKey) {
+  if (toolKey === "cbm" || toolKey === "gortex") return "CLI + MCP, resident daemon";
+  if (toolKey === "graphify") return "CLI + MCP (--code-only --no-cluster)";
+  return "CLI + MCP";
+}
+
+/**
+ * Probes a corpus repository to select a language, probe file, query file,
+ * query symbol, and optional callers/warmup symbol for `benchmarks/peer_stages.py`.
+ * @param {string} targetRepoPath
+ * @param {string[]} trackedFiles
+ * @returns {{
+ *   language: "rust" | "python" | "go" | "typescript",
+ *   probe_file: string,
+ *   query_file: string,
+ *   query_symbol: string,
+ *   query_callers?: Array<[string, string]>,
+ *   warmup_symbol?: string,
+ * }}
+ */
+export function detectCorpusProbe(targetRepoPath, trackedFiles) {
+  const fileSet = new Set(trackedFiles);
+  const dcLib = "rust/dc-compat/src/lib.rs";
+  const dcMain = "rust/dc-compat/src/main.rs";
+  if (fileSet.has(dcLib) && fileSet.has(dcMain)) {
+    const libSrc = fs.readFileSync(path.join(targetRepoPath, dcLib), "utf8");
+    const mainSrc = fs.readFileSync(path.join(targetRepoPath, dcMain), "utf8");
+    if (/\bpub\s+fn\s+manifest_digest\s*\(/.test(libSrc) && /\bmanifest_digest\s*\(/.test(mainSrc)) {
+      return {
+        language: "rust",
+        probe_file: dcMain,
+        query_file: dcLib,
+        query_symbol: "manifest_digest",
+        query_callers: [[dcMain, "run"]],
+        warmup_symbol: "run_check",
+      };
+    }
+  }
+
+  const detectors = [
+    {
+      language: /** @type {const} */ ("rust"),
+      ext: ".rs",
+      skip: (f) => f.includes("/tests/") || f.endsWith("_test.rs"),
+      defRe: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]/m,
+    },
+    {
+      language: /** @type {const} */ ("python"),
+      ext: ".py",
+      skip: (f) => path.basename(f).startsWith("test_"),
+      defRe: /^def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/m,
+    },
+    {
+      language: /** @type {const} */ ("go"),
+      ext: ".go",
+      skip: (f) => f.endsWith("_test.go"),
+      defRe: /^func\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[(\[]/m,
+    },
+    {
+      language: /** @type {const} */ ("typescript"),
+      ext: ".ts",
+      skip: (f) => f.endsWith(".d.ts") || f.endsWith(".test.ts") || f.endsWith(".spec.ts"),
+      defRe: /^\s*export\s+(?:async\s+)?function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]/m,
+    },
+  ];
+
+  for (const det of detectors) {
+    const candidates = trackedFiles.filter((f) => f.endsWith(det.ext) && !det.skip(f));
+    for (const rel of candidates) {
+      const src = fs.readFileSync(path.join(targetRepoPath, rel), "utf8");
+      const m = det.defRe.exec(src);
+      if (m && m[1] !== "main") {
+        return {
+          language: det.language,
+          probe_file: rel,
+          query_file: rel,
+          query_symbol: m[1],
+          query_callers: [],
+        };
+      }
+    }
+  }
+
+  throw new Error(`Could not detect a supported Rust/Python/Go/TypeScript probe file in ${targetRepoPath}`);
+}
+
+/**
+ * Builds the JSON configuration expected by `benchmarks/peer_stages.py`.
+ * @param {{
+ *   devmapBin: string,
+ *   devmapVersion: string,
+ *   devmapStoreSchema: number,
+ *   peerBins: Record<string, string>,
+ *   corpusName: string,
+ *   targetRepoPath: string,
+ *   targetRev: string,
+ *   trackedFiles: number,
+ *   corpusProbe: {
+ *     language: string,
+ *     probe_file: string,
+ *     query_file: string,
+ *     query_symbol: string,
+ *     query_callers?: Array<[string, string]>,
+ *     warmup_symbol?: string,
+ *   },
+ *   title?: string,
+ *   notes?: string[],
+ * }} opts
+ */
+export function buildPeerStagesConfig(opts) {
+  const devmapShortVer = normalizeVersion(opts.devmapVersion || "0.2.5");
+  const tools = {
+    devmap: {
+      binary: path.resolve(opts.devmapBin),
+      label: `DevMap ${devmapShortVer} (schema ${opts.devmapStoreSchema})`,
+      version: opts.devmapVersion || devmapShortVer,
+      interface: toolInterface("devmap"),
+    },
+  };
+
+  for (const [benchKey, binPath] of Object.entries(opts.peerBins ?? {})) {
+    if (!binPath) continue;
+    const toolId = BENCH_KEY_TO_TOOL_ID[benchKey] ?? benchKey;
+    const peerSpec = PINNED_PEERS[toolId];
+    tools[benchKey] = {
+      binary: path.resolve(binPath),
+      label: peerSpec?.label ?? benchKey,
+      version: peerSpec?.version ?? "0.0.0",
+      interface: toolInterface(benchKey),
+    };
+  }
+
+  const repoEntry = {
+    name: opts.corpusName,
+    path: path.resolve(opts.targetRepoPath),
+    revision: opts.targetRev,
+    language: opts.corpusProbe.language,
+    files: opts.trackedFiles,
+    probe_file: opts.corpusProbe.probe_file,
+    query_file: opts.corpusProbe.query_file,
+    query_symbol: opts.corpusProbe.query_symbol,
+  };
+  if (Array.isArray(opts.corpusProbe.query_callers) && opts.corpusProbe.query_callers.length > 0) {
+    repoEntry.query_callers = opts.corpusProbe.query_callers;
+  }
+  if (opts.corpusProbe.warmup_symbol) {
+    repoEntry.warmup_symbol = opts.corpusProbe.warmup_symbol;
+  }
+
   return {
-    n: sorted.length,
-    min: sorted[0],
-    median,
-    max: sorted[sorted.length - 1],
+    title:
+      opts.title ??
+      `DevMap ${devmapShortVer} (schema ${opts.devmapStoreSchema}) vs pinned local_graph peers`,
+    notes: opts.notes ?? [
+      "Executed via benchmarks/peer_stages.py with isolated per-run XDG/runtime state and TreeRss peak memory capture.",
+    ],
+    tools,
+    repositories: [repoEntry],
   };
 }
 
 /**
- * Recursively computes total disk usage in bytes under `dirPath`.
- * @param {string} dirPath
- * @returns {number}
+ * Normalizes `benchmarks/peer_stages.py` outputs into a canonical v1 competition
+ * manifest suitable for `validateManifest()`, `renderCompetitionReport()`, and
+ * `applyParityRefresh()`.
+ *
+ * @param {{
+ *   runId: string,
+ *   runDate: string,
+ *   peerSummary: Record<string, any>,
+ *   samples: Array<Record<string, any>>,
+ *   provenance?: Record<string, any>,
+ *   unverified?: Array<Record<string, any>>,
+ *   corpusLanguages: Record<string, string>,
+ *   rawPaths?: string[],
+ * }} opts
  */
-function dirSizeBytes(dirPath) {
-  if (!fs.existsSync(dirPath)) return 0;
-  const st = fs.lstatSync(dirPath);
-  if (st.isFile()) return st.size;
-  if (!st.isDirectory()) return 0;
-  let total = 0;
-  for (const entry of fs.readdirSync(dirPath)) {
-    total += dirSizeBytes(path.join(dirPath, entry));
-  }
-  return total;
-}
+export function normalizePeerStagesRun(opts) {
+  const { runId, runDate, peerSummary, samples, provenance, unverified, corpusLanguages } = opts;
 
-/**
- * Measures cold-build peak RSS (MiB) of a CLI tool on a fresh temp copy of
- * `targetRepoPath` using POSIX `os.wait4` (ru_maxrss).
- * @param {string} toolKey
- * @param {string} binPath
- * @param {string} targetRepoPath
- * @returns {number | null}
- */
-function measureColdPeakRssMib(toolKey, binPath, targetRepoPath) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `parity-rss-${toolKey}-`));
-  try {
-    const repoCopy = path.join(tmpDir, "repo");
-    execFileSync("git", ["clone", "--quiet", "--no-hardlinks", targetRepoPath, repoCopy], {
-      stdio: "ignore",
+  /** @type {Record<string, any>} */
+  const tools = {};
+  for (const [toolKey, info] of Object.entries(peerSummary.tools ?? {})) {
+    const binIdentity = provenance?.binaries?.[toolKey]?.["*"];
+    tools[toolKey] = {
+      label: info.label,
+      version: binIdentity?.version || info.version,
+      sha256: info.sha256 || binIdentity?.sha256 || "",
+      interface: info.interface ?? toolInterface(toolKey),
+    };
+  }
+
+  const metrics = (peerSummary.metrics ?? [])
+    .filter((m) => m.stage !== "restore")
+    .map((m) => {
+      if (m.stage === "edit" && m.unit === "ms") {
+        return {
+          ...m,
+          unit: "s",
+          min: Number((m.min / 1000).toFixed(4)),
+          median: Number((m.median / 1000).toFixed(4)),
+          max: Number((m.max / 1000).toFixed(4)),
+        };
+      }
+      return { ...m };
     });
-    const env = { ...process.env };
-    let argv = null;
-    if (toolKey === "devmap") {
-      const dbPath = path.join(tmpDir, "devmap.sqlite");
-      argv = [binPath, "--db", dbPath, "--json", "--progress", "never", "build", repoCopy];
-    } else if (toolKey === "codegraph") {
-      argv = [binPath, "init", repoCopy, "--yes"];
-    } else if (toolKey === "graphify") {
-      env.GRAPHIFY_HOME = path.join(tmpDir, "graphify");
-      argv = [binPath, "extract", repoCopy, "--code-only", "--no-cluster"];
-    } else if (toolKey === "gitnexus") {
-      env.GITNEXUS_HOME = path.join(tmpDir, "gitnexus-home");
-      argv = [binPath, "analyze", repoCopy, "--index-only", "--name", "rss_probe"];
-    } else {
-      return null;
+
+  /** @type {Record<string, any>} */
+  const accuracy = {};
+  for (const toolKey of Object.keys(tools)) {
+    const toolSamples = samples.filter((s) => s.tool === toolKey);
+    const defSamples = toolSamples.filter((s) => s.stage === "query_search" && !s.not_applicable);
+    const editSamples = toolSamples.filter((s) => s.stage === "edit" && !s.not_applicable);
+    const defsPassed = defSamples.filter((s) => s.verified === true).length;
+    const editPassed = editSamples.filter((s) => s.verified === true).length;
+
+    const verifiedLangSet = new Set();
+    for (const s of [...defSamples, ...editSamples]) {
+      if (s.verified !== true) continue;
+      const rawLang = corpusLanguages[s.repo];
+      if (!rawLang) continue;
+      const label = LANGUAGE_LABELS[rawLang.toLowerCase()] ?? rawLang;
+      verifiedLangSet.add(label);
     }
 
-    const pyProbe = [
-      "import os, platform, subprocess, sys",
-      "p = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
-      "_, status, ru = os.wait4(p.pid, 0)",
-      "rss_bytes = ru.ru_maxrss if platform.system() == 'Darwin' else ru.ru_maxrss * 1024",
-      "print(f'{rss_bytes / (1024 * 1024):.1f}')",
-      "sys.exit(os.waitstatus_to_exitcode(status))",
-    ].join("; ");
-
-    const res = spawnSync("python3", ["-c", pyProbe, ...argv], {
-      cwd: repoCopy,
-      env,
-      encoding: "utf8",
-      timeout: 180_000,
-    });
-    if (res.status !== 0) return null;
-    const val = Number(res.stdout.trim());
-    return Number.isFinite(val) && val > 0 ? val : null;
-  } catch {
-    return null;
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    accuracy[toolKey] = {
+      defs_passed: defsPassed,
+      defs_total: defSamples.length,
+      edit_passed: editPassed,
+      edit_total: editSamples.length,
+      languages: [...verifiedLangSet],
+    };
   }
+
+  return buildCanonicalManifest({
+    runId,
+    runDate,
+    title: peerSummary.title,
+    host: peerSummary.host,
+    repeatCount: peerSummary.repeat_count,
+    interleaved: peerSummary.interleaved ?? true,
+    primaryStatistic: peerSummary.primary_statistic ?? "min",
+    rawPaths: opts.rawPaths ?? ["summary.json", "provenance.json", "samples.json", "unverified.json"],
+    tools,
+    corpora: peerSummary.corpora,
+    metrics,
+    accuracy,
+    notes: peerSummary.notes,
+    unverified,
+  });
 }
 
 /**
- * Runs interleaved `benchmarks/competition_bench.py --mode latency` sessions
- * (counterbalanced, A/A noise-floor calibrated, load-gated, with
- * `--cbm-persistence`) for DevMap and all 5 pinned local_graph peers into a
- * NEW dated directory, then normalizes into canonical v1 `summary.json` and
+ * Runs interleaved `benchmarks/peer_stages.py` cycles (with isolated per-run
+ * XDG/runtime state, daemon lifecycle outside timings, TreeRss peak memory
+ * capture for all peers, and unchanged `refresh` distinct from `restore`) into
+ * a NEW dated directory, then normalizes into canonical v1 `summary.json` and
  * `REPORT.md`.
  */
 export function runBenchmarkRefresh({
@@ -769,352 +943,130 @@ export function runBenchmarkRefresh({
   peerBins,
   outDir,
   repeat = 2,
-  aaRounds = 2,
   maxLoad = 6.0,
+  maxBusy = null,
+  timeout = 600,
   runDate,
   corpusDir = null,
   corpusName = "DevCouncil",
-  singleSession = false,
 }) {
   if (fs.existsSync(outDir)) {
     throw new Error(`Refusing to overwrite existing benchmark directory: ${outDir}`);
   }
   fs.mkdirSync(outDir, { recursive: true });
 
-  const commit = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], {
-    cwd: repoRoot,
+  const targetRepoPath = corpusDir ? path.resolve(corpusDir) : repoRoot;
+  const targetRev = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: targetRepoPath,
     encoding: "utf8",
   }).trim();
-
-  // Determine corpus repository path and revision
-  let targetRepoPath = repoRoot;
-  let targetRev = execFileSync("git", ["rev-parse", "HEAD"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  }).trim();
-  let trackedFiles = execFileSync("git", ["ls-files"], {
-    cwd: repoRoot,
+  const trackedFileList = execFileSync("git", ["ls-files"], {
+    cwd: targetRepoPath,
     encoding: "utf8",
   })
     .trim()
     .split("\n")
-    .filter(Boolean).length;
+    .filter(Boolean);
 
-  if (corpusDir) {
-    targetRepoPath = path.resolve(corpusDir);
-    targetRev = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: targetRepoPath,
-      encoding: "utf8",
-    }).trim();
-    trackedFiles = execFileSync("git", ["ls-files"], {
-      cwd: targetRepoPath,
-      encoding: "utf8",
-    })
-      .trim()
-      .split("\n")
-      .filter(Boolean).length;
+  const corpusProbe = detectCorpusProbe(targetRepoPath, trackedFileList);
+  const schemas = readSchemaVersions(repoRoot);
+
+  let devmapVersion = "0.2.5";
+  try {
+    devmapVersion = execFileSync(devmapBin, ["--version"], { encoding: "utf8" }).trim().split("\n")[0];
+  } catch {
+    // peer_stages.py binary_identity() will probe and validate the binary directly
   }
 
-  const peerEntries = Object.entries(peerBins).filter(([, p]) => p && fs.existsSync(p));
-  const sessions = singleSession
-    ? [{ name: "all", peers: peerEntries }]
-    : peerEntries.map(([k, v]) => ({ name: k, peers: [[k, v]] }));
+  const availablePeers = Object.fromEntries(
+    Object.entries(peerBins ?? {}).filter(([, p]) => p && fs.existsSync(p))
+  );
 
-  const safeCorpusSlug = corpusName.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 40);
-  const allBinariesBefore = {};
-  const allBinariesAfter = {};
-  const allMeasurements = [];
-  const allStoreSizes = {};
-  const loadGateSummaries = [];
+  const peerStagesConfig = buildPeerStagesConfig({
+    devmapBin,
+    devmapVersion,
+    devmapStoreSchema: schemas.devmapStoreCurrent,
+    peerBins: availablePeers,
+    corpusName,
+    targetRepoPath,
+    targetRev,
+    trackedFiles: trackedFileList.length,
+    corpusProbe,
+  });
 
-  for (const session of sessions) {
-    const armCount = 1 + session.peers.length;
-    const sessionRepeat = Math.max(repeat, armCount);
-    const adjustedRepeat =
-      sessionRepeat % armCount === 0
-        ? sessionRepeat
-        : sessionRepeat + (armCount - (sessionRepeat % armCount));
+  const runId = path.basename(outDir);
+  const effectiveMaxBusy =
+    typeof maxBusy === "number" && Number.isFinite(maxBusy)
+      ? maxBusy
+      : Math.min(1.0, Math.max(0.1, maxLoad / Math.max(1, os.cpus().length)));
 
-    const benchConfig = {
-      devmap: path.resolve(devmapBin),
-      cbm_persistence: true,
-      repositories: [
-        {
-          name: safeCorpusSlug,
-          path: targetRepoPath,
-          revision: targetRev,
-        },
-      ],
-    };
-    for (const [benchKey, binPath] of session.peers) {
-      benchConfig[benchKey] = path.resolve(binPath);
-    }
+  // Keep scratch path short so Unix domain sockets inside isolated state dirs stay under sun_path limits.
+  const scratchBase = fs.mkdtempSync(path.join(os.tmpdir(), "ps-"));
+  const configPath = path.join(scratchBase, "cfg.json");
+  const stageOutDir = path.join(scratchBase, "out");
+  fs.writeFileSync(configPath, JSON.stringify(peerStagesConfig, null, 2) + "\n", "utf8");
 
-    const scratchBase = fs.mkdtempSync(path.join(os.tmpdir(), `parity-${session.name}-`));
-    const sessionDir = path.join(scratchBase, "run");
-    const configPath = path.join(scratchBase, "cfg.json");
-    fs.writeFileSync(configPath, JSON.stringify(benchConfig, null, 2) + "\n", "utf8");
-
+  try {
     console.log(
-      `[bench] Running competition_bench.py --mode latency (${session.name}, arms=${armCount}, repeat=${adjustedRepeat}, max-load=${maxLoad})...`
+      `[bench] Running benchmarks/peer_stages.py (tools=${Object.keys(peerStagesConfig.tools).length}, reps=${repeat}, max-busy=${effectiveMaxBusy.toFixed(2)})...`
     );
     const benchRes = spawnSync(
       "python3",
       [
-        path.join(repoRoot, "benchmarks", "competition_bench.py"),
-        "--mode",
-        "latency",
+        path.join(repoRoot, "benchmarks", "peer_stages.py"),
         "--config",
         configPath,
         "--out",
-        sessionDir,
-        "--repeat",
-        String(adjustedRepeat),
-        "--aa-rounds",
-        String(aaRounds),
-        "--max-load",
-        String(maxLoad),
-        "--cbm-persistence",
+        stageOutDir,
+        "--reps",
+        String(repeat),
+        "--timeout",
+        String(timeout),
+        "--max-busy",
+        String(effectiveMaxBusy),
+        "--run-id",
+        runId,
       ],
       {
         cwd: repoRoot,
         stdio: "inherit",
-        timeout: 1_800_000,
+        timeout: 3_600_000,
       }
     );
 
     if (benchRes.status !== 0) {
-      throw new Error(`competition_bench.py (${session.name}) exited with status ${benchRes.status}`);
+      throw new Error(`benchmarks/peer_stages.py exited with status ${benchRes.status}`);
     }
 
-    const binBefore = JSON.parse(fs.readFileSync(path.join(sessionDir, "binaries.json"), "utf8"));
-    const binAfter = JSON.parse(fs.readFileSync(path.join(sessionDir, "binaries-after.json"), "utf8"));
-    const latSummary = JSON.parse(fs.readFileSync(path.join(sessionDir, "summary.json"), "utf8"));
-    const meas = fs
-      .readFileSync(path.join(sessionDir, "measurements.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line));
+    const peerSummary = JSON.parse(fs.readFileSync(path.join(stageOutDir, "summary.json"), "utf8"));
+    const samples = JSON.parse(fs.readFileSync(path.join(stageOutDir, "samples.json"), "utf8"));
+    const provenance = JSON.parse(fs.readFileSync(path.join(stageOutDir, "provenance.json"), "utf8"));
+    const unverified = JSON.parse(fs.readFileSync(path.join(stageOutDir, "unverified.json"), "utf8"));
 
-    Object.assign(allBinariesBefore, binBefore);
-    Object.assign(allBinariesAfter, binAfter);
-    allMeasurements.push(...meas);
-    if (latSummary.store_sizes) {
-      Object.assign(allStoreSizes, latSummary.store_sizes);
-    }
-    if (latSummary.load_gate) {
-      loadGateSummaries.push(latSummary.load_gate);
+    for (const rawFile of ["provenance.json", "samples.json", "unverified.json"]) {
+      fs.copyFileSync(path.join(stageOutDir, rawFile), path.join(outDir, rawFile));
     }
 
-    // Measure on-disk store size before cleaning up cloned worktrees
-    for (const toolKey of Object.keys(binBefore)) {
-      const prefix = `${safeCorpusSlug}-${toolKey}`;
-      if (allStoreSizes[prefix]?.total_bytes) continue;
-      const stateDir = path.join(sessionDir, prefix);
-      let bytes = 0;
-      if (toolKey === "devmap") {
-        bytes =
-          dirSizeBytes(path.join(stateDir, "repo", ".devmap", "codeintel")) +
-          dirSizeBytes(path.join(stateDir, "repo", ".devcouncil", "codeintel"));
-      } else if (toolKey === "cbm") {
-        bytes =
-          dirSizeBytes(path.join(stateDir, "cbm")) +
-          dirSizeBytes(path.join(stateDir, "repo", ".codebase-memory"));
-      } else if (toolKey === "codegraph") {
-        bytes = dirSizeBytes(path.join(stateDir, "repo", ".codegraph"));
-      } else if (toolKey === "graphify") {
-        bytes = dirSizeBytes(path.join(stateDir, "repo", "graphify-out"));
-      } else if (toolKey === "gitnexus") {
-        bytes =
-          dirSizeBytes(path.join(stateDir, "gitnexus-home")) +
-          dirSizeBytes(path.join(stateDir, "repo", ".gitnexus"));
-      } else if (toolKey === "gortex") {
-        bytes =
-          dirSizeBytes(path.join(stateDir, "gortex")) +
-          dirSizeBytes(path.join(stateDir, "repo", ".gortex")) +
-          dirSizeBytes(path.join(os.homedir(), ".gortex", "cache"));
-      }
-      if (bytes > 0) {
-        allStoreSizes[prefix] = { total_bytes: bytes };
-      }
-    }
+    const corpusLanguages = Object.fromEntries(
+      peerStagesConfig.repositories.map((r) => [r.name, r.language])
+    );
 
-    // Clean up temporary benchmark session directory
+    const manifest = normalizePeerStagesRun({
+      runId,
+      runDate,
+      peerSummary,
+      samples,
+      provenance,
+      unverified,
+      corpusLanguages,
+    });
+
+    fs.writeFileSync(path.join(outDir, "summary.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    fs.writeFileSync(path.join(outDir, "REPORT.md"), renderCompetitionReport(manifest), "utf8");
+    return manifest;
+  } finally {
     fs.rmSync(scratchBase, { recursive: true, force: true });
   }
-
-  // Stop gortex daemon if it was started during benchmarking
-  const gortexBin = peerBins.gortex;
-  if (gortexBin && fs.existsSync(gortexBin)) {
-    spawnSync(gortexBin, ["daemon", "stop"], { stdio: "ignore", timeout: 10_000 });
-  }
-
-  // Verify no binary changed during run
-  for (const key of Object.keys(allBinariesBefore)) {
-    if (allBinariesBefore[key]?.sha256 !== allBinariesAfter[key]?.sha256) {
-      throw new Error(`Binary "${key}" changed SHA-256 during benchmark run`);
-    }
-  }
-
-  fs.writeFileSync(path.join(outDir, "binaries.json"), JSON.stringify(allBinariesBefore, null, 2) + "\n", "utf8");
-  fs.writeFileSync(path.join(outDir, "binaries-after.json"), JSON.stringify(allBinariesAfter, null, 2) + "\n", "utf8");
-  fs.writeFileSync(
-    path.join(outDir, "measurements.jsonl"),
-    allMeasurements.map((m) => JSON.stringify(m)).join("\n") + "\n",
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(outDir, "provenance.json"),
-    JSON.stringify(
-      {
-        run_date: runDate,
-        host: `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`,
-        binaries_before: allBinariesBefore,
-        binaries_after: allBinariesAfter,
-      },
-      null,
-      2
-    ) + "\n",
-    "utf8"
-  );
-
-  const schemas = readSchemaVersions(repoRoot);
-  const tools = {};
-  const metrics = [];
-  const accuracy = {};
-
-  for (const [toolKey, binInfo] of Object.entries(allBinariesBefore)) {
-    const toolId = BENCH_KEY_TO_TOOL_ID[toolKey] ?? toolKey;
-    const peerSpec = PINNED_PEERS[toolId];
-    const label =
-      toolKey === "devmap"
-        ? `DevMap ${normalizeVersion(binInfo.version)} (schema ${schemas.devmapStoreCurrent})`
-        : peerSpec?.label ?? toolKey;
-    const iface =
-      toolKey === "cbm"
-        ? "CLI (--persistence true)"
-        : toolKey === "graphify"
-          ? "CLI (AST-only, --no-cluster)"
-          : toolKey === "gortex"
-            ? "CLI/daemon"
-            : "CLI";
-
-    tools[toolKey] = {
-      label,
-      version: binInfo.version || (peerSpec ? peerSpec.version : "0.0.0"),
-      sha256: binInfo.sha256 ?? "",
-      interface: iface,
-    };
-
-    const prefix = `${safeCorpusSlug}-${toolKey}`;
-    const toolRecords = allMeasurements.filter(
-      (r) => typeof r.label === "string" && r.label.startsWith(`${prefix}-`) && !r.label.includes("-aa_")
-    );
-    const collectSec = (suffix) =>
-      toolRecords
-        .filter((r) => r.label === `${prefix}-${suffix}` && r.ok && typeof r.wall_ms === "number")
-        .map((r) => r.wall_ms / 1000);
-    const collectMs = (predicate) =>
-      toolRecords
-        .filter((r) => predicate(r.label) && r.ok && typeof r.wall_ms === "number")
-        .map((r) => r.wall_ms);
-
-    const coldVals = collectSec("cold");
-    const editVals = collectSec("edit");
-    const restoreVals = collectSec("restore");
-    const searchVals = collectMs((l) => l === `${prefix}-check-edit` || l === `${prefix}-check-restore`);
-
-    const storeBytes = allStoreSizes[prefix]?.total_bytes ?? 0;
-    const storeMib = storeBytes > 0 ? Number((storeBytes / (1024 * 1024)).toFixed(1)) : null;
-    const binPathForRss = toolKey === "devmap" ? devmapBin : peerBins[toolKey];
-    const peakRssMib = binPathForRss ? measureColdPeakRssMib(toolKey, binPathForRss, targetRepoPath) : null;
-
-    if (coldVals.length > 0) {
-      metrics.push({
-        corpus: corpusName,
-        stage: "cold",
-        tool: toolKey,
-        unit: "s",
-        ...stats(coldVals),
-        peak_rss_mib: peakRssMib,
-        store_mib: storeMib,
-      });
-    }
-    if (restoreVals.length > 0) {
-      metrics.push({
-        corpus: corpusName,
-        stage: "refresh",
-        tool: toolKey,
-        unit: "s",
-        ...stats(restoreVals),
-      });
-    }
-    if (editVals.length > 0) {
-      metrics.push({
-        corpus: corpusName,
-        stage: "edit",
-        tool: toolKey,
-        unit: "s",
-        ...stats(editVals),
-      });
-    }
-    if (searchVals.length > 0) {
-      metrics.push({
-        corpus: corpusName,
-        stage: "query_search",
-        tool: toolKey,
-        unit: "ms",
-        ...stats(searchVals),
-      });
-    }
-
-    const editVerified = toolRecords.filter((r) => r.label === `${prefix}-edit` && r.verified === true).length;
-    const editTotal = toolRecords.filter((r) => r.label === `${prefix}-edit`).length;
-    const restoreVerified = toolRecords.filter((r) => r.label === `${prefix}-restore` && r.verified === true).length;
-    const restoreTotal = toolRecords.filter((r) => r.label === `${prefix}-restore`).length;
-
-    accuracy[toolKey] = {
-      defs_passed: editVerified + restoreVerified,
-      defs_total: editTotal + restoreTotal,
-      edit_passed: editVerified,
-      edit_total: editTotal,
-      languages: ["Rust", "Go", "TypeScript", "Python"],
-    };
-  }
-
-  const allPassed = loadGateSummaries.every((g) => g.passed !== false);
-  const observedLoads = allMeasurements
-    .map((m) => (Array.isArray(m.loadavg) && typeof m.loadavg[0] === "number" ? m.loadavg[0] : null))
-    .filter((v) => v !== null);
-  const minLoad = observedLoads.length > 0 ? Math.min(...observedLoads) : null;
-  const maxObservedLoad = observedLoads.length > 0 ? Math.max(...observedLoads) : null;
-  const runId = path.basename(outDir);
-  const manifest = buildCanonicalManifest({
-    runId,
-    runDate,
-    title: `DevMap ${normalizeVersion(allBinariesBefore.devmap?.version ?? "0.2.5")} (schema ${schemas.devmapStoreCurrent}) vs pinned local_graph peers`,
-    host: `${os.type()} ${os.arch()} (${os.cpus().length} cores, ${Math.round(os.totalmem() / (1024 ** 3))} GB RAM)`,
-    repeatCount: repeat,
-    interleaved: true,
-    primaryStatistic: "min",
-    rawPaths: ["summary.json", "provenance.json", "binaries.json", "binaries-after.json", "measurements.jsonl"],
-    tools,
-    corpora: [{ name: corpusName, commit, files: trackedFiles }],
-    metrics,
-    accuracy,
-    loadGate: {
-      max_load: maxLoad,
-      passed: allPassed,
-      min_load: minLoad,
-      max_observed_load: maxObservedLoad,
-      sessions: loadGateSummaries.length,
-    },
-  });
-
-  fs.writeFileSync(path.join(outDir, "summary.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
-  fs.writeFileSync(path.join(outDir, "REPORT.md"), renderCompetitionReport(manifest), "utf8");
-  return manifest;
 }
 
 /**
