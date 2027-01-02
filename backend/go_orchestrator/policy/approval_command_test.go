@@ -68,9 +68,9 @@ func TestApprovalTicketRefusesWhatWasNotSigned(t *testing.T) {
 		command string
 		want    string // part of the error
 	}{
-		// A call's effect can be in its body, so no ticket covers gh api.
-		{"api close with a review ticket", planItem("review", "comment"), "gh api -X PATCH repos/acme/app/pulls/7 -f state=closed", "only a plain"},
-		{"api merge with a merge ticket", planItem("merge", ""), "gh api -X PUT repos/acme/app/pulls/7/merge -f sha=" + ticketOID, "only a plain"},
+		// Only the strictly scoped PR review `gh api` call is covered; other endpoints/flags are refused.
+		{"api close with a review ticket", planItem("review", "comment"), "gh api -X PATCH repos/acme/app/pulls/7 -f state=closed", "not covered"},
+		{"api merge with a merge ticket", planItem("merge", ""), "gh api -X PUT repos/acme/app/pulls/7/merge -f sha=" + ticketOID, "not covered"},
 
 		{"approve with a comment ticket", planItem("review", "comment"), "gh pr review 7 --approve --repo acme/app", "method mismatch"},
 		{"review of no kind", planItem("review", "comment"), "gh pr review 7 --repo acme/app", "method mismatch"},
@@ -149,18 +149,21 @@ func TestApprovalTicketComparesTheCurrentHead(t *testing.T) {
 
 func TestApprovalPlanRejectsUnclearItems(t *testing.T) {
 	for name, item := range map[string]BulkPlanItem{
-		"api_mutation":        planItem("api_mutation", ""),
-		"unknown action":      planItem("edit", ""),
-		"review without kind": planItem("review", ""),
-		"unknown review":      planItem("review", "lgtm"),
-		"unknown ready":       planItem("ready", "later"),
-		"reopen with method":  planItem("reopen", "squash"),
-		"review without head": {Number: 7, Action: "review", Method: "approve"},
-		"ready without head":  {Number: 7, Action: "ready"},
-		"reopen without PR":   {Action: "reopen", HeadOID: ticketOID},
-		"create with PR":      {Number: 7, Action: "create"},
-		"create with head":    {Action: "create", HeadOID: ticketOID},
-		"ready deletes":       {Number: 7, Action: "ready", HeadOID: ticketOID, DeleteBranch: true},
+		"api_mutation with method": planItem("api_mutation", "approve"),
+		"api_mutation without PR":  {Action: "api_mutation", HeadOID: ticketOID},
+		"api_mutation bad head":    {Number: 7, Action: "api_mutation", HeadOID: "0123456"},
+		"api_mutation deletes":     {Number: 7, Action: "api_mutation", HeadOID: ticketOID, DeleteBranch: true},
+		"unknown action":           planItem("edit", ""),
+		"review without kind":      planItem("review", ""),
+		"unknown review":           planItem("review", "lgtm"),
+		"unknown ready":            planItem("ready", "later"),
+		"reopen with method":       planItem("reopen", "squash"),
+		"review without head":      {Number: 7, Action: "review", Method: "approve"},
+		"ready without head":       {Number: 7, Action: "ready"},
+		"reopen without PR":        {Action: "reopen", HeadOID: ticketOID},
+		"create with PR":           {Number: 7, Action: "create"},
+		"create with head":         {Action: "create", HeadOID: ticketOID},
+		"ready deletes":            {Number: 7, Action: "ready", HeadOID: ticketOID, DeleteBranch: true},
 	} {
 		if _, err := ComputePlanDigest("acme/app", []BulkPlanItem{item}); err == nil {
 			t.Errorf("%s: the plan was accepted", name)
@@ -232,5 +235,123 @@ func TestApprovalPlanDigestVectors(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("digest of %d items = %s, want %s", len(tc.items), got, tc.want)
 		}
+	}
+}
+
+func TestApprovalTicketAuthorizesScopedPRReviewAPIMutation(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	item := BulkPlanItem{Number: 42, Action: "api_mutation", HeadOID: ticketOID}
+
+	validCmd := `gh api --method POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" repos/acme/gitpulse/pulls/42/reviews --input -`
+	validCommands := []struct {
+		name    string
+		item    BulkPlanItem
+		command string
+		head    string
+	}{
+		{
+			name:    "full headers",
+			item:    item,
+			command: validCmd,
+			head:    ticketOID,
+		},
+		{
+			name:    "with hostname",
+			item:    item,
+			command: validCmd + " --hostname ghe.example.com",
+			head:    ticketOID,
+		},
+		{
+			name:    "without optional headers",
+			item:    item,
+			command: "gh api --method POST repos/acme/gitpulse/pulls/42/reviews --input -",
+			head:    "",
+		},
+		{
+			name:    "inline comment review without pinned head",
+			item:    BulkPlanItem{Number: 42, Action: "api_mutation"},
+			command: validCmd,
+			head:    "",
+		},
+		{
+			name:    "case-insensitive repo match",
+			item:    item,
+			command: `gh api --method=POST --header="Accept: application/vnd.github+json" --header="X-GitHub-Api-Version: 2022-11-28" repos/ACME/GitPulse/pulls/42/reviews --input=-`,
+			head:    strings.ToUpper(ticketOID),
+		},
+	}
+
+	for _, tc := range validCommands {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			ticket, err := SignApprovalTicket(priv, "acme/gitpulse", []BulkPlanItem{tc.item}, "human:alice", now, time.Minute)
+			if err != nil {
+				t.Fatalf("SignApprovalTicket: %v", err)
+			}
+			ledger, err := NewNonceLedger(filepath.Join(t.TempDir(), "nonces.json"))
+			if err != nil {
+				t.Fatalf("NewNonceLedger: %v", err)
+			}
+			v := NewTicketVerifier([]ed25519.PublicKey{pub}, ledger)
+			if err := v.VerifyAndConsumeForCommand(ticket, tc.command, tc.head); err != nil {
+				t.Fatalf("VerifyAndConsumeForCommand(%q): %v", tc.command, err)
+			}
+			if err := v.VerifyAndConsumeForCommand(ticket, tc.command, tc.head); err == nil || !strings.Contains(err.Error(), "replay") {
+				t.Fatalf("replay of %q: got %v, want replay error", tc.command, err)
+			}
+		})
+	}
+
+	t.Run("reject/moved head_oid", func(t *testing.T) {
+		ticket, err := SignApprovalTicket(priv, "acme/gitpulse", []BulkPlanItem{item}, "human:alice", now, time.Minute)
+		if err != nil {
+			t.Fatalf("SignApprovalTicket: %v", err)
+		}
+		err = NewTicketVerifier([]ed25519.PublicKey{pub}, nil).VerifyAndConsumeForCommand(ticket, validCmd, ticketOtherOID)
+		if err == nil || !strings.Contains(err.Error(), "head_oid mismatch") {
+			t.Fatalf("got %v, want head_oid mismatch", err)
+		}
+	})
+
+	rejected := []struct {
+		name    string
+		command string
+	}{
+		{"wrong PR number", `gh api --method POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" repos/acme/gitpulse/pulls/43/reviews --input -`},
+		{"wrong repo", `gh api --method POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" repos/evil/other/pulls/42/reviews --input -`},
+		{"merge endpoint", `gh api --method POST repos/acme/gitpulse/pulls/42/merge --input -`},
+		{"pull endpoint", `gh api --method POST repos/acme/gitpulse/pulls/42 --input -`},
+		{"graphql endpoint", `gh api --method POST graphql --input -`},
+		{"issue comments endpoint", `gh api --method POST repos/acme/gitpulse/issues/42/comments --input -`},
+		{"wrong method PUT", `gh api --method PUT repos/acme/gitpulse/pulls/42/reviews --input -`},
+		{"wrong method PATCH", `gh api --method PATCH repos/acme/gitpulse/pulls/42/reviews --input -`},
+		{"wrong method GET", `gh api --method GET repos/acme/gitpulse/pulls/42/reviews --input -`},
+		{"missing method", `gh api repos/acme/gitpulse/pulls/42/reviews --input -`},
+		{"missing input", `gh api --method POST repos/acme/gitpulse/pulls/42/reviews`},
+		{"file input instead of stdin", `gh api --method POST repos/acme/gitpulse/pulls/42/reviews --input /tmp/body.json`},
+		{"field flag", `gh api --method POST repos/acme/gitpulse/pulls/42/reviews --input - -f event=APPROVE`},
+		{"raw field flag", `gh api --method POST repos/acme/gitpulse/pulls/42/reviews --input - --field event=APPROVE`},
+		{"short method flag -X", `gh api -X POST repos/acme/gitpulse/pulls/42/reviews --input -`},
+		{"arbitrary header", `gh api --method POST -H "Authorization: Bearer secret" repos/acme/gitpulse/pulls/42/reviews --input -`},
+		{"duplicate header", `gh api --method POST -H "Accept: application/vnd.github+json" -H "Accept: application/vnd.github+json" repos/acme/gitpulse/pulls/42/reviews --input -`},
+		{"duplicate method", `gh api --method POST --method POST repos/acme/gitpulse/pulls/42/reviews --input -`},
+		{"duplicate hostname", `gh api --method POST repos/acme/gitpulse/pulls/42/reviews --input - --hostname a.example.com --hostname b.example.com`},
+		{"invalid hostname", `gh api --method POST repos/acme/gitpulse/pulls/42/reviews --input - --hostname "bad/host"`},
+		{"extra positional arg", `gh api --method POST repos/acme/gitpulse/pulls/42/reviews extra --input -`},
+	}
+
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			ticket, err := SignApprovalTicket(priv, "acme/gitpulse", []BulkPlanItem{item}, "human:alice", now, time.Minute)
+			if err != nil {
+				t.Fatalf("SignApprovalTicket: %v", err)
+			}
+			if err := NewTicketVerifier([]ed25519.PublicKey{pub}, nil).VerifyAndConsumeForCommand(ticket, tc.command, ticketOID); err == nil {
+				t.Fatalf("VerifyAndConsumeForCommand(%q) succeeded, want error", tc.command)
+			}
+		})
 	}
 }
