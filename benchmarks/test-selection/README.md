@@ -16,6 +16,7 @@ python3 analyze.py                        # tables, intervals and the pre-stated
 The rule the study adopted is on in every build, so `blast` measures it. To compare
 with the prototype it came from, pass `--prototype` a `devmap` built at `5c946751`;
 `analyze.py --subject prototype` needs that arm. `compare_shipped.py` takes the same
-two builds and compares what they list for each fault, without executing a test; it
-has not been run on the current rule.
+two builds and compares what they list for each fault, without executing a test; the
+2027-01-02 post-graduation comparison across all nine repositories is recorded in
+[`results/2027-01-02-compare-shipped.md`](results/2027-01-02-compare-shipped.md).
 Mutants run only in throwaway copies under `RTS_WORK/copies`.

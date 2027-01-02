@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "run_id": "20270102-post-graduation",
+  "run_date": "2027-01-02",
+  "devmap_commit": "aa5cb13e4d16d7d0466750d9f398d35225fc417b",
+  "timestamp_utc": "2027-01-02T03:14:38Z",
+  "repeats": 3,
+  "offline_measurement": true,
+  "experimental_arms": false,
+  "peer_adapters": [],
+  "excluded_owner_repos": [
+    "devcouncil",
+    "gitpulse",
+    "manvi",
+    "portfolio-vbcr"
+  ],
+  "binaries": {
+    "devmap": {
+      "path": "/tmp/bench-bins/devmap-head",
+      "sha256": "308d495f9fd74053df725c65dca1021776671abfd6c6b4977c517ae5de83dc96",
+      "version": "devmap 0.2.5 (store schema 49, code graph schema 2, extract schema 161, stack lease format 3, resolution reuse epoch 53, build aa5cb13e4d16)"
+    },
+    "rg": {
+      "path": "/usr/bin/rg",
+      "sha256": "be2fbcdd985161603bfa268c7647eec670b9e94374f0e972da708d7de670a8fb"
+    }
+  },
+  "repositories": [
+    {
+      "name": "ripgrep",
+      "repo": "BurntSushi/ripgrep",
+      "url": "https://github.com/BurntSushi/ripgrep.git",
+      "language": "rust",
+      "extensions": [
+        ".rs"
+      ],
+      "pinned_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "lsp_server": "rust-analyzer"
+    },
+    {
+      "name": "zap",
+      "repo": "uber-go/zap",
+      "url": "https://github.com/uber-go/zap.git",
+      "language": "go",
+      "extensions": [
+        ".go"
+      ],
+      "pinned_commit": "4892335e05f14bce8a98a69a577fcf3844a42623",
+      "lsp_server": "gopls"
+    },
+    {
+      "name": "zod",
+      "repo": "colinhacks/zod",
+      "url": "https://github.com/colinhacks/zod.git",
+      "language": "typescript",
+      "extensions": [
+        ".ts",
+        ".tsx"
+      ],
+      "pinned_commit": "3202cedf255f9cb1df1b790ae481b8aa04009813",
+      "lsp_server": "typescript-language-server"
+    },
+    {
+      "name": "click",
+      "repo": "pallets/click",
+      "url": "https://github.com/pallets/click.git",
+      "language": "python",
+      "extensions": [
+        ".py"
+      ],
+      "pinned_commit": "656c391b60c93f2cb052967f7e9c66a8d678900d",
+      "lsp_server": "pyright-langserver"
+    },
+    {
+      "name": "swift-argument-parser",
+      "repo": "apple/swift-argument-parser",
+      "url": "https://github.com/apple/swift-argument-parser.git",
+      "language": "swift",
+      "extensions": [
+        ".swift"
+      ],
+      "pinned_commit": "56a2bc5f22e05cce8d3dfddda6112bd7aca01141",
+      "lsp_server": "sourcekit-lsp"
+    },
+    {
+      "name": "kotlinpoet",
+      "repo": "square/kotlinpoet",
+      "url": "https://github.com/square/kotlinpoet.git",
+      "language": "kotlin",
+      "extensions": [
+        ".kt"
+      ],
+      "pinned_commit": "8edf5f0450fdd20985521ae9870e43f5deb5d468",
+      "lsp_server": "kotlin-language-server"
+    },
+    {
+      "name": "lz4",
+      "repo": "lz4/lz4",
+      "url": "https://github.com/lz4/lz4.git",
+      "language": "c",
+      "extensions": [
+        ".c",
+        ".h"
+      ],
+      "pinned_commit": "dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4",
+      "lsp_server": "clangd"
+    },
+    {
+      "name": "gson",
+      "repo": "google/gson",
+      "url": "https://github.com/google/gson.git",
+      "language": "java",
+      "extensions": [
+        ".java"
+      ],
+      "pinned_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "lsp_server": "jdtls"
+    }
+  ],
+  "corpus_scale": {
+    "blast_cases": 80,
+    "suspects_cases": 40,
+    "total_measurements": 360,
+    "by_repo": {
+      "ripgrep": {
+        "blast_cases": 10,
+        "suspects_cases": 5
+      },
+      "zap": {
+        "blast_cases": 10,
+        "suspects_cases": 5
+      },
+      "zod": {
+        "blast_cases": 10,
+        "suspects_cases": 5
+      },
+      "click": {
+        "blast_cases": 10,
+        "suspects_cases": 5
+      },
+      "swift-argument-parser": {
+        "blast_cases": 10,
+        "suspects_cases": 5
+      },
+      "kotlinpoet": {
+        "blast_cases": 10,
+        "suspects_cases": 5
+      },
+      "lz4": {
+        "blast_cases": 10,
+        "suspects_cases": 5
+      },
+      "gson": {
+        "blast_cases": 10,
+        "suspects_cases": 5
+      }
+    }
+  },
+  "load_1m_range": [
+    3.079,
+    5.027
+  ]
+}

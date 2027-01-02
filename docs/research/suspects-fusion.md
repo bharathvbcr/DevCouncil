@@ -6,7 +6,7 @@
 - **Code references**: `rust/dc-regress/src/suspects.rs`, `rust/dc-regress/src/rank.rs`, `benchmarks/accuracy/run_accuracy.py`
 - **Status**: `adopt` (graduated to default-on in `dc-regress`; `DEVMAP_EXP_SUSPECTS_FUSION` removed from production code)
 - **Owning loop**: `dc-regress`
-- **Measurements**: [20261222-exp-receiver-suspects-fusion/REPORT.md](../../benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md)
+- **Measurements**: [20261222-exp-receiver-suspects-fusion/REPORT.md](../../benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md) (flag-gated pre-graduation study); [20270102-post-graduation/REPORT.md](../../benchmarks/results/accuracy/20270102-post-graduation/REPORT.md) (shipped default post-graduation verification)
 
 ## Pre-stated hypothesis
 
@@ -26,7 +26,18 @@ Across 40 `git bisect`-verified regressions in 8 external repositories (3 repeat
 | `git blame` recency (symptom file) | 50.0% (20/40) | 90.0% (36/40) | 0.660 | 0 | 0.065 |
 | `devmap suspects` (`DEVMAP_EXP_SUSPECTS_FUSION=1`) | **62.5% (25/40)** | **95.0% (38/40)** | **0.752** | **0** | **0.847** |
 
-The fused row was measured on the flag-gated binary. The code that shipped as the default differs: it fuses symptom-file blame only where the index spans match the blamed file, and it has not been re-benchmarked.
+The fused row above was measured on the flag-gated binary. The code that shipped as the default differs slightly: it fuses symptom-file blame only inside `Attribution::Attributed(rows)` after `Attribution::BasisMismatch` skips mismatched files (`rust/dc-regress/src/suspects.rs`).
+
+### Post-graduation verification (2027-01-02)
+
+Re-benchmarked offline against current `HEAD` (`aa5cb13e4d16`, default flags, `--cases-dir benchmarks/results/accuracy/20261225-peer-impact --repeats 3 --skip-lsp`, [`benchmarks/results/accuracy/20270102-post-graduation/REPORT.md`](../../benchmarks/results/accuracy/20270102-post-graduation/REPORT.md)):
+
+| Arm | Hit@1 | Hit@5 | MRR | `symptom_ambiguous` zero-candidate refusals | Median Wall (s) |
+|---|---:|---:|---:|---:|---:|
+| `devmap suspects` (shipped default, `aa5cb13e4d16`) | **62.5% (25/40)** | **95.0% (38/40)** | **0.752** | **0** | **0.376** |
+| `git blame` recency (symptom file) | 50.0% (20/40) | 90.0% (36/40) | 0.660 | 0 | 0.039 |
+
+Shipped default `devmap suspects` reproduced exact per-case rank parity with the flag-gated `20261222-exp-receiver-suspects-fusion` arm across all 40 cases (`0` per-case rank diffs, `0` `BasisMismatch` / `BlobMismatch` skips, `0.0%` fatal refusal, `82.5%` `complete: false`), well within the `1.0 s` median wall-time budget (**verdict: PASSED**).
 
 Default behavior with `DEVMAP_EXP_SUSPECTS_FUSION` unset reproduced the exact `20261221-multirepo` baseline (`72.5%` Hit@5, `0.606` MRR).
 
