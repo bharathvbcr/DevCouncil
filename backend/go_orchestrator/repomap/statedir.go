@@ -1,8 +1,11 @@
 package repomap
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // The state-directory rule is DevMap's, and its owner is
@@ -19,9 +22,13 @@ import (
 // writes, and the gate would consult a stale graph — or none, reported as an
 // index that was never built.
 const (
-	// DevmapHomeEnv overrides the state directory. Absolute is used as given;
-	// relative is joined onto the repository root.
+	// DevmapHomeEnv overrides the state directory. An absolute path is scoped
+	// per canonical worktree under `<DEVMAP_HOME>/worktrees/<leaf-slug>-<sha256-prefix>`;
+	// a relative path is joined directly onto the repository root.
 	DevmapHomeEnv = "DEVMAP_HOME"
+	// WorktreesDir is the subdirectory under an absolute DEVMAP_HOME that holds
+	// per-worktree state directories.
+	WorktreesDir = "worktrees"
 	// StandaloneStateDir is what a repository with neither directory gets.
 	StandaloneStateDir = ".devmap"
 	// LegacyStateDir is the directory DevMap shares with DevCouncil when a
@@ -39,20 +46,73 @@ const (
 	// artifactStampSuffix is what artifacts.rs (`artifact_stamp_path`) appends to
 	// a store's path to name its stamp.
 	artifactStampSuffix = ".artifacts.json"
+
+	worktreeHashPrefixLen = 16
+	maxLeafSlugLen        = 32
 )
+
+// ScopedHomeStateDir resolves the per-worktree state directory under an
+// absolute DEVMAP_HOME: `<home>/worktrees/<leaf-slug>-<sha256-prefix>`.
+// It matches rust/devmap-extract/src/paths.rs (`scoped_home_state_dir`) byte for byte.
+func ScopedHomeStateDir(home, root string) string {
+	canonical := canonicalRootPath(root)
+	slug := leafSlug(canonical)
+	sum := sha256.Sum256([]byte(canonical))
+	prefix := hex.EncodeToString(sum[:])[:worktreeHashPrefixLen]
+	return filepath.Join(home, WorktreesDir, slug+"-"+prefix)
+}
+
+func canonicalRootPath(root string) string {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		abs = filepath.Clean(root)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return abs
+}
+
+func leafSlug(canonicalRoot string) string {
+	raw := filepath.Base(canonicalRoot)
+	var b strings.Builder
+	lastDash := true
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastDash = false
+		} else if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+		if b.Len() >= maxLeafSlugLen {
+			break
+		}
+	}
+	slug := strings.TrimRight(b.String(), "-")
+	if slug == "" {
+		return "worktree"
+	}
+	return slug
+}
 
 // ResolveStateDir is the precedence itself, with the environment value and the
 // filesystem passed in so it can be tested without process-wide state:
 //
-//  1. home, when non-empty — an empty value is a broken expansion far more
-//     often than a request for the repository root, so it counts as unset;
+//  1. home, when non-empty — an absolute path is scoped per canonical worktree
+//     under `<home>/worktrees/<leaf-slug>-<sha256-prefix>`, while a relative
+//     path is joined onto root; an empty value counts as unset;
 //  2. <root>/.devmap when it is a directory;
 //  3. <root>/.devcouncil when it is a directory;
 //  4. <root>/.devmap.
 func ResolveStateDir(root, home string, isDir func(string) bool) string {
 	if home != "" {
 		if filepath.IsAbs(home) {
-			return home
+			return ScopedHomeStateDir(home, root)
 		}
 		return filepath.Join(root, home)
 	}

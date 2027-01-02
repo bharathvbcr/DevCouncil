@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
@@ -457,7 +458,7 @@ func TestDoctorInspectsDevmapStoreInDotDevmapAndDevmapHome(t *testing.T) {
 		devmapHome := t.TempDir()
 		t.Setenv("DEVMAP_HOME", devmapHome)
 		binDir := t.TempDir()
-		dbPath := filepath.Join(devmapHome, "codeintel", "devmap.sqlite")
+		dbPath := filepath.Join(repomap.ScopedHomeStateDir(devmapHome, root), "codeintel", "devmap.sqlite")
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			t.Fatal(err)
 		}

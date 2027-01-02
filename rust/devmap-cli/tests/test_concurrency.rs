@@ -207,27 +207,50 @@ fn an_absolute_home_cannot_alias_two_worktrees() {
     };
     assert!(invoke(&a, &["build", ".", "--json"]).status.success());
     let second = invoke(&b, &["build", ".", "--json"]);
-    assert!(!second.status.success());
     assert!(
-        second.stderr_trimmed().contains("belongs to worktree"),
-        "{}",
+        second.status.success(),
+        "absolute DEVMAP_HOME must isolate distinct worktrees: {}",
         second.stderr_trimmed()
     );
-    for command in ["search", "status"] {
-        let args = if command == "search" {
-            vec![command, "owner_a", "--json"]
-        } else {
-            vec![command, "--json"]
-        };
-        assert!(
-            !invoke(&b, &args).status.success(),
-            "implicit {command} returned another worktree's map"
-        );
-    }
-    let own = invoke(&a, &["search", "owner_a", "--json"]);
-    assert!(own.status.success(), "{}", own.stderr_trimmed());
-    let payload: serde_json::Value = serde_json::from_slice(&own.stdout).unwrap();
-    assert_eq!(payload["total"], 1);
+    let own_a = invoke(&a, &["search", "owner_a", "--json"]);
+    assert!(own_a.status.success(), "{}", own_a.stderr_trimmed());
+    let payload_a: serde_json::Value = serde_json::from_slice(&own_a.stdout).unwrap();
+    assert_eq!(payload_a["total"], 1);
+
+    let cross_a_from_b = invoke(&b, &["search", "owner_a", "--json"]);
+    assert!(
+        cross_a_from_b.status.success(),
+        "{}",
+        cross_a_from_b.stderr_trimmed()
+    );
+    let payload_cross: serde_json::Value = serde_json::from_slice(&cross_a_from_b.stdout).unwrap();
+    assert_eq!(
+        payload_cross["total"], 0,
+        "worktree b must not see worktree a's symbols under shared absolute DEVMAP_HOME"
+    );
+
+    let own_b = invoke(&b, &["search", "owner_b", "--json"]);
+    assert!(own_b.status.success(), "{}", own_b.stderr_trimmed());
+    let payload_b: serde_json::Value = serde_json::from_slice(&own_b.stdout).unwrap();
+    assert_eq!(payload_b["total"], 1);
+
+    // Single-owner worktree invariant is still enforced when two live worktrees
+    // explicitly target the exact same SQLite database via --db.
+    let a_db = devmap_extract::paths::scoped_home_state_dir(&home, &a)
+        .join("codeintel")
+        .join("devmap.sqlite");
+    let explicit_shared = invoke(
+        &b,
+        &["--db", a_db.to_str().unwrap(), "build", ".", "--json"],
+    );
+    assert!(!explicit_shared.status.success());
+    assert!(
+        explicit_shared
+            .stderr_trimmed()
+            .contains("belongs to worktree"),
+        "{}",
+        explicit_shared.stderr_trimmed()
+    );
     fs::remove_dir_all(scratch).unwrap();
 }
 
