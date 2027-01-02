@@ -20,7 +20,8 @@ from competition_bench import (
     ARMS, Adapter, BenchError, MCP, Recorder, TOOLS, accuracy_mode, bench_env,
     bootstrap_median_ci, callers_projection, check_host_load,
     classify_latency_difference, compute_noise_floor, counterbalanced_orders,
-    fixture_sources, latency_mode, load_scip_manifest, measure_cbm_store_bytes, parse_args,
+    edit_latency, fixture_sources, latency_mode, load_scip_manifest, main as bench_main,
+    measure_cbm_store_bytes, parse_args,
     parse_perf_instructions, qualify_search, run_rounds,
     score_stratified_callers, search_projection, source_guard, stop,
     summarize_latency, validate_custom_peers,
@@ -2089,6 +2090,447 @@ class CbmPersistenceTests(unittest.TestCase):
             size_file = out_dir / "demo-cbm" / "cbm-store-size.json"
             self.assertTrue(size_file.exists())
             self.assertEqual(json.loads(size_file.read_text())["total_bytes"], 320)
+
+
+class HarnessRemediationTests(unittest.TestCase):
+    def _init_git_repo(self, repo: Path) -> str:
+        repo.mkdir(parents=True, exist_ok=True)
+        (repo / "app.py").write_text("def hello():\n    return 1\n")
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    def _make_gortex_daemon_stub(self, root: Path, log_file: Path, *, fail_start: bool = False) -> Path:
+        stub = root / "stub_gortex.py"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            f"log = pathlib.Path({str(log_file)!r})\n"
+            f"fail_start = {fail_start!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args in (['--version'], ['version']):\n"
+            "    print('gortex 0.64.3')\n"
+            "    sys.exit(0)\n"
+            "state = pathlib.Path(os.environ['GORTEX_HOME'])\n"
+            "state.mkdir(parents=True, exist_ok=True)\n"
+            "flag = state / 'daemon.running'\n"
+            "with log.open('a') as f:\n"
+            "    f.write(' '.join(args[:3]) + '\\n')\n"
+            "if args[:2] == ['daemon', 'start']:\n"
+            "    if fail_start:\n"
+            "        sys.exit(1)\n"
+            "    flag.write_text('up')\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['daemon', 'status']:\n"
+            "    sys.exit(0 if flag.exists() else 1)\n"
+            "if args[:2] == ['daemon', 'stop']:\n"
+            "    if flag.exists():\n"
+            "        flag.unlink()\n"
+            "    sys.exit(0)\n"
+            "if not flag.exists():\n"
+            "    sys.stderr.write('daemon not running\\n')\n"
+            "    sys.exit(1)\n"
+            "if args[0] == 'track' or args[0] == 'call':\n"
+            "    print(json.dumps({'ok': True}))\n"
+            "elif args[:2] == ['query', 'symbol']:\n"
+            "    q = args[2]\n"
+            "    results = []\n"
+            "    for rel in ('gt_python/m0.py', 'audit_cases/python.py', 'audit_cases/renamed.py',\n"
+            "                'audit_cases/go.go', 'audit_cases/rust.rs', 'audit_cases/typescript.ts'):\n"
+            "        p = pathlib.Path(rel)\n"
+            "        if p.exists() and q in p.read_text():\n"
+            "            results.append({'file_path': rel, 'name': q})\n"
+            "    print(json.dumps({'results': results, '_truncated_by_budget': False}))\n"
+            "elif args[:2] == ['query', 'callers']:\n"
+            "    print(json.dumps({'edges': [], 'nodes': []}))\n"
+            "elif args[0] == 'mcp':\n"
+            "    for line in sys.stdin:\n"
+            "        req = json.loads(line)\n"
+            "        if 'id' not in req:\n"
+            "            continue\n"
+            "        m = req['method']\n"
+            "        if m == 'initialize':\n"
+            "            res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+            "        elif m == 'tools/list':\n"
+            "            res = {'tools': [{'name': 'search'}, {'name': 'relations'}]}\n"
+            "        elif m == 'tools/call':\n"
+            "            q = req['params']['arguments']['query']\n"
+            "            results = []\n"
+            "            for rel in ('audit_cases/python.py', 'audit_cases/go.go', 'audit_cases/rust.rs', 'audit_cases/typescript.ts'):\n"
+            "                p = pathlib.Path(rel)\n"
+            "                if p.exists() and q in p.read_text():\n"
+            "                    results.append({'file_path': rel, 'name': q})\n"
+            "            res = {'structuredContent': {'results': results, '_truncated_by_budget': False}}\n"
+            "        else:\n"
+            "            res = {}\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+        return stub
+
+    def test_daemon_lifecycle_in_edit_latency_latency_and_campaign_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commit = self._init_git_repo(root / "repo")
+
+            # 1. latency_mode
+            lat_log = root / "lat.log"
+            gx_lat = self._make_gortex_daemon_stub(root, lat_log)
+            cfg = {"gortex": str(gx_lat), "repositories": [{"name": "demo", "path": str(root / "repo"), "revision": commit}]}
+            out_lat = root / "out-lat"
+            out_lat.mkdir()
+            args = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_lat),
+                               "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            latency_mode(args, cfg, out_lat, Recorder(out_lat), load_fn=lambda: (0.2, 0.2, 0.2))
+            lat_events = lat_log.read_text().splitlines()
+            self.assertIn("daemon start --detach", lat_events)
+            self.assertIn("daemon stop", lat_events)
+            self.assertLess(lat_events.index("daemon start --detach"),
+                            next(i for i, e in enumerate(lat_events) if e.startswith("track ")))
+            self.assertEqual(lat_events[-1], "daemon stop")
+            lat_summary = json.loads((out_lat / "summary.json").read_text())
+            self.assertEqual(lat_summary["cells"]["gortex/edit"]["n"], 2)
+            self.assertEqual(lat_summary["cells"]["gortex/restore"]["n"], 2)
+
+            # 2. edit_latency
+            el_log = root / "el.log"
+            gx_el = self._make_gortex_daemon_stub(root, el_log)
+            cfg_el = {"gortex": str(gx_el), "repositories": [{"name": "demo", "path": str(root / "repo"), "revision": commit}]}
+            out_el = root / "out-el"
+            out_el.mkdir()
+            args_el = parse_args(["--mode", "edit-latency", "--config", "c.json", "--out", str(out_el), "--repeat", "4"])
+            edit_latency(args_el, cfg_el, out_el, Recorder(out_el))
+            el_events = el_log.read_text().splitlines()
+            self.assertIn("daemon start --detach", el_events)
+            self.assertLess(el_events.index("daemon start --detach"),
+                            next(i for i, e in enumerate(el_events) if e.startswith("track ")))
+            self.assertEqual(el_events[-1], "daemon stop")
+
+            # 3. campaign mode
+            camp_log = root / "camp.log"
+            gx_camp = self._make_gortex_daemon_stub(root, camp_log)
+            cfg_path = root / "camp.json"
+            cfg_path.write_text(json.dumps({
+                "gortex": str(gx_camp),
+                "repositories": [{"name": "demo", "path": str(root / "repo"), "revision": commit}],
+            }))
+            out_camp = root / "out-camp"
+            bench_main(["--mode", "campaign", "--config", str(cfg_path), "--out", str(out_camp), "--repeat", "3"])
+            camp_events = camp_log.read_text().splitlines()
+            self.assertIn("daemon start --detach", camp_events)
+            self.assertLess(camp_events.index("daemon start --detach"),
+                            next(i for i, e in enumerate(camp_events) if e.startswith("track ")))
+            self.assertEqual(camp_events[-1], "daemon stop")
+
+    def test_daemon_start_failure_skips_cold_build_and_exception_stops_daemon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commit = self._init_git_repo(root / "repo")
+
+            # Startup failure in latency_mode records cold_failed and skips cold build.
+            fail_log = root / "fail.log"
+            gx_fail = self._make_gortex_daemon_stub(root, fail_log, fail_start=True)
+            cfg_fail = {"gortex": str(gx_fail), "repositories": [{"name": "demo", "path": str(root / "repo"), "revision": commit}]}
+            out_fail = root / "out-fail"
+            out_fail.mkdir()
+            args = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_fail),
+                               "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            latency_mode(args, cfg_fail, out_fail, Recorder(out_fail), load_fn=lambda: (0.2, 0.2, 0.2))
+            events = fail_log.read_text().splitlines()
+            self.assertFalse(any(e.startswith("track ") for e in events), events)
+            report = json.loads((out_fail / "latency.json").read_text())
+            self.assertEqual(report["unbalanced"][0]["cold_failed"], ["gortex"])
+
+            # Startup failure in campaign mode records index_failed and skips cold build.
+            camp_fail_log = root / "camp-fail.log"
+            gx_camp_fail = self._make_gortex_daemon_stub(root, camp_fail_log, fail_start=True)
+            cfg_path = root / "camp-fail.json"
+            cfg_path.write_text(json.dumps({
+                "gortex": str(gx_camp_fail),
+                "repositories": [{"name": "demo", "path": str(root / "repo"), "revision": commit}],
+            }))
+            out_camp = root / "out-camp-fail"
+            bench_main(["--mode", "campaign", "--config", str(cfg_path), "--out", str(out_camp), "--repeat", "3"])
+            camp_events = camp_fail_log.read_text().splitlines()
+            self.assertFalse(any(e.startswith("track ") for e in camp_events), camp_events)
+            checks = json.loads((out_camp / "checks.json").read_text())
+            self.assertEqual(checks, [{"cell": "demo-gortex", "status": "index_failed"}])
+
+            # Exception during latency rounds still stops the daemon via run_at_exit.
+            exc_log = root / "exc.log"
+            gx_exc = self._make_gortex_daemon_stub(root, exc_log, fail_start=False)
+            cfg_exc = {"gortex": str(gx_exc), "repositories": [{"name": "demo", "path": str(root / "repo"), "revision": commit}]}
+            out_exc = root / "out-exc"
+            out_exc.mkdir()
+            args_exc = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_exc),
+                                   "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            def boom():
+                raise RuntimeError("injected failure")
+            with self.assertRaisesRegex(RuntimeError, "injected failure"):
+                latency_mode(args_exc, cfg_exc, out_exc, Recorder(out_exc), load_fn=boom)
+            exc_events = exc_log.read_text().splitlines()
+            self.assertIn("daemon start --detach", exc_events)
+            self.assertEqual(exc_events[-1], "daemon stop")
+
+    def test_devmap_scoped_path_prefix_for_restore_and_delete_checks(self):
+        ctx = PeerContext(binary="/bin/devmap", root=Path("/r"), state=Path("/s"), project="p", db=Path("/s/d.db"))
+        plugin = get_plugin("devmap")
+        unscoped = plugin.search_command(ctx, "sym").argv
+        self.assertNotIn("--path", unscoped)
+        scoped = plugin.search_command(ctx, "sym", path_prefix="gt_python").argv
+        self.assertEqual(scoped[-2:], ["--path", "gt_python"])
+
+        adapter = Adapter("devmap", "/bin/devmap", Path("/r"), Path("/s"), "p")
+        adapter.db = Path("/s/d.db")
+        self.assertEqual(adapter.search("sym", path_prefix="audit_cases")[-2:], ["--path", "audit_cases"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commit = self._init_git_repo(root / "repo")
+
+            def make_devmap_stub(name: str, *, hole_inside_fixture: bool = False) -> Path:
+                stub = root / f"{name}.py"
+                stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys\n"
+                    f"hole_inside = {hole_inside_fixture!r}\n"
+                    "args = sys.argv[1:]\n"
+                    "if '--version' in args:\n"
+                    "    print('stub-devmap 0.1.0')\n"
+                    "elif 'paths' in args:\n"
+                    "    r = args[-1]\n"
+                    "    print(json.dumps({'root': r, 'db_path': str(pathlib.Path(r).parent / 'devmap.sqlite')}))\n"
+                    "elif 'build' in args:\n"
+                    "    print(json.dumps({'ok': True}))\n"
+                    "elif 'search' in args:\n"
+                    "    q = args[args.index('search') + 1]\n"
+                    "    path_filter = args[args.index('--path') + 1] if '--path' in args else None\n"
+                    "    items = []\n"
+                    "    for rel in ('gt_python/m0.py', 'audit_cases/python.py', 'audit_cases/renamed.py',\n"
+                    "                'audit_cases/go.go', 'audit_cases/rust.rs', 'audit_cases/typescript.ts'):\n"
+                    "        if path_filter and not rel.startswith(path_filter):\n"
+                    "            continue\n"
+                    "        p = pathlib.Path(rel)\n"
+                    "        if p.exists() and q in p.read_text():\n"
+                    "            items.append({'file_path': rel, 'symbol_name': q})\n"
+                    "    # Unscoped empty searches hit an unrelated oversized file -> Unavailable.\n"
+                    "    # Scoped empty searches return Available unless a hole exists inside the fixture dir.\n"
+                    "    if items:\n"
+                    "        res = 'Available'\n"
+                    "    elif path_filter in ('gt_python', 'audit_cases') and not hole_inside:\n"
+                    "        res = 'Available'\n"
+                    "    else:\n"
+                    "        res = 'Unavailable'\n"
+                    "    print(json.dumps({'items': items, 'truncated': False, 'resolution': res,\n"
+                    "                      'total': len(items), 'shown': len(items), 'hidden': 0}))\n"
+                    "elif 'impact' in args:\n"
+                    "    print(json.dumps({'items': [], 'truncated': False, 'hidden': 0, 'resolution': 'Available'}))\n"
+                    "elif 'mcp' in args:\n"
+                    "    for line in sys.stdin:\n"
+                    "        req = json.loads(line)\n"
+                    "        if 'id' not in req: continue\n"
+                    "        m = req['method']\n"
+                    "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                    "        elif m == 'tools/list': res = {'tools': [{'name': 'devmap_search'}, {'name': 'devmap_impact'}]}\n"
+                    "        elif m == 'tools/call':\n"
+                    "            q = req['params']['arguments']['query']\n"
+                    "            items = []\n"
+                    "            for rel in ('audit_cases/python.py', 'audit_cases/go.go', 'audit_cases/rust.rs', 'audit_cases/typescript.ts'):\n"
+                    "                p = pathlib.Path(rel)\n"
+                    "                if p.exists() and q in p.read_text():\n"
+                    "                    items.append({'file_path': rel, 'symbol_name': q})\n"
+                    "            res = {'structuredContent': {'items': items, 'truncated': False, 'resolution': 'Available',\n"
+                    "                                         'total': len(items), 'shown': len(items), 'hidden': 0}}\n"
+                    "        else: res = {}\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+                )
+                stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+                return stub
+
+            # Latency mode passes restore when scoped avoids unrelated oversized files.
+            stub_ok = make_devmap_stub("devmap_ok", hole_inside_fixture=False)
+            out_lat = root / "out-lat"
+            out_lat.mkdir()
+            cfg = {"devmap": str(stub_ok), "repositories": [{"name": "demo", "path": str(root / "repo"), "revision": commit}]}
+            args = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_lat),
+                               "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            latency_mode(args, cfg, out_lat, Recorder(out_lat), load_fn=lambda: (0.2, 0.2, 0.2))
+            summary = json.loads((out_lat / "summary.json").read_text())
+            self.assertEqual(summary["cells"]["devmap/restore"]["n"], 2)
+            self.assertEqual(summary["cells"]["devmap/restore"]["failed"], 0)
+
+            # Holes inside gt_python still fail verification (Unavailable is never accepted).
+            stub_hole = make_devmap_stub("devmap_hole", hole_inside_fixture=True)
+            out_hole = root / "out-hole"
+            out_hole.mkdir()
+            cfg_hole = {"devmap": str(stub_hole), "repositories": [{"name": "demo", "path": str(root / "repo"), "revision": commit}]}
+            args_hole = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_hole),
+                                    "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            latency_mode(args_hole, cfg_hole, out_hole, Recorder(out_hole), load_fn=lambda: (0.2, 0.2, 0.2))
+            summary_hole = json.loads((out_hole / "summary.json").read_text())
+            self.assertEqual(summary_hole["cells"]["devmap/restore"]["n"], 0)
+            self.assertEqual(summary_hole["cells"]["devmap/restore"]["failed"], 2)
+
+            # Campaign mode passes --path audit_cases on empty and delete checks.
+            cfg_path = root / "camp.json"
+            cfg_path.write_text(json.dumps(cfg))
+            out_camp = root / "out-camp"
+            bench_main(["--mode", "campaign", "--config", str(cfg_path), "--out", str(out_camp), "--repeat", "3"])
+            checks = json.loads((out_camp / "checks.json").read_text())
+            delete_checks = [c for c in checks if c["cell"] == "demo-devmap-delete"]
+            restore_checks = [c for c in checks if c["cell"] == "demo-devmap-restore"]
+            self.assertEqual(len(delete_checks), 3)
+            self.assertTrue(all(c.get("passed") is True for c in delete_checks), delete_checks)
+            self.assertEqual(len(restore_checks), 3)
+            self.assertTrue(all(c.get("passed") is True for c in restore_checks), restore_checks)
+
+    def test_graphify_exit_code_4_not_found_passes_while_crash_and_timeout_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recorder = Recorder(root)
+
+            # Exit code 4 with not-found on stdout qualifies as passed for expected=set().
+            rec_stdout = recorder.command(
+                "graphify-notfound-stdout",
+                [sys.executable, "-c", "import sys; print(\"Node 'gt_python_edit_r0' not found\"); sys.exit(4)"],
+                root, os.environ.copy(),
+            )
+            self.assertEqual(rec_stdout["exit_code"], 4)
+            payload = recorder.read_output(rec_stdout, "graphify")
+            checked = qualify_search(rec_stdout, "graphify", payload, set())
+            self.assertTrue(checked["passed"])
+            self.assertEqual(rec_stdout["semantic_status"], "passed")
+
+            # Exit code 4 with not-found on stderr also qualifies as passed.
+            rec_stderr = recorder.command(
+                "graphify-notfound-stderr",
+                [sys.executable, "-c", "import sys; sys.stderr.write(\"Node 'gt_python_edit_r0' not found.\\n\"); sys.exit(4)"],
+                root, os.environ.copy(),
+            )
+            payload_err = recorder.read_output(rec_stderr, "graphify")
+            checked_err = qualify_search(rec_stderr, "graphify", payload_err, set())
+            self.assertTrue(checked_err["passed"])
+
+            # Non-zero crash with traceback must still raise BenchError.
+            rec_crash = recorder.command(
+                "graphify-crash",
+                [sys.executable, "-c", "import sys; sys.stderr.write('Traceback (most recent call last):\\nRuntimeError: boom\\n'); sys.exit(1)"],
+                root, os.environ.copy(),
+            )
+            with self.assertRaises(BenchError):
+                recorder.read_output(rec_crash, "graphify")
+
+            # Timed-out command must still raise BenchError even if stdout has not-found text.
+            rec_timeout = recorder.command(
+                "graphify-timeout",
+                [sys.executable, "-c", "import sys, time; print(\"Node 'x' not found\", flush=True); time.sleep(5)"],
+                root, os.environ.copy(), timeout=0.05,
+            )
+            self.assertTrue(rec_timeout["timed_out"])
+            with self.assertRaises(BenchError):
+                recorder.read_output(rec_timeout, "graphify")
+
+            # Non-graphify tool with exit code 4 and matching text must still raise BenchError.
+            with self.assertRaises(BenchError):
+                recorder.read_output(rec_stdout, "devmap")
+
+    def test_timeout_flag_default_validation_and_propagation(self):
+        default_args = parse_args(["--config", "c.json", "--out", "o"])
+        self.assertEqual(default_args.timeout, 600.0)
+
+        custom_args = parse_args(["latency", "--config", "c.json", "--out", "o", "--timeout", "123.5"])
+        self.assertEqual(custom_args.timeout, 123.5)
+
+        for bad in ("0", "-1", "-0.5", "nan", "inf"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                parse_args(["--config", "c.json", "--out", "o", "--timeout", bad])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recorder = Recorder(root, default_timeout=0.05)
+            rec = recorder.command(
+                "honors-default-timeout",
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                root, os.environ.copy(),
+            )
+            self.assertTrue(rec["timed_out"])
+            self.assertFalse(rec["ok"])
+
+    def test_multi_repo_latency_isolates_cells_and_comparisons_without_pooling(self):
+        # Unit test: summarize_latency groups by repository when multiple repos are present.
+        samples = [
+            {"repository": "repo_a", "arm": "devmap", "scenario": "edit", "position": 0, "wall_ms": 10.0, "verified": True},
+            {"repository": "repo_a", "arm": "devmap", "scenario": "edit", "position": 1, "wall_ms": 12.0, "verified": True},
+            {"repository": "repo_b", "arm": "devmap", "scenario": "edit", "position": 0, "wall_ms": 100.0, "verified": True},
+            {"repository": "repo_b", "arm": "devmap", "scenario": "edit", "position": 1, "wall_ms": 120.0, "verified": True},
+        ]
+        grouped = summarize_latency(samples, bootstrap_resamples=200, seed=1)
+        self.assertEqual(set(grouped.keys()), {"repo_a/devmap/edit", "repo_b/devmap/edit"})
+        self.assertEqual(grouped["repo_a/devmap/edit"]["n"], 2)
+        self.assertEqual(grouped["repo_a/devmap/edit"]["median_ms"], 11.0)
+        self.assertEqual(grouped["repo_b/devmap/edit"]["n"], 2)
+        self.assertEqual(grouped["repo_b/devmap/edit"]["median_ms"], 110.0)
+
+        # End-to-end latency_mode with two repositories produces separate cells and comparisons.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commit_a = self._init_git_repo(root / "repo_a")
+            commit_b = self._init_git_repo(root / "repo_b")
+
+            stub = root / "stub_devmap.py"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--version' in args:\n"
+                "    print('stub-devmap 0.1.0')\n"
+                "elif 'paths' in args:\n"
+                "    r = args[-1]\n"
+                "    print(json.dumps({'root': r, 'db_path': str(pathlib.Path(r).parent / 'devmap.sqlite')}))\n"
+                "elif 'build' in args:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif 'search' in args:\n"
+                "    q = args[args.index('search') + 1]\n"
+                "    p = pathlib.Path('gt_python/m0.py')\n"
+                "    items = [{'file_path': 'gt_python/m0.py', 'symbol_name': q}] if p.exists() and q in p.read_text() else []\n"
+                "    print(json.dumps({'items': items, 'truncated': False, 'resolution': 'Available',\n"
+                "                      'total': len(items), 'shown': len(items), 'hidden': 0}))\n"
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+
+            cfg = {
+                "devmap": str(stub),
+                "devmap_b": str(stub),
+                "repositories": [
+                    {"name": "repo_a", "path": str(root / "repo_a"), "revision": commit_a},
+                    {"name": "repo_b", "path": str(root / "repo_b"), "revision": commit_b},
+                ],
+            }
+            out_dir = root / "out-multi"
+            out_dir.mkdir()
+            args = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_dir),
+                               "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            latency_mode(args, cfg, out_dir, Recorder(out_dir), load_fn=lambda: (0.2, 0.2, 0.2))
+
+            recorded_samples = json.loads((out_dir / "samples.json").read_text())
+            self.assertTrue(all("repository" in row for row in recorded_samples))
+            self.assertEqual({row["repository"] for row in recorded_samples}, {"repo_a", "repo_b"})
+
+            summary = json.loads((out_dir / "summary.json").read_text())
+            for repo_name in ("repo_a", "repo_b"):
+                for arm in ("devmap", "devmap_b"):
+                    for scenario in ("edit", "restore"):
+                        key = f"{repo_name}/{arm}/{scenario}"
+                        self.assertIn(key, summary["cells"])
+                        self.assertEqual(summary["cells"][key]["n"], 2)
+                for scenario in ("edit", "restore"):
+                    comp_key = f"{repo_name}/devmap_b_vs_devmap/{scenario}"
+                    self.assertIn(comp_key, summary["comparisons"])
+            self.assertNotIn("devmap/edit", summary["cells"])
+            self.assertNotIn("devmap_b_vs_devmap/edit", summary["comparisons"])
 
 
 if __name__ == "__main__":

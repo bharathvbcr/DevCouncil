@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -163,13 +164,20 @@ def check_host_load(
     return (load1 <= max_load, load1)
 
 
+GRAPHIFY_NOT_FOUND_RE = re.compile(
+    r"(?:Node '[^'\n]+' not found\.?|No node found for [^\n]+|Node not found:[^\n]*)"
+)
+
+
 class Recorder:
-    def __init__(self, out: Path):
+    def __init__(self, out: Path, default_timeout: float = 600.0):
         self.out = out
+        self.default_timeout = default_timeout
         self.records: list[dict] = []
 
     def command(self, label: str, argv: list[str], cwd: Path, env: dict,
-                timeout: float = 180, collect_instructions: bool = False) -> dict:
+                timeout: float | None = None, collect_instructions: bool = False) -> dict:
+        effective_timeout = self.default_timeout if timeout is None else timeout
         stem = f"{len(self.records):05}-{label}"
         perf_file: Path | None = None
         run_argv = argv
@@ -197,7 +205,7 @@ class Recorder:
                 finished.set()
             waiter = threading.Thread(target=reap, daemon=True)
             waiter.start()
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + effective_timeout
             output_limited = False
             while not finished.wait(min(0.05, max(0, deadline - time.monotonic()))):
                 if stdout.tell() > MAX_RESPONSE or stderr.tell() > MAX_RESPONSE:
@@ -258,10 +266,21 @@ class Recorder:
 
     def read_output(self, record: dict, tool: str) -> object:
         if not record["ok"]:
-            # Graphify fails when a name is ambiguous, with the candidates on stderr.
-            said = (self.out / record["stderr"]).read_text(encoding="utf-8", errors="replace")
-            if tool == "graphify" and said.startswith("Ambiguous: "):
-                return {"native_text": said}
+            if record.get("timed_out") or record.get("output_limited"):
+                raise BenchError(f"failed cell: {record['label']}; see {record['stderr']}")
+            if tool == "graphify":
+                stdout_path = self.out / record["stdout"]
+                stderr_path = self.out / record["stderr"]
+                if stdout_path.stat().st_size <= MAX_RESPONSE and stderr_path.stat().st_size <= MAX_RESPONSE:
+                    # Graphify fails when a name is ambiguous (on stderr) or not found (exit 4).
+                    said = stderr_path.read_text(encoding="utf-8", errors="replace")
+                    if said.startswith("Ambiguous: "):
+                        return {"native_text": said}
+                    if GRAPHIFY_NOT_FOUND_RE.fullmatch(said.strip()):
+                        return {"native_text": said}
+                    out_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+                    if GRAPHIFY_NOT_FOUND_RE.fullmatch(out_text.strip()):
+                        return {"native_text": out_text}
             raise BenchError(f"failed cell: {record['label']}; see {record['stderr']}")
         path = self.out / record["stdout"]
         if path.stat().st_size > MAX_RESPONSE:
@@ -533,7 +552,7 @@ def search_projection(
         if isinstance(value.get("native_text"), str):
             text = value["native_text"]
             stripped = text.strip()
-            if re.fullmatch(r"(?:Node '[^'\n]+' not found\.?|No node found for [^\n]+|Node not found:[^\n]*)", stripped):
+            if GRAPHIFY_NOT_FOUND_RE.fullmatch(stripped):
                 return set(), False
             first_line = text.splitlines()[0] if text.splitlines() else ""
             m_node = re.match(r"^Node:\s+([^\s()]+)(?:\(\))?\s*$", first_line)
@@ -849,7 +868,7 @@ class Adapter:
         spec = self.plugin.callers_mcp_after_search(self._ctx(def_file=def_file), symbol, found)
         return (spec.tool, spec.arguments) if spec is not None else None
 
-    def search(self, query: str) -> list[str] | None:
+    def search(self, query: str, path_prefix: str | None = None) -> list[str] | None:
         if self.custom_spec is not None:
             template = self.custom_spec.get("search")
             if template is None:
@@ -858,7 +877,7 @@ class Adapter:
         assert self.plugin is not None
         if not self.capabilities.cli_search:
             return None
-        return self.plugin.search(self._ctx(), query)
+        return self.plugin.search(self._ctx(), query, path_prefix=path_prefix)
 
     def callers(self, symbol: str) -> list[str] | None:
         """Direct callers of `symbol` over CLI."""
@@ -933,7 +952,8 @@ class Adapter:
 
 
 def measure_search(recorder: Recorder, adapter: Adapter, label: str, env: dict,
-                   query: str, expected: set[tuple[str, str]]) -> tuple[dict, dict]:
+                   query: str, expected: set[tuple[str, str]],
+                   *, path_prefix: str | None = None) -> tuple[dict, dict]:
     if adapter.has_custom_search_pipeline():
         res = adapter.execute_search_pipeline(query, recorder, label, env)
         sample = {"label": label, "ok": bool(res.get("ok")), "wall_ms": float(res.get("wall_ms", 0.0))}
@@ -943,7 +963,7 @@ def measure_search(recorder: Recorder, adapter: Adapter, label: str, env: dict,
             return sample, {"status": "unverified", "error": res.get("error", "pipeline failed")}
         checked = qualify_search(sample, adapter.tool, res["payload"], expected, custom_spec=adapter.custom_spec)
         return sample, checked
-    sample = recorder.command(label, adapter.search(query), adapter.root, env)
+    sample = recorder.command(label, adapter.search(query, path_prefix=path_prefix), adapter.root, env)
     try:
         checked = qualify_search(
             sample,
@@ -1644,12 +1664,25 @@ def summarize_latency(
     bootstrap_resamples: int = 2000,
     ci_level: float = 0.95,
     seed: int = 20261007,
+    group_by_repo: bool | None = None,
 ) -> dict:
-    """Per arm and scenario: n, min, median, max, bootstrapped 95% CI over verified
-    samples only, the failures beside them, and the same split by position."""
+    """Per arm and scenario (grouped by repository when multiple repositories are present):
+    n, min, median, max, bootstrapped 95% CI over verified samples only, the failures
+    beside them, and the same split by position."""
+    if group_by_repo is None:
+        repos = {s["repository"] for s in samples if s.get("repository")}
+        by_repo = len(repos) > 1
+    else:
+        by_repo = group_by_repo
     summary: dict[str, dict] = {}
     for sample in samples:
-        cell = summary.setdefault(f"{sample['arm']}/{sample['scenario']}",
+        repo = sample.get("repository")
+        cell_key = (
+            f"{repo}/{sample['arm']}/{sample['scenario']}"
+            if by_repo and repo
+            else f"{sample['arm']}/{sample['scenario']}"
+        )
+        cell = summary.setdefault(cell_key,
                                   {"verified_ms": [], "failed": 0, "by_position": {},
                                    "instructions": []})
         if not sample["verified"]:
@@ -1758,102 +1791,117 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
         name = repo["name"]
         if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
             raise BenchError("repository name must be a safe directory component")
-        adapters, envs, baselines = {}, {}, {}
-        caller_results, cold_failed = [], []
-        for key, tool in arms:
-            prefix = f"{name}-{key}"
-            state = out / prefix
-            state.mkdir()
-            root = state / "repo"
-            clone_revision(out, repo, root, state)
-            ground_truth.generate(root, args.seed)
-            run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
-            baselines[key] = manifest(root)
-            save(state / "source-manifest.json", baselines[key])
-            cbm_persistence = _resolve_cbm_persistence(args, config)
-            env = bench_env(state, tool)
-            adapter = Adapter(tool, binary_paths[key], root, state, prefix,
-                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
-                              language=repo.get("language"))
-            if tool == "devmap":
-                paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
-                locations = recorder.read(paths)
-                if locations["root"] != str(root):
-                    raise BenchError("DevMap resolved a different repository")
-                adapter.db = Path(locations["db_path"])
-            cold = recorder.command(prefix + "-cold", adapter.build(True), root, env)
-            if not cold["ok"]:
-                cold_failed.append(key)
-                continue
-            if tool == "cbm" and cbm_persistence:
-                store_bytes = measure_cbm_store_bytes(root, state)
-                save(state / "cbm-store-size.json", store_bytes)
-                cold["store_size_bytes"] = store_bytes["total_bytes"]
-                cold["store_size_detail"] = store_bytes
-                report.setdefault("store_sizes", {})[prefix] = store_bytes
-            caller_results.append(caller_check(recorder, adapter, key, env, planted))
-            adapters[key], envs[key] = adapter, env
-        if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
-            raise BenchError(f"corpus bytes differ across arm clones: {name}")
-        live_orders = [[arm for arm in order if arm in adapters] for order in orders]
-        if cold_failed:
-            # A schedule with a missing arm no longer balances; say so rather
-            # than letting the surviving arms' numbers read as counterbalanced.
-            report.setdefault("unbalanced", []).append({"repository": name, "cold_failed": cold_failed})
-        probe_rel = ground_truth.module_path("python", 0)
+        with run_at_exit() as cleanup:
+            adapters, envs, baselines = {}, {}, {}
+            caller_results, cold_failed = [], []
+            for key, tool in arms:
+                prefix = f"{name}-{key}"
+                state = out / prefix
+                state.mkdir()
+                root = state / "repo"
+                clone_revision(out, repo, root, state)
+                ground_truth.generate(root, args.seed)
+                run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
+                baselines[key] = manifest(root)
+                save(state / "source-manifest.json", baselines[key])
+                cbm_persistence = _resolve_cbm_persistence(args, config)
+                env = bench_env(state, tool)
+                adapter = Adapter(tool, binary_paths[key], root, state, prefix,
+                                  custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
+                                  language=repo.get("language"))
+                if tool == "devmap":
+                    paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
+                    locations = recorder.read(paths)
+                    if locations["root"] != str(root):
+                        raise BenchError("DevMap resolved a different repository")
+                    adapter.db = Path(locations["db_path"])
+                started = adapter.start(recorder, env, prefix)
+                cleanup.append(lambda a=adapter, e=env, p=prefix: a.stop(recorder, e, p))
+                if not started:
+                    cold_failed.append(key)
+                    continue
+                cold = recorder.command(prefix + "-cold", adapter.build(True), root, env)
+                if not cold["ok"]:
+                    cold_failed.append(key)
+                    continue
+                if tool == "cbm" and cbm_persistence:
+                    store_bytes = measure_cbm_store_bytes(root, state)
+                    save(state / "cbm-store-size.json", store_bytes)
+                    cold["store_size_bytes"] = store_bytes["total_bytes"]
+                    cold["store_size_detail"] = store_bytes
+                    report.setdefault("store_sizes", {})[prefix] = store_bytes
+                caller_results.append(caller_check(recorder, adapter, key, env, planted))
+                adapters[key], envs[key] = adapter, env
+            if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
+                raise BenchError(f"corpus bytes differ across arm clones: {name}")
+            live_orders = [[arm for arm in order if arm in adapters] for order in orders]
+            if cold_failed:
+                # A schedule with a missing arm no longer balances; say so rather
+                # than letting the surviving arms' numbers read as counterbalanced.
+                report.setdefault("unbalanced", []).append({"repository": name, "cold_failed": cold_failed})
+            probe_rel = ground_truth.module_path("python", 0)
+            probe_dir = str(Path(probe_rel).parent)
 
-        def step(arm: str, round_index: int, position: int) -> None:
-            adapter, env = adapters[arm], envs[arm]
-            probe = adapter.root / probe_rel
-            original = probe.read_bytes()
-            symbol = f"gt_python_edit_r{round_index}"
-            load = os.getloadavg()
-            try:
-                probe.write_bytes(original + f"\n\ndef {symbol}():\n    return gt_python_leaf_0()\n".encode())
-                for scenario, expected in (("edit", {(probe_rel, symbol)}), ("restore", set())):
-                    if scenario == "restore":
-                        probe.write_bytes(original)
-                    update = recorder.command(f"{name}-{arm}-{scenario}", adapter.build(), adapter.root, env)
-                    check = recorder.command(f"{name}-{arm}-check-{scenario}", adapter.search(symbol), adapter.root, env)
-                    try:
-                        checked = qualify_search(
-                            check,
-                            adapter.tool,
-                            recorder.read_output(check, adapter.tool),
-                            expected,
-                            custom_spec=adapter.custom_spec,
-                        )
-                    except (BenchError, ValueError) as exc:
-                        checked = {"passed": False, "error": str(exc)}
-                    verified = bool(update["ok"] and checked.get("passed") is True)
-                    update.update({"arm": arm, "tool": adapter.tool, "scenario": scenario, "round": round_index,
-                                   "position": position, "loadavg": load, "verified": verified,
-                                   "semantic_status": "passed" if verified else "unverified"})
-                    samples.append({key: update[key] for key in ("arm", "scenario", "round", "position",
-                                                                 "wall_ms", "verified", "loadavg", "measurement_id")})
-            finally:
-                probe.write_bytes(original)
-
-        verifications = {}
-        guards = [source_guard(adapters[key].root, baselines[key], out / f"{name}-{key}") for key in adapters]
-        for guard in guards:
-            guard.__enter__()
-        try:
-            executed = run_rounds(live_orders, step)
-        finally:
-            for key, guard in zip(list(adapters), guards):
+            def step(arm: str, round_index: int, position: int) -> None:
+                adapter, env = adapters[arm], envs[arm]
+                probe = adapter.root / probe_rel
+                original = probe.read_bytes()
+                symbol = f"gt_python_edit_r{round_index}"
+                load = os.getloadavg()
                 try:
-                    guard.__exit__(None, None, None)
-                    verifications[key] = "unchanged"
-                except BenchError as exc:
-                    verifications[key] = str(exc)
-        if executed != live_orders:
-            raise BenchError("executed order differs from the planned schedule")
-        report["repositories"].append({"name": name, "planned_orders": live_orders, "executed_orders": executed,
-                                       "source_verification": verifications, "callers": caller_results})
-        recorder.checkpoint()
-        print(f"{name} edit-latency complete", flush=True)
-    report["summary"] = summarize_latency(samples)
+                    probe.write_bytes(original + f"\n\ndef {symbol}():\n    return gt_python_leaf_0()\n".encode())
+                    for scenario, expected in (("edit", {(probe_rel, symbol)}), ("restore", set())):
+                        if scenario == "restore":
+                            probe.write_bytes(original)
+                        update = recorder.command(f"{name}-{arm}-{scenario}", adapter.build(), adapter.root, env)
+                        path_prefix = probe_dir if scenario == "restore" and probe_dir != "." else None
+                        check = recorder.command(
+                            f"{name}-{arm}-check-{scenario}",
+                            adapter.search(symbol, path_prefix=path_prefix),
+                            adapter.root,
+                            env,
+                        )
+                        try:
+                            checked = qualify_search(
+                                check,
+                                adapter.tool,
+                                recorder.read_output(check, adapter.tool),
+                                expected,
+                                custom_spec=adapter.custom_spec,
+                            )
+                        except (BenchError, ValueError) as exc:
+                            checked = {"passed": False, "error": str(exc)}
+                        verified = bool(update["ok"] and checked.get("passed") is True)
+                        update.update({"repository": name, "arm": arm, "tool": adapter.tool, "scenario": scenario,
+                                       "round": round_index, "position": position, "loadavg": load,
+                                       "verified": verified,
+                                       "semantic_status": "passed" if verified else "unverified"})
+                        samples.append({key: update[key] for key in ("repository", "arm", "scenario", "round",
+                                                                     "position", "wall_ms", "verified", "loadavg",
+                                                                     "measurement_id")})
+                finally:
+                    probe.write_bytes(original)
+
+            verifications = {}
+            guards = [source_guard(adapters[key].root, baselines[key], out / f"{name}-{key}") for key in adapters]
+            for guard in guards:
+                guard.__enter__()
+            try:
+                executed = run_rounds(live_orders, step)
+            finally:
+                for key, guard in zip(list(adapters), guards):
+                    try:
+                        guard.__exit__(None, None, None)
+                        verifications[key] = "unchanged"
+                    except BenchError as exc:
+                        verifications[key] = str(exc)
+            if executed != live_orders:
+                raise BenchError("executed order differs from the planned schedule")
+            report["repositories"].append({"name": name, "planned_orders": live_orders, "executed_orders": executed,
+                                           "source_verification": verifications, "callers": caller_results})
+            recorder.checkpoint()
+            print(f"{name} edit-latency complete", flush=True)
+    report["summary"] = summarize_latency(samples, group_by_repo=len(report["repositories"]) > 1)
     save(out / "samples.json", samples)
     save(out / "edit-latency.json", report)
     final = {key: binary_identity(binary_paths[key]) for key in names}
@@ -2177,188 +2225,225 @@ def latency_mode(
         name = repo["name"]
         if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
             raise BenchError("repository name must be a safe directory component")
-        adapters, envs, baselines = {}, {}, {}
-        cold_failed = []
-        for key, tool in arms:
-            prefix = f"{name}-{key}"
-            state = out / prefix
-            state.mkdir()
-            root = state / "repo"
-            clone_revision(out, repo, root, state)
-            ground_truth.generate(root, args.seed)
-            run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
-            baselines[key] = manifest(root)
-            save(state / "source-manifest.json", baselines[key])
-            cbm_persistence = _resolve_cbm_persistence(args, config)
-            env = bench_env(state, tool)
-            adapter = Adapter(tool, binary_paths[key], root, state, prefix,
-                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
-                              language=repo.get("language"))
-            if tool == "devmap":
-                paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
-                locations = recorder.read(paths)
-                if locations["root"] != str(root):
-                    raise BenchError("DevMap resolved a different repository")
-                adapter.db = Path(locations["db_path"])
-            cold = recorder.command(prefix + "-cold", adapter.build(True), root, env,
-                                    collect_instructions=collect_instructions)
-            if not cold["ok"]:
-                cold_failed.append(key)
-                continue
-            if tool == "cbm" and cbm_persistence:
-                store_bytes = measure_cbm_store_bytes(root, state)
-                save(state / "cbm-store-size.json", store_bytes)
-                cold["store_size_bytes"] = store_bytes["total_bytes"]
-                cold["store_size_detail"] = store_bytes
-                report.setdefault("store_sizes", {})[prefix] = store_bytes
-            adapters[key], envs[key] = adapter, env
+        with run_at_exit() as cleanup:
+            adapters, envs, baselines = {}, {}, {}
+            cold_failed = []
+            for key, tool in arms:
+                prefix = f"{name}-{key}"
+                state = out / prefix
+                state.mkdir()
+                root = state / "repo"
+                clone_revision(out, repo, root, state)
+                ground_truth.generate(root, args.seed)
+                run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
+                baselines[key] = manifest(root)
+                save(state / "source-manifest.json", baselines[key])
+                cbm_persistence = _resolve_cbm_persistence(args, config)
+                env = bench_env(state, tool)
+                adapter = Adapter(tool, binary_paths[key], root, state, prefix,
+                                  custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
+                                  language=repo.get("language"))
+                if tool == "devmap":
+                    paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
+                    locations = recorder.read(paths)
+                    if locations["root"] != str(root):
+                        raise BenchError("DevMap resolved a different repository")
+                    adapter.db = Path(locations["db_path"])
+                started = adapter.start(recorder, env, prefix)
+                cleanup.append(lambda a=adapter, e=env, p=prefix: a.stop(recorder, e, p))
+                if not started:
+                    cold_failed.append(key)
+                    continue
+                cold = recorder.command(prefix + "-cold", adapter.build(True), root, env,
+                                        collect_instructions=collect_instructions)
+                if not cold["ok"]:
+                    cold_failed.append(key)
+                    continue
+                if tool == "cbm" and cbm_persistence:
+                    store_bytes = measure_cbm_store_bytes(root, state)
+                    save(state / "cbm-store-size.json", store_bytes)
+                    cold["store_size_bytes"] = store_bytes["total_bytes"]
+                    cold["store_size_detail"] = store_bytes
+                    report.setdefault("store_sizes", {})[prefix] = store_bytes
+                adapters[key], envs[key] = adapter, env
 
-        if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
-            raise BenchError(f"corpus bytes differ across arm clones: {name}")
-        live_orders = [[arm for arm in order if arm in adapters] for order in orders]
-        if cold_failed:
-            report.setdefault("unbalanced", []).append({"repository": name, "cold_failed": cold_failed})
-        probe_rel = ground_truth.module_path("python", 0)
+            if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
+                raise BenchError(f"corpus bytes differ across arm clones: {name}")
+            live_orders = [[arm for arm in order if arm in adapters] for order in orders]
+            if cold_failed:
+                report.setdefault("unbalanced", []).append({"repository": name, "cold_failed": cold_failed})
+            probe_rel = ground_truth.module_path("python", 0)
+            probe_dir = str(Path(probe_rel).parent)
 
-        def measure_edit_cycle(
-            arm: str,
-            round_index: int,
-            position: int,
-            target_list: list[dict],
-            *,
-            tag_prefix: str = "",
-            aa_group: str | None = None,
-        ) -> None:
-            adapter, env = adapters[arm], envs[arm]
-            probe = adapter.root / probe_rel
-            original = probe.read_bytes()
-            symbol = f"gt_python_edit_{tag_prefix}r{round_index}"
-            load = load_fn()
-            try:
-                probe.write_bytes(original + f"\n\ndef {symbol}():\n    return gt_python_leaf_0()\n".encode())
-                for scenario, expected in (("edit", {(probe_rel, symbol)}), ("restore", set())):
-                    if scenario == "restore":
-                        probe.write_bytes(original)
-                    update = recorder.command(
-                        f"{name}-{arm}-{tag_prefix}{scenario}",
-                        adapter.build(),
-                        adapter.root,
-                        env,
-                        collect_instructions=collect_instructions,
-                    )
-                    check = recorder.command(
-                        f"{name}-{arm}-{tag_prefix}check-{scenario}",
-                        adapter.search(symbol),
-                        adapter.root,
-                        env,
-                    )
-                    try:
-                        checked = qualify_search(
-                            check,
-                            adapter.tool,
-                            recorder.read_output(check, adapter.tool),
-                            expected,
-                            custom_spec=adapter.custom_spec,
+            def measure_edit_cycle(
+                arm: str,
+                round_index: int,
+                position: int,
+                target_list: list[dict],
+                *,
+                tag_prefix: str = "",
+                aa_group: str | None = None,
+            ) -> None:
+                adapter, env = adapters[arm], envs[arm]
+                probe = adapter.root / probe_rel
+                original = probe.read_bytes()
+                symbol = f"gt_python_edit_{tag_prefix}r{round_index}"
+                load = load_fn()
+                try:
+                    probe.write_bytes(original + f"\n\ndef {symbol}():\n    return gt_python_leaf_0()\n".encode())
+                    for scenario, expected in (("edit", {(probe_rel, symbol)}), ("restore", set())):
+                        if scenario == "restore":
+                            probe.write_bytes(original)
+                        update = recorder.command(
+                            f"{name}-{arm}-{tag_prefix}{scenario}",
+                            adapter.build(),
+                            adapter.root,
+                            env,
+                            collect_instructions=collect_instructions,
                         )
-                    except (BenchError, ValueError) as exc:
-                        checked = {"passed": False, "error": str(exc)}
-                    verified = bool(update["ok"] and checked.get("passed") is True)
-                    update.update({"arm": arm, "tool": adapter.tool, "scenario": scenario,
-                                   "round": round_index, "position": position, "loadavg": load,
-                                   "verified": verified,
-                                   "semantic_status": "passed" if verified else "unverified"})
-                    row = {key: update[key] for key in ("arm", "scenario", "round", "position",
-                                                        "wall_ms", "verified", "loadavg", "measurement_id")}
-                    if collect_instructions:
-                        row["instructions_retired"] = update.get("instructions_retired")
-                        row["instructions_status"] = update.get("instructions_status")
-                    if aa_group is not None:
-                        row["aa_group"] = aa_group
-                    target_list.append(row)
-            finally:
-                probe.write_bytes(original)
+                        path_prefix = probe_dir if scenario == "restore" and probe_dir != "." else None
+                        check = recorder.command(
+                            f"{name}-{arm}-{tag_prefix}check-{scenario}",
+                            adapter.search(symbol, path_prefix=path_prefix),
+                            adapter.root,
+                            env,
+                        )
+                        try:
+                            checked = qualify_search(
+                                check,
+                                adapter.tool,
+                                recorder.read_output(check, adapter.tool),
+                                expected,
+                                custom_spec=adapter.custom_spec,
+                            )
+                        except (BenchError, ValueError) as exc:
+                            checked = {"passed": False, "error": str(exc)}
+                        verified = bool(update["ok"] and checked.get("passed") is True)
+                        update.update({"repository": name, "arm": arm, "tool": adapter.tool, "scenario": scenario,
+                                       "round": round_index, "position": position, "loadavg": load,
+                                       "verified": verified,
+                                       "semantic_status": "passed" if verified else "unverified"})
+                        row = {key: update[key] for key in ("repository", "arm", "scenario", "round", "position",
+                                                            "wall_ms", "verified", "loadavg", "measurement_id")}
+                        if collect_instructions:
+                            row["instructions_retired"] = update.get("instructions_retired")
+                            row["instructions_status"] = update.get("instructions_status")
+                        if aa_group is not None:
+                            row["aa_group"] = aa_group
+                        target_list.append(row)
+                finally:
+                    probe.write_bytes(original)
 
-        verifications = {}
-        guards = [source_guard(adapters[key].root, baselines[key], out / f"{name}-{key}") for key in adapters]
-        for guard in guards:
-            guard.__enter__()
-        executed: list[list[str]] = []
-        try:
-            # 1. A/A calibration on the first live arm to establish the noise floor.
-            if adapters:
-                ref_arm = next(iter(adapters))
-                aa_orders = counterbalanced_orders(["a1", "a2"], aa_rounds)
-                for aa_idx, aa_order in enumerate(aa_orders):
+            verifications = {}
+            guards = [source_guard(adapters[key].root, baselines[key], out / f"{name}-{key}") for key in adapters]
+            for guard in guards:
+                guard.__enter__()
+            executed: list[list[str]] = []
+            try:
+                # 1. A/A calibration on the first live arm to establish the noise floor.
+                if adapters:
+                    ref_arm = next(iter(adapters))
+                    aa_orders = counterbalanced_orders(["a1", "a2"], aa_rounds)
+                    for aa_idx, aa_order in enumerate(aa_orders):
+                        load_ok, load1 = check_host_load(max_load, load_fn)
+                        if not load_ok:
+                            rejected_rounds.append({
+                                "phase": "aa_calibration",
+                                "repository": name,
+                                "round": aa_idx,
+                                "load1": load1,
+                                "max_load": max_load,
+                            })
+                            continue
+                        for pos, grp in enumerate(aa_order):
+                            measure_edit_cycle(ref_arm, aa_idx, pos, aa_samples,
+                                               tag_prefix=f"aa_{grp}_", aa_group=grp)
+
+                # 2. Comparative counterbalanced rounds with hard host-load gate.
+                for round_index, order in enumerate(live_orders):
                     load_ok, load1 = check_host_load(max_load, load_fn)
                     if not load_ok:
                         rejected_rounds.append({
-                            "phase": "aa_calibration",
+                            "phase": "comparative",
                             "repository": name,
-                            "round": aa_idx,
+                            "round": round_index,
                             "load1": load1,
                             "max_load": max_load,
                         })
                         continue
-                    for pos, grp in enumerate(aa_order):
-                        measure_edit_cycle(ref_arm, aa_idx, pos, aa_samples,
-                                           tag_prefix=f"aa_{grp}_", aa_group=grp)
+                    round_executed: list[str] = []
+                    for position, arm in enumerate(order):
+                        measure_edit_cycle(arm, round_index, position, samples)
+                        round_executed.append(arm)
+                    executed.append(round_executed)
+            finally:
+                for key, guard in zip(list(adapters), guards):
+                    try:
+                        guard.__exit__(None, None, None)
+                        verifications[key] = "unchanged"
+                    except BenchError as exc:
+                        verifications[key] = str(exc)
 
-            # 2. Comparative counterbalanced rounds with hard host-load gate.
-            for round_index, order in enumerate(live_orders):
-                load_ok, load1 = check_host_load(max_load, load_fn)
-                if not load_ok:
-                    rejected_rounds.append({
-                        "phase": "comparative",
-                        "repository": name,
-                        "round": round_index,
-                        "load1": load1,
-                        "max_load": max_load,
-                    })
-                    continue
-                round_executed: list[str] = []
-                for position, arm in enumerate(order):
-                    measure_edit_cycle(arm, round_index, position, samples)
-                    round_executed.append(arm)
-                executed.append(round_executed)
-        finally:
-            for key, guard in zip(list(adapters), guards):
-                try:
-                    guard.__exit__(None, None, None)
-                    verifications[key] = "unchanged"
-                except BenchError as exc:
-                    verifications[key] = str(exc)
+            report["repositories"].append({
+                "name": name,
+                "planned_orders": live_orders,
+                "executed_orders": executed,
+                "source_verification": verifications,
+            })
+            recorder.checkpoint()
 
-        report["repositories"].append({
-            "name": name,
-            "planned_orders": live_orders,
-            "executed_orders": executed,
-            "source_verification": verifications,
-        })
-        recorder.checkpoint()
-
+    repo_names = [r["name"] for r in report["repositories"]]
+    multi_repo = len(repo_names) > 1
     noise_floor = compute_noise_floor(
         [s for s in aa_samples if s["scenario"] == "edit"],
         seed=args.seed,
     )
-    cells = summarize_latency(samples, seed=args.seed)
+    cells = summarize_latency(samples, seed=args.seed, group_by_repo=multi_repo)
     load_gate_passed = len(rejected_rounds) == 0
 
     comparisons: dict[str, dict] = {}
     if names:
         baseline_arm = names[0]
-        for scenario in ("edit", "restore"):
-            base_vals = [s["wall_ms"] for s in samples
-                         if s["arm"] == baseline_arm and s["scenario"] == scenario and s["verified"]]
-            for arm in names[1:]:
-                cand_vals = [s["wall_ms"] for s in samples
-                             if s["arm"] == arm and s["scenario"] == scenario and s["verified"]]
-                comparisons[f"{arm}_vs_{baseline_arm}/{scenario}"] = classify_latency_difference(
-                    base_vals,
-                    cand_vals,
-                    noise_floor,
-                    load_gate_passed=load_gate_passed,
+        if multi_repo:
+            for repo_name in repo_names:
+                repo_noise = compute_noise_floor(
+                    [s for s in aa_samples if s.get("repository") == repo_name and s["scenario"] == "edit"],
                     seed=args.seed,
                 )
+                repo_load_ok = not any(r.get("repository") == repo_name for r in rejected_rounds)
+                for scenario in ("edit", "restore"):
+                    base_vals = [
+                        s["wall_ms"] for s in samples
+                        if s.get("repository") == repo_name and s["arm"] == baseline_arm
+                        and s["scenario"] == scenario and s["verified"]
+                    ]
+                    for arm in names[1:]:
+                        cand_vals = [
+                            s["wall_ms"] for s in samples
+                            if s.get("repository") == repo_name and s["arm"] == arm
+                            and s["scenario"] == scenario and s["verified"]
+                        ]
+                        comparisons[f"{repo_name}/{arm}_vs_{baseline_arm}/{scenario}"] = classify_latency_difference(
+                            base_vals,
+                            cand_vals,
+                            repo_noise,
+                            load_gate_passed=repo_load_ok,
+                            seed=args.seed,
+                        )
+        else:
+            for scenario in ("edit", "restore"):
+                base_vals = [s["wall_ms"] for s in samples
+                             if s["arm"] == baseline_arm and s["scenario"] == scenario and s["verified"]]
+                for arm in names[1:]:
+                    cand_vals = [s["wall_ms"] for s in samples
+                                 if s["arm"] == arm and s["scenario"] == scenario and s["verified"]]
+                    comparisons[f"{arm}_vs_{baseline_arm}/{scenario}"] = classify_latency_difference(
+                        base_vals,
+                        cand_vals,
+                        noise_floor,
+                        load_gate_passed=load_gate_passed,
+                        seed=args.seed,
+                    )
 
     load_gate_summary = {
         "max_load": max_load,
@@ -2453,9 +2538,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="probe configured peer binaries (--version, --help flags, MCP tools/list) and exit")
     parser.add_argument("--preflight-timeout", type=float, default=15.0,
                         help="timeout in seconds per preflight probe (default: 15.0)")
+    parser.add_argument("--timeout", type=float, default=600.0,
+                        help="default timeout in seconds per subprocess command (default: 600.0)")
     args = parser.parse_args(raw)
     if subcommand_mode is not None:
         args.mode = subcommand_mode
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive")
     if not args.check_adapters and args.out is None:
         parser.error("the following arguments are required: --out")
     if not args.check_adapters and args.mode == "campaign" and not 3 <= args.repeat <= 20:
@@ -2471,7 +2560,7 @@ def main(argv: list[str] | None = None) -> int:
         return check_adapters_mode(args, config, out)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    recorder = Recorder(out)
+    recorder = Recorder(out, default_timeout=args.timeout)
     save(out / "config.json", config)
     if args.mode == "accuracy":
         return accuracy_mode(args, config, out, recorder)
@@ -2509,7 +2598,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise BenchError(f"corpus bytes differ across tool clones: {name}")
             corpus_manifests[name] = baseline
             save(state / "source-manifest.json", baseline)
-            with source_guard(root, baseline, state):
+            with source_guard(root, baseline, state), run_at_exit() as cleanup:
                 fixtures = root / "audit_cases"
                 fixtures.mkdir()
                 for path, content in fixture_sources().items():
@@ -2524,6 +2613,11 @@ def main(argv: list[str] | None = None) -> int:
                     if locations["root"] != str(root):
                         raise BenchError("DevMap resolved a different repository")
                     adapter.db = Path(locations["db_path"])
+                started = adapter.start(recorder, env, prefix)
+                cleanup.append(lambda a=adapter, e=env, p=prefix: a.stop(recorder, e, p))
+                if not started:
+                    checks.append({"cell": prefix, "status": "index_failed"})
+                    continue
                 cold = recorder.command(prefix + "-cold", adapter.build(True), root, env)
                 if not cold["ok"]:
                     checks.append({"cell": prefix, "status": "index_failed"})
@@ -2611,11 +2705,18 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             probe.write_bytes(b"")
                             empty = recorder.command(prefix + "-empty", adapter.build(), root, env)
-                            _, absent = measure_search(recorder, adapter, prefix + "-check-empty", env, query, set())
+                            _, absent = measure_search(recorder, adapter, prefix + "-check-empty", env, query, set(),
+                                                       path_prefix="audit_cases")
                             setup_ok = setup_ok and empty["ok"] and absent.get("passed") is True
                             probe.write_bytes(original)
                         update = recorder.command(prefix + "-" + scenario, adapter.build(), root, env)
-                        sample = recorder.command(prefix + "-check-" + scenario, adapter.search(query), root, env)
+                        path_prefix = "audit_cases" if scenario == "delete" else None
+                        sample = recorder.command(
+                            prefix + "-check-" + scenario,
+                            adapter.search(query, path_prefix=path_prefix),
+                            root,
+                            env,
+                        )
                         try:
                             expected = set() if scenario == "delete" else {(expected_path, query)}
                             checked = qualify_search(sample, tool, recorder.read_output(sample, tool), expected)
