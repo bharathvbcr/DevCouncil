@@ -408,5 +408,105 @@ fn cli_workspace_list_and_federate_default_to_generation_only_and_honor_check_fr
         );
     }
 
+    // `federate clones` and `federate dead` also default to GenerationOnly,
+    // honor `--check-freshness`, and honor `--no-freshness-walk` overriding
+    // `--check-freshness` across all four federate subcommands.
+    let clones_fast = devmap(&host, &["federate", "clones"]);
+    assert!(
+        clones_fast["repos_degraded"].as_array().unwrap().is_empty(),
+        "GenerationOnly federate clones should not walk working tree: {clones_fast:#}"
+    );
+    assert_eq!(
+        clones_fast["source_freshness"]["verified_by_tree_walk"], false,
+        "{clones_fast:#}"
+    );
+
+    let dead_fast = devmap(&host, &["federate", "dead"]);
+    assert!(
+        dead_fast["repos_degraded"].as_array().unwrap().is_empty(),
+        "GenerationOnly federate dead should not walk working tree: {dead_fast:#}"
+    );
+    assert_eq!(
+        dead_fast["source_freshness"]["verified_by_tree_walk"], false,
+        "{dead_fast:#}"
+    );
+
+    let clones_walk = devmap(&host, &["federate", "clones", "--check-freshness"]);
+    assert!(
+        clones_walk.get("source_freshness").is_none(),
+        "{clones_walk:#}"
+    );
+    assert!(
+        !clones_walk["repos_degraded"].as_array().unwrap().is_empty(),
+        "WalkTree federate clones must surface stale working tree: {clones_walk:#}"
+    );
+
+    let dead_walk = devmap(&host, &["federate", "dead", "--check-freshness"]);
+    assert!(dead_walk.get("source_freshness").is_none(), "{dead_walk:#}");
+    assert!(
+        !dead_walk["repos_degraded"].as_array().unwrap().is_empty(),
+        "WalkTree federate dead must surface stale working tree: {dead_walk:#}"
+    );
+
+    // Human-readable disclosure line on `federate clones` and `federate dead`.
+    for (args, disclosed) in [
+        (&["federate", "clones"][..], true),
+        (&["federate", "dead"], true),
+        (&["federate", "clones", "--check-freshness"], false),
+        (&["federate", "dead", "--check-freshness"], false),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+            .args(args)
+            .current_dir(&host)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            text.contains("source freshness not verified: "),
+            disclosed,
+            "{args:?}: {text}"
+        );
+    }
+
+    // Global `--no-freshness-walk` overrides `--check-freshness` across all four
+    // `federate` subcommands.
+    for args in [
+        &[
+            "--no-freshness-walk",
+            "federate",
+            "status",
+            "--check-freshness",
+        ][..],
+        &[
+            "--no-freshness-walk",
+            "federate",
+            "impact",
+            "RunLib",
+            "--check-freshness",
+        ],
+        &[
+            "--no-freshness-walk",
+            "federate",
+            "clones",
+            "--check-freshness",
+        ],
+        &[
+            "--no-freshness-walk",
+            "federate",
+            "dead",
+            "--check-freshness",
+        ],
+    ] {
+        let doc = devmap(&host, args);
+        assert_eq!(
+            doc["source_freshness"]["verified_by_tree_walk"], false,
+            "--no-freshness-walk must override --check-freshness for {args:?}: {doc:#}"
+        );
+        assert!(
+            doc["repos_degraded"].as_array().unwrap().is_empty(),
+            "--no-freshness-walk must suppress tree walk staleness for {args:?}: {doc:#}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&base);
 }

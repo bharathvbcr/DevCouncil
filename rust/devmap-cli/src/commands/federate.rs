@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use devmap_query::{
-    federate_clones_with_options, federate_dead_with_opts_filtered, federate_impact_in_with_hops,
+    federate_clones_in_with_options, federate_dead_in_filtered, federate_impact_in_with_hops,
     federate_status_in, parse_clone_granularity, parse_clone_kind, workspace::workspace_path,
     FederateOptions, FederatedCloneOptions, FederatedDeadFilter, Freshness, OpenedWorkspace,
     DEFAULT_FEDERATE_LIMIT,
@@ -89,6 +89,9 @@ pub(crate) enum FederateAction {
         /// Not needed for this repository's own registry while Git does not track it.
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
+        /// Walk each repository's working tree to verify freshness before scanning.
+        #[arg(long, default_value_t = false)]
+        check_freshness: bool,
     },
     /// Evaluate exported symbols, internal dead symbols, abandoned call cycles, and unwired modules across the workspace.
     Dead {
@@ -117,6 +120,9 @@ pub(crate) enum FederateAction {
         /// Not needed for this repository's own registry while Git does not track it.
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
+        /// Walk each repository's working tree to verify freshness before scanning.
+        #[arg(long, default_value_t = false)]
+        check_freshness: bool,
     },
 }
 
@@ -137,6 +143,14 @@ fn resolve_workspace_path(cli: &Cli, explicit: Option<&PathBuf>) -> (PathBuf, Op
     (workspace_path(&root), Some(root))
 }
 
+fn resolve_freshness(cli: &Cli, check_freshness: bool) -> Freshness {
+    if check_freshness && !cli.freshness_walk_disabled() {
+        Freshness::WalkTree
+    } else {
+        Freshness::GenerationOnly
+    }
+}
+
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     match &args.action {
         FederateAction::Status {
@@ -149,11 +163,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 allow_external_roots: *allow_external_roots,
                 registry_owner,
             };
-            let freshness = if *check_freshness {
-                Freshness::WalkTree
-            } else {
-                Freshness::GenerationOnly
-            };
+            let freshness = resolve_freshness(cli, *check_freshness);
             let opened = OpenedWorkspace::from_manifest(&ws_path, &opts, freshness)?;
             let report = federate_status_in(&opened);
             if cli.json {
@@ -221,11 +231,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 allow_external_roots: *allow_external_roots,
                 registry_owner,
             };
-            let freshness = if *check_freshness {
-                Freshness::WalkTree
-            } else {
-                Freshness::GenerationOnly
-            };
+            let freshness = resolve_freshness(cli, *check_freshness);
             let opened = OpenedWorkspace::from_manifest(&ws_path, &opts, freshness)?;
             let report = federate_impact_in_with_hops(
                 &opened,
@@ -287,6 +293,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             include_tests,
             limit,
             allow_external_roots,
+            check_freshness,
         } => {
             let parsed_kind = match kind.as_deref() {
                 Some(raw) => Some(parse_clone_kind(raw).ok_or_else(|| {
@@ -315,7 +322,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 include_tests: *include_tests,
                 limit: *limit,
             };
-            let report = federate_clones_with_options(&ws_path, clone_opts, opts)?;
+            let freshness = resolve_freshness(cli, *check_freshness);
+            let opened = OpenedWorkspace::from_manifest(&ws_path, &opts, freshness)?;
+            let report = federate_clones_in_with_options(&opened, clone_opts)?;
             if cli.json {
                 emit_json(cli, &serde_json::to_value(&report)?)?;
             } else {
@@ -332,6 +341,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.truncated,
                     report.walk_incomplete.is_some()
                 );
+                if let Some(freshness) = &report.source_freshness {
+                    outln!("source freshness not verified: {}", freshness.reason);
+                }
                 for group in &report.groups {
                     let scope = if group.is_block { " [block]" } else { "" };
                     let sim = group
@@ -386,6 +398,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             min_confidence,
             limit,
             allow_external_roots,
+            check_freshness,
         } => {
             let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
             let opts = FederateOptions {
@@ -399,13 +412,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 min_confidence: *min_confidence,
             };
             let active_filter = (!filter.is_empty()).then_some(&filter);
-            let report = federate_dead_with_opts_filtered(
-                &ws_path,
-                source_repo.as_deref(),
-                *limit,
-                opts,
-                active_filter,
-            )?;
+            let freshness = resolve_freshness(cli, *check_freshness);
+            let opened = OpenedWorkspace::from_manifest(&ws_path, &opts, freshness)?;
+            let report =
+                federate_dead_in_filtered(&opened, source_repo.as_deref(), *limit, active_filter)?;
             if cli.json {
                 emit_json(cli, &serde_json::to_value(&report)?)?;
             } else {
@@ -423,6 +433,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.coverage_complete,
                     report.walk_incomplete.is_some()
                 );
+                if let Some(freshness) = &report.source_freshness {
+                    outln!("source freshness not verified: {}", freshness.reason);
+                }
                 for item in &report.unused_exports {
                     outln!(
                         "  unused   [{:?}] [{}] {}:{}",
