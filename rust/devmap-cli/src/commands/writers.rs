@@ -4,7 +4,7 @@ use devmap_query::access_report::{
 
 use crate::cli::Cli;
 use crate::commands::access::compute_writers;
-use crate::output::open_for_read;
+use crate::output::open_for_one_question;
 
 #[derive(clap::Args)]
 #[group(id = "Writers")]
@@ -23,7 +23,7 @@ pub(crate) struct Args {
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let store = open_for_read(cli)?;
+    let store = open_for_one_question(cli)?;
     let report = compute_writers(
         &store,
         &cli.root_hint(),

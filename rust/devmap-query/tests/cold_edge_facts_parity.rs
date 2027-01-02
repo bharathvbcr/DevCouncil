@@ -783,3 +783,285 @@ fn a_handle_that_answers_many_questions_decodes_the_edges_once() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// All six newly migrated cold graph commands (`trace`, `neighbors`, `deps`,
+/// `blast`, `affected`, and `access` / `writers`) must execute with zero
+/// `generation_edge_snapshots` decodes and byte-identical JSON output against
+/// warm `GenerationEdges`.
+#[test]
+fn cold_trace_neighbors_deps_blast_affected_and_access_skip_snapshot_decode_and_match_warm_json() {
+    let (dir, db_path, generation) = build_two_gen_store("all-commands");
+    let warm = warm_store(&db_path);
+    let warm_engine = StoreQueryEngine::new(&warm);
+
+    let targets = [
+        "src/core.py::shared_kernel",
+        "src/core.py::leaf_helper",
+        "src/service.py::handle_request",
+        "src/api.py::api_entry",
+        "shared_kernel",
+    ];
+
+    for min_confidence in [0.0f32, 0.5, 1.0] {
+        // 1. Single-target forward `trace`
+        for target in targets {
+            let req = Request {
+                query: target.to_string(),
+                token_budget: 4_000,
+                min_confidence,
+                max_depth: 3,
+            };
+            let cold = one_question_store(&db_path);
+            let cold_resp = StoreQueryEngine::new(&cold).trace(req.clone()).unwrap();
+            assert_eq!(
+                cold.edge_snapshot_decode_calls(),
+                0,
+                "cold trace({target}, {min_confidence}) must not decode generation_edge_snapshots"
+            );
+            let warm_resp = warm_engine.trace(req).unwrap();
+            assert_eq!(
+                serde_json::to_string(&cold_resp).unwrap(),
+                serde_json::to_string(&warm_resp).unwrap(),
+                "trace JSON parity mismatch for target={target} min_confidence={min_confidence}"
+            );
+        }
+
+        // 2. Two-endpoint `trace_between`
+        for (from, to) in [
+            ("src/api.py::api_entry", "src/core.py::leaf_helper"),
+            ("src/api.py::api_entry", "src/core.py::shared_kernel"),
+            ("src/core.py::leaf_helper", "src/api.py::api_entry"),
+            ("api_entry", "leaf_helper"),
+        ] {
+            let req = Request {
+                query: (from.to_string(), to.to_string()),
+                token_budget: 4_000,
+                min_confidence,
+                max_depth: 5,
+            };
+            let cold = one_question_store(&db_path);
+            let cold_resp = StoreQueryEngine::new(&cold)
+                .trace_between(req.clone())
+                .unwrap();
+            assert_eq!(
+                cold.edge_snapshot_decode_calls(),
+                0,
+                "cold trace_between({from} -> {to}, {min_confidence}) must not decode generation_edge_snapshots"
+            );
+            let warm_resp = warm_engine.trace_between(req).unwrap();
+            assert_eq!(
+                serde_json::to_string(&cold_resp).unwrap(),
+                serde_json::to_string(&warm_resp).unwrap(),
+                "trace_between JSON parity mismatch for {from} -> {to} min_confidence={min_confidence}"
+            );
+        }
+
+        // 3. `neighbors` (single and multi-target)
+        let neighbor_batches: &[&[&str]] = &[
+            &["src/core.py::shared_kernel"],
+            &[
+                "src/core.py::shared_kernel",
+                "src/service.py::handle_request",
+                "src/core.py::leaf_helper",
+            ],
+        ];
+        for batch in neighbor_batches {
+            let owned: Vec<String> = batch.iter().map(|s| (*s).to_string()).collect();
+            let cold = one_question_store(&db_path);
+            let cold_resp = StoreQueryEngine::new(&cold)
+                .neighbors(&owned, 4_000, min_confidence, 3)
+                .unwrap();
+            assert_eq!(
+                cold.edge_snapshot_decode_calls(),
+                0,
+                "cold neighbors({batch:?}, {min_confidence}) must not decode generation_edge_snapshots"
+            );
+            let warm_resp = warm_engine
+                .neighbors(&owned, 4_000, min_confidence, 3)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&cold_resp).unwrap(),
+                serde_json::to_string(&warm_resp).unwrap(),
+                "neighbors JSON parity mismatch for {batch:?} min_confidence={min_confidence}"
+            );
+        }
+
+        // 4. `dependencies` (symbol targets and file targets)
+        for dep_target in [
+            "src/core.py::shared_kernel",
+            "src/core.py::leaf_helper",
+            "src/api.py::api_entry",
+            "src/core.py",
+            "src/service.py",
+        ] {
+            let req = Request {
+                query: dep_target.to_string(),
+                token_budget: 4_000,
+                min_confidence,
+                max_depth: 1,
+            };
+            let cold = one_question_store(&db_path);
+            let cold_resp = StoreQueryEngine::new(&cold)
+                .dependencies(req.clone())
+                .unwrap();
+            assert_eq!(
+                cold.edge_snapshot_decode_calls(),
+                0,
+                "cold dependencies({dep_target}, {min_confidence}) must not decode generation_edge_snapshots"
+            );
+            let warm_resp = warm_engine.dependencies(req).unwrap();
+            assert_eq!(
+                serde_json::to_string(&cold_resp).unwrap(),
+                serde_json::to_string(&warm_resp).unwrap(),
+                "dependencies JSON parity mismatch for {dep_target} min_confidence={min_confidence}"
+            );
+        }
+
+        // 5. `impact_layered_many_with_cursor` & `blast_walk_unsampled_many`
+        let multi_targets = vec![
+            "src/core.py::shared_kernel".to_string(),
+            "src/core.py::leaf_helper".to_string(),
+        ];
+        {
+            let cursor = BlastBandCursor {
+                generation_id: Some(generation),
+                depth: 1,
+                after_symbol: None,
+                page_limit: Some(1),
+            };
+            let cold = one_question_store(&db_path);
+            let cold_layered = StoreQueryEngine::new(&cold)
+                .impact_layered_many_with_cursor(
+                    &multi_targets,
+                    4_000,
+                    min_confidence,
+                    3,
+                    Some(&cursor),
+                )
+                .unwrap();
+            assert_eq!(
+                cold.edge_snapshot_decode_calls(),
+                0,
+                "cold impact_layered_many_with_cursor(min_confidence={min_confidence}) must not decode generation_edge_snapshots"
+            );
+            let warm_layered = warm_engine
+                .impact_layered_many_with_cursor(
+                    &multi_targets,
+                    4_000,
+                    min_confidence,
+                    3,
+                    Some(&cursor),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&cold_layered).unwrap(),
+                serde_json::to_string(&warm_layered).unwrap(),
+                "impact_layered_many_with_cursor JSON parity mismatch"
+            );
+
+            let cold_blast = one_question_store(&db_path);
+            let cold_unsampled = StoreQueryEngine::new(&cold_blast)
+                .blast_walk_unsampled_many(&multi_targets, min_confidence, 3)
+                .unwrap();
+            assert_eq!(
+                cold_blast.edge_snapshot_decode_calls(),
+                0,
+                "cold blast_walk_unsampled_many(min_confidence={min_confidence}) must not decode generation_edge_snapshots"
+            );
+            let warm_unsampled = warm_engine
+                .blast_walk_unsampled_many(&multi_targets, min_confidence, 3)
+                .unwrap();
+            assert_eq!(cold_unsampled.seeds, warm_unsampled.seeds);
+            assert_eq!(
+                cold_unsampled.unmatched_targets,
+                warm_unsampled.unmatched_targets
+            );
+            assert_eq!(cold_unsampled.total_impacted, warm_unsampled.total_impacted);
+            assert_eq!(cold_unsampled.bands.len(), warm_unsampled.bands.len());
+            for (cb, wb) in cold_unsampled.bands.iter().zip(warm_unsampled.bands.iter()) {
+                assert_eq!(cb.depth, wb.depth);
+                assert_eq!(cb.members, wb.members);
+                assert_eq!(cb.node_confidences, wb.node_confidences);
+                assert_eq!(cb.lowest_confidence, wb.lowest_confidence);
+                assert_eq!(cb.node_count, wb.node_count);
+            }
+        }
+
+        // 6. `affected_tests_with_cursor`
+        {
+            let cold = one_question_store(&db_path);
+            let cold_aff = StoreQueryEngine::new(&cold)
+                .affected_tests_with_cursor(&multi_targets, 4_000, min_confidence, 3, None)
+                .unwrap();
+            assert_eq!(
+                cold.edge_snapshot_decode_calls(),
+                0,
+                "cold affected_tests_with_cursor(min_confidence={min_confidence}) must not decode generation_edge_snapshots"
+            );
+            let warm_aff = warm_engine
+                .affected_tests_with_cursor(&multi_targets, 4_000, min_confidence, 3, None)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&cold_aff).unwrap(),
+                serde_json::to_string(&warm_aff).unwrap(),
+                "affected_tests_with_cursor JSON parity mismatch"
+            );
+        }
+
+        // 7. `access` / `writers` (`impact_with_direct_accesses` and `hydrate_accesses`)
+        for target in ["src/core.py::shared_kernel", "shared_kernel"] {
+            let req = Request {
+                query: target.to_string(),
+                token_budget: 4_000,
+                min_confidence,
+                max_depth: 3,
+            };
+            let cold = one_question_store(&db_path);
+            let cold_acc = StoreQueryEngine::new(&cold)
+                .impact_with_direct_accesses(req.clone())
+                .unwrap();
+            assert_eq!(
+                cold.edge_snapshot_decode_calls(),
+                0,
+                "cold impact_with_direct_accesses({target}, {min_confidence}) must not decode generation_edge_snapshots"
+            );
+            let warm_acc = warm_engine.impact_with_direct_accesses(req).unwrap();
+            assert_eq!(
+                serde_json::to_string(&cold_acc).unwrap(),
+                serde_json::to_string(&warm_acc).unwrap(),
+                "impact_with_direct_accesses JSON parity mismatch"
+            );
+
+            for direction in [
+                devmap_query::access::AccessDirection::Forward,
+                devmap_query::access::AccessDirection::Reverse,
+            ] {
+                let opts = devmap_query::access::AccessQueryOptions {
+                    min_confidence,
+                    ..Default::default()
+                };
+                let cold_h = one_question_store(&db_path);
+                let cold_hyd = StoreQueryEngine::new(&cold_h)
+                    .hydrate_accesses(target, direction, opts.clone())
+                    .unwrap();
+                assert_eq!(
+                    cold_h.edge_snapshot_decode_calls(),
+                    0,
+                    "cold hydrate_accesses({target}, {direction:?}, {min_confidence}) must not decode generation_edge_snapshots"
+                );
+                let warm_hyd = warm_engine
+                    .hydrate_accesses(target, direction, opts)
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_string(&cold_hyd).unwrap(),
+                    serde_json::to_string(&warm_hyd).unwrap(),
+                    "hydrate_accesses JSON parity mismatch"
+                );
+            }
+        }
+    }
+
+    drop(warm_engine);
+    drop(warm);
+    std::fs::remove_dir_all(dir).unwrap();
+}

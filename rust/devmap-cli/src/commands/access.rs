@@ -8,7 +8,7 @@ use devmap_query::access_report::{
 use devmap_query::Request;
 
 use crate::cli::Cli;
-use crate::output::{open_for_read, ReadStore};
+use crate::output::{open_for_one_question, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "Access")]
@@ -35,7 +35,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             args.targets.len()
         );
     }
-    let store = open_for_read(cli)?;
+    let store = open_for_one_question(cli)?;
     let root = cli.root_hint();
     if args.targets.len() == 1 {
         let report = compute_access(

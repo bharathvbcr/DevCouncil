@@ -2,7 +2,7 @@ use devmap_query::Request;
 
 use crate::cli::Cli;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
-use crate::output::{emit_daemon_answer, emit_edges, open_for_read};
+use crate::output::{emit_daemon_answer, emit_edges, open_for_one_question};
 
 #[derive(clap::Args)]
 #[group(id = "Trace")]
@@ -65,7 +65,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Rejected(err) => return Err(err),
         DaemonQueryOutcome::Fallback => {}
     }
-    let store = open_for_read(cli)?;
+    let store = open_for_one_question(cli)?;
     let engine = store.engine();
     let rung = min_rung.as_deref().and_then(devmap_query::Rung::parse);
     let resp = if let Some(destination) = to {

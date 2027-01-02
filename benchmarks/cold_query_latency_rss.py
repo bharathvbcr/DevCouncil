@@ -6,6 +6,13 @@ Measures repeated cold invocations (`--no-daemon --no-freshness-walk --json`) of
   - `snapshots <file>` (single file)
   - `explore <target>`
   - `impact <target>`
+  - `trace <target>`
+  - `neighbors <target>`
+  - `deps <target>`
+  - `blast --at <file>:1`
+  - `affected <target>`
+  - `access <target>`
+  - `writers <target>`
 
 Supports either:
   1. Paired ABBA A/B mode (`--a BASELINE_BIN --b CANDIDATE_BIN`), asserting
@@ -99,7 +106,7 @@ def run_measured(cmd: list[str], cwd: Path) -> tuple[float, float, bytes, bytes,
     return wall_ms, peak_rss_mib, b"".join(stdout_chunks), b"".join(stderr_chunks), rc
 
 
-def inspect_store(db: Path) -> dict:
+def inspect_store(db: Path, repo: Path) -> dict:
     """Inspect store size, indexed file count, and pick deterministic file/symbol targets."""
     db_bytes = db.stat().st_size
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -141,11 +148,12 @@ def inspect_store(db: Path) -> dict:
         ).fetchone()
         sample_file = file_row[0] if file_row else ""
 
-        # Pick a deterministic exported function/method symbol for explore/impact.
+        # Pick a deterministic exported function/method symbol for explore/impact/blast.
         sym_row = conn.execute(
             """
-            SELECT n.qualified_name
+            SELECT n.qualified_name, p.path, n.span_start
               FROM file_rows r
+              JOIN paths p ON p.id = r.file_id
               JOIN payload_nodes n ON n.payload_id = r.payload_id
              WHERE r.valid_from <= ? AND (r.valid_to IS NULL OR ? < r.valid_to)
                AND n.kind IN ('Function', 'Method')
@@ -156,6 +164,31 @@ def inspect_store(db: Path) -> dict:
             (gen_id, gen_id),
         ).fetchone()
         sample_symbol = sym_row[0] if sym_row else sample_file
+        blast_row = conn.execute(
+            """
+            SELECT p.path, n.span_start
+              FROM file_rows r
+              JOIN paths p ON p.id = r.file_id
+              JOIN payload_nodes n ON n.payload_id = r.payload_id
+             WHERE r.valid_from <= ? AND (r.valid_to IS NULL OR ? < r.valid_to)
+               AND n.kind IN ('Function', 'Method')
+               AND n.is_exported = 1
+               AND n.is_test_scoped = 0
+             ORDER BY n.qualified_name ASC
+             LIMIT 1
+            """,
+            (gen_id, gen_id),
+        ).fetchone()
+        if blast_row:
+            blast_path, span_start = blast_row[0], int(blast_row[1])
+            src_path = repo / blast_path
+            if src_path.is_file():
+                line_no = src_path.read_bytes()[:span_start].count(b"\n") + 1
+            else:
+                line_no = 1
+            sample_blast_at = f"{blast_path}:{line_no}"
+        else:
+            sample_blast_at = f"{sample_file}:1"
     finally:
         conn.close()
 
@@ -168,6 +201,7 @@ def inspect_store(db: Path) -> dict:
         "scoped_attribution_rows": attr_rows,
         "default_file": sample_file,
         "default_symbol": sample_symbol,
+        "default_blast_at": sample_blast_at,
     }
 
 
@@ -252,9 +286,10 @@ def main() -> int:
         name, repo, db = parse_corpus_spec(spec)
         if not db.exists():
             raise SystemExit(f"error: store not found for {name}: {db}")
-        meta = inspect_store(db)
+        meta = inspect_store(db, repo)
         file_target = args.file or meta["default_file"]
         symbol_target = args.symbol or meta["default_symbol"]
+        blast_target = meta["default_blast_at"]
         noise_floor_ms = measure_noise_floor(binaries["b"], repo)
 
         queries = [
@@ -262,6 +297,13 @@ def main() -> int:
             ("snapshots_file", ["snapshots", file_target]),
             ("explore", ["explore", symbol_target]),
             ("impact", ["impact", symbol_target]),
+            ("trace", ["trace", symbol_target]),
+            ("neighbors", ["neighbors", symbol_target]),
+            ("deps", ["deps", symbol_target]),
+            ("blast", ["blast", "--at", blast_target]),
+            ("affected", ["affected", symbol_target]),
+            ("access", ["access", symbol_target]),
+            ("writers", ["writers", symbol_target]),
         ]
 
         corpus_entry = {

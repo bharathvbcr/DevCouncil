@@ -7,7 +7,7 @@ use crate::commands::BlastCursorArgs;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
     emit_blast_radius, emit_completeness_footer, emit_daemon_answer, emit_truncation,
-    emit_unavailable, emit_walk_incomplete, open_for_read, ReadStore, WIDEN_BUDGET,
+    emit_unavailable, emit_walk_incomplete, open_for_one_question, ReadStore, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -59,7 +59,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Rejected(err) => return Err(err),
         DaemonQueryOutcome::Fallback => {}
     }
-    let store = open_for_read(cli)?;
+    let store = open_for_one_question(cli)?;
     let engine = store.engine();
     let mut report = engine.affected_tests_with_cursor(
         targets,

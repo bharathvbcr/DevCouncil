@@ -1,329 +1,511 @@
-//! Cold uncached SQLite-backed edge neighborhood assembly for `explore`,
-//! `impact`, and `ask`.
+//! Shared lazy [`EdgeView`] adjacency trait for warm (`&GenerationEdges`) and
+//! cold (`IndexedEdgeView`) graph traversals.
 //!
-//! Only for a handle that called `Store::read_edges_by_index`: one opened to answer
-//! a single question. When `GenerationEdges` is not cached, the store has the additive
-//! `idx_edge_facts_source_symbol` and `idx_edge_facts_target_symbol` indexes,
-//! no live edge anomaly is present, and no stacked worktree delta overrides
-//! edges, these helpers resolve traversal starts and expand bounded BFS
-//! frontiers via indexed SQLite queries, building a compact local
-//! [`GenerationEdges`] subgraph in canonical `ReadOrder`.
+//! Only a handle that called `Store::read_edges_by_index` (one opened to answer
+//! a single question) uses [`IndexedEdgeView`]. When `GenerationEdges` is not
+//! cached, the store has the additive `idx_edge_facts_source_symbol` and
+//! `idx_edge_facts_target_symbol` indexes, no live edge anomaly is present,
+//! and no stacked worktree delta overrides edges, queries stream only the
+//! visited frontier through [`IndexedEdgeView`] with a per-query memoized
+//! cache over `Store::numbered_edges_for_symbols_in_generation`.
 //!
-//! Any edge case that needs whole-graph symbol scanning (such as recovery
-//! suggestions for an unindexed symbol miss, or a hub reaching
-//! `TRAVERSAL_MAX_NODES` where node-cap priority order could diverge) falls
-//! back cleanly to `Store::generation_edges_with_id`. A refusal worded over a
-//! subgraph reads the decoded edges for its close matches only.
+//! Warm daemon and MCP queries monomorphize every traversal against
+//! `&GenerationEdges` with zero virtual-dispatch or extra-allocation overhead.
+//!
+//! Any edge case that requires whole-graph symbol scanning (such as recovery
+//! suggestions for an unindexed symbol miss, component-stem collisions, or a
+//! hub hitting `TRAVERSAL_MAX_NODES` where node-cap truncation order could
+//! diverge) falls back cleanly to `Store::generation_edges_with_id`. Store read
+//! errors and lost symbol/path names always propagate directly without falling
+//! back.
 
-use std::collections::{BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use devmap_analyze::model::AnalysisDisclosure;
 use devmap_analyze::reverse_walk_skips;
-use devmap_store::{ColdEdgeReadiness, GenerationEdges, StoredEdge, SymbolEdgeSide};
+use devmap_analyze::traversal::{
+    traverse_graph_indexed, EdgeIdentity, TraversalLimits, TraversalResult, TraversalStop,
+};
+use devmap_extract::model::{confidence_millis, EdgeKind};
+use devmap_resolve::model::ResolvedEdge;
+use devmap_store::{ColdEdgeReadiness, GenerationEdges, Store, StoredEdge, SymbolEdgeSide};
 
-use super::traversal::{refuse_ambiguous, TRAVERSAL_MAX_NODES};
+use crate::cancel::Cancel;
+
+use super::stored_edge_to_resolved;
+use super::traversal::{
+    indexed_traversal_starts, indexed_traversal_starts_batch, indexed_traversed_edges,
+    refuse_ambiguous, refuse_ambiguous_endpoint,
+};
 use super::StoreQueryEngine;
 
-pub(super) struct ColdImpactSubgraph {
-    pub index: GenerationEdges,
-    pub starts: Vec<(String, String)>,
-    pub opposite_starts: Option<Vec<(String, String)>>,
-    pub has_component_stem_collision: bool,
+/// Lightweight borrowed view of a single edge for monomorphized traversals.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EdgeRef<'a> {
+    pub(crate) edge_id: i64,
+    pub(crate) source_symbol: &'a str,
+    pub(crate) target_symbol: &'a str,
+    pub(crate) source_file: &'a str,
+    pub(crate) target_file: &'a str,
+    pub(crate) kind: EdgeKind,
+    pub(crate) kind_label: &'a str,
+    pub(crate) confidence: f32,
+    pub(crate) resolution: Option<&'a str>,
 }
 
-pub(super) struct ColdExploreSubgraph {
-    pub index: GenerationEdges,
-    pub inbound_starts: Vec<Vec<(String, String)>>,
-    pub outbound_starts: Vec<Vec<(String, String)>>,
-}
-
-impl<'a> StoreQueryEngine<'a> {
-    /// Check whether a cold query on this engine can use indexed SQLite
-    /// `edge_facts` lookups without decoding `generation_edge_snapshots`.
-    pub(super) fn cold_edge_readiness(&self) -> anyhow::Result<ColdEdgeReadiness> {
-        if self.stacked.is_some_and(|s| s.has_delta_changes()) {
-            return Ok(ColdEdgeReadiness::Fallback);
+impl EdgeRef<'_> {
+    pub(crate) fn to_stored_edge(self) -> StoredEdge {
+        StoredEdge {
+            source_file: self.source_file.to_string(),
+            target_file: self.target_file.to_string(),
+            source_symbol: self.source_symbol.to_string(),
+            target_symbol: self.target_symbol.to_string(),
+            edge_kind: self.kind_label.to_string(),
+            confidence: self.confidence,
+            resolution: self.resolution.map(str::to_string),
         }
-        Ok(self.store.cold_edge_readiness()?)
     }
+}
 
-    /// Resolve traversal starts and build a compact local `GenerationEdges`
-    /// for a cold `impact_layered_with_cursor` query.
-    ///
-    /// Returns `Ok(None)` when the caller should fall back to
-    /// `generation_edges_with_id` (e.g. unindexed symbol needing recovery
-    /// suggestions, or frontier hitting `TRAVERSAL_MAX_NODES`).
-    pub(super) fn build_cold_subgraph_for_impact(
+/// Unified adjacency view over either a warm in-memory [`GenerationEdges`] or
+/// a cold SQLite-backed [`IndexedEdgeView`].
+///
+/// Hot traversal loops are generic over `V: EdgeView` so Rust monomorphizes
+/// the warm `&GenerationEdges` path with zero dynamic dispatch and zero extra
+/// allocation.
+pub(crate) trait EdgeView {
+    /// Generation id of the snapshot being queried.
+    fn generation(&self) -> Option<u32>;
+
+    /// Corpus analysis disclosure paired with this generation.
+    fn analysis(&self) -> Option<&AnalysisDisclosure>;
+
+    /// True when backed by lazy indexed SQLite reads rather than a full
+    /// in-memory [`GenerationEdges`] snapshot.
+    fn is_lazy(&self) -> bool;
+
+    /// Resolve traversal starts for `target` in direction `reverse` at
+    /// `min_confidence`, enforcing bare-name ambiguity refusal.
+    fn resolve_starts(
         &self,
-        generation: u32,
-        analysis: Option<AnalysisDisclosure>,
+        target: &str,
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<(String, String)>>;
+
+    /// Resolve traversal starts for a batch of targets in direction `reverse`
+    /// at `min_confidence`.
+    fn resolve_starts_batch(
+        &self,
+        targets: &[&str],
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<Vec<(String, String)>>>;
+
+    /// Validate a `trace_between` endpoint across both directions using the
+    /// same bare-name disambiguation rule as `impact`/`trace`/`neighbors`.
+    fn refuse_ambiguous_endpoint(
+        &self,
         target: &str,
         min_confidence: f32,
-        max_depth: usize,
-    ) -> anyhow::Result<Option<ColdImpactSubgraph>> {
-        let paths = self.store.all_paths()?;
-        let has_component_stem_collision = if let crate::query_match::StartQuery::Symbol(name) =
-            crate::query_match::classify(target)
-        {
-            paths.iter().any(|(_, p)| {
-                crate::query_match::component_stem(p)
-                    .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
-            })
+        cancel: &Cancel,
+    ) -> anyhow::Result<()>;
+
+    /// True when `target` is a bare symbol name whose case-insensitive stem
+    /// matches a component file in the store, requiring full `component_note`.
+    fn has_component_stem_collision(&self, target: &str) -> anyhow::Result<bool>;
+
+    /// Batched frontier prefetch into the view's memoized cache.
+    ///
+    /// No-op for `&GenerationEdges`; issues one batched SQLite query for any
+    /// uncached symbols in [`IndexedEdgeView`].
+    fn prefetch_frontier(
+        &self,
+        symbols: &[&str],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+        edge_kind_filter: Option<&'static str>,
+        cancel: &Cancel,
+    ) -> anyhow::Result<()>;
+
+    /// Visit incident edges for `symbol` on `side` (`reverse == true` means
+    /// inbound, `reverse == false` means outbound) admitted at
+    /// `min_confidence` (using rounded-millis `admits`), in canonical
+    /// `ReadOrder`.
+    fn for_each_edge<F>(
+        &self,
+        symbol: &str,
+        reverse: bool,
+        min_confidence: f32,
+        edge_kind_filter: Option<&'static str>,
+        cancel: &Cancel,
+        f: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(EdgeRef<'_>) -> anyhow::Result<ControlFlow<()>>;
+
+    /// Execute bounded BFS traversal matching `traverse_graph_indexed`.
+    fn traverse_bfs(
+        &self,
+        start_nodes: &[String],
+        reverse: bool,
+        min_confidence: f32,
+        limits: TraversalLimits,
+        cancel: &Cancel,
+    ) -> anyhow::Result<TraversalResult>;
+
+    /// Materialize the traversed edges from `traversal` in canonical
+    /// `ReadOrder`, applying both `admits(min_confidence)` and
+    /// `confidence >= min_confidence`.
+    fn materialize_traversed_edges(
+        &self,
+        traversal: &TraversalResult,
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<ResolvedEdge>>;
+
+    /// Collect `EdgeKind::References` edges matching `target` for
+    /// `hydrate_accesses`.
+    fn hydrate_reference_edges(
+        &self,
+        target: &str,
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<StoredEdge>>;
+
+    /// Validate that seeds not present in `symbol_texts` are not caused by a
+    /// lost symbol name row in an existing edge (no-op on `&GenerationEdges`).
+    fn validate_missing_seed_names(
+        &self,
+        _seed_names: &[&str],
+        _cancel: &Cancel,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+impl EdgeView for &GenerationEdges {
+    #[inline]
+    fn generation(&self) -> Option<u32> {
+        GenerationEdges::generation(self)
+    }
+
+    #[inline]
+    fn analysis(&self) -> Option<&AnalysisDisclosure> {
+        GenerationEdges::analysis(self)
+    }
+
+    #[inline]
+    fn is_lazy(&self) -> bool {
+        false
+    }
+
+    fn resolve_starts(
+        &self,
+        target: &str,
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        indexed_traversal_starts(self, target, reverse, min_confidence, cancel)
+    }
+
+    fn resolve_starts_batch(
+        &self,
+        targets: &[&str],
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<Vec<(String, String)>>> {
+        indexed_traversal_starts_batch(self, targets, reverse, min_confidence, cancel)
+    }
+
+    fn refuse_ambiguous_endpoint(
+        &self,
+        target: &str,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<()> {
+        refuse_ambiguous_endpoint(self, target, min_confidence, cancel)
+    }
+
+    #[inline]
+    fn has_component_stem_collision(&self, _target: &str) -> anyhow::Result<bool> {
+        // Warm path computes `component_note` directly on `GenerationEdges`.
+        Ok(false)
+    }
+
+    #[inline]
+    fn prefetch_frontier(
+        &self,
+        _symbols: &[&str],
+        _side: SymbolEdgeSide,
+        _min_confidence: f32,
+        _edge_kind_filter: Option<&'static str>,
+        _cancel: &Cancel,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn for_each_edge<F>(
+        &self,
+        symbol: &str,
+        reverse: bool,
+        min_confidence: f32,
+        edge_kind_filter: Option<&'static str>,
+        _cancel: &Cancel,
+        mut f: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(EdgeRef<'_>) -> anyhow::Result<ControlFlow<()>>,
+    {
+        let ids = if reverse {
+            self.into_target_symbol(symbol)
         } else {
-            false
+            self.from_source_symbol(symbol)
         };
-        let starts =
-            self.resolve_starts_from_store(generation, target, true, min_confidence, &paths)?;
-        if starts.is_empty() {
-            // Check whether `target` is an indexed leaf (has outbound edges at
-            // floor 0.0). If not, fall back to full `GenerationEdges` so
-            // `suggest_symbols_from_edges` produces identical recovery hints.
-            let is_symbol = !matches!(
-                crate::query_match::classify(target),
-                crate::query_match::StartQuery::Path(_) | crate::query_match::StartQuery::Nothing
-            );
-            if !is_symbol {
-                return Ok(None);
+        for &id in ids {
+            if !self.admits(id, min_confidence) {
+                continue;
             }
-            let opposite_starts =
-                self.opposite_starts_from_store(generation, target, false, &paths)?;
-            if opposite_starts.is_empty() {
-                return Ok(None);
+            if let Some(kind_filter) = edge_kind_filter {
+                if self.kind_label(id) != kind_filter {
+                    continue;
+                }
             }
-            let index = GenerationEdges::from_stored_subgraph(generation, &[], analysis)?;
-            return Ok(Some(ColdImpactSubgraph {
-                index,
-                starts,
-                opposite_starts: Some(opposite_starts),
-                has_component_stem_collision,
-            }));
+            let edge = EdgeRef {
+                edge_id: i64::from(id),
+                source_symbol: self.source_symbol(id),
+                target_symbol: self.target_symbol(id),
+                source_file: self.source_file(id),
+                target_file: self.target_file(id),
+                kind: self.kind(id),
+                kind_label: self.kind_label(id),
+                confidence: self.confidence(id),
+                resolution: self.resolution_label(id),
+            };
+            if let ControlFlow::Break(()) = f(edge)? {
+                return Ok(());
+            }
         }
-
-        let seed_symbols: Vec<String> = starts.iter().map(|(s, _)| s.clone()).collect();
-        let Some(edges) = self.expand_frontier_from_store(
-            generation,
-            &seed_symbols,
-            true,
-            min_confidence,
-            max_depth,
-            true,
-        )?
-        else {
-            return Ok(None);
-        };
-        let index = GenerationEdges::from_stored_subgraph(
-            generation,
-            &merge_edges([edges, Vec::new(), Vec::new()]),
-            analysis,
-        )?;
-        Ok(Some(ColdImpactSubgraph {
-            index,
-            starts,
-            opposite_starts: None,
-            has_component_stem_collision,
-        }))
+        Ok(())
     }
 
-    /// Resolve inbound/outbound starts and build a compact local
-    /// `GenerationEdges` for a cold `explore` query.
-    ///
-    /// Returns `Ok(None)` when the caller should fall back to
-    /// `generation_edges` (e.g. an isolated definition needing recovery
-    /// suggestions, or a hub reaching `TRAVERSAL_MAX_NODES`).
-    pub(super) fn build_cold_subgraph_for_explore(
+    fn traverse_bfs(
         &self,
+        start_nodes: &[String],
+        reverse: bool,
+        min_confidence: f32,
+        limits: TraversalLimits,
+        _cancel: &Cancel,
+    ) -> anyhow::Result<TraversalResult> {
+        let direction = self.directed(reverse, min_confidence);
+        Ok(traverse_graph_indexed(start_nodes, &direction, limits))
+    }
+
+    fn materialize_traversed_edges(
+        &self,
+        traversal: &TraversalResult,
+        _reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<ResolvedEdge>> {
+        indexed_traversed_edges(self, traversal, min_confidence, cancel)
+    }
+
+    fn hydrate_reference_edges(
+        &self,
+        target: &str,
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<StoredEdge>> {
+        let mut edges = Vec::new();
+        let exact_ids = if reverse {
+            self.into_target_symbol(target)
+        } else {
+            self.from_source_symbol(target)
+        };
+        if !exact_ids.is_empty() {
+            for &id in exact_ids {
+                cancel.check_every(edges.len())?;
+                if self.kind(id) == EdgeKind::References && self.admits(id, min_confidence) {
+                    edges.push(self.stored_edge(id));
+                }
+            }
+        } else {
+            for (sym, ids) in self.symbols(reverse) {
+                if !crate::access::symbol_matches_target(sym, target) {
+                    continue;
+                }
+                for &id in ids {
+                    cancel.check_every(edges.len())?;
+                    if self.kind(id) == EdgeKind::References && self.admits(id, min_confidence) {
+                        edges.push(self.stored_edge(id));
+                    }
+                }
+            }
+        }
+        Ok(edges)
+    }
+}
+
+struct CachedEdge {
+    edge_id: i64,
+    edge: StoredEdge,
+    kind: EdgeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    symbol: String,
+    reverse: bool,
+    kind_filter: Option<&'static str>,
+}
+
+struct CachedAdjacency {
+    fetched_min_millis: i64,
+    indices: Vec<usize>,
+}
+
+#[derive(Default)]
+struct FrontierCache {
+    arena: Vec<CachedEdge>,
+    edge_id_to_idx: HashMap<i64, usize>,
+    entries: HashMap<CacheKey, CachedAdjacency>,
+}
+
+impl FrontierCache {
+    fn intern_edge(&mut self, edge_id: i64, edge: StoredEdge) -> anyhow::Result<usize> {
+        if let Some(&idx) = self.edge_id_to_idx.get(&edge_id) {
+            return Ok(idx);
+        }
+        let kind = devmap_store::edge_kind_from_stored(&edge.edge_kind)?;
+        let idx = self.arena.len();
+        self.arena.push(CachedEdge {
+            edge_id,
+            edge,
+            kind,
+        });
+        self.edge_id_to_idx.insert(edge_id, idx);
+        Ok(idx)
+    }
+
+    fn is_covered(
+        &self,
+        symbol: &str,
+        reverse: bool,
+        kind_filter: Option<&'static str>,
+        min_millis: i64,
+    ) -> bool {
+        // An unfiltered cache entry (`kind_filter == None`) also covers any
+        // kind-filtered request at `fetched_min_millis <= min_millis`.
+        if let Some(entry) = self.entries.get(&CacheKey {
+            symbol: symbol.to_string(),
+            reverse,
+            kind_filter,
+        }) {
+            if entry.fetched_min_millis <= min_millis {
+                return true;
+            }
+        }
+        if kind_filter.is_some() {
+            if let Some(entry) = self.entries.get(&CacheKey {
+                symbol: symbol.to_string(),
+                reverse,
+                kind_filter: None,
+            }) {
+                if entry.fetched_min_millis <= min_millis {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn get_indices(
+        &self,
+        symbol: &str,
+        reverse: bool,
+        kind_filter: Option<&'static str>,
+        min_millis: i64,
+    ) -> Option<&[usize]> {
+        if let Some(entry) = self.entries.get(&CacheKey {
+            symbol: symbol.to_string(),
+            reverse,
+            kind_filter,
+        }) {
+            if entry.fetched_min_millis <= min_millis {
+                return Some(&entry.indices);
+            }
+        }
+        if kind_filter.is_some() {
+            if let Some(entry) = self.entries.get(&CacheKey {
+                symbol: symbol.to_string(),
+                reverse,
+                kind_filter: None,
+            }) {
+                if entry.fetched_min_millis <= min_millis {
+                    return Some(&entry.indices);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Lazy SQLite-backed [`EdgeView`] wrapping `&Store` with a per-query memoized
+/// frontier cache over `Store::numbered_edges_for_symbols_in_generation`.
+pub(crate) struct IndexedEdgeView<'a> {
+    store: &'a Store,
+    generation: u32,
+    analysis: Option<AnalysisDisclosure>,
+    paths: RefCell<Option<Vec<(i64, String)>>>,
+    cache: RefCell<FrontierCache>,
+}
+
+impl<'a> IndexedEdgeView<'a> {
+    pub(crate) fn new(
+        store: &'a Store,
         generation: u32,
         analysis: Option<AnalysisDisclosure>,
-        def_ids: &[&str],
-        min_confidence: f32,
-        max_depth: usize,
-    ) -> anyhow::Result<Option<ColdExploreSubgraph>> {
-        if def_ids.is_empty() {
-            let index = GenerationEdges::from_stored_subgraph(generation, &[], analysis)?;
-            return Ok(Some(ColdExploreSubgraph {
-                index,
-                inbound_starts: Vec::new(),
-                outbound_starts: Vec::new(),
-            }));
-        }
-
-        let paths = self.store.all_paths()?;
-        let mut inbound_starts = Vec::with_capacity(def_ids.len());
-        let mut outbound_starts = Vec::with_capacity(def_ids.len());
-        for &def_id in def_ids {
-            self.cancel.check()?;
-            inbound_starts.push(self.resolve_starts_from_store(
-                generation,
-                def_id,
-                true,
-                min_confidence,
-                &paths,
-            )?);
-            outbound_starts.push(self.resolve_starts_from_store(
-                generation,
-                def_id,
-                false,
-                min_confidence,
-                &paths,
-            )?);
-        }
-
-        // If any definition has no edges on one side, `traverse_walked_inner`
-        // checks the opposite side at floor 0.0 to distinguish a leaf from an
-        // unindexed symbol (which calls `suggest_symbols_from_edges`).
-        let mut extra_edges: Vec<(i64, StoredEdge)> = Vec::new();
-        for (i, &def_id) in def_ids.iter().enumerate() {
-            let missing_in = inbound_starts[i].is_empty();
-            let missing_out = outbound_starts[i].is_empty();
-            if missing_in && missing_out {
-                // Check floor 0.0 on both sides to see if this definition has
-                // any edges at all; if completely isolated, fall back so
-                // `suggest_symbols_from_edges` produces identical hints.
-                let opp_out = if min_confidence == 0.0 {
-                    Vec::new()
-                } else {
-                    self.opposite_starts_from_store(generation, def_id, false, &paths)?
-                };
-                let opp_in = if min_confidence == 0.0 {
-                    Vec::new()
-                } else {
-                    self.opposite_starts_from_store(generation, def_id, true, &paths)?
-                };
-                if opp_out.is_empty() || opp_in.is_empty() {
-                    return Ok(None);
-                }
-                let syms: Vec<&str> = opp_out
-                    .iter()
-                    .chain(opp_in.iter())
-                    .map(|(s, _)| s.as_str())
-                    .collect();
-                extra_edges.extend(self.store.numbered_edges_for_symbols_in_generation(
-                    generation,
-                    &syms,
-                    SymbolEdgeSide::Either,
-                    0.0,
-                    None,
-                )?);
-            } else if missing_in && min_confidence > 0.0 {
-                let opp_out = self.opposite_starts_from_store(generation, def_id, false, &paths)?;
-                if opp_out.is_empty() {
-                    return Ok(None);
-                }
-                let syms: Vec<&str> = opp_out.iter().map(|(s, _)| s.as_str()).collect();
-                extra_edges.extend(self.store.numbered_edges_for_symbols_in_generation(
-                    generation,
-                    &syms,
-                    SymbolEdgeSide::Outbound,
-                    0.0,
-                    None,
-                )?);
-            } else if missing_out && min_confidence > 0.0 {
-                let opp_in = self.opposite_starts_from_store(generation, def_id, true, &paths)?;
-                if opp_in.is_empty() {
-                    return Ok(None);
-                }
-                let syms: Vec<&str> = opp_in.iter().map(|(s, _)| s.as_str()).collect();
-                extra_edges.extend(self.store.numbered_edges_for_symbols_in_generation(
-                    generation,
-                    &syms,
-                    SymbolEdgeSide::Inbound,
-                    0.0,
-                    None,
-                )?);
-            }
-        }
-
-        // Inbound BFS for `blast_walk_with_summary` (unfiltered, up to
-        // `max_depth.max(1)` + probe hop) also covers 1-hop `callers`.
-        let in_seeds: Vec<String> = inbound_starts
-            .iter()
-            .flat_map(|starts| starts.iter().map(|(s, _)| s.clone()))
-            .collect();
-        let Some(in_edges) = self.expand_frontier_from_store(
+    ) -> Self {
+        Self {
+            store,
             generation,
-            &in_seeds,
-            true,
-            min_confidence,
-            max_depth.max(1),
-            false,
-        )?
-        else {
-            return Ok(None);
-        };
-
-        // Outbound BFS for 1-hop `callees` + depth-1 probe hop.
-        let out_seeds: Vec<String> = outbound_starts
-            .iter()
-            .flat_map(|starts| starts.iter().map(|(s, _)| s.clone()))
-            .collect();
-        let Some(out_edges) = self.expand_frontier_from_store(
-            generation,
-            &out_seeds,
-            false,
-            min_confidence,
-            1,
-            false,
-        )?
-        else {
-            return Ok(None);
-        };
-
-        let merged = merge_edges([in_edges, out_edges, extra_edges]);
-        let index = GenerationEdges::from_stored_subgraph(generation, &merged, analysis)?;
-        Ok(Some(ColdExploreSubgraph {
-            index,
-            inbound_starts,
-            outbound_starts,
-        }))
+            analysis,
+            paths: RefCell::new(None),
+            cache: RefCell::new(FrontierCache::default()),
+        }
     }
 
-    /// Resolve traversal starts for `target` directly against SQLite using
-    /// exact `query_match` rules and bare-name ambiguity refusal.
-    fn resolve_starts_from_store(
+    fn ensure_paths(&self) -> anyhow::Result<()> {
+        if self.paths.borrow().is_none() {
+            let loaded = self.store.all_paths()?;
+            *self.paths.borrow_mut() = Some(loaded);
+        }
+        Ok(())
+    }
+
+    fn starts_inner(
         &self,
-        generation: u32,
         target: &str,
         reverse: bool,
         min_confidence: f32,
-        paths: &[(i64, String)],
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        let (starts, check_ambiguity) =
-            self.starts_from_store(generation, target, reverse, min_confidence, paths)?;
-        if check_ambiguity {
-            refuse_ambiguous(target, &starts)?;
-        }
-        Ok(starts)
-    }
-
-    /// The starts on the other side of a target that has none on the side asked
-    /// about, at any confidence. Empty when the name is ambiguous there: the
-    /// caller then reads the decoded edges, which word that refusal. A store
-    /// error or a cancelled query is returned, not taken for "none".
-    fn opposite_starts_from_store(
-        &self,
-        generation: u32,
-        target: &str,
-        reverse: bool,
-        paths: &[(i64, String)],
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        let (starts, check_ambiguity) =
-            self.starts_from_store(generation, target, reverse, 0.0, paths)?;
-        if check_ambiguity && refuse_ambiguous(target, &starts).is_err() {
-            return Ok(Vec::new());
-        }
-        Ok(starts)
-    }
-
-    /// Every start `target` names, and whether several must be refused.
-    fn starts_from_store(
-        &self,
-        generation: u32,
-        target: &str,
-        reverse: bool,
-        min_confidence: f32,
-        paths: &[(i64, String)],
+        cancel: &Cancel,
     ) -> anyhow::Result<(Vec<(String, String)>, bool)> {
-        self.cancel.check()?;
+        cancel.check()?;
+        self.ensure_paths()?;
+        let paths_guard = self.paths.borrow();
+        let paths = paths_guard.as_deref().unwrap_or(&[]);
+
         let side = if reverse {
             SymbolEdgeSide::Inbound
         } else {
@@ -339,8 +521,6 @@ impl<'a> StoreQueryEngine<'a> {
                 let trimmed = target.trim();
                 let mut matched_by_file_or_module = false;
 
-                // Collect all file IDs whose path matches any `::` prefix of
-                // `trimmed` by path or module path.
                 let mut prefixes: Vec<&str> = Vec::new();
                 let bytes = trimmed.as_bytes();
                 let mut i = 0;
@@ -369,7 +549,7 @@ impl<'a> StoreQueryEngine<'a> {
 
                 if !file_ids.is_empty() {
                     let edges = self.store.edges_for_file_ids_in_generation(
-                        generation,
+                        self.generation,
                         &file_ids,
                         side,
                         min_confidence,
@@ -403,7 +583,7 @@ impl<'a> StoreQueryEngine<'a> {
                     if !sym_matches.is_empty() {
                         let sym_ids: Vec<i64> = sym_matches.iter().map(|(id, _)| *id).collect();
                         let extra = self.store.edges_for_symbol_ids_in_generation(
-                            generation,
+                            self.generation,
                             &sym_ids,
                             side,
                             min_confidence,
@@ -439,7 +619,7 @@ impl<'a> StoreQueryEngine<'a> {
                     .collect();
                 if !file_ids.is_empty() {
                     matched_edges = self.store.edges_for_file_ids_in_generation(
-                        generation,
+                        self.generation,
                         &file_ids,
                         side,
                         min_confidence,
@@ -451,7 +631,7 @@ impl<'a> StoreQueryEngine<'a> {
                     })?;
                     let sym_ids: Vec<i64> = sym_matches.iter().map(|(id, _)| *id).collect();
                     matched_edges = self.store.edges_for_symbol_ids_in_generation(
-                        generation,
+                        self.generation,
                         &sym_ids,
                         side,
                         min_confidence,
@@ -466,7 +646,7 @@ impl<'a> StoreQueryEngine<'a> {
                     .symbol_texts_matching(|cand| crate::query_match::symbol_matches(cand, name))?;
                 let sym_ids: Vec<i64> = sym_matches.iter().map(|(id, _)| *id).collect();
                 matched_edges = self.store.edges_for_symbol_ids_in_generation(
-                    generation,
+                    self.generation,
                     &sym_ids,
                     side,
                     min_confidence,
@@ -478,7 +658,7 @@ impl<'a> StoreQueryEngine<'a> {
                     })?;
                     let comp_ids: Vec<i64> = comp_matches.iter().map(|(id, _)| *id).collect();
                     matched_edges = self.store.edges_for_symbol_ids_in_generation(
-                        generation,
+                        self.generation,
                         &comp_ids,
                         side,
                         min_confidence,
@@ -505,104 +685,542 @@ impl<'a> StoreQueryEngine<'a> {
             symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_));
         Ok((starts, check_ambiguity))
     }
+}
 
-    /// Expand a bounded BFS frontier from `seed_symbols` for `0..=max_depth`
-    /// hops (the final iteration fetches incident edges of depth-`max_depth`
-    /// nodes so `depth_capped` probes see exact neighbors).
-    ///
-    /// Returns `Ok(None)` if the discovered node set reaches
-    /// `TRAVERSAL_MAX_NODES`, signalling the caller to fall back to
-    /// `GenerationEdges` so node-cap truncation order stays 100% identical.
-    fn expand_frontier_from_store(
+impl EdgeView for IndexedEdgeView<'_> {
+    #[inline]
+    fn generation(&self) -> Option<u32> {
+        Some(self.generation)
+    }
+
+    #[inline]
+    fn analysis(&self) -> Option<&AnalysisDisclosure> {
+        self.analysis.as_ref()
+    }
+
+    #[inline]
+    fn is_lazy(&self) -> bool {
+        true
+    }
+
+    fn resolve_starts(
         &self,
-        generation: u32,
-        seed_symbols: &[String],
+        target: &str,
         reverse: bool,
         min_confidence: f32,
-        max_depth: usize,
-        apply_reverse_traversal_filter: bool,
-    ) -> anyhow::Result<Option<Vec<(i64, StoredEdge)>>> {
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let (starts, check_ambiguity) =
+            self.starts_inner(target, reverse, min_confidence, cancel)?;
+        if check_ambiguity {
+            refuse_ambiguous(target, &starts)?;
+        }
+        Ok(starts)
+    }
+
+    fn resolve_starts_batch(
+        &self,
+        targets: &[&str],
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<Vec<(String, String)>>> {
+        let mut out = Vec::with_capacity(targets.len());
+        for &target in targets {
+            cancel.check()?;
+            out.push(self.resolve_starts(target, reverse, min_confidence, cancel)?);
+        }
+        Ok(out)
+    }
+
+    fn refuse_ambiguous_endpoint(
+        &self,
+        target: &str,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<()> {
+        let (mut starts, check_out) = self.starts_inner(target, false, min_confidence, cancel)?;
+        let (in_starts, check_in) = self.starts_inner(target, true, min_confidence, cancel)?;
+        if check_out || check_in {
+            starts.extend(in_starts);
+            refuse_ambiguous(target, &starts)?;
+        }
+        Ok(())
+    }
+
+    fn has_component_stem_collision(&self, target: &str) -> anyhow::Result<bool> {
+        let crate::query_match::StartQuery::Symbol(name) = crate::query_match::classify(target)
+        else {
+            return Ok(false);
+        };
+        self.ensure_paths()?;
+        let paths_guard = self.paths.borrow();
+        let paths = paths_guard.as_deref().unwrap_or(&[]);
+        Ok(paths.iter().any(|(_, p)| {
+            crate::query_match::component_stem(p)
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+        }))
+    }
+
+    fn prefetch_frontier(
+        &self,
+        symbols: &[&str],
+        side: SymbolEdgeSide,
+        min_confidence: f32,
+        edge_kind_filter: Option<&'static str>,
+        cancel: &Cancel,
+    ) -> anyhow::Result<()> {
+        if symbols.is_empty() {
+            return Ok(());
+        }
+        cancel.check()?;
+        let min_millis = confidence_millis(min_confidence);
+        let need_out = matches!(side, SymbolEdgeSide::Outbound | SymbolEdgeSide::Either);
+        let need_in = matches!(side, SymbolEdgeSide::Inbound | SymbolEdgeSide::Either);
+
+        let mut missing: Vec<&str> = Vec::new();
+        let mut missing_set: HashSet<&str> = HashSet::new();
+        {
+            let cache = self.cache.borrow();
+            for &sym in symbols {
+                if !missing_set.contains(sym) {
+                    let out_ok =
+                        !need_out || cache.is_covered(sym, false, edge_kind_filter, min_millis);
+                    let in_ok =
+                        !need_in || cache.is_covered(sym, true, edge_kind_filter, min_millis);
+                    if !out_ok || !in_ok {
+                        missing.push(sym);
+                        missing_set.insert(sym);
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let batch = self.store.numbered_edges_for_symbols_in_generation(
+            self.generation,
+            &missing,
+            side,
+            min_confidence,
+            edge_kind_filter,
+        )?;
+
+        let mut cache = self.cache.borrow_mut();
+        let mut out_buckets: HashMap<&str, Vec<usize>> = if need_out {
+            missing.iter().map(|&s| (s, Vec::new())).collect()
+        } else {
+            HashMap::new()
+        };
+        let mut in_buckets: HashMap<&str, Vec<usize>> = if need_in {
+            missing.iter().map(|&s| (s, Vec::new())).collect()
+        } else {
+            HashMap::new()
+        };
+        let mut seen_out: HashSet<(String, i64)> = HashSet::new();
+        let mut seen_in: HashSet<(String, i64)> = HashSet::new();
+
+        for (edge_id, edge) in batch {
+            let src = edge.source_symbol.clone();
+            let dst = edge.target_symbol.clone();
+            let idx = cache.intern_edge(edge_id, edge)?;
+            if need_out {
+                if let Some(bucket) = out_buckets.get_mut(src.as_str()) {
+                    if seen_out.insert((src, edge_id)) {
+                        bucket.push(idx);
+                    }
+                }
+            }
+            if need_in {
+                if let Some(bucket) = in_buckets.get_mut(dst.as_str()) {
+                    if seen_in.insert((dst, edge_id)) {
+                        bucket.push(idx);
+                    }
+                }
+            }
+        }
+
+        if need_out {
+            for (sym, indices) in out_buckets {
+                cache.entries.insert(
+                    CacheKey {
+                        symbol: sym.to_string(),
+                        reverse: false,
+                        kind_filter: edge_kind_filter,
+                    },
+                    CachedAdjacency {
+                        fetched_min_millis: min_millis,
+                        indices,
+                    },
+                );
+            }
+        }
+        if need_in {
+            for (sym, indices) in in_buckets {
+                cache.entries.insert(
+                    CacheKey {
+                        symbol: sym.to_string(),
+                        reverse: true,
+                        kind_filter: edge_kind_filter,
+                    },
+                    CachedAdjacency {
+                        fetched_min_millis: min_millis,
+                        indices,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn for_each_edge<F>(
+        &self,
+        symbol: &str,
+        reverse: bool,
+        min_confidence: f32,
+        edge_kind_filter: Option<&'static str>,
+        cancel: &Cancel,
+        mut f: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(EdgeRef<'_>) -> anyhow::Result<ControlFlow<()>>,
+    {
+        let min_millis = confidence_millis(min_confidence);
+        let covered = self
+            .cache
+            .borrow()
+            .is_covered(symbol, reverse, edge_kind_filter, min_millis);
+        if !covered {
+            let side = if reverse {
+                SymbolEdgeSide::Inbound
+            } else {
+                SymbolEdgeSide::Outbound
+            };
+            self.prefetch_frontier(&[symbol], side, min_confidence, edge_kind_filter, cancel)?;
+        }
+        let cache = self.cache.borrow();
+        let Some(indices) = cache.get_indices(symbol, reverse, edge_kind_filter, min_millis) else {
+            return Ok(());
+        };
+        for &idx in indices {
+            let entry = &cache.arena[idx];
+            if confidence_millis(entry.edge.confidence) < min_millis {
+                continue;
+            }
+            if let Some(kind_filter) = edge_kind_filter {
+                if entry.edge.edge_kind != kind_filter {
+                    continue;
+                }
+            }
+            let edge_ref = EdgeRef {
+                edge_id: entry.edge_id,
+                source_symbol: &entry.edge.source_symbol,
+                target_symbol: &entry.edge.target_symbol,
+                source_file: &entry.edge.source_file,
+                target_file: &entry.edge.target_file,
+                kind: entry.kind,
+                kind_label: &entry.edge.edge_kind,
+                confidence: entry.edge.confidence,
+                resolution: entry.edge.resolution.as_deref(),
+            };
+            if let ControlFlow::Break(()) = f(edge_ref)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn traverse_bfs(
+        &self,
+        start_nodes: &[String],
+        reverse: bool,
+        min_confidence: f32,
+        limits: TraversalLimits,
+        cancel: &Cancel,
+    ) -> anyhow::Result<TraversalResult> {
         let side = if reverse {
             SymbolEdgeSide::Inbound
         } else {
             SymbolEdgeSide::Outbound
         };
-        let mut visited: BTreeSet<String> = seed_symbols.iter().cloned().collect();
-        if visited.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        if visited.len() >= TRAVERSAL_MAX_NODES {
-            return Ok(None);
+        let min_millis = confidence_millis(min_confidence);
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut node_depths: BTreeMap<String, usize> = BTreeMap::new();
+        let mut enqueued: BTreeSet<String> = BTreeSet::new();
+        let mut current_level: Vec<String> = Vec::new();
+        let mut traversed_edges: Vec<EdgeIdentity> = Vec::new();
+        let mut max_depth_reached = 0usize;
+        let mut stop = TraversalStop::default();
+
+        for start in start_nodes {
+            if enqueued.contains(start.as_str()) {
+                continue;
+            }
+            if enqueued.len() >= limits.max_nodes {
+                stop.starts_dropped += 1;
+                continue;
+            }
+            enqueued.insert(start.clone());
+            current_level.push(start.clone());
         }
 
-        let mut frontier: Vec<String> = visited.iter().cloned().collect();
-        let mut collected: Vec<(i64, StoredEdge)> = Vec::new();
+        let mut sorted_neighbors: Vec<usize> = Vec::new();
 
-        for depth in 0..=max_depth {
-            self.cancel.check()?;
-            if frontier.is_empty() {
+        for depth in 0..=limits.max_depth {
+            if current_level.is_empty() {
                 break;
             }
-            let frontier_refs: Vec<&str> = frontier.iter().map(String::as_str).collect();
-            let batch = self.store.numbered_edges_for_symbols_in_generation(
-                generation,
-                &frontier_refs,
-                side,
-                min_confidence,
-                None,
-            )?;
+            cancel.check()?;
+            let level_refs: Vec<&str> = current_level.iter().map(String::as_str).collect();
+            self.prefetch_frontier(&level_refs, side, min_confidence, None, cancel)?;
 
-            let mut next_frontier: BTreeSet<String> = BTreeSet::new();
-            for (_, edge) in &batch {
-                let follow = if depth < max_depth {
-                    if apply_reverse_traversal_filter && reverse {
-                        !reverse_walk_skips(
-                            &edge.target_symbol,
-                            devmap_store::edge_kind_from_stored(&edge.edge_kind)?,
-                        )
-                    } else {
-                        true
+            let mut next_level: Vec<String> = Vec::new();
+            let cache = self.cache.borrow();
+
+            for curr in &current_level {
+                if !visited.insert(curr.clone()) {
+                    continue;
+                }
+                node_depths.insert(curr.clone(), depth);
+                max_depth_reached = max_depth_reached.max(depth);
+
+                let indices = cache
+                    .get_indices(curr, reverse, None, min_millis)
+                    .unwrap_or(&[]);
+                let admits = |idx: usize| -> bool {
+                    let entry = &cache.arena[idx];
+                    if confidence_millis(entry.edge.confidence) < min_millis {
+                        return false;
                     }
-                } else {
-                    false
+                    !reverse || !reverse_walk_skips(curr, entry.kind)
                 };
-                if follow {
-                    let next = if reverse {
-                        &edge.source_symbol
-                    } else {
-                        &edge.target_symbol
+                let has_admitted = indices.iter().any(|&idx| admits(idx));
+                if depth >= limits.max_depth {
+                    if has_admitted {
+                        stop.depth_capped = true;
+                    }
+                    continue;
+                }
+                if !has_admitted {
+                    continue;
+                }
+
+                sorted_neighbors.clear();
+                sorted_neighbors.extend(indices.iter().copied().filter(|&idx| admits(idx)));
+                sorted_neighbors.sort_by(|&a, &b| {
+                    let left = &cache.arena[a];
+                    let right = &cache.arena[b];
+                    let priority = |kind: EdgeKind| match kind {
+                        EdgeKind::Contains | EdgeKind::Defines => 0,
+                        EdgeKind::Calls => 1,
+                        _ => 2,
                     };
-                    if !visited.contains(next) {
-                        next_frontier.insert(next.clone());
-                        if visited.len() + next_frontier.len() >= TRAVERSAL_MAX_NODES {
-                            return Ok(None);
-                        }
+                    priority(left.kind)
+                        .cmp(&priority(right.kind))
+                        .then_with(|| left.edge.source_symbol.cmp(&right.edge.source_symbol))
+                        .then_with(|| left.edge.target_symbol.cmp(&right.edge.target_symbol))
+                        .then_with(|| left.edge.source_file.cmp(&right.edge.source_file))
+                        .then_with(|| left.edge.target_file.cmp(&right.edge.target_file))
+                });
+
+                for &idx in &sorted_neighbors {
+                    let entry = &cache.arena[idx];
+                    let next_node = if reverse {
+                        entry.edge.source_symbol.as_str()
+                    } else {
+                        entry.edge.target_symbol.as_str()
+                    };
+
+                    if !enqueued.contains(next_node) && enqueued.len() >= limits.max_nodes {
+                        stop.node_capped = true;
+                        continue;
+                    }
+
+                    if traversed_edges.len() < limits.max_nodes.saturating_sub(1) {
+                        traversed_edges.push(EdgeIdentity {
+                            source: entry.edge.source_symbol.clone(),
+                            target: entry.edge.target_symbol.clone(),
+                            edge_kind: entry.edge.edge_kind.clone(),
+                            line: 0,
+                            col: 0,
+                        });
+                    } else {
+                        stop.edges_unrecorded += 1;
+                    }
+
+                    if enqueued.insert(next_node.to_string()) {
+                        next_level.push(next_node.to_string());
                     }
                 }
             }
-            // A node is in one frontier, and every edge read for it ends there,
-            // so no two hops read the same edge.
-            collected.extend(batch);
-            if depth < max_depth {
-                visited.extend(next_frontier.iter().cloned());
-                frontier = next_frontier.into_iter().collect();
-            } else {
-                frontier.clear();
-            }
+
+            current_level = next_level;
         }
 
-        Ok(Some(collected))
+        Ok(TraversalResult {
+            stop,
+            visited_nodes: visited,
+            node_depths,
+            traversed_edges,
+            max_depth_reached,
+        })
+    }
+
+    fn materialize_traversed_edges(
+        &self,
+        traversal: &TraversalResult,
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<ResolvedEdge>> {
+        let min_millis = confidence_millis(min_confidence);
+        let traversed: BTreeSet<(&str, &str, &str)> = traversal
+            .traversed_edges
+            .iter()
+            .map(|edge| {
+                (
+                    edge.source.as_str(),
+                    edge.target.as_str(),
+                    edge.edge_kind.as_str(),
+                )
+            })
+            .collect();
+        // Every edge in `traversed` was already fetched under `target` (when
+        // `reverse == true`) or `source` (when `reverse == false`), so reading
+        // from the memoized frontier cache issues zero additional SQL queries.
+        let keys: BTreeSet<&str> = traversed
+            .iter()
+            .map(|(source, target, _)| if reverse { *target } else { *source })
+            .collect();
+
+        let cache = self.cache.borrow();
+        let mut seen_edge_ids: HashSet<i64> = HashSet::new();
+        let mut matched: Vec<StoredEdge> = Vec::new();
+        for (checked, &key) in keys.iter().enumerate() {
+            cancel.check_every(checked)?;
+            let Some(indices) = cache.get_indices(key, reverse, None, min_millis) else {
+                continue;
+            };
+            for &idx in indices {
+                let entry = &cache.arena[idx];
+                if confidence_millis(entry.edge.confidence) < min_millis
+                    || entry.edge.confidence < min_confidence
+                {
+                    continue;
+                }
+                if traversed.contains(&(
+                    entry.edge.source_symbol.as_str(),
+                    entry.edge.target_symbol.as_str(),
+                    entry.edge.edge_kind.as_str(),
+                )) && seen_edge_ids.insert(entry.edge_id)
+                {
+                    matched.push(entry.edge.clone());
+                }
+            }
+        }
+        matched.sort_by(StoredEdge::read_order);
+        let mut edges = Vec::with_capacity(matched.len());
+        for (checked, edge) in matched.into_iter().enumerate() {
+            cancel.check_every(checked)?;
+            edges.push(stored_edge_to_resolved(edge)?);
+        }
+        Ok(edges)
+    }
+
+    fn hydrate_reference_edges(
+        &self,
+        target: &str,
+        reverse: bool,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Vec<StoredEdge>> {
+        cancel.check()?;
+        let side = if reverse {
+            SymbolEdgeSide::Inbound
+        } else {
+            SymbolEdgeSide::Outbound
+        };
+        let min_millis = confidence_millis(min_confidence);
+        // Check whether `target` has any edge on `side` at floor 0.0 (matching
+        // `GenerationEdges::into_target_symbol(target)` / `from_source_symbol(target)`).
+        let exact = self.store.edges_for_symbols_in_generation(
+            self.generation,
+            &[target],
+            side,
+            0.0,
+            None,
+        )?;
+        if !exact.is_empty() {
+            let mut edges = Vec::new();
+            for edge in exact {
+                cancel.check_every(edges.len())?;
+                if edge.edge_kind == "References"
+                    && confidence_millis(edge.confidence) >= min_millis
+                {
+                    edges.push(edge);
+                }
+            }
+            return Ok(edges);
+        }
+
+        let sym_matches = self
+            .store
+            .symbol_texts_matching(|sym| crate::access::symbol_matches_target(sym, target))?;
+        if sym_matches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sym_ids: Vec<i64> = sym_matches.iter().map(|(id, _)| *id).collect();
+        let edges = self.store.edges_for_symbol_ids_in_generation(
+            self.generation,
+            &sym_ids,
+            side,
+            min_confidence,
+            Some("References"),
+        )?;
+        Ok(edges)
+    }
+
+    fn validate_missing_seed_names(
+        &self,
+        seed_names: &[&str],
+        cancel: &Cancel,
+    ) -> anyhow::Result<()> {
+        if seed_names.is_empty() {
+            return Ok(());
+        }
+        cancel.check()?;
+        let resolved: HashSet<String> = self
+            .store
+            .symbol_ids_for_texts(seed_names)?
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        let unnamed_files: Vec<&str> = seed_names
+            .iter()
+            .filter(|seed| !resolved.contains(**seed))
+            .flat_map(|seed| Store::files_a_name_can_be_in(seed))
+            .collect();
+        if !unnamed_files.is_empty() {
+            let file_ids = self.store.file_ids_for_paths(&unnamed_files)?;
+            self.store.edges_for_file_ids_in_generation(
+                self.generation,
+                &file_ids,
+                SymbolEdgeSide::Either,
+                0.0,
+            )?;
+        }
+        Ok(())
     }
 }
 
-/// One edge read by two of the walks is one edge; two edges that agree in every
-/// column are two, as they are in the decoded snapshot.
-fn merge_edges(parts: [Vec<(i64, StoredEdge)>; 3]) -> Vec<StoredEdge> {
-    let mut seen: HashSet<i64> = HashSet::new();
-    parts
-        .into_iter()
-        .flatten()
-        .filter(|(edge_id, _)| seen.insert(*edge_id))
-        .map(|(_, edge)| edge)
-        .collect()
+impl<'a> StoreQueryEngine<'a> {
+    /// Check whether a cold query on this engine can use indexed SQLite
+    /// `edge_facts` lookups without decoding `generation_edge_snapshots`.
+    pub(super) fn cold_edge_readiness(&self) -> anyhow::Result<ColdEdgeReadiness> {
+        if self.stacked.is_some_and(|s| s.has_delta_changes()) {
+            return Ok(ColdEdgeReadiness::Fallback);
+        }
+        Ok(self.store.cold_edge_readiness()?)
+    }
 }
