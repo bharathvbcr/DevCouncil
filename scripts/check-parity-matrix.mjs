@@ -14,7 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadRunManifest, replaceGeneratedBlock } from "./gen-benchmark-docs.mjs";
+import { hasVerifiedOracle, loadRunManifest, replaceGeneratedBlock } from "./gen-benchmark-docs.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -400,7 +400,19 @@ function loadManifestReadOnly(absPath, cache) {
             };
           }
         }
-        result = { manifest: { schema_version: 1, format: "accuracy_harness", run_date: runDate, tools } };
+        result = {
+          manifest: {
+            schema_version: 1,
+            format: "accuracy_harness",
+            run_id: raw.run_id,
+            run_date: runDate,
+            tools,
+            provenance: raw.provenance,
+            blast_radius: raw.blast_radius,
+            notes: raw.notes,
+            withdrawn: raw.withdrawn,
+          },
+        };
       }
     } else if (raw && raw.schema_version === 1) {
       if (typeof raw.run_date !== "string" || !isValidIsoDate(raw.run_date)) {
@@ -447,11 +459,15 @@ function loadManifestReadOnly(absPath, cache) {
           manifest: {
             schema_version: 1,
             format: "scip_accuracy",
+            mode: raw.mode,
+            run_id: raw.run_id,
             run_date: runDate,
             tools,
             cells: raw.cells,
             repositories: raw.repositories,
             oracles: raw.oracles,
+            notes: raw.notes,
+            withdrawn: raw.withdrawn,
           },
         };
       }
@@ -506,6 +522,135 @@ const DIMENSION_METRICS = {
   query_latency: (m) => ["query_search", "callers", "mcp_search"].includes(m.stage) || (typeof m.symbol === "string" && typeof m.median === "number"),
 };
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const REL_SUMMARY_REF_RE = /(?:\.\.?\/)?[A-Za-z0-9._/-]+\/summary\.json/g;
+
+/**
+ * Checks whether a single blast_radius arm entry records measured recall over at least one case.
+ * @param {unknown} entry
+ * @returns {boolean}
+ */
+function isMeasuredBlastRadiusEntry(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  const e = /** @type {Record<string, any>} */ (entry);
+  if (typeof e.cases !== "number" || e.cases <= 0) return false;
+  if (typeof e.micro_recall !== "number" && typeof e.macro_recall !== "number") return false;
+  if (typeof e.unavailable_count === "number" && e.unavailable_count >= e.cases) return false;
+  return true;
+}
+
+/**
+ * Returns candidate blast_radius arm keys for a manifest tool key.
+ * @param {string} toolKey
+ * @returns {string[]}
+ */
+function blastRadiusArmKeys(toolKey) {
+  const norm = toolKey.replace(/-/g, "_");
+  if (toolKey === "devmap") {
+    return ["devmap_impact", "devmap_impact_all", "devmap_blast", "devmap_blast_at"];
+  }
+  const keys = [`peer_${norm}`, norm, toolKey];
+  if (toolKey === "cbm") {
+    keys.push("peer_codebase_memory_mcp");
+  }
+  return [...new Set(keys)];
+}
+
+/**
+ * Checks whether a blast_radius container (`overall` or a `by_repo[repo]` map) has measured
+ * results for the given tool key.
+ * @param {unknown} container
+ * @param {string} toolKey
+ * @returns {boolean}
+ */
+function hasMeasuredBlastRadius(container, toolKey) {
+  if (!container || typeof container !== "object" || Array.isArray(container)) return false;
+  const map = /** @type {Record<string, unknown>} */ (container);
+  for (const key of blastRadiusArmKeys(toolKey)) {
+    if (isMeasuredBlastRadiusEntry(map[key])) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether an oracle entry list for a repository has valid 64-hex SHA-256 indexer digests.
+ * @param {unknown} indexers
+ * @returns {boolean}
+ */
+function hasVerifiedOracleIndexers(indexers) {
+  return (
+    Array.isArray(indexers) &&
+    indexers.length > 0 &&
+    indexers.every((i) => SHA256_HEX_RE.test(i?.sha256 ?? ""))
+  );
+}
+
+/**
+ * Returns a descriptive reason if a manifest represents or delegates to a withdrawn run,
+ * or null if the run is not withdrawn.
+ *
+ * @param {Record<string, any>} manifest
+ * @param {string | null | undefined} manifestPath
+ * @param {Map<string, { manifest?: Record<string, any>, error?: string }>} [manifestCache]
+ * @param {Set<string>} [visited]
+ * @returns {string | null}
+ */
+function findWithdrawnReason(manifest, manifestPath, manifestCache, visited = new Set()) {
+  if (manifestPath) {
+    const resolvedSelf = path.resolve(manifestPath);
+    if (visited.has(resolvedSelf)) return null;
+    visited.add(resolvedSelf);
+  }
+
+  if (manifest.withdrawn) {
+    return typeof manifest.withdrawn === "string" && manifest.withdrawn.trim().length > 0
+      ? `is a withdrawn run (${manifest.withdrawn.trim()})`
+      : "is a withdrawn run";
+  }
+
+  if (manifest.format === "scip_accuracy" || manifest.mode === "accuracy") {
+    if (!hasVerifiedOracle(manifest)) {
+      const repos = Array.isArray(manifest.repositories) ? manifest.repositories : [];
+      const badRepo = repos.find((repo) => !hasVerifiedOracleIndexers(manifest.oracles?.[repo]));
+      return badRepo
+        ? `is a withdrawn SCIP-accuracy run: records no verified indexer digest for the ${badRepo} oracle`
+        : "is a withdrawn SCIP-accuracy run: records no verified oracle indexer digests";
+    }
+  }
+
+  const notes = Array.isArray(manifest.notes) ? manifest.notes.filter((n) => typeof n === "string") : [];
+  if (notes.some((n) => /\bwithdrawn\b/i.test(n))) {
+    return "is marked as a withdrawn run in manifest notes";
+  }
+
+  if (manifestPath) {
+    const textSources = [
+      ...notes,
+      ...(Array.isArray(manifest.raw_paths) ? manifest.raw_paths.filter((p) => typeof p === "string") : []),
+    ];
+    const cache = manifestCache ?? new Map();
+    const manifestDir = path.dirname(manifestPath);
+    for (const text of textSources) {
+      for (const match of text.matchAll(REL_SUMMARY_REF_RE)) {
+        const relRef = match[0];
+        const refAbs = path.resolve(manifestDir, relRef);
+        if (refAbs === path.resolve(manifestPath) || !fs.existsSync(refAbs)) {
+          continue;
+        }
+        const loadedRef = loadManifestReadOnly(refAbs, cache);
+        if (loadedRef.manifest) {
+          const delegatedReason = findWithdrawnReason(loadedRef.manifest, refAbs, cache, visited);
+          if (delegatedReason) {
+            return `delegates to withdrawn run ${relRef} (${delegatedReason})`;
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Explains why a run does not back a cell, or returns null when it does.
  * Naming a tool in a manifest is not a result: a run lists the tools it failed to measure too.
@@ -513,9 +658,16 @@ const DIMENSION_METRICS = {
  * @param {Record<string, any>} manifest
  * @param {string} toolKey key of the tool in manifest.tools
  * @param {string} dimensionId
+ * @param {string | null} [manifestPath]
+ * @param {Map<string, { manifest?: Record<string, any>, error?: string }>} [manifestCache]
  * @returns {string | null}
  */
-function missingEvidence(manifest, toolKey, dimensionId) {
+function missingEvidence(manifest, toolKey, dimensionId, manifestPath = null, manifestCache = undefined) {
+  const withdrawn = findWithdrawnReason(manifest, manifestPath, manifestCache);
+  if (withdrawn) {
+    return withdrawn;
+  }
+
   if (dimensionId === "symbol_reference_accuracy") {
     if (manifest.format !== "scip_accuracy") return "is not an accuracy run";
     const measured = Object.entries(manifest.cells).filter(
@@ -523,13 +675,99 @@ function missingEvidence(manifest, toolKey, dimensionId) {
     );
     if (measured.length === 0) return "has no measured accuracy for this tool";
     for (const repo of new Set(measured.map(([key]) => key.split("/")[0]))) {
-      const indexers = manifest.oracles?.[repo] ?? [];
-      if (indexers.length === 0 || !indexers.every((i) => /^[0-9a-f]{64}$/.test(i?.sha256 ?? ""))) {
+      if (!hasVerifiedOracleIndexers(manifest.oracles?.[repo])) {
         return `records no indexer digest for the ${repo} oracle`;
       }
     }
     return null;
   }
+
+  if (dimensionId === "impact_affected_test_recall") {
+    const blast = manifest.blast_radius;
+    if (!blast || typeof blast !== "object" || Array.isArray(blast)) {
+      return "has no blast_radius results";
+    }
+    if (hasMeasuredBlastRadius(blast.overall, toolKey)) {
+      return null;
+    }
+    if (blast.by_repo && typeof blast.by_repo === "object" && !Array.isArray(blast.by_repo)) {
+      for (const repoResults of Object.values(blast.by_repo)) {
+        if (hasMeasuredBlastRadius(repoResults, toolKey)) {
+          return null;
+        }
+      }
+    }
+    return "has no measured blast_radius result for this tool";
+  }
+
+  if (dimensionId === "languages_covered") {
+    const provenanceRepos = Array.isArray(manifest.provenance?.repositories)
+      ? manifest.provenance.repositories
+      : null;
+    if (provenanceRepos) {
+      const blast = manifest.blast_radius;
+      const byRepo =
+        blast?.by_repo && typeof blast.by_repo === "object" && !Array.isArray(blast.by_repo)
+          ? blast.by_repo
+          : null;
+      const measuredLanguages = new Set();
+      if (byRepo) {
+        for (const repo of provenanceRepos) {
+          if (
+            repo &&
+            typeof repo.name === "string" &&
+            typeof repo.language === "string" &&
+            repo.language.trim().length > 0 &&
+            hasMeasuredBlastRadius(byRepo[repo.name], toolKey)
+          ) {
+            measuredLanguages.add(repo.language.trim().toLowerCase());
+          }
+        }
+      } else if (hasMeasuredBlastRadius(blast?.overall, toolKey)) {
+        for (const repo of provenanceRepos) {
+          if (repo && typeof repo.language === "string" && repo.language.trim().length > 0) {
+            measuredLanguages.add(repo.language.trim().toLowerCase());
+          }
+        }
+      }
+      if (measuredLanguages.size === 0) {
+        return "has no measured multi-language results for this tool";
+      }
+      if (measuredLanguages.size < 2) {
+        return `records measured results for only ${measuredLanguages.size} language for this tool (requires multiple languages)`;
+      }
+      return null;
+    }
+
+    if (manifest.format === "scip_accuracy") {
+      const measured = Object.entries(manifest.cells ?? {}).filter(
+        ([key, cell]) => key.split("/")[1] === toolKey && typeof cell?.f1 === "number"
+      );
+      if (measured.length === 0) {
+        return "has no measured multi-language accuracy results for this tool";
+      }
+      const measuredRepos = new Set(measured.map(([key]) => key.split("/")[0]));
+      const oracleIndexers = new Set();
+      for (const repo of measuredRepos) {
+        const indexers = manifest.oracles?.[repo];
+        if (!hasVerifiedOracleIndexers(indexers)) {
+          return `records no indexer digest for the ${repo} oracle`;
+        }
+        for (const indexer of indexers) {
+          if (typeof indexer?.name === "string" && indexer.name.trim().length > 0) {
+            oracleIndexers.add(indexer.name.trim().toLowerCase());
+          }
+        }
+      }
+      if (measuredRepos.size < 2 || oracleIndexers.size < 2) {
+        return "records measured SCIP-verified results for fewer than 2 languages for this tool";
+      }
+      return null;
+    }
+
+    return "does not record multi-language coverage evidence (expected accuracy-harness provenance.repositories or SHA-256 verified SCIP-accuracy oracles)";
+  }
+
   const backs = DIMENSION_METRICS[dimensionId];
   if (!backs) return null;
   const rows = [...(manifest.metrics ?? []), ...(manifest.queries ?? [])];
@@ -810,7 +1048,7 @@ export function validateParityMatrix(data, options = {}) {
                 );
               }
               const toolKey = Object.keys(manifest.tools).find((key) => manifest.tools[key] === toolInfo);
-              const gap = toolKey === undefined ? null : missingEvidence(manifest, toolKey, dimId);
+              const gap = toolKey === undefined ? null : missingEvidence(manifest, toolKey, dimId, absPath, manifestCache);
               if (gap) {
                 errors.push(`${prefix}: ${c.manifest_ref} ${gap}`);
               }

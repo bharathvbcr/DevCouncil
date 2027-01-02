@@ -436,7 +436,8 @@ test("renderer outputs grouped peer tables and detects drift in both devmap.md a
     assert.ok(md.includes("`accuracy_harness`"));
     assert.ok(md.includes("`competition_bench`"));
     assert.ok(md.includes("## Verified Citations"));
-    assert.ok(md.includes("../../benchmarks/results/competition/20261221-sixtool/REPORT.md"));
+    assert.ok(md.includes("../../benchmarks/results/accuracy/20261225-peer-impact/REPORT.md"));
+    assert.ok(!md.includes("20261221-sixtool"));
 
     const comp = fs.readFileSync(tmpComp, "utf8");
     assert.ok(comp.includes("untouched benchmark summary"), "unrelated gen-benchmark-docs block must be preserved");
@@ -820,4 +821,253 @@ test("non-applicable peer cells are classified as not_applicable and only runnab
   assert.equal(summary.byPath.accuracy_harness, 2);
   assert.equal(summary.byPath.not_applicable, 9);
   assert.equal(summary.byPath.competition_bench ?? 0, 0);
+});
+
+test("checked-in devmap.json cites zero withdrawn 20261221-sixtool runs and validates 2026-12-25 languages_covered cells", () => {
+  const raw = fs.readFileSync(DATA_PATH, "utf8");
+  assert.ok(!raw.includes("20261221-sixtool"), "devmap.json must not reference 20261221-sixtool");
+
+  const expectedVersions = {
+    devmap: "0.2.5",
+    codegraph: "1.6.7",
+    "codebase-memory-mcp": "0.13.0",
+    graphify: "0.9.133",
+    gitnexus: "1.6.12",
+  };
+  for (const [toolId, version] of Object.entries(expectedVersions)) {
+    const cell = checkedInData.cells.find(
+      (c) => c.tool_id === toolId && c.dimension_id === "languages_covered"
+    );
+    assert.ok(cell, `expected languages_covered cell for ${toolId}`);
+    assert.equal(cell.status, "verified");
+    assert.equal(cell.source_type, "reproduced_run");
+    assert.equal(cell.verified_date, "2026-12-25");
+    assert.equal(cell.pinned_version, version);
+    assert.equal(cell.source_ref, "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md");
+    assert.equal(cell.manifest_ref, "benchmarks/results/accuracy/20261225-peer-impact/summary.json");
+  }
+
+  // Verified 2026-12-25 SCIP-accuracy run (4 SHA-256 verified languages) is also accepted for languages_covered
+  const scipBacked = cloneCheckedIn();
+  const devmapLang = scipBacked.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "languages_covered"
+  );
+  Object.assign(devmapLang, {
+    verified_date: "2026-12-25",
+    source_ref: "benchmarks/results/competition/20261225-peer-accuracy/REPORT.md",
+    manifest_ref: "benchmarks/results/competition/20261225-peer-accuracy/summary.json",
+  });
+  assert.deepEqual(validateParityMatrix(scipBacked, { repoRoot: REPO_ROOT }), []);
+});
+
+test("validation rejects languages_covered cells citing 20261221-sixtool, 20261221-sixtool-accuracy, or single-language runs", () => {
+  // 1. 20261221-sixtool delegates to withdrawn 20261221-sixtool-accuracy
+  const sixtoolData = cloneCheckedIn();
+  const sixtoolCell = sixtoolData.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "languages_covered"
+  );
+  Object.assign(sixtoolCell, {
+    pinned_version: "0.2.5",
+    verified_date: "2026-12-21",
+    source_type: "reproduced_run",
+    source_ref: "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+    manifest_ref: "benchmarks/results/competition/20261221-sixtool/summary.json",
+  });
+  const sixtoolErrs = validateParityMatrix(sixtoolData, { repoRoot: REPO_ROOT });
+  assert.ok(
+    sixtoolErrs.some((e) => e.includes("languages_covered") && e.includes("withdrawn")),
+    `expected withdrawn error for 20261221-sixtool, got: ${sixtoolErrs.join("; ")}`
+  );
+
+  // 2. 20261221-sixtool is also rejected on non-language dimensions because it delegates to a withdrawn run
+  const sixtoolLatencyData = cloneCheckedIn();
+  const sixtoolLatencyCell = sixtoolLatencyData.cells.find(
+    (c) => c.tool_id === "codegraph" && c.dimension_id === "query_latency"
+  );
+  Object.assign(sixtoolLatencyCell, {
+    pinned_version: "1.6.7",
+    verified_date: "2026-12-21",
+    source_type: "reproduced_run",
+    source_ref: "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+    manifest_ref: "benchmarks/results/competition/20261221-sixtool/summary.json",
+  });
+  const sixtoolLatencyErrs = validateParityMatrix(sixtoolLatencyData, { repoRoot: REPO_ROOT });
+  assert.ok(
+    sixtoolLatencyErrs.some((e) => e.includes("query_latency") && e.includes("withdrawn")),
+    `expected withdrawn delegation error for query_latency, got: ${sixtoolLatencyErrs.join("; ")}`
+  );
+
+  // 3. 20261221-sixtool-accuracy has no SHA-256 verified oracle digests
+  const sixtoolAccData = cloneCheckedIn();
+  const sixtoolAccCell = sixtoolAccData.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "languages_covered"
+  );
+  Object.assign(sixtoolAccCell, {
+    pinned_version: "0.2.5",
+    verified_date: "2026-12-21",
+    source_type: "reproduced_run",
+    source_ref: "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
+    manifest_ref: "benchmarks/results/competition/20261221-sixtool-accuracy/summary.json",
+  });
+  const sixtoolAccErrs = validateParityMatrix(sixtoolAccData, { repoRoot: REPO_ROOT });
+  assert.ok(
+    sixtoolAccErrs.some((e) => e.includes("languages_covered") && e.includes("indexer digest")),
+    `expected unverified oracle error for 20261221-sixtool-accuracy, got: ${sixtoolAccErrs.join("; ")}`
+  );
+
+  // 4. Non-withdrawn competition timing run (20261225-peer-stages) does not back languages_covered
+  const stagesData = cloneCheckedIn();
+  const stagesCell = stagesData.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "languages_covered"
+  );
+  Object.assign(stagesCell, {
+    pinned_version: "0.2.5",
+    verified_date: "2026-12-25",
+    source_type: "reproduced_run",
+    source_ref: "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+    manifest_ref: "benchmarks/results/competition/20261225-peer-stages/summary.json",
+  });
+  const stagesErrs = validateParityMatrix(stagesData, { repoRoot: REPO_ROOT });
+  assert.ok(
+    stagesErrs.some((e) => e.includes("languages_covered") && e.includes("multi-language")),
+    `expected multi-language evidence error for timing run, got: ${stagesErrs.join("; ")}`
+  );
+
+  // 5. Synthetic single-language accuracy-harness run is rejected for languages_covered
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "parity-single-lang-test-"));
+  try {
+    const rel = "benchmarks/results/accuracy/20261225-single-lang";
+    const runDir = path.join(tmpDir, rel);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "REPORT.md"), "# Single Lang\n");
+    fs.writeFileSync(
+      path.join(runDir, "summary.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: "20261225-single-lang",
+        run_date: "2026-12-25",
+        tools: { devmap: { label: "DevMap", version: "0.2.5" } },
+        provenance: {
+          timestamp_utc: "2026-12-25T10:00:00Z",
+          repositories: [{ name: "click", language: "python" }],
+        },
+        blast_radius: {
+          cases: 10,
+          overall: { devmap_impact: { cases: 10, micro_recall: 0.5 } },
+          by_repo: { click: { devmap_impact: { cases: 10, micro_recall: 0.5 } } },
+        },
+      })
+    );
+    const singleLangData = cloneCheckedIn();
+    for (const c of singleLangData.cells) {
+      if (c.status === "verified" && !c.source_ref.startsWith("https://")) {
+        c.source_ref = `${rel}/REPORT.md`;
+        c.source_type = "public_doc";
+        delete c.manifest_ref;
+      }
+    }
+    const target = singleLangData.cells.find(
+      (c) => c.tool_id === "devmap" && c.dimension_id === "languages_covered"
+    );
+    Object.assign(target, {
+      pinned_version: "0.2.5",
+      verified_date: "2026-12-25",
+      source_type: "reproduced_run",
+      source_ref: `${rel}/REPORT.md`,
+      manifest_ref: `${rel}/summary.json`,
+    });
+    const singleLangErrs = validateParityMatrix(singleLangData, { repoRoot: tmpDir });
+    assert.ok(
+      singleLangErrs.some((e) => e.includes("languages_covered") && e.includes("only 1 language")),
+      `expected single-language error, got: ${singleLangErrs.join("; ")}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("validation requires measured blast_radius results for impact_affected_test_recall cells", () => {
+  // 1. A competition timing manifest without blast_radius is rejected
+  const noBlastData = cloneCheckedIn();
+  const devmapImpact = noBlastData.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "impact_affected_test_recall"
+  );
+  Object.assign(devmapImpact, {
+    pinned_version: "0.2.5",
+    verified_date: "2026-12-25",
+    source_type: "reproduced_run",
+    source_ref: "benchmarks/results/competition/20261225-peer-stages/REPORT.md",
+    manifest_ref: "benchmarks/results/competition/20261225-peer-stages/summary.json",
+  });
+  const noBlastErrs = validateParityMatrix(noBlastData, { repoRoot: REPO_ROOT });
+  assert.ok(
+    noBlastErrs.some((e) => e.includes("impact_affected_test_recall") && e.includes("blast_radius")),
+    `expected missing blast_radius error, got: ${noBlastErrs.join("; ")}`
+  );
+
+  // 2. An accuracy-harness manifest missing blast_radius for a specific tool is rejected
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "parity-impact-missing-tool-"));
+  try {
+    const rel = "benchmarks/results/accuracy/20261225-no-peer";
+    const runDir = path.join(tmpDir, rel);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "REPORT.md"), "# Impact\n");
+    fs.writeFileSync(
+      path.join(runDir, "summary.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: "20261225-no-peer",
+        run_date: "2026-12-25",
+        tools: {
+          devmap: { label: "DevMap", version: "0.2.5" },
+          codegraph: { label: "CodeGraph", version: "1.6.7" },
+        },
+        provenance: {
+          timestamp_utc: "2026-12-25T10:00:00Z",
+          repositories: [
+            { name: "click", language: "python" },
+            { name: "zap", language: "go" },
+          ],
+        },
+        blast_radius: {
+          cases: 20,
+          overall: { devmap_impact: { cases: 20, micro_recall: 0.5 } },
+          by_repo: {
+            click: { devmap_impact: { cases: 10, micro_recall: 0.5 } },
+            zap: { devmap_impact: { cases: 10, micro_recall: 0.5 } },
+          },
+        },
+      })
+    );
+
+    const data = cloneCheckedIn();
+    for (const c of data.cells) {
+      if (c.status === "verified" && !c.source_ref.startsWith("https://")) {
+        c.source_ref = `${rel}/REPORT.md`;
+        c.source_type = "public_doc";
+        delete c.manifest_ref;
+      }
+    }
+    const cgImpact = data.cells.find(
+      (c) => c.tool_id === "codegraph" && c.dimension_id === "impact_affected_test_recall"
+    );
+    Object.assign(cgImpact, {
+      status: "verified",
+      summary: "Unmeasured peer impact",
+      pinned_version: "1.6.7",
+      verified_date: "2026-12-25",
+      source_type: "reproduced_run",
+      source_ref: `${rel}/REPORT.md`,
+      manifest_ref: `${rel}/summary.json`,
+    });
+    const missingPeerErrs = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.ok(
+      missingPeerErrs.some(
+        (e) => e.includes("CodeGraph") && e.includes("impact_affected_test_recall") && e.includes("blast_radius")
+      ),
+      `expected missing peer blast_radius error, got: ${missingPeerErrs.join("; ")}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

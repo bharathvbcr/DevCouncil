@@ -111,12 +111,12 @@
       "tool_id": "devmap",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Python, Go, Rust, and TypeScript SCIP-verified on devcouncil; Python and JS/MJS benchmarked on devcouncil_scripts",
+      "summary": "Reproduced across 8 languages in the peer-impact benchmark: Rust (ripgrep), Go (zap), TypeScript (zod), Python (click), Swift (swift-argument-parser), Kotlin (kotlinpoet), C (lz4), and Java (gson)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "devmap",
@@ -639,12 +639,12 @@
       "tool_id": "codegraph",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Python, Go, Rust, and TypeScript evaluated on devcouncil SCIP oracle and devcouncil_scripts latency corpus",
+      "summary": "Reproduced across 8 languages in the peer-impact benchmark: Rust (ripgrep), Go (zap), TypeScript (zod), Python (click), Swift (swift-argument-parser), Kotlin (kotlinpoet), C (lz4), and Java (gson)",
       "pinned_version": "1.6.7",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "codegraph",
@@ -735,12 +735,12 @@
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Python, Go, Rust, and TypeScript evaluated on devcouncil SCIP oracle and devcouncil_scripts latency corpus",
+      "summary": "Reproduced across 8 languages in the peer-impact benchmark: Rust (ripgrep), Go (zap), TypeScript (zod), Python (click), Swift (swift-argument-parser), Kotlin (kotlinpoet), C (lz4), and Java (gson)",
       "pinned_version": "0.13.0",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -831,12 +831,12 @@
       "tool_id": "graphify",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Python, Go, Rust, and TypeScript evaluated on devcouncil SCIP oracle and devcouncil_scripts (--code-only --no-cluster)",
-      "pinned_version": "0.9.132",
-      "verified_date": "2026-12-21",
+      "summary": "Reproduced across 8 languages in the peer-impact benchmark: Rust (ripgrep), Go (zap), TypeScript (zod), Python (click), Swift (swift-argument-parser), Kotlin (kotlinpoet), C (lz4), and Java (gson)",
+      "pinned_version": "0.9.133",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -927,12 +927,12 @@
       "tool_id": "gitnexus",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Python and JS/MJS benchmarked on devcouncil_scripts (--index-only); full devcouncil SCIP cold build timed out at 180 s",
+      "summary": "Reproduced across 8 languages in the peer-impact benchmark: Rust (ripgrep), Go (zap), TypeScript (zod), Python (click), Swift (swift-argument-parser), Kotlin (kotlinpoet), C (lz4), and Java (gson)",
       "pinned_version": "1.6.12",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-25",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/accuracy/20261225-peer-impact/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261225-peer-impact/summary.json"
     },
     {
       "tool_id": "gitnexus",
