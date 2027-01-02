@@ -70,8 +70,9 @@ fn a_go_package_function_variable_is_not_a_symbol() {
     assert!(class_of(&result, "app/app.go::Run", "handler").is_empty());
 }
 
-/// Same cause: `var hook = realImpl` keeps `realImpl` live through a
-/// file-level reference, and `Run → hook` now resolves to the `Variable`.
+/// Resolved: `var hook func() int = realImpl` keeps `realImpl` live through a
+/// file-level reference, and `Run()` now emits `Calls` edges to both the
+/// package variable `hook` and its initializer target `realImpl`.
 #[test]
 fn a_go_function_variable_bound_to_a_function_references_it_from_the_file() {
     let result = resolve(&[(
@@ -85,10 +86,16 @@ fn a_go_function_variable_bound_to_a_function_references_it_from_the_file() {
     );
     assert_eq!(
         edges(&result, EdgeKind::Calls),
-        vec![(
-            "app/app.go::Run".to_string(),
-            "app/app.go::hook".to_string()
-        )]
+        vec![
+            (
+                "app/app.go::Run".to_string(),
+                "app/app.go::hook".to_string()
+            ),
+            (
+                "app/app.go::Run".to_string(),
+                "app/app.go::realImpl".to_string()
+            ),
+        ]
     );
     assert!(class_of(&result, "app/app.go::Run", "hook").is_empty());
 }

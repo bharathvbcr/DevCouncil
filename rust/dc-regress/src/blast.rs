@@ -823,6 +823,7 @@ fn blast_change_inner<G: CodeGraph>(
             blobs,
             until,
             &ordered,
+            &impacted,
             &change.files,
             &significant_unattributed,
         ) {
@@ -882,26 +883,263 @@ fn blast_change_inner<G: CodeGraph>(
     .with_walk_caveats(walk_caveats)
 }
 
+/// Returns `true` when `(file_path, qualified_name)` names a Go package
+/// initializer (`func init()`).
+pub fn is_go_init_symbol(file_path: &str, qualified_name: &str) -> bool {
+    file_path.ends_with(".go") && (qualified_name.ends_with("::init") || qualified_name == "init")
+}
+
+/// Returns `true` when a Go source file declares an implicit `func init()`.
+pub fn go_file_has_init(source: &str) -> bool {
+    source.contains("func init(")
+}
+
+/// Shared Go `func init()` empty-test incompleteness reason for seed symbols.
+pub fn go_init_incompleteness_reason<'a>(
+    seeds: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    if seeds
+        .into_iter()
+        .any(|(file_path, qualified_name)| is_go_init_symbol(file_path, qualified_name))
+    {
+        return Some(
+            "changed symbol is an implicit Go func init() initializer with no inbound call edges"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Returns the first Go function name in `symbol_names` that appears as an
+/// identifier on the initializer side (`= ...`) of a package-level `var`
+/// declaration in `source` (supporting both `var x = ...` and `var ( ... )`).
+/// Comments and string/raw-string/rune literals are skipped.
+pub fn go_var_referenced_symbol<'a>(source: &str, symbol_names: &[&'a str]) -> Option<&'a str> {
+    if symbol_names.is_empty() {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VarState {
+        None,
+        /// Saw top-level `var`, waiting to see whether it is `var (...)` or single `var ...`.
+        AfterKeyword,
+        /// Inside a single top-level `var x = ...` spec (ends at `\n` or `;` at depth 0/0).
+        Single {
+            seen_eq: bool,
+        },
+        /// Inside a grouped top-level `var ( ... )` block (ends when `paren_depth` drops to 0).
+        Grouped {
+            seen_eq: bool,
+        },
+    }
+
+    let mut state = VarState::None;
+
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment `// ...`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Interpreted string literal `"..."` or rune literal `'...'`
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                let ch = bytes[i];
+                i += 1;
+                if ch == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Raw string literal `` `...` ``
+        if b == b'`' {
+            i += 1;
+            while i < len && bytes[i] != b'`' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Newline / semicolon spec boundaries
+        if b == b'\n' || b == b';' {
+            match state {
+                VarState::Single { .. } if brace_depth == 0 && paren_depth == 0 => {
+                    state = VarState::None;
+                }
+                VarState::Grouped { .. } if brace_depth == 0 && paren_depth == 1 => {
+                    state = VarState::Grouped { seen_eq: false };
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            if state == VarState::AfterKeyword && brace_depth == 0 && paren_depth == 1 {
+                state = VarState::Grouped { seen_eq: false };
+            }
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            if matches!(state, VarState::Grouped { .. }) && brace_depth == 0 && paren_depth == 0 {
+                state = VarState::None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'=' {
+            match &mut state {
+                VarState::Single { seen_eq } | VarState::Grouped { seen_eq } => {
+                    *seen_eq = true;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            match state {
+                VarState::None => {
+                    if brace_depth == 0 && paren_depth == 0 && ident == "var" {
+                        state = VarState::AfterKeyword;
+                    }
+                }
+                VarState::AfterKeyword => {
+                    state = VarState::Single { seen_eq: false };
+                }
+                VarState::Single { seen_eq: true } | VarState::Grouped { seen_eq: true } => {
+                    if let Some(&matched) = symbol_names.iter().find(|&&name| name == ident) {
+                        return Some(matched);
+                    }
+                }
+                VarState::Single { seen_eq: false } | VarState::Grouped { seen_eq: false } => {}
+            }
+            continue;
+        }
+
+        if state == VarState::AfterKeyword {
+            state = VarState::Single { seen_eq: false };
+        }
+        i += 1;
+    }
+
+    None
+}
+
+/// Shared fallback empty-test reason when a touched Go function is referenced
+/// inside a package-level `var` declaration whose downstream callers remain
+/// unresolved.
+pub fn go_var_ref_incompleteness_reason(
+    file_path: &str,
+    source: &str,
+    symbol_names: &[&str],
+) -> Option<String> {
+    if !file_path.ends_with(".go") {
+        return None;
+    }
+    let sym = go_var_referenced_symbol(source, symbol_names)?;
+    Some(format!(
+        "changed Go function `{sym}` is referenced inside a package-level var declaration in {file_path} whose downstream callers remain unresolved"
+    ))
+}
+
+/// Extract bare Go free-function names (excluding `init` and methods `T.M`)
+/// from a sequence of qualified names.
+pub fn go_bare_function_names<'a>(
+    qualified_names: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let mut names: Vec<&'a str> = Vec::new();
+    for qname in qualified_names {
+        let bare = qname
+            .rsplit_once("::")
+            .map(|(_, name)| name)
+            .unwrap_or(qname);
+        if !bare.is_empty() && bare != "init" && !bare.contains('.') && !names.contains(&bare) {
+            names.push(bare);
+        }
+    }
+    names
+}
+
 /// When the affected-test list is empty and the walk otherwise reported
 /// complete, fail closed if changed lines live in an unreached implicit
-/// initializer (`func init()` in Go) or a Rust file carrying inline tests.
+/// initializer (`func init()` in Go), a Go function referenced inside a
+/// package-level `var` declaration whose callers remain unresolved, or a Rust
+/// file carrying inline tests.
 fn empty_tests_incompleteness_reason(
     blobs: &BlobReader,
     until: &str,
     seeds: &[SeedSymbol],
+    impacted: &[ImpactedSymbol],
     changed_files: &[FileChange],
     significant_unattributed: &[&UnattributedChange],
 ) -> Option<String> {
     // 1. Go `func init()` runs automatically at package initialization with no
     //    inbound call edges.
-    if seeds.iter().any(|seed| {
-        seed.file_path.ends_with(".go")
-            && (seed.qualified_name.ends_with("::init") || seed.qualified_name == "init")
-    }) {
-        return Some(
-            "changed symbol is an implicit Go func init() initializer with no inbound call edges"
-                .to_string(),
-        );
+    if let Some(reason) = go_init_incompleteness_reason(
+        seeds
+            .iter()
+            .map(|seed| (seed.file_path.as_str(), seed.qualified_name.as_str())),
+    ) {
+        return Some(reason);
     }
 
     let mut active_files: BTreeSet<&str> = seeds.iter().map(|s| s.file_path.as_str()).collect();
@@ -918,11 +1156,28 @@ fn empty_tests_incompleteness_reason(
         }
         if file.path.ends_with(".go") {
             if let Ok(resolved) = blobs.read(until, &file.path) {
-                if resolved.content.contains("func init(") {
+                if go_file_has_init(&resolved.content) {
                     return Some(format!(
                         "changed Go file {} contains an implicit func init() initializer not reached by the call graph",
                         file.path
                     ));
+                }
+                let bare_names = go_bare_function_names(
+                    seeds
+                        .iter()
+                        .filter(|seed| seed.file_path == file.path)
+                        .map(|seed| seed.qualified_name.as_str())
+                        .chain(
+                            impacted
+                                .iter()
+                                .filter(|sym| sym.file_path == file.path)
+                                .map(|sym| sym.qualified_name.as_str()),
+                        ),
+                );
+                if let Some(reason) =
+                    go_var_ref_incompleteness_reason(&file.path, &resolved.content, &bare_names)
+                {
+                    return Some(reason);
                 }
             }
         } else if file.path.ends_with(".rs") {
@@ -2468,5 +2723,57 @@ mod tests {
             assert!(!is_benign_unattributed(&change, true), "{path}");
             assert!(!is_benign_unattributed(&change, false), "{path}");
         }
+    }
+
+    #[test]
+    fn go_init_and_package_var_guards_detect_unreached_go_symbols() {
+        assert!(is_go_init_symbol("pkg/a.go", "pkg/a.go::init"));
+        assert!(is_go_init_symbol("pkg/a.go", "init"));
+        assert!(!is_go_init_symbol("pkg/a.rs", "pkg/a.rs::init"));
+        assert!(!is_go_init_symbol("pkg/a.go", "pkg/a.go::initialize"));
+
+        let reason = go_init_incompleteness_reason([("pkg/a.go", "pkg/a.go::init")]);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("func init()")),
+            "expected Go init() incompleteness reason, got {reason:?}"
+        );
+
+        let src = r#"package sandbox
+
+func helperA() bool { return true }
+func helperB() bool { return false }
+func unusedHelper() bool { return false }
+
+// var commentOnly = unusedHelper
+var stringOnly = "unusedHelper"
+
+func insideFunc() {
+	var localOnly = unusedHelper
+	_ = localOnly
+}
+
+var singleHook = map[string]func() bool{
+	"a": helperA,
+}
+
+var (
+	plainDecl func() bool
+	groupedHook = func() bool {
+		return helperB()
+	}
+)
+"#;
+        assert_eq!(go_var_referenced_symbol(src, &["helperA"]), Some("helperA"));
+        assert_eq!(go_var_referenced_symbol(src, &["helperB"]), Some("helperB"));
+        assert_eq!(go_var_referenced_symbol(src, &["unusedHelper"]), None);
+        assert_eq!(go_var_referenced_symbol(src, &["plainDecl"]), None);
+
+        let var_reason = go_var_ref_incompleteness_reason("sandbox/runner.go", src, &["helperA"]);
+        assert!(
+            var_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("helperA") && r.contains("package-level var")),
+            "expected package-level var reason, got {var_reason:?}"
+        );
     }
 }

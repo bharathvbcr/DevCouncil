@@ -194,6 +194,22 @@ pub struct GoLocal {
 pub struct GoVar {
     pub name: String,
     pub binding: GoBinding,
+    /// Initializer expression when written alongside an explicit type (e.g.
+    /// `var f func() bool = defaultF` or `var f Handler = makeHandler()`),
+    /// where `binding` records the written `GoBinding::Type(...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<GoExpr>,
+}
+
+impl GoVar {
+    /// The initializer expression of this package-level variable, whether
+    /// declared with an explicit type (`var f T = expr`) or inferred (`var f = expr`).
+    pub fn initializer_expr(&self) -> Option<&GoExpr> {
+        self.init.as_ref().or(match &self.binding {
+            GoBinding::Expr(expr) => Some(expr),
+            _ => None,
+        })
+    }
 }
 
 /// A function-local type declaration's name and scope: while it is in scope it
@@ -328,14 +344,7 @@ mod build {
                         }
                     }
                 }
-                "var_declaration" | "const_declaration" if !in_func => {
-                    let mut cursor = node.walk();
-                    for spec in node.named_children(&mut cursor) {
-                        if matches!(spec.kind(), "var_spec" | "const_spec") {
-                            self.package_var(spec);
-                        }
-                    }
-                }
+                "var_spec" | "const_spec" if !in_func => self.package_var(node),
                 "var_spec" | "const_spec" if in_func => self.local_var_spec(node),
                 "short_var_declaration" => self.short_var(node),
                 "range_clause" => self.range_clause(node),
@@ -722,8 +731,27 @@ mod build {
         }
 
         fn package_var(&mut self, spec: Node) {
-            for (name, binding) in self.spec_bindings(spec) {
-                self.facts.vars.push(GoVar { name, binding });
+            let values = spec
+                .child_by_field_name("value")
+                .map(|list| self.expr_list(list))
+                .unwrap_or_default();
+            let bindings = self.spec_bindings(spec);
+            let same_arity = bindings.len() == values.len();
+            for (index, (name, binding)) in bindings.into_iter().enumerate() {
+                if self.facts.vars.len() >= MAX_LOCALS {
+                    self.facts.truncated = true;
+                    return;
+                }
+                let init = if matches!(binding, GoBinding::Type(_)) && same_arity {
+                    values.get(index).cloned()
+                } else {
+                    None
+                };
+                self.facts.vars.push(GoVar {
+                    name,
+                    binding,
+                    init,
+                });
             }
         }
 
