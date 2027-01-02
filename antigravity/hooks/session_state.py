@@ -52,8 +52,15 @@ class SessionState:
     )
     lease_token: Optional[str] = None
     worktree_path: Optional[str] = None
+    continuation_count: int = 0
     continuation_threshold: int = 5  # Max Hero Loop self-repair attempts
     active_branch: Optional[str] = None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("task_id", "lease_token") and name in self.__dict__:
+            if self.__dict__[name] != value:
+                super().__setattr__("continuation_count", 0)
+        super().__setattr__(name, value)
 
     def reset(self):
         self.repo_path = os.getcwd()
@@ -61,6 +68,7 @@ class SessionState:
         self.client_id = f"antigravity-worker-{os.getpid()}"
         self.lease_token = None
         self.worktree_path = None
+        self.continuation_count = 0
         self.active_branch = None
 
 

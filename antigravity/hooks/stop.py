@@ -8,7 +8,6 @@ autonomous self-repair.
 """
 
 import asyncio
-import json
 import logging
 import os
 import sys
@@ -39,19 +38,6 @@ def _format_location(item: Dict[str, Any]) -> str:
     return str(file_path)
 
 
-def _extract_continuation_count(mapping: Dict[str, Any]) -> Any:
-    """Safely extracts continuation_count from a dict payload, guarding None/non-dict nested fields."""
-    if mapping.get("continuation_count") is not None:
-        return mapping.get("continuation_count")
-    args_val = mapping.get("args")
-    if isinstance(args_val, dict) and args_val.get("continuation_count") is not None:
-        return args_val.get("continuation_count")
-    payload_val = mapping.get("payload")
-    if isinstance(payload_val, dict) and payload_val.get("continuation_count") is not None:
-        return payload_val.get("continuation_count")
-    return None
-
-
 @ag_hooks.stop
 async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
     """
@@ -68,26 +54,10 @@ async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
       - Injects typed next_actions (e.g. fix_code, add_test, scope, security).
       - Returns StopDecision.CONTINUE with structured repair prompt.
     """
-    continuation_count = 0
-    if data:
-        raw_val = None
-        if isinstance(data, str):
-            try:
-                parsed = json.loads(data)
-                if isinstance(parsed, dict):
-                    raw_val = _extract_continuation_count(parsed)
-            except Exception:
-                pass
-        elif isinstance(data, dict):
-            raw_val = _extract_continuation_count(data)
-        else:
-            raw_val = getattr(data, "continuation_count", None)
-
-        if raw_val is not None:
-            try:
-                continuation_count = max(0, int(raw_val))
-            except (ValueError, TypeError):
-                continuation_count = 0
+    # Continuation attempts are tracked exclusively in hook-owned SessionState;
+    # caller-supplied payload fields (including StopArgs.continuation_count) are ignored.
+    del data
+    continuation_count = max(0, int(state.continuation_count))
     logger.info(
         "Hero Loop Interceptor triggered [Attempt %d/%d, Task: %s]",
         continuation_count + 1,
@@ -131,6 +101,7 @@ async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
                 else str(verify_result)
             )
             logger.error("DevCouncil verification call failed closed: %s", err_msg)
+            state.continuation_count = continuation_count + 1
             return StopHookResult(
                 decision=StopDecision.CONTINUE,
                 reason=(
@@ -163,6 +134,7 @@ async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
         )
 
         if passed and not blocking_gaps and status != "degraded" and not degraded_reasons:
+            state.continuation_count = 0
             logger.info("DevCouncil Verification PASSED with 0 blocking gaps. Completion approved.")
             return StopHookResult(decision=StopDecision.ALLOW_STOP)
 
@@ -228,6 +200,7 @@ async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
             len(next_actions),
         )
 
+        state.continuation_count = continuation_count + 1
         return StopHookResult(
             decision=StopDecision.CONTINUE,
             reason=reason_text,
@@ -236,6 +209,7 @@ async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
     except Exception as exc:
         logger.critical("Error during DevCouncil verification check: %s", exc, exc_info=True)
         # Fail safe: request manual verification rather than dropping the gate silently
+        state.continuation_count = continuation_count + 1
         return StopHookResult(
             decision=StopDecision.CONTINUE,
             reason=f"Verification gate execution encountered an unexpected error: {exc}. Please verify task status manually.",

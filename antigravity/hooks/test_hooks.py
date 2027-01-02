@@ -1385,6 +1385,101 @@ def test_stop_hook_handles_none_args_and_payload():
     assert res_json.decision == StopDecision.ALLOW_STOP
 
 
+@pytest.mark.parametrize(
+    "spoofed_payload",
+    [
+        {"continuation_count": 5},
+        {"args": {"continuation_count": 5}},
+        {"payload": {"continuation_count": 5}},
+        '{"continuation_count": 5}',
+        StopArgs(continuation_count=5),
+    ],
+)
+def test_stop_hook_ignores_untrusted_continuation_count_payload(spoofed_payload):
+    state.task_id = "TASK-SPOOF"
+    state.lease_token = "tok-spoof"
+    state.continuation_threshold = 5
+
+    verify_calls = 0
+
+    def failing_verify(tool: str, args: dict) -> dict:
+        nonlocal verify_calls
+        verify_calls += 1
+        return {
+            "ok": True,
+            "passed": False,
+            "status": "blocked",
+            "blocking_gaps": [{"id": "GAP-1", "severity": "high", "description": "failing gate"}],
+            "next_actions": [],
+        }
+
+    register_in_process_handler("devcouncil", failing_verify)
+    res = asyncio.run(stop_hook(spoofed_payload))
+    assert verify_calls == 1
+    assert res.decision == StopDecision.CONTINUE
+    assert state.continuation_count == 1
+
+
+def test_stop_hook_counts_real_failures_and_resets_on_pass_or_task_change():
+    state.task_id = "TASK-COUNT"
+    state.lease_token = "tok-1"
+    state.continuation_threshold = 3
+
+    calls = 0
+    responses = [
+        {"ok": False, "error": "bridge unavailable"},
+        {"ok": True, "passed": False, "status": "degraded", "degraded_reasons": ["dcverify missing"]},
+        {"ok": True, "passed": False, "status": "blocked", "blocking_gaps": [{"id": "G1", "description": "gap"}]},
+    ]
+
+    def handler(tool: str, args: dict) -> dict:
+        nonlocal calls
+        resp = responses[calls]
+        calls += 1
+        return resp
+
+    register_in_process_handler("devcouncil", handler)
+    for expected in (1, 2, 3):
+        res = asyncio.run(stop_hook(StopArgs(continuation_count=0)))
+        assert res.decision == StopDecision.CONTINUE
+        assert state.continuation_count == expected
+        assert calls == expected
+
+    # Threshold reached after 3 real failures; next call stops without re-verifying
+    res_capped = asyncio.run(stop_hook(StopArgs(continuation_count=0)))
+    assert res_capped.decision == StopDecision.ALLOW_STOP
+    assert calls == 3
+
+    # Changing lease_token resets continuation_count so a new lease gets a fresh budget
+    state.lease_token = "tok-2"
+    assert state.continuation_count == 0
+
+    # Changing task_id also resets continuation_count
+    state.continuation_count = 2
+    state.task_id = "TASK-NEXT"
+    assert state.continuation_count == 0
+
+    # Passing verification resets continuation_count back to 0
+    state.continuation_count = 2
+    register_in_process_handler(
+        "devcouncil",
+        lambda tool, args: {"ok": True, "passed": True, "status": "verified", "blocking_gaps": [], "next_actions": []},
+    )
+    res_pass = asyncio.run(stop_hook(StopArgs(continuation_count=0)))
+    assert res_pass.decision == StopDecision.ALLOW_STOP
+    assert state.continuation_count == 0
+
+
+def test_stop_hook_continuation_count_resets_on_session_end():
+    state.task_id = "TASK-END-RESET"
+    state.lease_token = "tok-end-reset"
+    state.continuation_count = 4
+
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "released": True})
+    asyncio.run(on_session_end_hook())
+    assert state.continuation_count == 0
+
+
 def _synthetic_jwt() -> str:
     """Construct a synthetic RFC 7519 JWT at runtime so secret scanners never see a literal token."""
     header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
