@@ -47,7 +47,7 @@ type parsedText struct {
 	// command is the command alone.
 	command string
 	// doubtful is a command that runs only if the string it stands in is used as a
-	// number (subscriptRe).
+	// number (subscriptSubstitutionStart).
 	doubtful bool
 }
 
@@ -456,13 +456,13 @@ func parseLineAs(line string, dialect syntax.LangVariant, depth int, limit *Line
 					}
 				}
 			case *syntax.SglQuoted:
-				if at := subscriptRe().FindStringIndex(node.Value); at != nil {
-					within(node.Value[at[0]:], true)
+				if at := subscriptSubstitutionStart(node.Value); at >= 0 {
+					within(node.Value[at:], true)
 				}
 			case *syntax.Lit:
 				if text := quotesRe().ReplaceAllString(node.Value, ""); text != node.Value {
-					if at := subscriptRe().FindStringIndex(text); at != nil {
-						within(text[at[0]:], true)
+					if at := subscriptSubstitutionStart(text); at >= 0 {
+						within(text[at:], true)
 					}
 				}
 			case *syntax.Stmt:
@@ -483,13 +483,61 @@ type parsedAs struct {
 	openings map[int]bool
 }
 
-var (
-	quotesRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`['"\\]`) })
-	// subscriptRe is an array with a substitution in its subscript. In a string it
-	// is text until the string is used as a number, as `[[ 'a[$(cmd)]' -eq 1 ]]`,
-	// `read` and `let` do.
-	subscriptRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile("[A-Za-z_][A-Za-z0-9_]*\\[[^]]*(?:\\$\\(|`)") })
-)
+var quotesRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`['"\\]`) })
+
+// subscriptSubstitutionStart returns the start offset of the first array
+// reference (`ident[...]`) whose balanced bracket subscript contains `$(` or
+// backtick at any nesting depth, or -1 if none is present. In a string it is
+// text until the string is used as a number, as `[[ 'a[$(cmd)]' -eq 1 ]]`,
+// `read`, `let`, `declare -i`, and `printf -v` do. Unclosed brackets fail
+// closed by matching any substitution seen while bracket depth is > 0.
+func subscriptSubstitutionStart(text string) int {
+	if strings.IndexByte(text, '[') < 0 || (!strings.Contains(text, "$(") && strings.IndexByte(text, '`') < 0) {
+		return -1
+	}
+	for i := 0; i < len(text); {
+		if !isSubscriptIdentStart(text[i]) {
+			i++
+			continue
+		}
+		start := i
+		j := i + 1
+		for j < len(text) && isSubscriptIdentPart(text[j]) {
+			j++
+		}
+		if j >= len(text) || text[j] != '[' {
+			i = j + 1
+			continue
+		}
+		depth := 1
+		k := j + 1
+		for k < len(text) && depth > 0 {
+			switch text[k] {
+			case '[':
+				depth++
+			case ']':
+				depth--
+			case '`':
+				return start
+			case '$':
+				if k+1 < len(text) && text[k+1] == '(' {
+					return start
+				}
+			}
+			k++
+		}
+		i = k
+	}
+	return -1
+}
+
+func isSubscriptIdentStart(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+func isSubscriptIdentPart(b byte) bool {
+	return isSubscriptIdentStart(b) || (b >= '0' && b <= '9')
+}
 
 // quotedInArithmetic calls within with the texts between single quotes in an
 // arithmetic expression, where they are no quotes. escaped is whether it holds a

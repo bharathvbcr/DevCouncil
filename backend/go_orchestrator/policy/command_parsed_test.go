@@ -22,17 +22,24 @@ func TestParseLineAsWritesEachCommandOnALineOfItsOwn(t *testing.T) {
 		`{ ls; } > f`:                 {": >f\nls"},
 		`for x in a b; do cat $x; done`: {
 			"x=a\nx=b\ncat $x"},
-		`x=a export Y=b; cat ${x:-"it's"}`: {"x=a\nY=b\nx=a export Y=b\ncat ${x:-}"},
-		"cat <<E\n$(ls) it's\nE\ncat f":    {"cat\nls\ncat f"},
-		`cat <(ls) $((1 + $(id)))`:         {"cat <(:) $((0))\nls\nid"},
-		`a=(b "c d"); a[1]=e`:              {"a=(b \"c d\")\na[0]=e"},
-		`echo a\ b \$x`:                    {`echo a\ b \$x`},
-		"ca\\\nt f":                        {"cat f"},
-		`echo ''`:                          {`echo ''`},
-		"ls !(a|'b'); cat f":               {"ls !(a|'b')\ncat f"},
-		"echo a <o\\":                      {`echo a <o\\`},
-		"echo ${x:'$(cat f)'}":             {"echo ${x:-}\ncat f"},
-		"[[ 'a[$(cat f)]' -eq 1 ]]":        {"cat f"},
+		`x=a export Y=b; cat ${x:-"it's"}`:      {"x=a\nY=b\nx=a export Y=b\ncat ${x:-}"},
+		"cat <<E\n$(ls) it's\nE\ncat f":         {"cat\nls\ncat f"},
+		`cat <(ls) $((1 + $(id)))`:              {"cat <(:) $((0))\nls\nid"},
+		`a=(b "c d"); a[1]=e`:                   {"a=(b \"c d\")\na[0]=e"},
+		`echo a\ b \$x`:                         {`echo a\ b \$x`},
+		"ca\\\nt f":                             {"cat f"},
+		`echo ''`:                               {`echo ''`},
+		"ls !(a|'b'); cat f":                    {"ls !(a|'b')\ncat f"},
+		"echo a <o\\":                           {`echo a <o\\`},
+		"echo ${x:'$(cat f)'}":                  {"echo ${x:-}\ncat f"},
+		"[[ 'a[$(cat f)]' -eq 1 ]]":             {"cat f"},
+		"[[ 'a[b[0]+$(cat f)]' -eq 1 ]]":        {"cat f"},
+		"[[ 'a[b[0]+`cat f`]' -eq 1 ]]":         {"cat f"},
+		"[[ 'a[b[c[0]]+$(cat f)]' -eq 1 ]]":     {"cat f"},
+		"[[ 'a[0]+b[c[1]+$(cat f)]' -eq 1 ]]":   {"cat f"},
+		`declare -i x=a\[b\[0\]+\$\(cat\ f\)\]`: {"x=a\\[b\\[0\\]+\\$\\(cat\\ f\\)\\]\ndeclare -i x=a\\[b\\[0\\]+\\$\\(cat\\ f\\)\\]\ncat f"},
+		"echo 'a[0] $(cat f)'":                  {"echo 'a[0] $(cat f)'"},
+		"echo '[0] $(cat f)'":                   {"echo '[0] $(cat f)'"},
 	} {
 		read, err := parseLineAs(line, syntax.LangBash, 0, nil)
 		var all []string
@@ -250,5 +257,31 @@ func TestAHardFindingIsNotHiddenByASoftRefusal(t *testing.T) {
 	}
 	if got := WithUnreadableOnly(d); slices.Contains(got.Degraded, DegradedUnreadableOnly) {
 		t.Errorf("%+v may be softened, and the push then goes unseen", got)
+	}
+}
+
+func TestSubscriptSubstitutionStart(t *testing.T) {
+	for text, want := range map[string]int{
+		"a[$(cat f)]":                         0,
+		"a[b[0]+$(cat f)]":                    0,
+		"a[b[0]+`cat f`]":                     0,
+		"a[b[c[0]]+$(cat f)]":                 0,
+		"a[0]+b[c[1]+$(cat f)]":               5,
+		"1+_arr2[b[0]+$(cat f)]":              2,
+		"a[b[0]+$(cat f)":                     0, // unclosed bracket fails closed
+		"a[0] $(cat f)":                       -1,
+		"[0] $(cat f)":                        -1,
+		"a[0]+b[1]":                           -1,
+		"$(cat f)":                            -1,
+		"$(cat f) a[0]":                       -1,
+		"a[0] `cat f`":                        -1,
+		"foo_bar":                             -1,
+		strings.Repeat("a[", 100000):          -1,
+		strings.Repeat("a[0]", 50000):         -1,
+		"$(x) " + strings.Repeat("a[", 50000): -1,
+	} {
+		if got := subscriptSubstitutionStart(text); got != want {
+			t.Errorf("subscriptSubstitutionStart(%.40q) = %d; want %d", text, got, want)
+		}
 	}
 }

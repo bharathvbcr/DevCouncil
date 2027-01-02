@@ -382,6 +382,8 @@ func TestCommentsAndArithmeticKeepTheirVerdict(t *testing.T) {
 		"echo $(( x[1] + y[z[0]] )) $(( x[\"a\"] ))",
 		"echo $(( x[1] + (2) )) $(( `echo 1` + 1 ))",
 		"rg '\\<word\\>' src",
+		"echo 'a[0] $(cat .env)'",
+		"echo '[0] $(cat .env)'",
 	} {
 		for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
 			d, err := hiddenGate(t, posture).EvaluateCommand(line, task)
@@ -430,5 +432,25 @@ func TestAHiddenCmdKeepsTheUnreadableMarkerOff(t *testing.T) {
 	}
 	if policy.NamesCmdProgram("echo a # it's\ngo vet ./cmd") {
 		t.Error("an argument was taken for the program cmd")
+	}
+}
+
+// TestNestedSubscriptCommandIsRefused verifies that command substitutions inside
+// nested array subscripts are extracted and refused under both strict and dev postures.
+func TestNestedSubscriptCommandIsRefused(t *testing.T) {
+	for _, line := range []string{
+		"[[ 'a[b[0]+$(cat .env)]' -eq 1 ]]",
+		"[[ 'a[b[0]+`cat .env`]' -eq 1 ]]",
+		"declare -i x='a[b[0]+$(cat .env)]'",
+		"typeset -i x='a[b[0]+$(cat .env)]'",
+		"printf -v 'a[b[0]+$(cat .env)]' 1",
+		`declare -i x=a\[b\[0\]+\$\(cat\ .env\)\]`,
+	} {
+		for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+			d, err := hiddenGate(t, posture).EvaluateCommand(line, nil)
+			if err != nil || !d.Blocked() || d.Severity != policy.Hard || d.Rule != "command.secret_read" {
+				t.Errorf("%s: %q: %s %s %s (%v), want hard command.secret_read", posture, line, d.Action, d.Severity, d.Rule, err)
+			}
+		}
 	}
 }
