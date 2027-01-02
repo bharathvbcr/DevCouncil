@@ -35,28 +35,47 @@ func TestStateDirAgreesWithDevmapOnEveryRung(t *testing.T) {
 		return resolved
 	}
 	for name, tc := range map[string]struct {
-		dirs []string
-		home string // relative homes are joined onto the root below
+		dirs      []string
+		home      string // relative homes are joined onto the root below
+		stateRoot string // "@abs" uses a fresh temp dir
+		useLink   bool
 	}{
-		"neither directory":       {},
-		"only .devmap":            {dirs: []string{".devmap"}},
-		"only .devcouncil":        {dirs: []string{".devcouncil"}},
-		"both: .devmap wins":      {dirs: []string{".devmap", ".devcouncil"}},
-		"relative DEVMAP_HOME":    {dirs: []string{".devcouncil"}, home: "custom-state"},
-		"absolute DEVMAP_HOME":    {home: "@abs"},
-		"DEVMAP_HOME beats both":  {dirs: []string{".devmap", ".devcouncil"}, home: "custom-state"},
-		"empty DEVMAP_HOME unset": {dirs: []string{".devcouncil"}, home: ""},
+		"neither directory":                   {},
+		"only .devmap":                        {dirs: []string{".devmap"}},
+		"only .devcouncil":                    {dirs: []string{".devcouncil"}},
+		"both: .devmap wins":                  {dirs: []string{".devmap", ".devcouncil"}},
+		"relative DEVMAP_HOME":                {dirs: []string{".devcouncil"}, home: "custom-state"},
+		"absolute DEVMAP_HOME":                {home: "@abs"},
+		"DEVMAP_HOME beats both":              {dirs: []string{".devmap", ".devcouncil"}, home: "custom-state"},
+		"empty DEVMAP_HOME unset":             {dirs: []string{".devcouncil"}, home: ""},
+		"absolute DEVMAP_STATE_ROOT":          {dirs: []string{".devmap", ".devcouncil"}, stateRoot: "@abs"},
+		"DEVMAP_HOME beats DEVMAP_STATE_ROOT": {home: "@abs", stateRoot: "@abs"},
+		"relative DEVMAP_STATE_ROOT ignored":  {dirs: []string{".devcouncil"}, stateRoot: "relative-state-root"},
+		"empty DEVMAP_STATE_ROOT ignored":     {dirs: []string{".devcouncil"}, stateRoot: ""},
+		"symlinked root with STATE_ROOT":      {stateRoot: "@abs", useLink: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := mk(t, tc.dirs...)
+			if tc.useLink {
+				link := filepath.Join(mk(t), "linked-checkout")
+				if err := os.Symlink(root, link); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+				root = link
+			}
 			home := tc.home
 			if home == "@abs" {
 				home = filepath.Join(mk(t), "elsewhere")
 			}
+			stateRoot := tc.stateRoot
+			if stateRoot == "@abs" {
+				stateRoot = filepath.Join(mk(t), "state-vol")
+			}
 			t.Setenv(DevmapHomeEnv, home)
+			t.Setenv(DevmapStateRootEnv, stateRoot)
 
 			cmd := exec.Command(bin, "paths", "--json", "--root", root)
-			cmd.Env = append(os.Environ(), DevmapHomeEnv+"="+home)
+			cmd.Env = append(os.Environ(), DevmapHomeEnv+"="+home, DevmapStateRootEnv+"="+stateRoot)
 			out, err := cmd.Output()
 			if err != nil {
 				t.Fatalf("devmap paths: %v", err)
@@ -73,7 +92,10 @@ func TestStateDirAgreesWithDevmapOnEveryRung(t *testing.T) {
 			// (`\\?\C:\...`); the same file in the plain spelling is what this
 			// package answers, so the report is read through the one converter.
 			if got, want := StateDir(root), devmap.PlainPath(paths.StateDir); got != want {
-				t.Errorf("StateDir = %s, devmap says %s", got, paths.StateDir)
+				t.Errorf("repomap.StateDir = %s, devmap says %s", got, paths.StateDir)
+			}
+			if got, want := devmap.StateDir(root), devmap.PlainPath(paths.StateDir); got != want {
+				t.Errorf("dc/devmap.StateDir = %s, devmap says %s", got, paths.StateDir)
 			}
 			if got, want := CodeGraphPath(root), devmap.PlainPath(paths.CodeGraph); got != want {
 				t.Errorf("CodeGraphPath = %s, devmap says %s", got, paths.CodeGraph)
