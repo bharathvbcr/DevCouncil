@@ -6087,6 +6087,370 @@ impl StackedStore {
                 || delta_bytes > self.lease.rebases_after_delta_bytes,
         })
     }
+
+    /// Evaluate worktree freshness and index health for this stacked lane using
+    /// the shared evaluator consumed by both MCP and CLI `status`.
+    pub fn evaluate_status(&self, no_freshness_walk: bool) -> StackedStatusEvaluation {
+        evaluate_stacked_status(self, no_freshness_walk)
+    }
+}
+
+/// Default wall-clock budget for each git call made during stacked `status`
+/// freshness verification, keeping MCP and CLI status calls bounded even when
+/// git is slow.
+pub const STACKED_STATUS_FRESHNESS_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+const BASE_FRESHNESS_WALK_SKIPPED_CLAUSE: &str =
+    "source freshness unverified: skipped by --no-freshness-walk";
+
+/// Result of evaluating a stacked worktree's freshness and index health from a
+/// single shared owner used by both MCP (`devmap-serve`) and CLI (`devmap-cli`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackedStatusEvaluation {
+    pub stacked: Option<StackedStatus>,
+    pub unsynced_count: usize,
+    pub pending_delta_count: usize,
+    pub is_fresh: bool,
+    pub source_freshness: crate::model::SourceFreshness,
+    pub source_freshness_verified: Option<bool>,
+    pub degraded_reason: Option<String>,
+    pub index_state: devmap_store::IndexState,
+    pub recovery_action: Option<devmap_store::RecoveryAction>,
+}
+
+fn stacked_sync_recovery_action(st: &StackedStatus) -> devmap_store::RecoveryAction {
+    if st.needs_rebase {
+        devmap_store::RecoveryAction::new(
+            "devmap build --manifest",
+            "Stacked worktree delta exceeds rebase thresholds; run `devmap build --manifest` for a standalone index.",
+        )
+    } else {
+        devmap_store::RecoveryAction::new(
+            "devmap seed --sync-delta",
+            "Sync unsynced worktree edits into the stacked delta (`devmap seed --sync-delta`), or run `devmap build --manifest` for full cross-file resolution.",
+        )
+    }
+}
+
+fn strip_base_freshness_walk_skipped(reason: Option<&str>) -> Option<String> {
+    let raw = reason?;
+    let kept: Vec<&str> = raw
+        .split("; ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != BASE_FRESHNESS_WALK_SKIPPED_CLAUSE)
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
+/// Evaluate stacked worktree status and freshness with the default bounded git
+/// deadline ([`STACKED_STATUS_FRESHNESS_DEADLINE`]).
+///
+/// Read-only and side-effect free: never mutates `base.sqlite` or `delta.sqlite`
+/// and never runs automatic delta syncing.
+pub fn evaluate_stacked_status(
+    stacked: &StackedStore,
+    no_freshness_walk: bool,
+) -> StackedStatusEvaluation {
+    evaluate_stacked_status_within(
+        stacked,
+        no_freshness_walk,
+        STACKED_STATUS_FRESHNESS_DEADLINE,
+    )
+}
+
+/// Like [`evaluate_stacked_status`], with an explicit per-git-call wall-clock
+/// deadline (capped by `GIT_BOUNDS.deadline`).
+pub fn evaluate_stacked_status_within(
+    stacked: &StackedStore,
+    no_freshness_walk: bool,
+    deadline: std::time::Duration,
+) -> StackedStatusEvaluation {
+    let st = match stacked.status() {
+        Ok(st) => st,
+        Err(err) => {
+            let reason = format!("stacked worktree status unreadable: {err:#}");
+            return StackedStatusEvaluation {
+                stacked: None,
+                unsynced_count: 0,
+                pending_delta_count: 0,
+                is_fresh: false,
+                source_freshness: crate::model::SourceFreshness::unverified(reason.clone()),
+                source_freshness_verified: None,
+                degraded_reason: Some(reason),
+                index_state: devmap_store::IndexState::Degraded,
+                recovery_action: Some(devmap_store::RecoveryAction::new(
+                    "devmap seed --stacked",
+                    "Stacked worktree state is unreadable; run `devmap seed --stacked` or `devmap build --manifest`.",
+                )),
+            };
+        }
+    };
+
+    let delta_pending = st.dirty_files.saturating_add(st.tombstoned_files);
+
+    // Read-only probe of `delta.sqlite` when open so unreadable or poisoned
+    // delta handles surface as degraded instead of falsely ready.
+    if let Err(err) = stacked.delta_data_version() {
+        let reason = format!("stacked worktree delta.sqlite unreadable: {err:#}");
+        return StackedStatusEvaluation {
+            stacked: Some(st.clone()),
+            unsynced_count: 0,
+            pending_delta_count: delta_pending,
+            is_fresh: false,
+            source_freshness: crate::model::SourceFreshness {
+                fresh: None,
+                generation_id: Some(st.base_generation_id),
+                reason: Some(reason.clone()),
+                verified_age_ms: None,
+            },
+            source_freshness_verified: None,
+            degraded_reason: Some(reason),
+            index_state: devmap_store::IndexState::Degraded,
+            recovery_action: Some(devmap_store::RecoveryAction::new(
+                "devmap seed --stacked",
+                "Stacked worktree delta.sqlite is unreadable; re-seed with `devmap seed --stacked` or rebuild standalone with `devmap build --manifest`.",
+            )),
+        };
+    }
+
+    if no_freshness_walk {
+        let reason =
+            "stacked worktree freshness unverified: skipped by --no-freshness-walk".to_string();
+        let source_freshness = if stacked.has_delta_changes() {
+            stacked.delta_source_freshness()
+        } else {
+            crate::model::SourceFreshness {
+                fresh: None,
+                generation_id: Some(st.base_generation_id),
+                reason: Some(reason.clone()),
+                verified_age_ms: None,
+            }
+        };
+        let recovery = stacked_sync_recovery_action(&st);
+        return StackedStatusEvaluation {
+            stacked: Some(st),
+            unsynced_count: 0,
+            pending_delta_count: delta_pending,
+            is_fresh: false,
+            source_freshness,
+            source_freshness_verified: None,
+            degraded_reason: Some(reason),
+            index_state: devmap_store::IndexState::Degraded,
+            recovery_action: Some(recovery),
+        };
+    }
+
+    match stacked.unsynced_paths_within(deadline) {
+        Err(err) => {
+            let reason = format!("cannot verify stacked worktree freshness: {err:#}");
+            StackedStatusEvaluation {
+                stacked: Some(st.clone()),
+                unsynced_count: 0,
+                pending_delta_count: delta_pending,
+                is_fresh: false,
+                source_freshness: crate::model::SourceFreshness {
+                    fresh: None,
+                    generation_id: Some(st.base_generation_id),
+                    reason: Some(reason.clone()),
+                    verified_age_ms: None,
+                },
+                source_freshness_verified: None,
+                degraded_reason: Some(reason),
+                index_state: devmap_store::IndexState::Degraded,
+                recovery_action: Some(devmap_store::RecoveryAction::new(
+                    "devmap build --manifest",
+                    "Could not verify stacked worktree freshness via git; run `devmap seed --sync-delta` or `devmap build --manifest`.",
+                )),
+            }
+        }
+        Ok(unsynced) if !unsynced.is_empty() => {
+            let unsynced_count = unsynced.len();
+            let shown: Vec<&str> = unsynced.iter().take(5).map(String::as_str).collect();
+            let reason = format!(
+                "{unsynced_count} unsynced edited file(s) in stacked worktree ({}{}); run `devmap seed --sync-delta` or `devmap build --manifest`",
+                shown.join(", "),
+                if unsynced_count > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                }
+            );
+            let recovery = stacked_sync_recovery_action(&st);
+            StackedStatusEvaluation {
+                stacked: Some(st.clone()),
+                unsynced_count,
+                pending_delta_count: delta_pending.saturating_add(unsynced_count),
+                is_fresh: false,
+                source_freshness: crate::model::SourceFreshness {
+                    fresh: Some(false),
+                    generation_id: Some(st.base_generation_id),
+                    reason: Some(reason),
+                    verified_age_ms: Some(0),
+                },
+                source_freshness_verified: Some(false),
+                degraded_reason: None,
+                index_state: devmap_store::IndexState::Stale,
+                recovery_action: Some(recovery),
+            }
+        }
+        Ok(_) if stacked.has_delta_changes() => StackedStatusEvaluation {
+            stacked: Some(st),
+            unsynced_count: 0,
+            pending_delta_count: delta_pending,
+            is_fresh: false,
+            source_freshness: stacked.delta_source_freshness(),
+            source_freshness_verified: None,
+            degraded_reason: None,
+            index_state: devmap_store::IndexState::Stale,
+            recovery_action: Some(devmap_store::RecoveryAction::new(
+                "devmap build --manifest",
+                "Stacked worktree has synced delta edits over the immutable base; run `devmap build --manifest` for a standalone index with full cross-file resolution.",
+            )),
+        },
+        Ok(_) => StackedStatusEvaluation {
+            stacked: Some(st.clone()),
+            unsynced_count: 0,
+            pending_delta_count: 0,
+            is_fresh: true,
+            source_freshness: crate::contract::status_source_freshness(
+                Some(true),
+                Some(st.base_generation_id),
+                None,
+            ),
+            source_freshness_verified: Some(true),
+            degraded_reason: None,
+            index_state: devmap_store::IndexState::Ready,
+            recovery_action: None,
+        },
+    }
+}
+
+impl StackedStatusEvaluation {
+    /// Apply this stacked worktree evaluation onto a base-store status JSON
+    /// object so MCP (`devmap-serve`) and CLI (`devmap-cli`) emit identical
+    /// `stacked`, `pending_count`, `is_fresh`, `source_freshness`,
+    /// `degraded_reason`, `index_state`, and `recovery_action` fields.
+    pub fn apply_to_status_object(
+        &self,
+        obj: &mut serde_json::Map<String, serde_json::Value>,
+        worktree_root: &Path,
+        unapplied_empty: bool,
+    ) -> Result<()> {
+        if let Some(st) = &self.stacked {
+            obj.insert("stacked".into(), serde_json::to_value(st)?);
+        }
+        let base_pending = obj
+            .get("pending_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        obj.insert(
+            "pending_count".into(),
+            serde_json::json!(base_pending.saturating_add(self.pending_delta_count as u64)),
+        );
+
+        let base_degraded = strip_base_freshness_walk_skipped(
+            obj.get("degraded_reason")
+                .and_then(serde_json::Value::as_str),
+        );
+        let combined_degraded =
+            devmap_analyze::combine_reasons(base_degraded, self.degraded_reason.clone());
+        obj.insert(
+            "degraded_reason".into(),
+            match &combined_degraded {
+                Some(reason) => serde_json::json!(reason),
+                None => serde_json::Value::Null,
+            },
+        );
+
+        let generation_id = obj
+            .get("generation_id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let search_index_damaged = obj
+            .get("search_index_damaged")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let rebuild_required = obj
+            .get("rebuild_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let schema_outdated = obj
+            .get("schema_outdated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let analyzer_freshness = obj
+            .get("analyzer_freshness")
+            .and_then(serde_json::Value::as_bool);
+
+        let effective_is_fresh = self.is_fresh
+            && generation_id.is_some()
+            && base_pending == 0
+            && !search_index_damaged
+            && !rebuild_required
+            && !schema_outdated
+            && analyzer_freshness == Some(true)
+            && combined_degraded.is_none()
+            && unapplied_empty;
+
+        obj.insert("is_fresh".into(), serde_json::json!(effective_is_fresh));
+        obj.insert(
+            "source_freshness".into(),
+            serde_json::to_value(&self.source_freshness)?,
+        );
+        obj.insert(
+            "source_freshness_verified".into(),
+            serde_json::json!(self.source_freshness_verified),
+        );
+
+        let (base_state, base_recovery) = crate::contract::status_index_health(
+            true,
+            schema_outdated,
+            generation_id,
+            effective_is_fresh,
+            search_index_damaged,
+            rebuild_required,
+            combined_degraded.as_deref(),
+            Some(worktree_root),
+        );
+        let base_rank = crate::contract::index_state_rank(base_state);
+        let eval_rank = crate::contract::index_state_rank(self.index_state);
+        let (final_state, final_recovery) = if eval_rank > base_rank {
+            (
+                self.index_state,
+                self.recovery_action.clone().or(base_recovery),
+            )
+        } else if eval_rank == base_rank {
+            if self.index_state.is_ready() {
+                (devmap_store::IndexState::Ready, None)
+            } else {
+                (
+                    self.index_state,
+                    self.recovery_action.clone().or(base_recovery),
+                )
+            }
+        } else {
+            (
+                base_state,
+                base_recovery.or_else(|| self.recovery_action.clone()),
+            )
+        };
+
+        obj.insert(
+            "index_state".into(),
+            serde_json::json!(final_state.as_str()),
+        );
+        if !final_state.is_ready() {
+            if let Some(action) = final_recovery {
+                obj.insert("recovery_action".into(), serde_json::to_value(action)?);
+            } else {
+                obj.remove("recovery_action");
+            }
+        } else {
+            obj.remove("recovery_action");
+        }
+        Ok(())
+    }
 }
 
 /// What a changed path is to the lane.
@@ -25290,6 +25654,104 @@ pub fn third() -> i32 {
             broken.contains("first") && broken.contains("second") && broken.contains("third"),
             "an unplaceable base text marks the file whole: {report:?}"
         );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn evaluate_stacked_status_covers_clean_unsynced_synced_no_walk_and_git_failure() {
+        let root = temp_repo_dir("stacked-eval-status");
+        let anchor = root.join("anchor");
+        let lane = root.join("lane");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/a.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "base"]);
+        run_git_ok(
+            &anchor,
+            &["worktree", "add", "-q", "--detach", lane.to_str().unwrap()],
+        );
+        index_tree(&anchor, &["src/a.rs"]);
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // 1. Clean lane: ready and fresh.
+        let stacked = StackedStore::open(&lane).unwrap();
+        let clean = evaluate_stacked_status(&stacked, false);
+        assert_eq!(clean.index_state, devmap_store::IndexState::Ready);
+        assert!(clean.is_fresh);
+        assert_eq!(clean.unsynced_count, 0);
+        assert_eq!(clean.pending_delta_count, 0);
+        assert_eq!(clean.source_freshness.fresh, Some(true));
+        assert!(clean.degraded_reason.is_none());
+        assert!(clean.recovery_action.is_none());
+
+        // 2. Unsynced edit: stale, is_fresh=false, pending includes unsynced, recovery suggests sync-delta.
+        fs::write(lane.join("src/a.rs"), "pub fn alpha() -> i32 { 2 }\n").unwrap();
+        let unsynced = evaluate_stacked_status(&stacked, false);
+        assert_eq!(unsynced.index_state, devmap_store::IndexState::Stale);
+        assert!(!unsynced.is_fresh);
+        assert_eq!(unsynced.unsynced_count, 1);
+        assert_eq!(unsynced.pending_delta_count, 1);
+        assert_eq!(unsynced.source_freshness.fresh, Some(false));
+        assert!(unsynced.degraded_reason.is_none());
+        assert_eq!(
+            unsynced
+                .recovery_action
+                .as_ref()
+                .map(|r| r.command.as_str()),
+            Some("devmap seed --sync-delta")
+        );
+
+        // 3. no_freshness_walk=true: skips git walk, never reports is_fresh=true, degrades cleanly.
+        let no_walk = evaluate_stacked_status(&stacked, true);
+        assert_eq!(no_walk.index_state, devmap_store::IndexState::Degraded);
+        assert!(!no_walk.is_fresh);
+        assert_eq!(no_walk.unsynced_count, 0);
+        assert_eq!(no_walk.source_freshness.fresh, None);
+        assert!(no_walk
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("--no-freshness-walk")));
+        assert!(no_walk.recovery_action.is_some());
+
+        // 4. Synced delta edit: reports delta_source_freshness and non-zero pending_delta_count.
+        drop(stacked);
+        {
+            let mut writer = StackedStore::open(&lane).unwrap();
+            writer.sync_file_from_disk("src/a.rs").unwrap();
+        }
+        let stacked_synced = StackedStore::open(&lane).unwrap();
+        let synced = evaluate_stacked_status(&stacked_synced, false);
+        assert_eq!(synced.index_state, devmap_store::IndexState::Stale);
+        assert!(!synced.is_fresh);
+        assert_eq!(synced.unsynced_count, 0);
+        assert_eq!(synced.pending_delta_count, 1);
+        assert_eq!(
+            synced.source_freshness,
+            stacked_synced.delta_source_freshness()
+        );
+        assert_eq!(
+            synced.recovery_action.as_ref().map(|r| r.command.as_str()),
+            Some("devmap build --manifest")
+        );
+
+        // 5. Git failure during unsynced_paths_within: degraded with degraded_reason and recovery_action.
+        fs::write(
+            lane.join(".git"),
+            "gitdir: /nonexistent/devmap-broken-gitdir\n",
+        )
+        .unwrap();
+        let git_err = evaluate_stacked_status(&stacked_synced, false);
+        assert_eq!(git_err.index_state, devmap_store::IndexState::Degraded);
+        assert!(!git_err.is_fresh);
+        assert_eq!(git_err.source_freshness.fresh, None);
+        assert!(git_err
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cannot verify stacked worktree freshness")));
+        assert!(git_err.recovery_action.is_some());
 
         let _ = remove_readonly_tree(&root);
     }

@@ -415,3 +415,127 @@ fn stacked_lane_cli_cypher_merges_edits_additions_and_tombstones() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cli_and_mcp_stacked_status_match_for_dirty_tombstoned_and_unsynced_files() {
+    let base = scratch_dir("stacked-status-parity");
+    let main = base.join("main");
+    init_git_repo(&main);
+
+    fs::write(
+        main.join("src/doomed.py"),
+        "def doomed_sym():\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        main.join("src/unsynced.py"),
+        "def original_unsynced():\n    return 1\n",
+    )
+    .unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "add doomed and unsynced"]);
+
+    git(&main, &["worktree", "add", "-q", "--detach", "../lane"]);
+    let lane = base.join("lane").canonicalize().unwrap();
+
+    run_json(&main, &["--json", "build", ".", "--manifest", "--force"]);
+    let seeded = run_json(&lane, &["--json", "seed", "--stacked"]);
+    assert_eq!(seeded["mode"], Value::String("stacked".into()), "{seeded}");
+
+    // 1 dirty file + 1 tombstoned file synced into delta.sqlite.
+    fs::write(lane.join("src/a.py"), "def alpha():\n    return 42\n").unwrap();
+    fs::remove_file(lane.join("src/doomed.py")).unwrap();
+    run_json(&lane, &["--json", "seed", "--sync-delta"]);
+
+    // Plus 1 unsynced edit not yet in delta.sqlite.
+    fs::write(
+        lane.join("src/unsynced.py"),
+        "def edited_unsynced():\n    return 99\n",
+    )
+    .unwrap();
+
+    let cli_status = run_json(&lane, &["--json", "status"]);
+    assert_eq!(
+        cli_status["index_state"],
+        Value::String("stale".into()),
+        "CLI stacked status with unsynced edit must be stale: {cli_status}"
+    );
+    assert_eq!(
+        cli_status["is_fresh"],
+        Value::Bool(false),
+        "CLI stacked status with unsynced edit must report is_fresh=false: {cli_status}"
+    );
+    // In StackedStatus, modified_files tracks both edited and tombstoned entries,
+    // so 1 edited + 1 tombstoned gives dirty_files=2, tombstoned_files=1, plus 1
+    // unsynced file => pending_count = dirty_files + tombstoned_files + unsynced = 4.
+    assert_eq!(
+        cli_status["stacked"]["dirty_files"],
+        serde_json::json!(2),
+        "{cli_status}"
+    );
+    assert_eq!(
+        cli_status["stacked"]["tombstoned_files"],
+        serde_json::json!(1),
+        "{cli_status}"
+    );
+    assert_eq!(
+        cli_status["pending_count"],
+        serde_json::json!(4),
+        "CLI stacked pending_count must include dirty + tombstoned + unsynced: {cli_status}"
+    );
+    assert_eq!(
+        cli_status["source_freshness"]["fresh"],
+        Value::Bool(false),
+        "CLI stacked status with unsynced edit must report source_freshness.fresh=false: {cli_status}"
+    );
+    assert!(
+        cli_status["recovery_action"]["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("devmap seed --sync-delta")),
+        "CLI stacked status with unsynced edit must suggest devmap seed --sync-delta: {cli_status}"
+    );
+
+    // Compare against MCP `devmap_status` over the same stacked lane.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let mcp_status = rt.block_on(async {
+        let slot = std::sync::Arc::new(
+            devmap_serve::mcp::StoreSlot::resolving(None, lane.clone(), Some(main.clone()))
+                .with_tool_set(devmap_serve::mcp::ToolSet::All),
+        );
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_status",
+                "arguments": {
+                    "repo_path": lane.display().to_string()
+                }
+            }
+        });
+        let parsed = devmap_serve::mcp::handle_line(&slot, &req.to_string())
+            .await
+            .expect("mcp reply");
+        assert_eq!(
+            parsed["result"]["isError"],
+            serde_json::json!(false),
+            "{parsed}"
+        );
+        parsed["result"]["structuredContent"].clone()
+    });
+
+    for field in [
+        "index_state",
+        "is_fresh",
+        "pending_count",
+        "source_freshness",
+        "recovery_action",
+    ] {
+        assert_eq!(
+            cli_status[field], mcp_status[field],
+            "CLI and MCP stacked status diverged on field `{field}`:\ncli: {cli_status}\nmcp: {mcp_status}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

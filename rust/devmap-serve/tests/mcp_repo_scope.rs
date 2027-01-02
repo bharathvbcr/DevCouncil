@@ -2969,4 +2969,145 @@ async fn pinned_and_db_slots_reject_cross_repository_repo_path() {
     let _ = std::fs::remove_dir_all(&repo_b);
 }
 
+#[tokio::test]
+async fn mcp_stacked_status_reports_stale_with_recovery_on_unsynced_edit_and_respects_no_freshness_walk(
+) {
+    let dir = scratch("mcp-stacked-status-unsynced");
+    let anchor = dir.join("anchor");
+    let stacked_wt = dir.join("stacked-wt");
+    std::fs::create_dir_all(&anchor).unwrap();
+    std::fs::write(anchor.join("lib.rs"), "pub fn base_only() -> i32 { 1 }\n").unwrap();
+    std::fs::write(anchor.join("other.rs"), "pub fn other_fn() -> i32 { 2 }\n").unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&anchor, &["init", "-q", "-b", "main"]);
+    git(&anchor, &["add", "."]);
+    git(&anchor, &["commit", "-qm", "base"]);
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            stacked_wt.to_str().unwrap(),
+        ],
+    );
+    let head = git(&anchor, &["rev-parse", "HEAD"]);
+
+    let anchor_db = devmap_extract::paths::store_path(&anchor);
+    std::fs::create_dir_all(anchor_db.parent().unwrap()).unwrap();
+    {
+        let store = devmap_store::Store::open(&anchor_db).unwrap();
+        let anchor_canon = anchor.canonicalize().unwrap();
+        store.bind_repo_root(&anchor_canon).unwrap();
+        let exts = vec![
+            devmap_extract::extract_file("lib.rs", "pub fn base_only() -> i32 { 1 }\n"),
+            devmap_extract::extract_file("other.rs", "pub fn other_fn() -> i32 { 2 }\n"),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head,
+            )
+            .unwrap();
+    }
+
+    devmap_query::stacked::provision_stacked_worktree(&anchor, &stacked_wt).unwrap();
+
+    // Unsynced local edit in stacked worktree (do NOT sync delta).
+    std::fs::write(
+        stacked_wt.join("lib.rs"),
+        "pub fn unsynced_local_edit() -> i32 { 99 }\n",
+    )
+    .unwrap();
+
+    let slot = Arc::new(
+        StoreSlot::resolving(None, stacked_wt.clone(), Some(anchor.clone()))
+            .with_tool_set(ToolSet::All),
+    );
+    let status = call(
+        &slot,
+        "devmap_status",
+        json!({"repo_path": stacked_wt.display().to_string()}),
+    )
+    .await;
+    assert_eq!(status["result"]["isError"], json!(false), "{status}");
+    let body = structured(&status);
+    assert_eq!(
+        body["index_state"],
+        json!("stale"),
+        "unsynced edit in stacked worktree must report index_state=stale: {body}"
+    );
+    assert_eq!(
+        body["is_fresh"],
+        json!(false),
+        "unsynced edit in stacked worktree must report is_fresh=false: {body}"
+    );
+    assert!(
+        body["pending_count"].as_u64().unwrap_or(0) >= 1,
+        "unsynced edit must contribute to pending_count: {body}"
+    );
+    assert_eq!(
+        body["source_freshness"]["fresh"],
+        json!(false),
+        "unsynced edit must report source_freshness.fresh=false: {body}"
+    );
+    assert!(
+        body["recovery_action"]["command"]
+            .as_str()
+            .is_some_and(
+                |c| c.contains("devmap seed --sync-delta") || c.contains("devmap build --manifest")
+            ),
+        "unsynced edit must attach stacked recovery_action: {body}"
+    );
+
+    // With no_freshness_walk=true, status must skip git walk and never report is_fresh=true.
+    let no_walk = call(
+        &slot,
+        "devmap_status",
+        json!({
+            "repo_path": stacked_wt.display().to_string(),
+            "no_freshness_walk": true
+        }),
+    )
+    .await;
+    assert_eq!(no_walk["result"]["isError"], json!(false), "{no_walk}");
+    let no_walk_body = structured(&no_walk);
+    assert_eq!(
+        no_walk_body["is_fresh"],
+        json!(false),
+        "no_freshness_walk must not report is_fresh=true: {no_walk_body}"
+    );
+    assert!(
+        no_walk_body["source_freshness"]["fresh"].is_null(),
+        "no_freshness_walk must report unverified source_freshness.fresh=null: {no_walk_body}"
+    );
+    assert_eq!(
+        no_walk_body["index_state"],
+        json!("degraded"),
+        "no_freshness_walk on stacked worktree must degrade status: {no_walk_body}"
+    );
+}
+
 include!("../../testsupport/scratch.rs");
