@@ -2871,7 +2871,7 @@ impl Resolver {
     /// Whether `name` is a Rust module-path root (`crate`, `crate::...`,
     /// `super`, `super::...`, `self::`, or `self::...`).
     fn is_rust_module_path_root(name: &str) -> bool {
-        matches!(name, "crate" | "super" | "self::")
+        matches!(name, "crate" | "super")
             || name.starts_with("crate::")
             || name.starts_with("super::")
             || name.starts_with("self::")

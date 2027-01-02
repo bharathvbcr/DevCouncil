@@ -1322,3 +1322,62 @@ fn a_structured_receiver_chain_resolves_rust_module_factory_roots() {
         call_edges(&result, "Client.ping")
     );
 }
+
+#[test]
+fn a_structured_receiver_chain_preserves_rust_static_type_roots() {
+    use devmap_extract::model::{ReceiverChain, ReceiverChainStep, ReceiverChainStepKind};
+
+    let mut extractions: Vec<Extraction> = [
+        (
+            "crates/thing/src/lib.rs",
+            "pub mod factory;\npub mod caller;\npub mod decoy;\n",
+        ),
+        (
+            "crates/thing/src/factory.rs",
+            "pub struct Client;\n\
+             impl Client {\n    pub fn create() -> Client { Client }\n    pub fn send(&self) {}\n}\n",
+        ),
+        (
+            "crates/thing/src/caller.rs",
+            "pub fn run() {\n    Client::create().send();\n}\n",
+        ),
+        (
+            "crates/thing/src/decoy.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn send(&self) {}\n}\n",
+        ),
+    ]
+    .iter()
+    .map(|(path, source)| extract_file(path, source))
+    .collect();
+
+    let caller_ext = extractions
+        .iter_mut()
+        .find(|ext| ext.file_path == "crates/thing/src/caller.rs")
+        .expect("caller extraction");
+    let send_call = caller_ext
+        .calls
+        .iter_mut()
+        .find(|call| call.callee_name == "send")
+        .expect("send call");
+    send_call.receiver_chain = Some(ReceiverChain::value_chain(vec![
+        ReceiverChainStep {
+            kind: ReceiverChainStepKind::Root,
+            name: "Client".to_string(),
+        },
+        ReceiverChainStep {
+            kind: ReceiverChainStepKind::MethodCall,
+            name: "create".to_string(),
+        },
+    ]));
+
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+
+    assert_eq!(
+        call_edges(&result, "Client.send").len(),
+        1,
+        "uppercase Rust static type root `Client::create().send()` should fall through to static type dispatch; got {:?}",
+        call_edges(&result, "Client.send")
+    );
+}
