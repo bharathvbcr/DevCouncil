@@ -23,8 +23,8 @@ use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
 #[cfg(unix)]
 use crate::repo_scope::StoreFileIdentity;
 use crate::warm_state::{
-    build_symbol_sizes, update_symbol_sizes, WarmWorkspaceCache, WarmWorkspaceEntry,
-    WarmWorkspaceKey,
+    affected_symbol_sizes_bytes, build_symbol_sizes, update_symbol_sizes, WarmWorkspaceCache,
+    WarmWorkspaceEntry, WarmWorkspaceKey,
 };
 use crate::watcher::{start_file_watcher_observed_excluding, WatchBacklog};
 
@@ -413,6 +413,15 @@ fn trim_allocator_heaps() {
     }
 }
 
+/// Scoped extractions and resolution slice for a warm delta write, allowing
+/// `save_generation_timed_with_policy` to run on its scoped digest fast path
+/// without flattening the full `ResolutionStateSnapshot`.
+struct WarmScopedWrite {
+    extractions: Vec<devmap_extract::Extraction>,
+    affected_paths: Vec<String>,
+    resolution: devmap_resolve::ResolutionResult,
+}
+
 /// Output of a successful warm in-place delta resolution + analysis pass.
 struct WarmDeltaOutput {
     resolver: Resolver,
@@ -424,6 +433,62 @@ struct WarmDeltaOutput {
     files_resolved: usize,
     incremental_analysis: bool,
     analyze_seconds: f64,
+    /// Updated heap estimate maintained in O(affected files), or `0` to trigger
+    /// a full measurement on `WarmWorkspaceCache::retain`.
+    estimated_bytes: usize,
+    /// Scoped write slice for `set_trust_affected_resolution_scope(true)` +
+    /// `set_scoped_resolution_slice(true)` when no `WiredTo` seam edge changed
+    /// outside `delta_affected_set`.
+    scoped_write: Option<WarmScopedWrite>,
+}
+
+fn seam_edge_key(e: &devmap_resolve::ResolvedEdge) -> (&str, &str, &str, &str, u32, Option<&str>) {
+    (
+        e.source_file.as_str(),
+        e.target_file.as_str(),
+        e.source_symbol.as_str(),
+        e.target_symbol.as_str(),
+        e.confidence.0.to_bits(),
+        e.details.as_deref(),
+    )
+}
+
+fn seam_edges_changed_outside_affected(
+    prev_seam: &[devmap_resolve::ResolvedEdge],
+    new_seam: &[devmap_resolve::ResolvedEdge],
+    affected: &std::collections::BTreeSet<String>,
+) -> bool {
+    let prev_outside: std::collections::BTreeSet<_> = prev_seam
+        .iter()
+        .filter(|e| !affected.contains(&e.source_file))
+        .map(seam_edge_key)
+        .collect();
+    let new_outside: std::collections::BTreeSet<_> = new_seam
+        .iter()
+        .filter(|e| !affected.contains(&e.source_file))
+        .map(seam_edge_key)
+        .collect();
+    prev_outside != new_outside
+}
+
+fn cross_file_import_pairs(
+    edges: &[devmap_resolve::ResolvedEdge],
+) -> std::collections::BTreeSet<(&str, &str)> {
+    edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == devmap_extract::model::EdgeKind::Imports
+                && e.source_file != e.target_file
+        })
+        .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
+        .collect()
+}
+
+fn cross_file_imports_changed(
+    prev_incident: &[devmap_resolve::ResolvedEdge],
+    new_incident: &[devmap_resolve::ResolvedEdge],
+) -> bool {
+    cross_file_import_pairs(prev_incident) != cross_file_import_pairs(new_incident)
 }
 
 impl Daemon {
@@ -514,43 +579,28 @@ impl Daemon {
             delta_affected_set.insert(path.clone());
         }
 
-        // 3. Snapshot prior scoped edges/unresolved and incident edges BEFORE
-        // patching `entry.resolution_state` in place.
+        // 3. Snapshot prior scoped edges/unresolved and incident edges directly
+        // from the file-partitioned buckets BEFORE patching
+        // `entry.resolution_state` in place (O(affected / incident), no
+        // full-corpus edge scan).
         //
         // `try_analyze_incremental_scoped` computes
         // `total_edges = prev_total_edges - prev_resolution.edges.len() + new_resolution.edges.len()`,
         // so both `prev_scoped_resolution` and `new_scoped_resolution` must use
         // the exact same filter (`WiredTo` or `source_file ∈ delta_affected_set`).
-        let prev_scoped_edges: Vec<_> = entry
+        let prev_scoped_edges = entry.resolution_state.scoped_edges_for(&delta_affected_set);
+        let prev_scoped_unresolved = entry
             .resolution_state
-            .edges
-            .iter()
-            .filter(|e| {
-                e.edge_kind == devmap_extract::model::EdgeKind::WiredTo
-                    || delta_affected_set.contains(&e.source_file)
-            })
-            .cloned()
-            .collect();
-        let prev_scoped_unresolved: Vec<_> = entry
+            .scoped_unresolved_for(&delta_affected_set);
+        let prev_incident_edges = entry
             .resolution_state
-            .unresolved
-            .iter()
-            .filter(|u| delta_affected_set.contains(&u.source_file))
-            .cloned()
-            .collect();
-        let prev_incident_edges: Vec<_> = entry
-            .resolution_state
-            .edges
-            .iter()
-            .filter(|e| {
-                delta_affected_set.contains(&e.source_file)
-                    || delta_affected_set.contains(&e.target_file)
-            })
-            .cloned()
-            .collect();
+            .incident_edges_for(&delta_affected_set);
+        let prev_seam_edges = entry.resolution_state.seam_edges.clone();
+        let prev_res_bytes = entry.resolution_state.cached_bucket_bytes();
+        let prev_estimated_bytes = entry.estimated_bytes;
 
-        // 4. Patch `entry.resolution_state` in place (zero second full
-        // ResolutionResult copy).
+        // 4. Patch `entry.resolution_state` in place (O(affected) bucket
+        // replacement; zero untouched edge scan or reallocation).
         if entry
             .resolver
             .resolve_delta_with_limits(
@@ -582,23 +632,16 @@ impl Daemon {
         new_delta_extractions.extend(invalidated_extractions);
         new_delta_extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
 
-        let new_scoped_edges: Vec<_> = entry
+        let new_scoped_edges = entry.resolution_state.scoped_edges_for(&delta_affected_set);
+        let new_scoped_unresolved = entry
             .resolution_state
-            .edges
-            .iter()
-            .filter(|e| {
-                e.edge_kind == devmap_extract::model::EdgeKind::WiredTo
-                    || delta_affected_set.contains(&e.source_file)
-            })
-            .cloned()
-            .collect();
-        let new_scoped_unresolved: Vec<_> = entry
-            .resolution_state
-            .unresolved
-            .iter()
-            .filter(|u| delta_affected_set.contains(&u.source_file))
-            .cloned()
-            .collect();
+            .scoped_unresolved_for(&delta_affected_set);
+        let seam_changed_outside = seam_edges_changed_outside_affected(
+            &prev_seam_edges,
+            &entry.resolution_state.seam_edges,
+            &delta_affected_set,
+        );
+        drop(prev_seam_edges);
 
         let prev_scoped_resolution = devmap_resolve::ResolutionResult {
             edges: prev_scoped_edges,
@@ -648,24 +691,56 @@ impl Daemon {
                     inc.communities_changed,
                 )
             {
+                let prev_affected_sym_bytes =
+                    affected_symbol_sizes_bytes(&entry.symbol_sizes, &delta_affected_set);
                 let symbol_sizes = update_symbol_sizes(
                     &entry.symbol_sizes,
                     &new_delta_extractions,
                     &delta_affected_set,
                     &empty_deleted,
                 );
+                let new_affected_sym_bytes =
+                    affected_symbol_sizes_bytes(&symbol_sizes, &delta_affected_set);
+                let new_incident_edges = entry
+                    .resolution_state
+                    .incident_edges_for(&delta_affected_set);
+                let intel_new_edges =
+                    if cross_file_imports_changed(&prev_incident_edges, &new_incident_edges) {
+                        entry
+                            .resolution_state
+                            .incident_and_import_edges_for(&delta_affected_set)
+                    } else {
+                        new_incident_edges
+                    };
                 let live_file_refs: std::collections::BTreeSet<&str> =
                     live_file_paths.iter().map(String::as_str).collect();
                 let precomputed_intel = devmap_analyze::update_precomputed_intel_incremental(
                     &entry.precomputed_intel,
                     &prev_incident_edges,
-                    &entry.resolution_state.edges,
+                    &intel_new_edges,
                     &entry.symbol_sizes,
                     &symbol_sizes,
                     &live_file_refs,
                     &delta_affected_set,
                     &empty_deleted,
                 );
+                let new_res_bytes = entry.resolution_state.cached_bucket_bytes();
+                let updated_estimated_bytes = if prev_estimated_bytes > 0 {
+                    let res_delta = new_res_bytes as isize - prev_res_bytes as isize;
+                    let sym_delta =
+                        new_affected_sym_bytes as isize - prev_affected_sym_bytes as isize;
+                    prev_estimated_bytes
+                        .saturating_add_signed(res_delta)
+                        .saturating_add_signed(sym_delta)
+                        .max(1)
+                } else {
+                    0
+                };
+                let scoped_write = (!seam_changed_outside).then(|| WarmScopedWrite {
+                    extractions: new_delta_extractions,
+                    affected_paths: delta_affected_set.into_iter().collect(),
+                    resolution: new_scoped_resolution,
+                });
                 self.warm_cache.record_incremental_analysis();
                 return Ok(Some(WarmDeltaOutput {
                     resolver: entry.resolver,
@@ -677,6 +752,8 @@ impl Daemon {
                     files_resolved,
                     incremental_analysis: true,
                     analyze_seconds: analyze_started.elapsed().as_secs_f64(),
+                    estimated_bytes: updated_estimated_bytes,
+                    scoped_write,
                 }));
             }
         }
@@ -685,10 +762,13 @@ impl Daemon {
         // derivation needed a full pass. Keep the delta-patched resolver and
         // resolution_state (zero-copy via take/restore) and load full
         // extractions lazily from SQLite only for this fallback.
+        let scoped_write = (!seam_changed_outside).then(|| WarmScopedWrite {
+            extractions: new_delta_extractions,
+            affected_paths: delta_affected_set.into_iter().collect(),
+            resolution: new_scoped_resolution,
+        });
         drop(prev_scoped_resolution);
-        drop(new_scoped_resolution);
         drop(prev_delta_extractions);
-        drop(new_delta_extractions);
         drop(prev_incident_edges);
 
         let changed_paths: std::collections::BTreeSet<&str> = changed_extractions
@@ -745,6 +825,8 @@ impl Daemon {
             files_resolved,
             incremental_analysis: false,
             analyze_seconds: analyze_started.elapsed().as_secs_f64(),
+            estimated_bytes: 0,
+            scoped_write,
         }))
     }
 }
@@ -2769,6 +2851,8 @@ impl Daemon {
             symbol_sizes,
             disabled_rung,
             reuse_persist_data,
+            warm_delta_estimated_bytes,
+            warm_delta_scoped_write,
         ) = if let Some(delta) = warm_delta_outcome {
             (
                 delta.resolver,
@@ -2779,6 +2863,8 @@ impl Daemon {
                 delta.symbol_sizes,
                 false,
                 None,
+                delta.estimated_bytes,
+                delta.scoped_write,
             )
         } else {
             let mut extractions = match full_extractions_opt.take() {
@@ -2942,6 +3028,8 @@ impl Daemon {
                 symbol_sizes,
                 disabled_rung,
                 Some((extractions, produced, usage, lsp_file_enrichments)),
+                0,
+                None,
             )
         };
 
@@ -2958,6 +3046,7 @@ impl Daemon {
         // after checking its content hash and payload identity itself. A full
         // rebuild declares nothing affected: an empty affected set *is* the
         // full-rewrite signal, and every row it needs is in the extractions.
+        let is_full_write_scope = matches!(write_scope, DrainWriteScope::Full);
         let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
             match write_scope {
                 DrainWriteScope::Batch => (
@@ -2989,42 +3078,74 @@ impl Daemon {
                 }
             };
         let manifest_fingerprint = package_manifests.fingerprint.clone();
-        // Temporarily wrap `resolution_state` edges/unresolved in a
-        // `ResolutionResult` without cloning, then restore them right back.
-        let resolution_for_write = resolution_state.take_resolution_result();
-        // Writer ownership has been held since before the base snapshot was read.
-        let save_res = self.store.save_generation_timed_with_policy(
-            write_input,
-            &resolution_for_write,
-            &analysis,
-            GenerationWriteOpts {
-                affected_paths,
-                deleted_paths,
-                repo_root: Some(root.to_string_lossy().into_owned()),
-                build_started: Some(resync_started),
-                // Always `Some` on this path: both branches above produced a
-                // complete inventory for the tree, so the drain has measured
-                // discovery even when it did not re-walk it.
-                discovery_refusals: Some(inventory.refusals),
-                over_limit: Some(inventory.over_limit),
-                unindexed_manifests: Some(inventory.unindexed_manifests),
-                package_manifests: Some(package_manifests),
-                architecture: Some(architecture.clone()),
-                precomputed_intel: Some(precomputed_intel.clone()),
-                // The daemon is the most frequent writer there is, and the
-                // scoping exists for exactly its shape: an edit batch that
-                // changes a handful of files — or a moved HEAD whose scan found
-                // a handful changed. A full rebuild takes the unscoped path
-                // anyway, off the empty affected set above.
-                verify_every_row: false,
-                delta_state: None,
-            },
-            &head_sha,
-            excluded_by_policy.as_deref(),
-            Some(&policy_rule_set),
-        );
-        resolution_state.restore_from_resolution_result(resolution_for_write);
-        let (generation_id, _) = save_res?;
+        let use_scoped_write = warm_delta_scoped_write.is_some()
+            && deleted_paths.is_empty()
+            && !is_full_write_scope
+            && self.store.digests_account_for_live_rows()?;
+        let (generation_id, _) =
+            if let (true, Some(sw)) = (use_scoped_write, warm_delta_scoped_write) {
+                self.store.set_trust_affected_resolution_scope(true);
+                self.store.set_scoped_resolution_slice(true);
+                self.store.save_generation_timed_with_policy(
+                    &sw.extractions,
+                    &sw.resolution,
+                    &analysis,
+                    GenerationWriteOpts {
+                        affected_paths: sw.affected_paths,
+                        deleted_paths: Vec::new(),
+                        repo_root: Some(root.to_string_lossy().into_owned()),
+                        build_started: Some(resync_started),
+                        discovery_refusals: Some(inventory.refusals),
+                        over_limit: Some(inventory.over_limit),
+                        unindexed_manifests: Some(inventory.unindexed_manifests),
+                        package_manifests: Some(package_manifests),
+                        architecture: Some(architecture.clone()),
+                        precomputed_intel: Some(precomputed_intel.clone()),
+                        verify_every_row: false,
+                        delta_state: None,
+                    },
+                    &head_sha,
+                    excluded_by_policy.as_deref(),
+                    Some(&policy_rule_set),
+                )?
+            } else {
+                // Temporarily flatten `resolution_state` edges/unresolved in a
+                // `ResolutionResult` without cloning, then restore them right back.
+                let resolution_for_write = resolution_state.take_resolution_result();
+                // Writer ownership has been held since before the base snapshot was read.
+                let save_res = self.store.save_generation_timed_with_policy(
+                    write_input,
+                    &resolution_for_write,
+                    &analysis,
+                    GenerationWriteOpts {
+                        affected_paths,
+                        deleted_paths,
+                        repo_root: Some(root.to_string_lossy().into_owned()),
+                        build_started: Some(resync_started),
+                        // Always `Some` on this path: both branches above produced a
+                        // complete inventory for the tree, so the drain has measured
+                        // discovery even when it did not re-walk it.
+                        discovery_refusals: Some(inventory.refusals),
+                        over_limit: Some(inventory.over_limit),
+                        unindexed_manifests: Some(inventory.unindexed_manifests),
+                        package_manifests: Some(package_manifests),
+                        architecture: Some(architecture.clone()),
+                        precomputed_intel: Some(precomputed_intel.clone()),
+                        // The daemon is the most frequent writer there is, and the
+                        // scoping exists for exactly its shape: an edit batch that
+                        // changes a handful of files — or a moved HEAD whose scan found
+                        // a handful changed. A full rebuild takes the unscoped path
+                        // anyway, off the empty affected set above.
+                        verify_every_row: false,
+                        delta_state: None,
+                    },
+                    &head_sha,
+                    excluded_by_policy.as_deref(),
+                    Some(&policy_rule_set),
+                );
+                resolution_state.restore_from_resolution_result(resolution_for_write);
+                save_res?
+            };
 
         // Update the shared resolution-reuse cache so subsequent CLI builds and
         // daemon drains reuse unchanged files instead of seeing an unbound cache.
@@ -3079,7 +3200,7 @@ impl Daemon {
                 architecture: stamped_arch,
                 precomputed_intel,
                 symbol_sizes,
-                estimated_bytes: 0,
+                estimated_bytes: warm_delta_estimated_bytes,
                 last_accessed: std::time::Instant::now(),
             });
         } else {
@@ -3383,6 +3504,8 @@ impl Daemon {
             resolve_seconds,
             analyze_seconds,
             reuse_persist_data,
+            warm_delta_estimated_bytes,
+            warm_delta_scoped_write,
         ) = if let Some(delta) = warm_delta_outcome {
             let combined_seconds = resolve_started.elapsed().as_secs_f64();
             (
@@ -3398,6 +3521,8 @@ impl Daemon {
                 (combined_seconds - delta.analyze_seconds).max(0.0),
                 delta.analyze_seconds,
                 None,
+                delta.estimated_bytes,
+                delta.scoped_write,
             )
         } else {
             let mut extractions = match full_extractions_opt.take() {
@@ -3522,6 +3647,8 @@ impl Daemon {
                 resolve_seconds,
                 analyze_seconds,
                 Some((extractions, produced, usage)),
+                0,
+                None,
             )
         };
 
@@ -3545,31 +3672,63 @@ impl Daemon {
                     .expect("full_scope always has full extractions");
                 (slice, Vec::new(), Vec::new())
             };
-        let resolution_for_write = resolution_state.take_resolution_result();
-        let save_res = self.store.save_generation_timed_with_policy(
-            write_input,
-            &resolution_for_write,
-            &analysis,
-            GenerationWriteOpts {
-                affected_paths: affected_paths.clone(),
-                deleted_paths: deleted_paths.clone(),
-                repo_root: Some(root.to_string_lossy().into_owned()),
-                build_started: Some(build_started),
-                discovery_refusals: Some(inventory.refusals),
-                over_limit: Some(inventory.over_limit),
-                unindexed_manifests: Some(inventory.unindexed_manifests),
-                package_manifests: Some(package_manifests),
-                architecture: Some(architecture.clone()),
-                precomputed_intel: Some(precomputed_intel.clone()),
-                verify_every_row: false,
-                delta_state: None,
-            },
-            &head_sha,
-            Some(&excluded_by_policy),
-            Some(&policy_rule_set),
-        );
-        resolution_state.restore_from_resolution_result(resolution_for_write);
-        let (generation_id, _) = save_res?;
+        let use_scoped_write = warm_delta_scoped_write.is_some()
+            && !full_scope
+            && deleted_paths.is_empty()
+            && self.store.digests_account_for_live_rows()?;
+        let (generation_id, _) =
+            if let (true, Some(sw)) = (use_scoped_write, warm_delta_scoped_write) {
+                self.store.set_trust_affected_resolution_scope(true);
+                self.store.set_scoped_resolution_slice(true);
+                self.store.save_generation_timed_with_policy(
+                    &sw.extractions,
+                    &sw.resolution,
+                    &analysis,
+                    GenerationWriteOpts {
+                        affected_paths: sw.affected_paths,
+                        deleted_paths: Vec::new(),
+                        repo_root: Some(root.to_string_lossy().into_owned()),
+                        build_started: Some(build_started),
+                        discovery_refusals: Some(inventory.refusals),
+                        over_limit: Some(inventory.over_limit),
+                        unindexed_manifests: Some(inventory.unindexed_manifests),
+                        package_manifests: Some(package_manifests),
+                        architecture: Some(architecture.clone()),
+                        precomputed_intel: Some(precomputed_intel.clone()),
+                        verify_every_row: false,
+                        delta_state: None,
+                    },
+                    &head_sha,
+                    Some(&excluded_by_policy),
+                    Some(&policy_rule_set),
+                )?
+            } else {
+                let resolution_for_write = resolution_state.take_resolution_result();
+                let save_res = self.store.save_generation_timed_with_policy(
+                    write_input,
+                    &resolution_for_write,
+                    &analysis,
+                    GenerationWriteOpts {
+                        affected_paths: affected_paths.clone(),
+                        deleted_paths: deleted_paths.clone(),
+                        repo_root: Some(root.to_string_lossy().into_owned()),
+                        build_started: Some(build_started),
+                        discovery_refusals: Some(inventory.refusals),
+                        over_limit: Some(inventory.over_limit),
+                        unindexed_manifests: Some(inventory.unindexed_manifests),
+                        package_manifests: Some(package_manifests),
+                        architecture: Some(architecture.clone()),
+                        precomputed_intel: Some(precomputed_intel.clone()),
+                        verify_every_row: false,
+                        delta_state: None,
+                    },
+                    &head_sha,
+                    Some(&excluded_by_policy),
+                    Some(&policy_rule_set),
+                );
+                resolution_state.restore_from_resolution_result(resolution_for_write);
+                save_res?
+            };
         let write_seconds = write_started.elapsed().as_secs_f64();
 
         let prune_gen_started = std::time::Instant::now();
@@ -3655,7 +3814,7 @@ impl Daemon {
                 architecture: stamped_arch,
                 precomputed_intel,
                 symbol_sizes,
-                estimated_bytes: 0,
+                estimated_bytes: warm_delta_estimated_bytes,
                 last_accessed: std::time::Instant::now(),
             });
         } else {
