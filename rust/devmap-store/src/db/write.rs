@@ -4848,6 +4848,10 @@ impl Store {
                     snapshot_blob,
                 ],
             )?;
+            tx.execute(
+                "DELETE FROM generation_edge_snapshots WHERE generation_id <> ?1",
+                params![gen_id],
+            )?;
             drop(snapshot_blob);
             drop(edge_snapshot_charge);
 
@@ -5246,6 +5250,10 @@ impl Store {
                     live_file_inputs_opt = Some(live_file_inputs);
                 }
             } // end if !carried_summary_snapshot
+            tx.execute(
+                "DELETE FROM generation_summary_snapshots WHERE generation_id <> ?1",
+                params![gen_id],
+            )?;
 
             // v44: Persist precomputed graph-intelligence summary tables
             // (`generation_intel_meta`, `generation_god_nodes`,

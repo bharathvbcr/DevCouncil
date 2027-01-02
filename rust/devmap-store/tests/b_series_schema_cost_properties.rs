@@ -73,7 +73,10 @@ const PRUNED_PER_GENERATION: [&str; 17] = [
 /// What a generation *reads*, through the compatibility views and the
 /// per-generation tables: the rows a prune must leave whole for a retained
 /// generation and take from a pruned one.
-const READ_BY_GENERATION: [&str; 10] = [
+///
+/// `generation_edge_snapshots` and `generation_summary_snapshots` are checked
+/// separately below because writers retain only the latest generation's blob.
+const READ_BY_GENERATION: [&str; 8] = [
     "nodes_fts_map",
     "generation_nodes",
     "generation_file_rows",
@@ -81,10 +84,14 @@ const READ_BY_GENERATION: [&str; 10] = [
     "generation_file_digests",
     "generation_dead_symbols",
     "generation_literals",
-    "generation_edge_snapshots",
-    "generation_summary_snapshots",
     "generation_status_summary",
 ];
+
+/// Latest-only snapshot blob tables: writers delete superseded rows at commit
+/// time, while prune still issues per-generation fallback deletes for older
+/// 2-row stores.
+const LATEST_ONLY_SNAPSHOT_TABLES: [&str; 2] =
+    ["generation_edge_snapshots", "generation_summary_snapshots"];
 
 /// The statements that retire one payload with the rows derived from it, each of
 /// which must be answered by a search on the payload id (or, for the full-text
@@ -240,14 +247,27 @@ fn b6_prune_removes_exactly_the_generations_outside_the_window() {
                     .collect()
             })
             .collect();
+        let latest_gen = *generations.last().expect("four generations");
         for (generation, counts) in generations.iter().zip(&before) {
             assert!(
                 counts[1] > 0 && counts[0] > 0,
                 "fixture precondition: generation {generation} has nodes and FTS members, got {counts:?}"
             );
             assert!(
-                counts[7] == 1 && counts[8] == 1,
-                "fixture precondition: generation {generation} has one edge snapshot and one status summary, got {counts:?}"
+                counts[7] == 1,
+                "fixture precondition: generation {generation} has one status summary, got {counts:?}"
+            );
+        }
+        for table in LATEST_ONLY_SNAPSHOT_TABLES {
+            assert_eq!(
+                count_of(&inspect, &format!("SELECT COUNT(*) FROM {table}")),
+                1,
+                "fixture precondition: {table} retains only the latest generation"
+            );
+            assert_eq!(
+                rows_of(&inspect, table, latest_gen),
+                1,
+                "fixture precondition: {table} holds the latest generation {latest_gen}"
             );
         }
         let oldest_kept = generations[removed];
@@ -300,6 +320,18 @@ fn b6_prune_removes_exactly_the_generations_outside_the_window() {
                     "retained generation {generation} lost rows to the prune"
                 );
             }
+        }
+        for table in LATEST_ONLY_SNAPSHOT_TABLES {
+            assert_eq!(
+                count_of(&inspect, &format!("SELECT COUNT(*) FROM {table}")),
+                1,
+                "prune must preserve the single latest-generation row in {table}"
+            );
+            assert_eq!(
+                rows_of(&inspect, table, latest_gen),
+                1,
+                "prune must preserve latest generation {latest_gen} in {table}"
+            );
         }
         // What a pruned payload takes with it: every symbol, literal and
         // full-text row that survives belongs to a payload that does, and the

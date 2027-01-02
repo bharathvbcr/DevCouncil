@@ -160,6 +160,8 @@ mod refusal_cost_probe;
 mod refusal_freshness_attack;
 mod repository_git_config;
 #[cfg(feature = "parse")]
+mod retain_latest_snapshot_blobs;
+#[cfg(feature = "parse")]
 mod retired_python_claims_have_kernel_tests;
 #[cfg(feature = "parse")]
 mod routes_under_hostile_input;

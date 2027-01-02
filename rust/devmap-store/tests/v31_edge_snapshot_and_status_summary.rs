@@ -283,8 +283,20 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
         })
         .unwrap();
     assert_eq!(gen_count, GENERATION_RETENTION as i64);
-    assert_eq!(snap_count, gen_count);
+    assert_eq!(snap_count, 1);
     assert_eq!(summary_count, gen_count);
+
+    let latest_gen: i64 = conn
+        .query_row("SELECT MAX(id) FROM generations", [], |r| r.get(0))
+        .unwrap();
+    let snap_gen: i64 = conn
+        .query_row(
+            "SELECT generation_id FROM generation_edge_snapshots",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(snap_gen, latest_gen);
 
     let orphan_snaps: i64 = conn
         .query_row(
