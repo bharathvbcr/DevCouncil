@@ -122,7 +122,7 @@ struct WarningDiagnosticSpec {
     remedy: Option<&'static str>,
 }
 
-/// Canonical metadata for all 20 top-level `*_warning` fields emitted by
+/// Canonical metadata for all 21 top-level `*_warning` fields emitted by
 /// `doctor_report` and `extend_agent_tools`.
 const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
     WarningDiagnosticSpec {
@@ -187,6 +187,16 @@ const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
         severity: "warning",
         category: "store",
         remedy: Some("Confirm the stray state directory is not a repository, then delete it"),
+    },
+    WarningDiagnosticSpec {
+        field: "legacy_devmap_home_warning",
+        code: "legacy_devmap_home",
+        severity: "warning",
+        category: "store",
+        remedy: Some(
+            "Run `devmap build` in each worktree to populate its scoped store, then move or \
+             remove the legacy flat store under DEVMAP_HOME",
+        ),
     },
     WarningDiagnosticSpec {
         field: "skills_receipt_warning",
@@ -473,6 +483,12 @@ fn doctor_report(
             freshness_walk_budget,
         ),
     });
+    if let Some(fields) = report.as_object_mut() {
+        fields.insert(
+            "legacy_devmap_home_warning".into(),
+            serde_json::json!(devmap_extract::paths::legacy_flat_home_warning(&abs_root)),
+        );
+    }
     extend_agent_tools(&mut report, root);
     let diagnostics: Vec<serde_json::Value> = collect_diagnostics(&report)
         .into_iter()

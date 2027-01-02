@@ -561,6 +561,14 @@ fn emit_status(cli: &Cli, payload: &serde_json::Value) -> anyhow::Result<()> {
         for field in ["older_text_pending", "older_text_waits_for"] {
             fields.entry(field).or_insert(serde_json::Value::Null);
         }
+        let legacy_warning = if cli.db.is_none() {
+            devmap_extract::paths::legacy_flat_home_warning(cli.root_hint())
+        } else {
+            None
+        };
+        fields
+            .entry("legacy_devmap_home_warning")
+            .or_insert_with(|| serde_json::json!(legacy_warning));
     }
     if cli.json {
         emit_json(cli, &payload)
@@ -742,6 +750,14 @@ fn render_status_text(payload: &serde_json::Value) -> String {
         .filter(|s| !s.is_empty())
     {
         lines.push(format!("session_log: {}", capped_sanitized(warn, 160)));
+    }
+
+    if let Some(warn) = payload["legacy_devmap_home_warning"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("devmap_home: {}", capped_sanitized(warn, 240)));
     }
 
     lines.join("\n")

@@ -128,9 +128,14 @@ fn devmap_home_overrides_both_layouts() {
 
     assert_built(&build(&root, Some(&elsewhere.to_string_lossy())));
 
+    let scoped = devmap_extract::paths::scoped_home_state_dir(&elsewhere, &root);
     assert!(
-        elsewhere.join("codeintel/devmap.sqlite").is_file(),
-        "an explicit DEVMAP_HOME must win over an existing `.devcouncil/`"
+        scoped.join("codeintel/devmap.sqlite").is_file(),
+        "an explicit absolute DEVMAP_HOME must win over `.devcouncil/` and scope per worktree"
+    );
+    assert!(
+        !elsewhere.join("codeintel/devmap.sqlite").exists(),
+        "absolute DEVMAP_HOME must not write a flat store at the DEVMAP_HOME root"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -388,4 +393,173 @@ fn known_subcommand_names() -> Vec<String> {
         "could not read the subcommand list: {text}"
     );
     names
+}
+
+#[test]
+fn linked_worktree_seed_from_succeeds_under_shared_absolute_devmap_home() {
+    let base = fixture("seed-from-home");
+    let main = base.join("main");
+    let wt = base.join("wt1");
+    let home = base.join("shared-devmap-home");
+    std::fs::create_dir_all(main.join("src")).unwrap();
+    std::fs::write(
+        main.join("src/a.py"),
+        "def alpha():\n    return beta()\n\ndef beta():\n    return 1\n",
+    )
+    .unwrap();
+
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "."],
+        vec!["commit", "-qm", "init"],
+        vec!["worktree", "add", "--detach", wt.to_str().unwrap()],
+    ] {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=",
+            ])
+            .args(&args)
+            .current_dir(&main)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Build main under shared absolute DEVMAP_HOME.
+    let home_str = home.to_string_lossy().into_owned();
+    assert_built(&build(&main, Some(&home_str)));
+
+    // Seed linked worktree from main under the exact same absolute DEVMAP_HOME.
+    let seed_out = Command::new(devmap())
+        .args([
+            "--progress",
+            "never",
+            "build",
+            ".",
+            "--seed-from",
+            main.to_str().unwrap(),
+        ])
+        .current_dir(&wt)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DEVMAP_HOME", &home)
+        .output()
+        .expect("devmap build --seed-from");
+    assert!(
+        seed_out.status.success(),
+        "seed-from under shared absolute DEVMAP_HOME failed: {}",
+        String::from_utf8_lossy(&seed_out.stderr)
+    );
+
+    let main_store =
+        devmap_extract::paths::scoped_home_state_dir(&home, &main).join("codeintel/devmap.sqlite");
+    let wt_store =
+        devmap_extract::paths::scoped_home_state_dir(&home, &wt).join("codeintel/devmap.sqlite");
+    assert_ne!(main_store, wt_store);
+    assert!(main_store.is_file());
+    assert!(wt_store.is_file());
+
+    // Both worktrees can query concurrently without live_owner_refusal.
+    for dir in [&main, &wt] {
+        let q = Command::new(devmap())
+            .args(["--json", "search", "alpha"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("DEVMAP_HOME", &home)
+            .output()
+            .expect("devmap search");
+        assert!(
+            q.status.success(),
+            "search in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&q.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&q.stdout).unwrap();
+        assert_eq!(parsed["total"], 1, "{parsed}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn doctor_and_status_warn_on_legacy_flat_devmap_home_without_mutating_it() {
+    let root = fixture("legacy-flat-warn");
+    let home = root.join("external-home");
+    let legacy_db = home.join("codeintel/devmap.sqlite");
+    std::fs::create_dir_all(legacy_db.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_db, b"legacy-flat-store-bytes").unwrap();
+
+    let status_out = Command::new(devmap())
+        .args(["--json", "status"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DEVMAP_HOME", &home)
+        .output()
+        .expect("devmap status");
+    assert!(
+        status_out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let status_warn = status_json["legacy_devmap_home_warning"]
+        .as_str()
+        .expect("status should emit legacy_devmap_home_warning");
+    assert!(
+        status_warn.contains("legacy flat DEVMAP_HOME store"),
+        "{status_warn}"
+    );
+
+    let doctor_out = Command::new(devmap())
+        .args(["--json", "doctor"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DEVMAP_HOME", &home)
+        .output()
+        .expect("devmap doctor");
+    assert!(
+        doctor_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_json: serde_json::Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    let doctor_warn = doctor_json["legacy_devmap_home_warning"]
+        .as_str()
+        .expect("doctor should emit legacy_devmap_home_warning");
+    assert!(
+        doctor_warn.contains("legacy flat DEVMAP_HOME store"),
+        "{doctor_warn}"
+    );
+    assert!(
+        doctor_json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "legacy_devmap_home"),
+        "doctor diagnostics must include legacy_devmap_home: {}",
+        doctor_json["diagnostics"]
+    );
+
+    // Read-only commands must never move or delete the legacy flat store.
+    assert_eq!(
+        std::fs::read(&legacy_db).unwrap(),
+        b"legacy-flat-store-bytes"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

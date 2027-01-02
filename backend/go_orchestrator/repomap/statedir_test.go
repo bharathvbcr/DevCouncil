@@ -30,7 +30,7 @@ func TestResolveStateDirPrecedence(t *testing.T) {
 		isDir func(string) bool
 		want  string
 	}{
-		{"absolute home wins over both dirs", abs, dirs(".devmap", ".devcouncil"), abs},
+		{"absolute home wins over both dirs and scopes by root", abs, dirs(".devmap", ".devcouncil"), ScopedHomeStateDir(abs, root)},
 		{"relative home joins the root", "custom", dirs(".devcouncil"), filepath.Join(root, "custom")},
 		{"empty home is unset", "", dirs(".devcouncil"), filepath.Join(root, ".devcouncil")},
 		{"standalone precedes legacy", "", dirs(".devmap", ".devcouncil"), filepath.Join(root, ".devmap")},
@@ -41,6 +41,23 @@ func TestResolveStateDirPrecedence(t *testing.T) {
 		if got := ResolveStateDir(root, c.home, c.isDir); got != c.want {
 			t.Errorf("%s: ResolveStateDir = %q, want %q", c.name, got, c.want)
 		}
+	}
+
+	// Distinct worktrees under the same absolute DEVMAP_HOME must never alias.
+	wt1 := filepath.FromSlash("/work/app")
+	wt2 := filepath.FromSlash("/work/app-wt1")
+	sameLeaf := filepath.FromSlash("/other/app")
+	s1 := ResolveStateDir(wt1, abs, dirs())
+	s2 := ResolveStateDir(wt2, abs, dirs())
+	s3 := ResolveStateDir(sameLeaf, abs, dirs())
+	if s1 == s2 || s1 == s3 || s2 == s3 {
+		t.Fatalf("distinct roots aliased under absolute DEVMAP_HOME: %q, %q, %q", s1, s2, s3)
+	}
+	if got := leafSlug(filepath.FromSlash("/home/user/My Project (v2)")); got != "my-project-v2" {
+		t.Fatalf("leafSlug = %q, want %q", got, "my-project-v2")
+	}
+	if got := leafSlug(filepath.FromSlash("/")); got != "worktree" {
+		t.Fatalf("leafSlug(/) = %q, want %q", got, "worktree")
 	}
 }
 
@@ -65,7 +82,7 @@ func TestCodeGraphPathReadsTheFilesystem(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv(DevmapHomeEnv, home)
-	if got, want := CodeGraphPath(root), filepath.Join(home, "graph", "code_graph.json"); got != want {
+	if got, want := CodeGraphPath(root), filepath.Join(ScopedHomeStateDir(home, root), "graph", "code_graph.json"); got != want {
 		t.Fatalf("with DEVMAP_HOME: CodeGraphPath = %q, want %q", got, want)
 	}
 }
@@ -111,7 +128,7 @@ func TestStorePathPrecedence(t *testing.T) {
 		customHome := filepath.Join(t.TempDir(), "custom-home")
 		t.Setenv(DevmapHomeEnv, customHome)
 		root := t.TempDir()
-		want := filepath.Join(customHome, "codeintel", "devmap.sqlite")
+		want := filepath.Join(ScopedHomeStateDir(customHome, root), "codeintel", "devmap.sqlite")
 		if got := StorePath(root); got != want {
 			t.Fatalf("StorePath(%q) = %q, want %q", root, got, want)
 		}

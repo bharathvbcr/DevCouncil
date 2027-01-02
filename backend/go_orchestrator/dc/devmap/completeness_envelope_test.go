@@ -80,7 +80,7 @@ func TestStorePathsAndStackedWorktreeDetection(t *testing.T) {
 		root := t.TempDir()
 		home := t.TempDir()
 		t.Setenv(DevmapHomeEnv, home)
-		dbPath := filepath.Join(home, "codeintel", "devmap.sqlite")
+		dbPath := filepath.Join(ScopedHomeStateDir(home, root), "codeintel", "devmap.sqlite")
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			t.Fatal(err)
 		}

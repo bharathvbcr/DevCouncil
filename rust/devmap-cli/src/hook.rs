@@ -998,35 +998,26 @@ pub(crate) fn canonicalize_existing(path: &Path) -> anyhow::Result<PathBuf> {
         .with_context(|| format!("cannot resolve {}", path.display()))
 }
 
+fn store_exists_with_home(root: &Path, home: Option<std::ffi::OsString>) -> bool {
+    let state = devmap_extract::paths::resolve_state_dir(root, home, |path| path.is_dir());
+    state.join("codeintel").join("devmap.sqlite").is_file()
+        || state.join("codeintel").join("stack_lease.json").is_file()
+}
+
 fn has_sqlite_store(root: &Path) -> bool {
-    root.join(".devmap")
-        .join("codeintel")
-        .join("devmap.sqlite")
-        .is_file()
-        || root
-            .join(".devcouncil")
-            .join("codeintel")
-            .join("devmap.sqlite")
-            .is_file()
+    devmap_extract::paths::store_path(root).is_file()
 }
 
 fn has_stack_lease(root: &Path) -> bool {
-    root.join(".devmap")
-        .join("codeintel")
-        .join("stack_lease.json")
-        .is_file()
-        || root
-            .join(".devcouncil")
-            .join("codeintel")
-            .join("stack_lease.json")
-            .is_file()
+    devmap_extract::paths::stack_lease_path(root).is_file()
 }
 
 fn store_exists(root: &Path) -> bool {
-    // Clear DEVMAP_HOME influence for hook discovery: the store must live under
-    // the repository itself. Check both layout names directly for either a
-    // standalone SQLite store or a zero-copy stacked worktree lease.
-    has_sqlite_store(root) || has_stack_lease(root)
+    // Absolute DEVMAP_HOME is scoped per canonical worktree under
+    // `<DEVMAP_HOME>/worktrees/<leaf-slug>-<sha256-prefix>`, so checking the
+    // resolved state_dir(root) discovers both in-repo and external per-worktree
+    // stores or stacked leases without matching stores owned by other repos.
+    store_exists_with_home(root, std::env::var_os(devmap_extract::paths::HOME_ENV))
 }
 
 #[cfg(test)]
@@ -13791,6 +13782,49 @@ mod attack_hook_trust {
         assert!(
             after_added.contains("unwired file: fresh_orphan.py"),
             "expected stacked unwired warning for fresh_orphan.py: {after_added}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_exists_discovers_scoped_devmap_home_stores_and_leases_without_cross_repo_leakage() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-hook-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        let repo_c = base.join("repo-c");
+        let home = base.join("shared-home");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::create_dir_all(&repo_c).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let state_a = devmap_extract::paths::scoped_home_state_dir(&home, &repo_a);
+        let state_b = devmap_extract::paths::scoped_home_state_dir(&home, &repo_b);
+        fs::create_dir_all(state_a.join("codeintel")).unwrap();
+        fs::create_dir_all(state_b.join("codeintel")).unwrap();
+        fs::write(state_a.join("codeintel/devmap.sqlite"), b"sqlite").unwrap();
+        fs::write(state_b.join("codeintel/stack_lease.json"), b"{}").unwrap();
+
+        let home_os = Some(std::ffi::OsString::from(&home));
+        assert!(
+            store_exists_with_home(&repo_a, home_os.clone()),
+            "repo_a sqlite store under absolute DEVMAP_HOME must be discovered"
+        );
+        assert!(
+            store_exists_with_home(&repo_b, home_os.clone()),
+            "repo_b stack lease under absolute DEVMAP_HOME must be discovered"
+        );
+        assert!(
+            !store_exists_with_home(&repo_c, home_os),
+            "repo_c with no store must not match stores owned by other repos"
         );
 
         let _ = fs::remove_dir_all(&base);

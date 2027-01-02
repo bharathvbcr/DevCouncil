@@ -1,14 +1,20 @@
 package devmap
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
 	// DevmapHomeEnv overrides the DevMap state directory, matching
 	// rust/devmap-extract/src/paths.rs (`DEVMAP_HOME`).
 	DevmapHomeEnv = "DEVMAP_HOME"
+	// WorktreesDir is the subdirectory under an absolute DEVMAP_HOME that holds
+	// per-worktree state directories.
+	WorktreesDir = "worktrees"
 	// StandaloneStateDir is the default DevMap state directory name.
 	StandaloneStateDir = ".devmap"
 	// LegacyStateDir is the legacy shared DevCouncil state directory name.
@@ -20,19 +26,72 @@ const (
 	StackDeltaRelPath = "codeintel/delta.sqlite"
 	// StackLeaseRelPath is the stacked worktree lease metadata relative to StateDir.
 	StackLeaseRelPath = "codeintel/stack_lease.json"
+
+	worktreeHashPrefixLen = 16
+	maxLeafSlugLen        = 32
 )
+
+// ScopedHomeStateDir resolves the per-worktree state directory under an
+// absolute DEVMAP_HOME: `<home>/worktrees/<leaf-slug>-<sha256-prefix>`.
+// It matches rust/devmap-extract/src/paths.rs (`scoped_home_state_dir`) byte for byte.
+func ScopedHomeStateDir(home, root string) string {
+	canonical := canonicalRootPath(root)
+	slug := leafSlug(canonical)
+	sum := sha256.Sum256([]byte(canonical))
+	prefix := hex.EncodeToString(sum[:])[:worktreeHashPrefixLen]
+	return filepath.Join(home, WorktreesDir, slug+"-"+prefix)
+}
+
+func canonicalRootPath(root string) string {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		abs = filepath.Clean(root)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return abs
+}
+
+func leafSlug(canonicalRoot string) string {
+	raw := filepath.Base(canonicalRoot)
+	var b strings.Builder
+	lastDash := true
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastDash = false
+		} else if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+		if b.Len() >= maxLeafSlugLen {
+			break
+		}
+	}
+	slug := strings.TrimRight(b.String(), "-")
+	if slug == "" {
+		return "worktree"
+	}
+	return slug
+}
 
 // ResolveStateDir resolves the DevMap state directory using the same four-rung
 // precedence as rust/devmap-extract/src/paths.rs (`resolve_state_dir`):
 //
-//  1. home, when non-empty (absolute as given; relative joined onto root);
+//  1. home, when non-empty (absolute scoped per canonical worktree under
+//     `<home>/worktrees/<leaf-slug>-<sha256-prefix>`; relative joined onto root);
 //  2. <root>/.devmap when it is an existing directory;
 //  3. <root>/.devcouncil when it is an existing directory;
 //  4. <root>/.devmap.
 func ResolveStateDir(root, home string, isDir func(string) bool) string {
 	if home != "" {
 		if filepath.IsAbs(home) {
-			return home
+			return ScopedHomeStateDir(home, root)
 		}
 		return filepath.Join(root, home)
 	}

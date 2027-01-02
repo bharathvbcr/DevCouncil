@@ -115,7 +115,12 @@ fn paths_honours_an_explicit_db_and_the_home_override() {
     let home = scratch("home");
     let (code, value, stderr) = paths(&root, &[], &[("DEVMAP_HOME", home.to_str().unwrap())]);
     assert_eq!(code, Some(0), "{value}\n{stderr}");
-    assert_eq!(value["state_dir"].as_str(), home.to_str(), "{value}");
+    let expected_scoped = devmap_extract::paths::scoped_home_state_dir(&home, &root);
+    assert_eq!(
+        value["state_dir"].as_str(),
+        expected_scoped.to_str(),
+        "{value}"
+    );
     assert_eq!(value["store_exists"], false, "{value}");
 }
 
