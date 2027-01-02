@@ -757,6 +757,103 @@ impl<'a> StoreGraph<'a> {
             })
             .chain(walk.seeds.iter().map(|(symbol, _)| (symbol.as_str(), 0)))
             .collect();
+        if self.stacked.is_none() {
+            match self.store.cold_edge_readiness()? {
+                devmap_store::ColdEdgeReadiness::NoGeneration => return Ok(None),
+                devmap_store::ColdEdgeReadiness::Indexed { generation, .. } => {
+                    let file_targets: Vec<&str> = distances
+                        .keys()
+                        .copied()
+                        .filter(|sym| file_of(sym).is_none())
+                        .collect();
+                    if file_targets.is_empty() {
+                        return Ok(None);
+                    }
+                    let wired_edges: Vec<devmap_store::StoredEdge> = self
+                        .store
+                        .numbered_edges_for_symbols_in_generation(
+                            generation,
+                            &file_targets,
+                            devmap_store::SymbolEdgeSide::Inbound,
+                            0.0,
+                            Some("WiredTo"),
+                        )?
+                        .into_iter()
+                        .map(|(_, edge)| edge)
+                        .collect();
+                    let mut inbound_cache: HashMap<String, Vec<String>> = HashMap::new();
+                    let mut cut_above = |user: &str| -> anyhow::Result<bool> {
+                        let mut seen: HashSet<String> = HashSet::from([user.to_string()]);
+                        let mut frontier: Vec<String> = vec![user.to_string()];
+                        while !frontier.is_empty() {
+                            for symbol in &frontier {
+                                if distances.get(symbol.as_str()).is_none_or(|&at| at > depth) {
+                                    return Ok(true);
+                                }
+                            }
+                            let missing: Vec<&str> = frontier
+                                .iter()
+                                .map(String::as_str)
+                                .filter(|s| !inbound_cache.contains_key(*s))
+                                .collect();
+                            if !missing.is_empty() {
+                                for s in &missing {
+                                    inbound_cache.entry((*s).to_string()).or_default();
+                                }
+                                for (_, edge) in
+                                    self.store.numbered_edges_for_symbols_in_generation(
+                                        generation,
+                                        &missing,
+                                        devmap_store::SymbolEdgeSide::Inbound,
+                                        0.0,
+                                        None,
+                                    )?
+                                {
+                                    inbound_cache
+                                        .entry(edge.target_symbol)
+                                        .or_default()
+                                        .push(edge.source_symbol);
+                                }
+                            }
+                            let mut next_frontier = Vec::new();
+                            for symbol in &frontier {
+                                if let Some(callers) = inbound_cache.get(symbol.as_str()) {
+                                    for caller in callers {
+                                        if seen.insert(caller.clone()) {
+                                            next_frontier.push(caller.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            frontier = next_frontier;
+                        }
+                        Ok(false)
+                    };
+                    let mut users: BTreeMap<(usize, &str), BTreeSet<&str>> = BTreeMap::new();
+                    for edge in &wired_edges {
+                        if edge.edge_kind != "WiredTo" || file_of(&edge.target_symbol).is_some() {
+                            continue;
+                        }
+                        let (Some(&target), Some(&user)) = (
+                            distances.get(edge.target_symbol.as_str()),
+                            distances.get(edge.source_symbol.as_str()),
+                        ) else {
+                            continue;
+                        };
+                        if target < user && cut_above(&edge.source_symbol)? {
+                            let file = edge.source_file.as_str();
+                            users
+                                .entry((target, edge.target_file.as_str()))
+                                .or_default()
+                                .insert(file.rsplit_once('/').map_or(".", |(dir, _)| dir));
+                        }
+                    }
+                    return Ok(format_seams_past_depth(depth, &users));
+                }
+                devmap_store::ColdEdgeReadiness::Cached(_, _)
+                | devmap_store::ColdEdgeReadiness::Fallback => {}
+            }
+        }
         let edges = match self.stacked {
             Some(stacked) => stacked
                 .generation_edges_with_id(&devmap_query::Cancel::new())?

@@ -1,13 +1,18 @@
 use super::{edge_kind_name, edge_node_matches};
-use crate::cancel::{Cancel, QueryCancelled};
+use crate::cancel::Cancel;
+#[cfg(all(test, feature = "parse"))]
+use crate::cancel::QueryCancelled;
 use devmap_resolve::model::ResolvedEdge;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
+#[cfg(all(test, feature = "parse"))]
+use std::collections::{BTreeMap, VecDeque};
 
 /// One node reached by the scoped-trace walk, and the edge that reached it.
 ///
 /// The walk carries a parent pointer rather than a copy of the path so far.
 /// Cloning the whole path once per *edge considered* made the walk quadratic in
 /// its own output on top of being quadratic in the graph.
+#[cfg(all(test, feature = "parse"))]
 pub(super) struct Reached {
     /// Index into the confidence-ordered edge list.
     edge: usize,
@@ -19,6 +24,7 @@ pub(super) struct Reached {
 }
 
 /// Walk back from `entry` to the origin, producing the path in forward order.
+#[cfg(all(test, feature = "parse"))]
 pub(super) fn path_to(
     reached: &[Reached],
     ordered: &[&ResolvedEdge],
@@ -90,6 +96,7 @@ pub(super) fn shortest_path(
 /// expanded from `from`, so `trace_between` can ask the unresolved ledger only
 /// about calls inside what this trace actually walked rather than stamping a
 /// repository-wide count onto every answer.
+#[cfg(all(test, feature = "parse"))]
 pub(super) fn shortest_path_walked(
     edges: &[ResolvedEdge],
     from: &str,
@@ -240,4 +247,237 @@ pub(super) fn shortest_path_walked(
         ));
     }
     Ok((PathSearch::NoPath, walked))
+}
+
+/// [`shortest_path_walked`] over any [`EdgeView`], streaming only the visited
+/// BFS frontier in batched layers rather than materializing every edge in the
+/// generation.
+///
+/// Ordering and tie-breaking are identical to [`shortest_path_walked`]:
+/// edges are considered in `(confidence DESC, source_file ASC, source_symbol ASC,
+/// target_file ASC, target_symbol ASC, edge_kind ASC)` order, and the frontier
+/// is expanded breadth-first in FIFO order.
+///
+/// Returns `Ok(None)` only when `view.is_lazy()` and the walk hits `max_nodes`,
+/// signalling the caller to fall back to `GenerationEdges` for exact cap parity.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn shortest_path_walked_over_view<V: super::cold_edges::EdgeView>(
+    view: &V,
+    from: &str,
+    to: &str,
+    min_confidence: f32,
+    max_depth: usize,
+    max_nodes: usize,
+    cancel: &Cancel,
+) -> anyhow::Result<Option<(PathSearch, BTreeSet<(String, String)>)>> {
+    use devmap_store::SymbolEdgeSide;
+    use std::ops::ControlFlow;
+
+    let mut walked: BTreeSet<(String, String)> = BTreeSet::new();
+    if max_depth == 0 || max_nodes == 0 {
+        return Ok(Some((
+            PathSearch::Exhausted {
+                depth_capped: max_depth == 0,
+                node_capped: max_nodes == 0,
+                visited: 0,
+                max_depth,
+                max_nodes,
+            },
+            walked,
+        )));
+    }
+
+    let cmp_resolved = |a: &ResolvedEdge, b: &ResolvedEdge| {
+        b.confidence
+            .0
+            .total_cmp(&a.confidence.0)
+            .then_with(|| a.source_file.cmp(&b.source_file))
+            .then_with(|| a.source_symbol.cmp(&b.source_symbol))
+            .then_with(|| a.target_file.cmp(&b.target_file))
+            .then_with(|| a.target_symbol.cmp(&b.target_symbol))
+            .then_with(|| edge_kind_name(a.edge_kind).cmp(edge_kind_name(b.edge_kind)))
+    };
+
+    // Resolve candidate starting symbols matching `from` on the outbound side.
+    let raw_starts = view.resolve_starts(from, false, min_confidence, cancel)?;
+    let start_symbols: BTreeSet<String> = raw_starts
+        .into_iter()
+        .filter(|(sym, file)| edge_node_matches(file, sym, from))
+        .map(|(sym, _)| sym)
+        .collect();
+    if start_symbols.is_empty() {
+        return Ok(Some((PathSearch::NoPath, walked)));
+    }
+
+    let start_refs: Vec<&str> = start_symbols.iter().map(String::as_str).collect();
+    view.prefetch_frontier(
+        &start_refs,
+        SymbolEdgeSide::Outbound,
+        min_confidence,
+        None,
+        cancel,
+    )?;
+
+    let mut initial_edges: Vec<ResolvedEdge> = Vec::new();
+    for sym in &start_symbols {
+        view.for_each_edge(sym, false, min_confidence, None, cancel, |edge| {
+            if edge_node_matches(edge.source_file, edge.source_symbol, from) {
+                initial_edges.push(super::stored_edge_to_resolved(edge.to_stored_edge())?);
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+    }
+    initial_edges.sort_by(cmp_resolved);
+
+    struct ViewReached {
+        edge: ResolvedEdge,
+        parent: Option<usize>,
+        node: (String, String),
+        depth: usize,
+    }
+
+    let reconstruct = |reached: &[ViewReached], entry: usize| -> Vec<ResolvedEdge> {
+        let mut path = Vec::with_capacity(reached[entry].depth);
+        let mut cursor = Some(entry);
+        while let Some(idx) = cursor {
+            path.push(reached[idx].edge.clone());
+            cursor = reached[idx].parent;
+        }
+        path.reverse();
+        path
+    };
+
+    let mut depth_capped = false;
+    let mut node_capped = false;
+    let mut reached: Vec<ViewReached> = Vec::new();
+    let mut current_level: Vec<usize> = Vec::new();
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for (index, edge) in initial_edges.into_iter().enumerate() {
+        cancel.check_every(index)?;
+        walked.insert((edge.source_symbol.clone(), edge.source_file.clone()));
+        let node = (edge.target_file.clone(), edge.target_symbol.clone());
+        if edge_node_matches(&node.0, &node.1, to) {
+            return Ok(Some((PathSearch::Found(vec![edge]), walked)));
+        }
+        if visited.len() >= max_nodes {
+            if view.is_lazy() {
+                return Ok(None);
+            }
+            node_capped = true;
+            break;
+        }
+        if visited.insert(node.clone()) {
+            reached.push(ViewReached {
+                edge,
+                parent: None,
+                node,
+                depth: 1,
+            });
+            current_level.push(reached.len() - 1);
+        }
+    }
+
+    let mut dequeued = 0usize;
+    while !current_level.is_empty() {
+        cancel.check()?;
+        let level_syms: Vec<&str> = current_level
+            .iter()
+            .map(|&entry| reached[entry].node.1.as_str())
+            .collect();
+        view.prefetch_frontier(
+            &level_syms,
+            SymbolEdgeSide::Outbound,
+            min_confidence,
+            None,
+            cancel,
+        )?;
+
+        let mut next_level: Vec<usize> = Vec::new();
+        for entry in current_level {
+            cancel.check_every(dequeued)?;
+            dequeued += 1;
+            let depth = reached[entry].depth;
+            let (node_file, node_sym) =
+                (reached[entry].node.0.clone(), reached[entry].node.1.clone());
+            if depth >= max_depth {
+                let mut has_outgoing = false;
+                view.for_each_edge(&node_sym, false, min_confidence, None, cancel, |edge| {
+                    if edge.source_file == node_file {
+                        has_outgoing = true;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                if has_outgoing {
+                    depth_capped = true;
+                }
+                continue;
+            }
+            walked.insert((node_sym.clone(), node_file.clone()));
+            let mut candidates: Vec<ResolvedEdge> = Vec::new();
+            view.for_each_edge(&node_sym, false, min_confidence, None, cancel, |edge| {
+                if edge.source_file == node_file {
+                    candidates.push(super::stored_edge_to_resolved(edge.to_stored_edge())?);
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+            candidates.sort_by(cmp_resolved);
+
+            for edge in candidates {
+                let next = (edge.target_file.clone(), edge.target_symbol.clone());
+                if edge_node_matches(&next.0, &next.1, to) {
+                    reached.push(ViewReached {
+                        edge,
+                        parent: Some(entry),
+                        node: next,
+                        depth: depth + 1,
+                    });
+                    return Ok(Some((
+                        PathSearch::Found(reconstruct(&reached, reached.len() - 1)),
+                        walked,
+                    )));
+                }
+                if visited.len() >= max_nodes {
+                    if view.is_lazy() {
+                        return Ok(None);
+                    }
+                    return Ok(Some((
+                        PathSearch::Exhausted {
+                            depth_capped,
+                            node_capped: true,
+                            visited: visited.len(),
+                            max_depth,
+                            max_nodes,
+                        },
+                        walked,
+                    )));
+                }
+                if visited.insert(next.clone()) {
+                    reached.push(ViewReached {
+                        edge,
+                        parent: Some(entry),
+                        node: next,
+                        depth: depth + 1,
+                    });
+                    next_level.push(reached.len() - 1);
+                }
+            }
+        }
+        current_level = next_level;
+    }
+
+    if depth_capped || node_capped {
+        return Ok(Some((
+            PathSearch::Exhausted {
+                depth_capped,
+                node_capped,
+                visited: visited.len(),
+                max_depth,
+                max_nodes,
+            },
+            walked,
+        )));
+    }
+    Ok(Some((PathSearch::NoPath, walked)))
 }

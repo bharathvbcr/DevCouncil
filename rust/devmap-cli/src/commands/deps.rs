@@ -2,7 +2,7 @@ use devmap_query::Request;
 
 use crate::cli::Cli;
 use crate::daemon_client::{daemon_answer_honored_access_modes, try_query, DaemonQueryOutcome};
-use crate::output::{emit_daemon_answer, emit_edges, open_for_read};
+use crate::output::{emit_daemon_answer, emit_edges, open_for_one_question};
 
 #[derive(clap::Args)]
 #[group(id = "Deps")]
@@ -76,7 +76,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Rejected(err) => return Err(err),
         DaemonQueryOutcome::Fallback => {}
     }
-    let store = open_for_read(cli)?;
+    let store = open_for_one_question(cli)?;
     let engine = store.engine();
     // Both floors apply, at different places: `min_confidence` goes to
     // the store, which drops rows before the engine sees them, and the

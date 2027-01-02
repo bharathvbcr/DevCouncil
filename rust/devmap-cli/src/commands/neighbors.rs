@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use crate::output::{emit_edges_section, emit_text_footer, open_for_read, TextFooter};
+use crate::output::{emit_edges_section, emit_text_footer, open_for_one_question, TextFooter};
 
 #[derive(clap::Args)]
 #[group(id = "Neighbors")]
@@ -41,7 +41,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else {
         Some(devmap_query::parse_access_modes(access_modes).map_err(anyhow::Error::msg)?)
     };
-    let store = open_for_read(cli)?;
+    let store = open_for_one_question(cli)?;
     let engine = store.engine();
     // `check_rung` above has already refused an unparseable name, so a
     // `None` here means no floor was asked for and never that one was

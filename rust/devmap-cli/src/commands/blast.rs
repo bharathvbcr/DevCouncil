@@ -3,7 +3,9 @@ use clap::ValueEnum;
 use crate::cli::Cli;
 use crate::commands::BlastCursorArgs;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
-use crate::output::{emit_daemon_answer, emit_text_footer, open_for_read, ReadStore, TextFooter};
+use crate::output::{
+    emit_daemon_answer, emit_text_footer, open_for_one_question, ReadStore, TextFooter,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Blast")]
@@ -82,7 +84,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Rejected(err) => return Err(err),
         DaemonQueryOutcome::Fallback => {}
     }
-    let read_store = open_for_read(cli)?;
+    let read_store = open_for_one_question(cli)?;
     let current_generation = match &read_store {
         ReadStore::Plain(store) => store.latest_generation_id()?,
         ReadStore::Stacked(stacked) => stacked.base_store().latest_generation_id()?,
