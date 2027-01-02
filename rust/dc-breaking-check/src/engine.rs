@@ -5,12 +5,13 @@ use std::path::Path;
 
 use devmap_extract::secret::{is_secret_path, WITHHELD_SECRET_PATH};
 use devmap_query::overlay::WorktreeOverlay;
-use devmap_query::{Cancel, StackedStore};
+use devmap_query::{Cancel, HonestyCategory, HonestyCaveat, HonestyEnvelope, StackedStore};
 use devmap_store::{Store, RESOLUTION_REUSE_EPOCH};
 
 use crate::cache::{range_variant, worktree_state, CachedVerdict};
 use crate::callers::{
     resolve_callers_transitive, resolve_callers_transitive_from, CallerSource, DiffUpdateContext,
+    ResolvedCallers, MAX_TRANSITIVE_CALLERS,
 };
 use crate::extract::{active_extractor_mode, extract_file_decls, extract_file_decls_with_cache};
 use crate::git::{
@@ -172,13 +173,34 @@ pub fn check_range_stacked_with_cache(
     head_rev: &str,
     opts: &BreakingCheckOptions,
 ) -> BreakingCheckReport {
+    check_range_stacked_cancellable(
+        repo_root,
+        stacked,
+        cache_store,
+        base_rev,
+        head_rev,
+        opts,
+        &Cancel::new(),
+    )
+}
+
+/// [`check_range_stacked_with_cache`], stopped when `cancel` is tripped.
+pub fn check_range_stacked_cancellable(
+    repo_root: &Path,
+    stacked: &StackedStore,
+    cache_store: Option<&Store>,
+    base_rev: &str,
+    head_rev: &str,
+    opts: &BreakingCheckOptions,
+    cancel: &Cancel,
+) -> BreakingCheckReport {
     check_range_source(
         repo_root,
         BreakingCheckSource::Stacked(stacked),
         cache_store,
         (base_rev, head_rev),
         opts,
-        &Cancel::new(),
+        cancel,
     )
 }
 
@@ -264,6 +286,11 @@ fn check_range_source(
         )
     };
 
+    // 3b. Inspect store corpus health (analysis status and pattern-recovered/parse-failed gaps)
+    //     so degraded stores fail closed and never serve or populate range-verdict cache entries.
+    let mut degraded: Vec<DegradedReason> = Vec::new();
+    let mut envelope = collect_store_honesty(source, &mut degraded);
+
     // 4. Range-level cache lookup. An index whose content or makers cannot be
     //    named cannot be told from another one, so nothing is cached for it.
     let indexed = opts
@@ -278,26 +305,28 @@ fn check_range_source(
         let built_by = source.built_by().ok()?;
         Some(range_variant(indexed, source.delta(), &built_by, opts))
     });
-    if let Some(variant) = variant.as_deref() {
-        if let Some(gen_id) = generation_id {
-            let cached_raw = cache_store
-                .and_then(|cs| {
-                    cs.get_breaking_range_verdict(&base_sha, &head_sha, gen_id, variant)
-                        .ok()
-                        .flatten()
-                })
-                .or_else(|| {
-                    store
-                        .get_breaking_range_verdict(&base_sha, &head_sha, gen_id, variant)
-                        .ok()
-                        .flatten()
-                });
-            if let Some(cached_json) = cached_raw {
-                if let Ok(cached) = serde_json::from_str::<CachedVerdict>(&cached_json) {
-                    if cached.scanned.is_none() || cached.scanned == on_disk() {
-                        let mut cached_report = cached.report;
-                        cached_report.cache_stats.range_cache_hit = true;
-                        return cached_report;
+    if degraded.is_empty() && !envelope.honesty.has_warnings() {
+        if let Some(variant) = variant.as_deref() {
+            if let Some(gen_id) = generation_id {
+                let cached_raw = cache_store
+                    .and_then(|cs| {
+                        cs.get_breaking_range_verdict(&base_sha, &head_sha, gen_id, variant)
+                            .ok()
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        store
+                            .get_breaking_range_verdict(&base_sha, &head_sha, gen_id, variant)
+                            .ok()
+                            .flatten()
+                    });
+                if let Some(cached_json) = cached_raw {
+                    if let Ok(cached) = serde_json::from_str::<CachedVerdict>(&cached_json) {
+                        if cached.scanned.is_none() || cached.scanned == on_disk() {
+                            let mut cached_report = cached.report;
+                            cached_report.cache_stats.range_cache_hit = true;
+                            return cached_report;
+                        }
                     }
                 }
             }
@@ -321,7 +350,6 @@ fn check_range_source(
             );
         }
     };
-    let mut degraded: Vec<DegradedReason> = Vec::new();
     // Without the hunks every caller in a changed file counts as updated, so
     // a break found stands and a caller left behind may be missed.
     let hunks = diff_changed_lines(repo_root, &base_sha, &head_sha).map_err(|err| {
@@ -507,7 +535,10 @@ fn check_range_source(
             &diff_ctx,
             cancel,
         ) {
-            Ok(res) => (res.callers, res.ambiguous_callers),
+            Ok(res) => {
+                record_caller_walk_gaps(&item.path, &res, &mut degraded, &mut envelope);
+                (res.callers, res.ambiguous_callers)
+            }
             Err(err) => {
                 degraded.push(DegradedReason {
                     code: "caller_resolution_failed".to_string(),
@@ -591,11 +622,15 @@ fn check_range_source(
         file_deltas,
         route_contracts,
         degraded,
+        envelope,
         cache_stats,
     );
 
-    // Populate range verdict cache if nothing degraded and generation exists.
-    if let Some(variant) = variant.filter(|_| report.degraded.is_empty()) {
+    // Populate range verdict cache only when nothing degraded and no warning-level
+    // honesty caveats were recorded.
+    if let Some(variant) =
+        variant.filter(|_| report.degraded.is_empty() && !report.honesty.has_warnings())
+    {
         if let Some(gen_id) = generation_id {
             let cached = CachedVerdict {
                 scanned,
@@ -644,6 +679,7 @@ pub fn check_buffers(
         ..CacheStats::default()
     };
     let mut degraded = Vec::new();
+    let mut envelope = collect_store_honesty(BreakingCheckSource::Plain(store), &mut degraded);
     let mut diff_ctx = DiffUpdateContext::default();
 
     struct PendingBuf {
@@ -755,7 +791,10 @@ pub fn check_buffers(
             opts.max_transitive_depth,
             &diff_ctx,
         ) {
-            Ok(res) => (res.callers, res.ambiguous_callers),
+            Ok(res) => {
+                record_caller_walk_gaps(&item.path, &res, &mut degraded, &mut envelope);
+                (res.callers, res.ambiguous_callers)
+            }
             Err(err) => {
                 degraded.push(DegradedReason {
                     code: "caller_resolution_failed".to_string(),
@@ -784,6 +823,7 @@ pub fn check_buffers(
         file_deltas,
         Vec::new(),
         degraded,
+        envelope,
         cache_stats,
     );
     (report, cancelled)
@@ -877,6 +917,107 @@ pub fn diff_declarations(base: &[CachedSymbolDecl], head: &[CachedSymbolDecl]) -
     deltas
 }
 
+fn collect_store_honesty(
+    source: BreakingCheckSource<'_>,
+    degraded: &mut Vec<DegradedReason>,
+) -> HonestyEnvelope {
+    let store = source.primary_store();
+    let envelope = match source {
+        BreakingCheckSource::Plain(s) => HonestyEnvelope::from_store(s),
+        BreakingCheckSource::Stacked(stacked) => HonestyEnvelope::from_stacked(stacked),
+    }
+    .with_store_latest_analysis_status(store)
+    .with_store_pattern_recovered(store);
+
+    for caveat in &envelope.honesty.caveats {
+        let msg = caveat.message();
+        let code = if msg.starts_with("the analysis is partial:") {
+            "analysis_partial"
+        } else if msg.starts_with("the analysis timed out:") {
+            "analysis_timeout"
+        } else if msg.starts_with("failed to read store analysis status:") {
+            "analysis_status_unreadable"
+        } else if msg.contains("pattern-recovered") {
+            "corpus_pattern_recovered"
+        } else if msg.contains("failed to parse") {
+            "corpus_parse_failed"
+        } else {
+            "corpus_coverage_gap"
+        };
+        degraded.push(DegradedReason {
+            code: code.to_string(),
+            path: None,
+            message: msg.to_string(),
+        });
+    }
+
+    envelope
+}
+
+fn record_caller_walk_gaps(
+    path: &str,
+    res: &ResolvedCallers,
+    degraded: &mut Vec<DegradedReason>,
+    envelope: &mut HonestyEnvelope,
+) {
+    if res.store_unindexed {
+        let msg = format!("store has no indexed generation for caller lookup of `{path}`");
+        degraded.push(DegradedReason {
+            code: "caller_store_unindexed".to_string(),
+            path: Some(path.to_string()),
+            message: msg.clone(),
+        });
+        envelope.push_coverage_gap(HonestyCategory::CoverageGap, None, msg);
+    }
+    if res.callers_truncated {
+        let msg = format!(
+            "transitive caller walk for `{path}` hit the {MAX_TRANSITIVE_CALLERS}-caller cap"
+        );
+        degraded.push(DegradedReason {
+            code: "transitive_callers_truncated".to_string(),
+            path: Some(path.to_string()),
+            message: msg.clone(),
+        });
+        envelope.push_caveat(HonestyCaveat::WalkCap {
+            category: HonestyCategory::NodeLimit,
+            count: Some(MAX_TRANSITIVE_CALLERS),
+            message: msg,
+        });
+    }
+    if res.depth_capped {
+        let msg = format!(
+            "transitive caller walk for `{path}` stopped at depth {}; deeper callers exist",
+            res.effective_max_depth
+        );
+        degraded.push(DegradedReason {
+            code: "transitive_depth_capped".to_string(),
+            path: Some(path.to_string()),
+            message: msg.clone(),
+        });
+        envelope.push_caveat(HonestyCaveat::WalkCap {
+            category: HonestyCategory::DepthLimit,
+            count: Some(res.effective_max_depth),
+            message: msg,
+        });
+    }
+}
+
+fn is_pre_caveated_degraded_code(code: &str) -> bool {
+    matches!(
+        code,
+        "analysis_partial"
+            | "analysis_timeout"
+            | "analysis_status_unreadable"
+            | "corpus_pattern_recovered"
+            | "corpus_parse_failed"
+            | "corpus_coverage_gap"
+            | "caller_store_unindexed"
+            | "transitive_callers_truncated"
+            | "transitive_depth_capped"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble_report(
     base_sha: String,
     head_sha: String,
@@ -884,11 +1025,26 @@ fn assemble_report(
     mut files: Vec<FileBreakingDelta>,
     route_contracts: Vec<RouteContractFinding>,
     mut degraded: Vec<DegradedReason>,
+    mut envelope: HonestyEnvelope,
     cache_stats: CacheStats,
 ) -> BreakingCheckReport {
     files.sort_by(|a, b| a.file_path.cmp(&b.file_path));
     degraded.sort();
     degraded.dedup();
+
+    for deg in &degraded {
+        if is_pre_caveated_degraded_code(&deg.code) {
+            continue;
+        }
+        let msg = match &deg.path {
+            Some(path) => format!("[{}] ({path}): {}", deg.code, deg.message),
+            None => format!("[{}]: {}", deg.code, deg.message),
+        };
+        let caveat = HonestyCaveat::coverage_gap(HonestyCategory::CoverageGap, None, msg);
+        if !envelope.honesty.caveats.contains(&caveat) {
+            envelope.push_caveat(caveat);
+        }
+    }
 
     let mut findings: Vec<BreakingFinding> = Vec::new();
     let mut broken_callers_count = 0usize;
@@ -1017,10 +1173,13 @@ fn assemble_report(
     let blocking_count = findings.iter().filter(|f| f.blocking).count();
     let advisory_count = findings.len().saturating_sub(blocking_count);
 
+    let walk_incomplete = envelope.walk_incomplete();
+    let honesty = envelope.honesty;
+
     // A break that was found is one, whatever else could not be read.
     let verdict = if blocking_count > 0 {
         BreakingVerdict::Blocking
-    } else if !degraded.is_empty() {
+    } else if !degraded.is_empty() || !honesty.is_clean() {
         BreakingVerdict::Degraded
     } else {
         BreakingVerdict::Pass
@@ -1031,7 +1190,7 @@ fn assemble_report(
             devmap_store::IndexState::Unbuilt,
             Some(devmap_store::RecoveryAction::build_index()),
         )
-    } else if !degraded.is_empty() {
+    } else if !degraded.is_empty() || !honesty.is_clean() {
         (
             devmap_store::IndexState::Degraded,
             Some(devmap_store::RecoveryAction::build_index()),
@@ -1060,5 +1219,300 @@ fn assemble_report(
         route_contracts,
         degraded,
         cache_stats,
+        walk_incomplete,
+        honesty,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn run_git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_repo(label: &str) -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dc_breaking_engine_{label}_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-b", "main"]);
+        dir
+    }
+
+    fn seed_store(
+        db_path: &Path,
+        head_sha: &str,
+        analysis_json: &str,
+        gap_rows: &[(&str, &str)],
+        edges: &[(&str, &str, &str, &str, f32)],
+    ) -> Store {
+        let store = Store::open(db_path).expect("open store");
+        drop(store);
+
+        let conn = rusqlite::Connection::open(db_path).expect("raw sqlite open");
+        conn.execute(
+            "INSERT INTO generations (created_at, head_sha, analysis_json)
+             VALUES (1.0, ?1, ?2)",
+            rusqlite::params![head_sha, analysis_json],
+        )
+        .unwrap();
+        let gen_id: i64 = conn.last_insert_rowid();
+
+        let mut path_ids = std::collections::HashMap::new();
+        let mut get_or_insert_path = |p: &str| -> i64 {
+            if let Some(&id) = path_ids.get(p) {
+                return id;
+            }
+            conn.execute("INSERT OR IGNORE INTO paths (path) VALUES (?1)", [p])
+                .unwrap();
+            let id: i64 = conn
+                .query_row("SELECT id FROM paths WHERE path = ?1", [p], |r| r.get(0))
+                .unwrap();
+            path_ids.insert(p.to_string(), id);
+            id
+        };
+
+        for (path, gap) in gap_rows {
+            conn.execute(
+                "INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
+                 VALUES (?1, ?2, ?3, 'test gap')",
+                rusqlite::params![gen_id, gap, path],
+            )
+            .unwrap();
+        }
+
+        for (src_file, tgt_file, src_sym, tgt_sym, conf) in edges {
+            let sf_id = get_or_insert_path(src_file);
+            let tf_id = get_or_insert_path(tgt_file);
+            conn.execute(
+                "INSERT OR IGNORE INTO symbol_texts (text) VALUES (?1)",
+                [src_sym],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO symbol_texts (text) VALUES (?1)",
+                [tgt_sym],
+            )
+            .unwrap();
+            let src_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM symbol_texts WHERE text = ?1",
+                    [src_sym],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let tgt_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM symbol_texts WHERE text = ?1",
+                    [tgt_sym],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO edge_facts
+                    (source_file_id, target_file_id, source_id, target_id,
+                     edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, 'Calls', ?5, 'exact', 1, ?6, NULL)",
+                rusqlite::params![sf_id, tf_id, src_id, tgt_id, conf, gen_id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        Store::open(db_path).expect("reopen store")
+    }
+
+    #[test]
+    fn partial_analysis_status_degrades_report_populates_honesty_and_skips_cache() {
+        let repo = init_repo("partial_status");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn ok(x: i32) -> i32 { x }\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn ok(x: i32) -> i32 { x + 1 }\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "body change"]);
+        let head_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let analysis_json =
+            r#"{"status":{"Partial":{"reason":"3 file(s) had partial_parse regions"}}}"#;
+        let store = seed_store(
+            &repo.join(".devmap.sqlite"),
+            &head_sha,
+            analysis_json,
+            &[],
+            &[],
+        );
+
+        let opts = BreakingCheckOptions {
+            include_routes: false,
+            ..BreakingCheckOptions::default()
+        };
+        let first = check_range(&repo, &store, &base_sha, &head_sha, &opts);
+        assert_eq!(first.verdict, BreakingVerdict::Degraded);
+        assert!(
+            first.degraded.iter().any(|d| d.code == "analysis_partial"),
+            "expected analysis_partial degraded reason: {:?}",
+            first.degraded
+        );
+        assert!(
+            !first.honesty.is_empty(),
+            "expected non-empty honesty caveats"
+        );
+        assert!(
+            !first.honesty.is_clean(),
+            "partial analysis must mark honesty as not clean"
+        );
+        assert!(
+            first
+                .walk_incomplete
+                .as_deref()
+                .is_some_and(|s| s.contains("3 file(s) had partial_parse regions")),
+            "expected walk_incomplete to disclose partial analysis: {:?}",
+            first.walk_incomplete
+        );
+
+        // Second run must not hit the range verdict cache because the first run was degraded.
+        let second = check_range(&repo, &store, &base_sha, &head_sha, &opts);
+        assert!(
+            !second.cache_stats.range_cache_hit,
+            "degraded verdict must not be cached"
+        );
+        assert_eq!(second.verdict, BreakingVerdict::Degraded);
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn pattern_recovered_corpus_gaps_degrade_and_preserve_blocking_precedence() {
+        let repo = init_repo("pattern_recovered");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/core.rs"),
+            "pub fn compute(x: i32) -> i32 { x }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/caller.rs"),
+            "pub fn run() -> i32 { compute(1) }\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        // Clean body-only commit
+        std::fs::write(
+            repo.join("src/core.rs"),
+            "pub fn compute(x: i32) -> i32 { x + 2 }\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "body change"]);
+        let body_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        // Breaking signature change commit without updating caller
+        std::fs::write(
+            repo.join("src/core.rs"),
+            "pub fn compute(x: i32, y: i32) -> i32 { x + y }\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "breaking signature"]);
+        let breaking_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let analysis_json = r#"{"status":"Ok"}"#;
+        let store = seed_store(
+            &repo.join(".devmap.sqlite"),
+            &base_sha,
+            analysis_json,
+            &[("src/legacy.cob", "pattern_recovered")],
+            &[(
+                "src/caller.rs",
+                "src/core.rs",
+                "src/caller.rs::run",
+                "src/core.rs::compute",
+                1.0,
+            )],
+        );
+
+        let opts = BreakingCheckOptions {
+            include_routes: false,
+            ..BreakingCheckOptions::default()
+        };
+
+        // On a body-only change with pattern-recovered corpus gaps -> Degraded.
+        let degraded = check_range(&repo, &store, &base_sha, &body_sha, &opts);
+        assert_eq!(degraded.verdict, BreakingVerdict::Degraded);
+        assert!(
+            degraded
+                .degraded
+                .iter()
+                .any(|d| d.code == "corpus_pattern_recovered"),
+            "expected corpus_pattern_recovered: {:?}",
+            degraded.degraded
+        );
+        assert!(!degraded.honesty.is_clean());
+        assert!(degraded.walk_incomplete.is_some());
+
+        // On a breaking change with un-updated caller on the same degraded store -> Blocking takes precedence!
+        let blocking = check_range(&repo, &store, &base_sha, &breaking_sha, &opts);
+        assert_eq!(blocking.verdict, BreakingVerdict::Blocking);
+        assert_eq!(blocking.blocking_count, 1);
+        assert!(
+            blocking
+                .degraded
+                .iter()
+                .any(|d| d.code == "corpus_pattern_recovered"),
+            "degraded reasons must still be surfaced alongside Blocking verdict"
+        );
+        assert!(!blocking.honesty.is_clean());
+
+        // check_buffers must also surface the same corpus degradation on a body-only buffer edit.
+        let (buf_report, cancelled) = check_buffers(
+            &repo,
+            &store,
+            &[(
+                "src/core.rs".to_string(),
+                "pub fn compute(x: i32, y: i32) -> i32 { x + y + 3 }\n".to_string(),
+            )],
+            &opts,
+            || false,
+        );
+        assert!(!cancelled);
+        assert_eq!(buf_report.verdict, BreakingVerdict::Degraded);
+        assert!(!buf_report.honesty.is_clean());
+        assert!(buf_report.walk_incomplete.is_some());
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

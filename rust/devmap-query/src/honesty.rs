@@ -205,6 +205,11 @@ impl HonestySummary {
             .any(|caveat| caveat.severity() == HonestySeverity::Warning)
     }
 
+    /// True when no warning-level caveats and no budget-omitted depths were recorded.
+    pub fn is_clean(&self) -> bool {
+        !self.has_warnings() && self.omitted_by_depth.is_empty()
+    }
+
     pub fn severity(&self) -> Option<HonestySeverity> {
         if self.is_empty() {
             None
@@ -438,6 +443,41 @@ impl HonestyEnvelope {
     pub fn with_store_analysis_status(self, store: &devmap_store::Store) -> Self {
         let analysis = store.latest_analysis_disclosure().ok().flatten();
         self.with_analysis_status(analysis.as_ref())
+    }
+
+    /// Read the store's latest [`devmap_analyze::model::AnalysisStatus`] via
+    /// [`devmap_store::Store::latest_analysis_status`] and attach any corpus
+    /// degradation caveat (`Partial`, `Timeout`, or unreadable status).
+    ///
+    /// Unlike [`Self::with_store_analysis_status`], an absent status field
+    /// (`Ok(None)`) is left clean so minimal test stores without a full
+    /// `AnalysisSummary` payload do not falsely degrade.
+    pub fn with_store_latest_analysis_status(mut self, store: &devmap_store::Store) -> Self {
+        match store.latest_analysis_status() {
+            Ok(Some(devmap_analyze::model::AnalysisStatus::Ok)) | Ok(None) => {}
+            Ok(Some(devmap_analyze::model::AnalysisStatus::Partial { reason })) => {
+                self.honesty.push_coverage_gap(
+                    HonestyCategory::ParseFailure,
+                    None,
+                    format!("the analysis is partial: {reason}"),
+                );
+            }
+            Ok(Some(devmap_analyze::model::AnalysisStatus::Timeout { reason })) => {
+                self.honesty.push_coverage_gap(
+                    HonestyCategory::CoverageGap,
+                    None,
+                    format!("the analysis timed out: {reason}"),
+                );
+            }
+            Err(err) => {
+                self.honesty.push_coverage_gap(
+                    HonestyCategory::CoverageGap,
+                    None,
+                    format!("failed to read store analysis status: {err}"),
+                );
+            }
+        }
+        self
     }
 
     /// Read the store's latest [`devmap_analyze::model::AnalysisDisclosure`]

@@ -709,6 +709,37 @@ fn diff_check_source(
     let mut degraded: Vec<DiffCheckDegraded> = Vec::new();
     let mut findings: Vec<DiffCheckFinding> = Vec::new();
 
+    // Inspect store corpus health (analysis status and pattern-recovered/parse-failed gaps)
+    // via HonestyEnvelope so direct callers of `devmap_query::diff_check_store` also fail closed.
+    let primary_store = match source {
+        DiffCheckSource::Plain(store) => store,
+        DiffCheckSource::Stacked(stacked) => stacked.base_store(),
+    };
+    let store_envelope = crate::honesty::HonestyEnvelope::with_freshness(freshness.clone())
+        .with_store_latest_analysis_status(primary_store)
+        .with_store_pattern_recovered(primary_store);
+    for caveat in &store_envelope.honesty.caveats {
+        let msg = caveat.message();
+        let code = if msg.starts_with("the analysis is partial:") {
+            "analysis_partial"
+        } else if msg.starts_with("the analysis timed out:") {
+            "analysis_timeout"
+        } else if msg.starts_with("failed to read store analysis status:") {
+            "analysis_status_unreadable"
+        } else if msg.contains("pattern-recovered") {
+            "corpus_pattern_recovered"
+        } else if msg.contains("failed to parse") {
+            "corpus_parse_failed"
+        } else {
+            "corpus_coverage_gap"
+        };
+        degraded.push(DiffCheckDegraded {
+            code: code.to_string(),
+            path: None,
+            reason: msg.to_string(),
+        });
+    }
+
     let entries = match git_changed_files(root, &base_sha, &head_sha) {
         Ok(entries) => entries,
         Err(err) => {

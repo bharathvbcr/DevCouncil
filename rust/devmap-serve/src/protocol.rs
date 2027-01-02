@@ -4038,7 +4038,12 @@ pub(crate) fn dispatch_with_stacked(
                 max_route_file_bytes: max_file_bytes,
                 ..devmap_query::DiffCheckOptions::default()
             };
-            let report = devmap_query::diff_check_store(store, &root, &since, &options)?;
+            let report = match stacked {
+                Some(stacked) => {
+                    dc_breaking_check::diff_check_stacked(stacked, &root, &since, &options)?
+                }
+                None => dc_breaking_check::diff_check_store(store, &root, &since, &options)?,
+            };
             cancel.check()?;
             let value = serde_json::to_value(report)?;
             apply_optional_budget("devmap_diff_check", value, budget)

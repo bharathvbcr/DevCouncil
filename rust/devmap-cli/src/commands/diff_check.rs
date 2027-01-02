@@ -44,10 +44,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_route_file_bytes: *max_file_bytes,
         ..devmap_query::DiffCheckOptions::default()
     };
+    // Keep `devmap diff-check` strictly read-only (matching `open_for_read` and
+    // `devmap-serve`): it still reads any existing breaking-check range verdict
+    // cached in the store without mutating the cache as a side effect before a
+    // subsequent `devmap breaking-check` runs.
     let report = match &read_store {
-        ReadStore::Plain(store) => devmap_query::diff_check_store(store, &root, since, &options)?,
+        ReadStore::Plain(store) => {
+            dc_breaking_check::diff_check_store(store, &root, since, &options)?
+        }
         ReadStore::Stacked(stacked) => {
-            devmap_query::diff_check_stacked(stacked, &root, since, &options)?
+            dc_breaking_check::diff_check_stacked(stacked, &root, since, &options)?
         }
     };
     if cli.json {
@@ -116,5 +122,103 @@ fn emit_diff_check(report: &devmap_query::DiffCheckReport) {
         } else {
             outln!("  degraded [{}]: {}", deg.code, deg.reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn run_git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn unified_diff_check_fails_closed_with_corpus_gap_caveats_on_degraded_store() {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "devmap_cli_diff_check_degraded_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        run_git(&dir, &["init", "-b", "main"]);
+
+        std::fs::write(dir.join("src/lib.py"), "def ok():\n    return 1\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-m", "base"]);
+        let base_sha = run_git(&dir, &["rev-parse", "HEAD"]);
+
+        std::fs::write(dir.join("src/lib.py"), "def ok():\n    return 2\n").unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-m", "body change"]);
+        let head_sha = run_git(&dir, &["rev-parse", "HEAD"]);
+
+        let db_path = dir.join(".devmap.sqlite");
+        let store = devmap_store::Store::open(&db_path).expect("open store");
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        let analysis_json =
+            r#"{"status":{"Partial":{"reason":"3 file(s) had partial_parse regions"}}}"#;
+        conn.execute(
+            "INSERT INTO generations (created_at, head_sha, analysis_json)
+             VALUES (1.0, ?1, ?2)",
+            rusqlite::params![&head_sha, analysis_json],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = devmap_store::Store::open(&db_path).expect("reopen store");
+        let options = devmap_query::DiffCheckOptions {
+            head: Some(head_sha),
+            ..devmap_query::DiffCheckOptions::default()
+        };
+        let report =
+            dc_breaking_check::diff_check_store(&store, &dir, &base_sha, &options).expect("run");
+
+        assert!(!report.complete, "degraded store must set complete=false");
+        assert!(
+            report.degraded.iter().any(|d| d.code == "analysis_partial"),
+            "expected analysis_partial in degraded: {:?}",
+            report.degraded
+        );
+        assert!(
+            !report.completeness.honesty.is_empty(),
+            "expected non-empty honesty caveats"
+        );
+        assert!(
+            !report.completeness.honesty.is_clean(),
+            "expected honesty.is_clean() == false"
+        );
+        assert!(
+            report
+                .completeness
+                .walk_incomplete
+                .as_deref()
+                .is_some_and(|s| s.contains("3 file(s) had partial_parse regions")),
+            "expected walk_incomplete to include partial_parse reason: {:?}",
+            report.completeness.walk_incomplete
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

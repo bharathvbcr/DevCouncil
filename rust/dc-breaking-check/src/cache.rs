@@ -13,7 +13,7 @@ use crate::model::{BreakingCheckOptions, BreakingCheckReport, MAX_TRANSITIVE_DEP
 /// Version of the rules that turn a range into a verdict. Bump it whenever the
 /// same range over the same index can be judged differently, or a verdict
 /// cached under the old rules keeps being served.
-const VERDICT_RULES: u32 = 6;
+const VERDICT_RULES: u32 = 7;
 
 /// A row of the range cache.
 #[derive(Serialize, Deserialize)]
