@@ -4712,7 +4712,7 @@ impl Resolver {
                                 Arc::clone(resolution),
                                 details,
                             ));
-                            if family == LangFamily::Go && edge_kind == EdgeKind::Calls {
+                            if family == LangFamily::Go {
                                 if let Some((init_file, init_symbol)) = self
                                     .go_package_var_call_target(
                                         target_file,

@@ -1242,17 +1242,17 @@ impl Resolver {
         if let Some(vars) = go_pkg.vars.get(name) {
             let mut candidates = vars.iter().filter(|info| visible(&info.file));
             return match (candidates.next(), candidates.next()) {
-                (Some(info), None) => {
+                (Some(VarInfo { file, binding, .. }), None) => {
                     // `var a = b.V` beside `var b = a.V`: each starts a new
                     // evaluation, so its depth does not bound the loop.
                     let Some(_frame) = InferenceFrame::open_within(
                         MAX_GO_VARIABLE_DEPTH,
-                        ("go var", pkg, name, &info.file),
+                        ("go var", pkg, name, file),
                     ) else {
                         return Op::Unknown;
                     };
-                    let cx = Cx::decl(&info.file, Vec::new());
-                    match self.go_binding_ty(&cx, &info.binding, depth + 1) {
+                    let cx = Cx::decl(file, Vec::new());
+                    match self.go_binding_ty(&cx, binding, depth + 1) {
                         Some(ty) => Op::Val(ty),
                         None => Op::Unknown,
                     }
@@ -1806,20 +1806,18 @@ impl Resolver {
             return None;
         }
         let pkg = self.go_pkg_of_file(target_file)?;
-        let fun = self.go_pkg_var_fun(&pkg, var_name, from, 0)?;
+        let fun = self.go_pkg_var_fun(&pkg, var_name, from)?;
         Some((fun.info.file.clone(), fun.info.func.qualified_name.clone()))
     }
 
-    fn go_pkg_var_fun<'a>(
-        &'a self,
-        pkg: &PkgKey,
-        name: &str,
-        from: &str,
-        depth: usize,
-    ) -> Option<FunRef<'a>> {
-        if depth > MAX_EVAL_DEPTH {
-            return None;
+    fn go_pkg_fun_or_var<'a>(&'a self, pkg: &PkgKey, name: &str, from: &str) -> Option<FunRef<'a>> {
+        match self.go_pkg_member(pkg, name, from, 0) {
+            Op::Fun(fun) => Some(fun),
+            _ => self.go_pkg_var_fun(pkg, name, from),
         }
+    }
+
+    fn go_pkg_var_fun<'a>(&'a self, pkg: &PkgKey, name: &str, from: &str) -> Option<FunRef<'a>> {
         let go_pkg = self.go_model.pkgs.get(pkg)?;
         let from_test = from.ends_with("_test.go");
         let visible = |file: &str| from_test || !file.ends_with("_test.go");
@@ -1835,46 +1833,32 @@ impl Resolver {
             ("go var callee", pkg, name, &info.file),
         )?;
         let cx = Cx::decl(&info.file, Vec::new());
-        self.go_eval_var_callee(&cx, init_expr, depth + 1)
+        self.go_eval_var_callee(&cx, init_expr)
     }
 
-    fn go_eval_var_callee<'a>(
-        &'a self,
-        cx: &Cx,
-        expr: &GoExpr,
-        depth: usize,
-    ) -> Option<FunRef<'a>> {
-        if depth > MAX_EVAL_DEPTH {
-            return None;
-        }
+    fn go_eval_var_callee<'a>(&'a self, cx: &Cx, expr: &GoExpr) -> Option<FunRef<'a>> {
         match expr {
             GoExpr::Ident(name) => {
                 let pkg = self.go_pkg_of_file(cx.file)?;
-                match self.go_pkg_member(&pkg, name, cx.file, depth) {
-                    Op::Fun(fun) => Some(fun),
-                    _ => self.go_pkg_var_fun(&pkg, name, cx.file, depth + 1),
-                }
+                self.go_pkg_fun_or_var(&pkg, name, cx.file)
             }
             GoExpr::Selector(base, name) => {
-                if let Op::Pkg(ImportTargetRef::Repo(pkg)) = self.go_eval(cx, base, depth + 1) {
-                    match self.go_pkg_member(&pkg, name, cx.file, depth) {
-                        Op::Fun(fun) => Some(fun),
-                        _ => self.go_pkg_var_fun(&pkg, name, cx.file, depth + 1),
-                    }
+                if let Op::Pkg(ImportTargetRef::Repo(pkg)) = self.go_eval(cx, base, 0) {
+                    self.go_pkg_fun_or_var(&pkg, name, cx.file)
                 } else {
-                    match self.go_eval(cx, expr, depth + 1) {
+                    match self.go_eval(cx, expr, 0) {
                         Op::Fun(fun) => Some(fun),
                         _ => None,
                     }
                 }
             }
             GoExpr::Index(base, targs) => {
-                let mut fun = self.go_eval_var_callee(cx, base, depth + 1)?;
+                let mut fun = self.go_eval_var_callee(cx, base)?;
                 fun.explicit = targs.iter().map(|t| self.go_ty(cx, t, 0)).collect();
                 Some(fun)
             }
             GoExpr::Call { fun, targs, .. } => {
-                let mut factory = self.go_eval_var_callee(cx, fun, depth + 1)?;
+                let mut factory = self.go_eval_var_callee(cx, fun)?;
                 if !targs.is_empty() {
                     factory.explicit = targs.iter().map(|t| self.go_ty(cx, t, 0)).collect();
                 }
@@ -2200,5 +2184,130 @@ func TestDetectOuterContainer() {
             "sandbox/container_runner.go::CallCycle",
             "sandbox/container_runner.go::cycleA"
         ));
+    }
+
+    #[test]
+    fn package_level_var_handles_selectors_generics_methods_and_test_visibility() {
+        let files = [
+            extract_file(
+                "other/other.go",
+                r#"package other
+
+func DefaultHook() bool { return true }
+
+var ChainedHook = DefaultHook
+"#,
+            ),
+            extract_file(
+                "app/app.go",
+                r#"package app
+
+import "example.com/repo/other"
+
+type Worker struct{}
+
+func (Worker) Run() bool { return true }
+
+var worker Worker
+
+func genericFn[T any](v T) T { return v }
+
+func makeGeneric[T any]() T { var zero T; return zero }
+
+func makeInt() int { return 1 }
+
+var (
+	extFn          = other.DefaultHook
+	extVar         = other.ChainedHook
+	methodHook     = worker.Run
+	genericHook    = genericFn[int]
+	genericFactory = makeGeneric[func() bool]()
+	nonFuncFactory = makeInt()
+)
+
+func CallExtFn() bool { return extFn() }
+func CallExtVar() bool { return extVar() }
+func CallMethod() bool { return methodHook() }
+func CallGeneric() int { return genericHook(1) }
+func CallGenericFactory() bool { return genericFactory() }
+func CallNonFunc() { _ = nonFuncFactory }
+"#,
+            ),
+            extract_file(
+                "app/app_test.go",
+                r#"package app
+
+func testOnlyImpl() bool { return true }
+
+var testOnlyHook = testOnlyImpl
+
+func TestHookFromTest() {
+	_ = testOnlyHook()
+}
+"#,
+            ),
+        ];
+        let mut resolver = Resolver::new();
+        resolver.index_go_modules(&[devmap_extract::gomod::GoModule {
+            prefix: "example.com/repo".into(),
+            dir: String::new(),
+            replaces: Vec::new(),
+        }]);
+        resolver.index_extractions(&files);
+        let edges = resolver.resolve_all(&files).unwrap().edges;
+
+        let has_call = |from: &str, to: &str| {
+            edges.iter().any(|edge| {
+                edge.source_symbol == from
+                    && edge.target_symbol == to
+                    && edge.edge_kind == devmap_extract::model::EdgeKind::Calls
+            })
+        };
+
+        // Cross-package function and chained var selectors.
+        assert!(has_call(
+            "app/app.go::CallExtFn",
+            "other/other.go::DefaultHook"
+        ));
+        assert!(has_call(
+            "app/app.go::CallExtVar",
+            "other/other.go::DefaultHook"
+        ));
+
+        // Method value selector (`worker.Run`).
+        assert!(has_call("app/app.go::CallMethod", "app/app.go::Worker.Run"));
+
+        // Generic function instantiation (`genericFn[int]`).
+        assert!(has_call("app/app.go::CallGeneric", "app/app.go::genericFn"));
+
+        // Generic factory call returning `func() bool` via explicit type argument.
+        assert!(has_call(
+            "app/app.go::CallGenericFactory",
+            "app/app.go::makeGeneric"
+        ));
+
+        // Non-function factory call must not resolve as a callable var target.
+        assert_eq!(
+            resolver.go_package_var_call_target(
+                "app/app.go",
+                "app/app.go::nonFuncFactory",
+                "app/app.go"
+            ),
+            None
+        );
+
+        // `_test.go` package var is visible from `_test.go` callers, not from production files.
+        assert!(has_call(
+            "app/app_test.go::TestHookFromTest",
+            "app/app_test.go::testOnlyImpl"
+        ));
+        assert_eq!(
+            resolver.go_package_var_call_target(
+                "app/app_test.go",
+                "app/app_test.go::testOnlyHook",
+                "app/app.go"
+            ),
+            None
+        );
     }
 }
