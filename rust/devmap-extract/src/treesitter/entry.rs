@@ -2414,65 +2414,203 @@ pub(super) fn go_composite_literal_type<'tree>(
     }
 }
 
-/// Whether `node` is the **field-name key** of a Go struct composite literal.
+/// Classification of an identifier in key position of a Go `keyed_element`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GoCompositeKey {
+    /// Not a struct literal field key (not in key position, or a map key /
+    /// slice-or-array index expression).
+    NotField,
+    /// A field key of a named Go struct composite literal (explicit or
+    /// implicit), carrying the unwrapped struct type text (`"Command"` or
+    /// `"pkg.Command"`).
+    Named(String),
+    /// A field key of an anonymous struct literal (`struct{ a int }{a: 1}`) or
+    /// an implicit nested literal whose container type cannot be unwrapped to a
+    /// named struct type. Must be dropped so bare keys never bind to
+    /// package-level functions.
+    Anonymous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoImplicitContainerStep {
+    /// Element of a slice or array literal (`[]T{{k: v}}`).
+    SeqElem,
+    /// Value side of a map literal (`map[K]V{key: {k: v}}`).
+    MapValue,
+    /// Key side of a map literal (`map[K]V{{k: v}: val}`).
+    MapKey,
+}
+
+/// Unwrap pointer wrappers around a Go type node.
+fn go_strip_pointer_type<'tree>(mut node: Node<'tree>) -> Node<'tree> {
+    for _ in 0..16 {
+        if node.kind() == "pointer_type" {
+            let Some(inner) = node.named_child(0) else {
+                break;
+            };
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+/// Classify whether `node` is the **field-name key** of a Go struct composite
+/// literal, and if so return the enclosing named struct type (such as
+/// `"Command"` or `"pkg.Command"`).
 ///
-/// `&Command{run: nil}` parses the key as an ordinary `identifier`, so it
-/// reached `maybe_push_name_reference` as a bare `ReferenceKind::Name` and was
-/// indistinguishable from naming a package-level `func run`. That cost nothing
-/// while the reference ladder declined every bare `Name`; once the Go
-/// package-scope rung began answering them, the same spelling produced a
-/// `SamePackage` edge at DETERMINISTIC — a fabricated caller for a function
-/// nothing calls, which is exactly the defect the receiver gates elsewhere in
-/// this ladder exist to prevent.
+/// `&Command{run: nil}` parses the key as an ordinary `identifier`, so without
+/// receiver qualification it reached `maybe_push_name_reference` as a bare
+/// `ReferenceKind::Name` and was indistinguishable from naming a package-level
+/// `func run`. Recording it with `receiver_expr = Some(struct_type)` lets the
+/// resolver bind it strictly against `Command`'s `SymbolKind::Field` nodes
+/// without ever colliding with a namesake package function.
 ///
-/// A struct key is not a reference to anything the graph holds: it names a
-/// field of the literal's own type. A **map** key is the opposite — `m[k]` and
-/// `map[string]int{k: 1}` both name a real value — so the two are separated by
-/// the literal's declared type rather than by position alone.
+/// A **map** key (`map[string]int{k: 1}`) or slice/array index key
+/// (`[]Command{idx: Command{}}`) is an expression, not a field name, so those
+/// return [`GoCompositeKey::NotField`]. An anonymous struct literal
+/// (`struct{ a int }{a: 1}`) has no named type to resolve against and returns
+/// [`GoCompositeKey::Anonymous`] so the key is dropped.
 ///
-/// The type is read from the nearest enclosing `composite_literal`, and when
-/// that one is implicit (`[]Command{{run: nil}}`, `map[string]Command{"a":
-/// {run: nil}}` — the inner literal carries no type at all) from the one above
-/// it, whose element/value type is what the inner literal constructs.
-/// [`go_composite_literal_type`] already performs that unwrapping, so this
-/// asks it rather than repeating the rules.
-pub(super) fn go_struct_literal_field_key(node: Node, source: &str) -> bool {
+/// Implicit nested literals (`[]Command{{run: nil}}`,
+/// `map[string]Command{"a": {run: nil}}`, `map[Key]int{{a: 1}: 2}`) parse in
+/// tree-sitter-go as a bare `literal_value` inside a `literal_element` (or
+/// `keyed_element`). We walk outward to the enclosing `composite_literal`,
+/// recording each container step, and peel those steps off the declared type.
+pub(super) fn go_struct_literal_field_key(node: Node, source: &str) -> GoCompositeKey {
     // Key position: `keyed_element` holds `literal_element : literal_element`,
     // and only the first is the key.
     let Some(element) = node.parent().filter(|p| p.kind() == "literal_element") else {
-        return false;
+        return GoCompositeKey::NotField;
     };
     let Some(keyed) = element.parent().filter(|p| p.kind() == "keyed_element") else {
-        return false;
+        return GoCompositeKey::NotField;
     };
     if keyed.named_child(0).map(|first| first.id()) != Some(element.id()) {
-        return false;
+        return GoCompositeKey::NotField;
     }
 
-    // The literal this key belongs to, then outwards while the type is implicit.
-    let mut literal = keyed.parent().and_then(|value| value.parent());
+    let Some(mut lit_val) = keyed.parent().filter(|p| p.kind() == "literal_value") else {
+        return GoCompositeKey::NotField;
+    };
+
+    // Walk outward from `lit_val` through any implicit nested `literal_value`
+    // layers until we reach an enclosing `composite_literal` with a `type`.
+    let mut steps: Vec<GoImplicitContainerStep> = Vec::new();
+    let mut declared_type: Option<Node> = None;
     for _ in 0..16 {
-        let Some(current) = literal.filter(|c| c.kind() == "composite_literal") else {
-            return false;
+        let Some(parent) = lit_val.parent() else {
+            break;
         };
-        match current.child_by_field_name("type") {
-            // A map literal's key is an expression, not a field name. Checked
-            // before unwrapping, because `go_composite_literal_type` reduces
-            // `map[K]V` to `V` and the distinction would be gone.
-            Some(declared) if declared.kind() == "map_type" => return false,
-            Some(declared) => {
-                return go_composite_literal_type(declared, source, 0).is_some();
+        match parent.kind() {
+            "composite_literal" => {
+                if let Some(ty) = parent.child_by_field_name("type") {
+                    declared_type = Some(ty);
+                    break;
+                }
+                // Implicit `composite_literal` with no `type`: keep climbing
+                // through its enclosing `literal_element`.
+                let Some(outer_elem) = parent.parent().filter(|p| p.kind() == "literal_element")
+                else {
+                    break;
+                };
+                match step_out_of_literal_element(outer_elem) {
+                    Some((step, outer_lit_val)) => {
+                        steps.push(step);
+                        lit_val = outer_lit_val;
+                    }
+                    None => break,
+                }
             }
-            // Implicit type: this literal is an element of the one outside it.
-            None => {
-                literal = current
-                    .parent()
-                    .and_then(|value| value.parent())
-                    .filter(|outer| outer.kind() == "composite_literal");
-            }
+            "literal_element" => match step_out_of_literal_element(parent) {
+                Some((step, outer_lit_val)) => {
+                    steps.push(step);
+                    lit_val = outer_lit_val;
+                }
+                None => break,
+            },
+            _ => break,
         }
     }
-    false
+
+    let Some(mut target) = declared_type else {
+        return GoCompositeKey::NotField;
+    };
+
+    // Peel recorded implicit container steps from outermost to innermost.
+    for step in steps.into_iter().rev() {
+        target = go_strip_pointer_type(target);
+        match (step, target.kind()) {
+            (GoImplicitContainerStep::SeqElem, "slice_type" | "array_type") => {
+                let Some(elem) = target.child_by_field_name("element") else {
+                    return GoCompositeKey::Anonymous;
+                };
+                target = elem;
+            }
+            (GoImplicitContainerStep::MapValue, "map_type") => {
+                let Some(val) = target.child_by_field_name("value") else {
+                    return GoCompositeKey::Anonymous;
+                };
+                target = val;
+            }
+            (GoImplicitContainerStep::MapKey, "map_type") => {
+                let Some(key) = target.child_by_field_name("key") else {
+                    return GoCompositeKey::Anonymous;
+                };
+                target = key;
+            }
+            // In a slice/array literal with explicit index key (`[]Command{0: {run: nil}}`),
+            // the value side of the `keyed_element` is an element of the slice/array.
+            (GoImplicitContainerStep::MapValue, "slice_type" | "array_type") => {
+                let Some(elem) = target.child_by_field_name("element") else {
+                    return GoCompositeKey::Anonymous;
+                };
+                target = elem;
+            }
+            // A named container type (`type CommandList []Command; CommandList{{run: nil}}`)
+            // cannot be peeled syntactically; drop the inner key rather than
+            // binding it to a package-level function or emitting a bogus field
+            // on `CommandList`.
+            _ => return GoCompositeKey::Anonymous,
+        }
+    }
+
+    target = go_strip_pointer_type(target);
+    match target.kind() {
+        // Direct keys of map, slice, or array literals are expressions (map
+        // keys or integer indices), never struct field names.
+        "map_type" | "slice_type" | "array_type" => GoCompositeKey::NotField,
+        // Anonymous struct literal (`struct{ a int }{a: 1}`).
+        "struct_type" => GoCompositeKey::Anonymous,
+        _ => match go_composite_literal_type(target, source, 0) {
+            Some(type_node) => GoCompositeKey::Named(get_node_text(type_node, source)),
+            None => GoCompositeKey::NotField,
+        },
+    }
+}
+
+/// Step outward from a `literal_element` to its enclosing `literal_value`,
+/// recording whether the element was a sequence element, a map/keyed value, or
+/// a map key.
+fn step_out_of_literal_element<'tree>(
+    elem: Node<'tree>,
+) -> Option<(GoImplicitContainerStep, Node<'tree>)> {
+    let parent = elem.parent()?;
+    match parent.kind() {
+        "literal_value" => Some((GoImplicitContainerStep::SeqElem, parent)),
+        "keyed_element" => {
+            let is_key = parent.named_child(0).map(|first| first.id()) == Some(elem.id());
+            let step = if is_key {
+                GoImplicitContainerStep::MapKey
+            } else {
+                GoImplicitContainerStep::MapValue
+            };
+            let outer_lit_val = parent.parent().filter(|p| p.kind() == "literal_value")?;
+            Some((step, outer_lit_val))
+        }
+        _ => None,
+    }
 }
 
 /// Go's predeclared type names, from the language specification.

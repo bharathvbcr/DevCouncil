@@ -254,6 +254,9 @@ pub(super) enum GoMemberRef {
         receiver_type: String,
     },
     External(String),
+    LocalType {
+        receiver_type: String,
+    },
     Absent {
         receiver_type: String,
     },
@@ -1759,6 +1762,117 @@ impl Resolver {
                 _ => GoMemberRef::Pass,
             },
             Member::Unknown => GoMemberRef::Pass,
+        }
+    }
+
+    /// Resolve a Go keyed struct literal field reference (`Command{run: ...}`
+    /// or `pkg.Command{run: ...}`) where `receiver` names a same-package or
+    /// imported struct type. Resolves strictly against struct fields (including
+    /// promoted fields on embedded structs) and never binds to methods or
+    /// package-level functions.
+    pub(super) fn go_struct_literal_field_reference(
+        &self,
+        ext: &Extraction,
+        index: &GoFileIndex,
+        reference: &devmap_extract::model::ExtractedReference,
+        receiver: &str,
+    ) -> GoMemberRef {
+        if index.facts.truncated || self.go_model.dot_importers.contains(&ext.file_path) {
+            return GoMemberRef::Pass;
+        }
+        if index
+            .member_sites
+            .contains_key(&(reference.span.start_byte, reference.span.end_byte))
+        {
+            return GoMemberRef::Pass;
+        }
+        let mut tparams = Vec::new();
+        if let Some(func) = index.func_at(reference.span.start_byte) {
+            tparams.extend(func.type_params.iter().cloned());
+            if let Some(recv) = &func.recv {
+                tparams.extend(recv.type_params.iter().cloned());
+            }
+        }
+        let cx = Cx {
+            file: &ext.file_path,
+            pos: reference.span.start_byte,
+            index: Some(index),
+            tparams,
+        };
+        let receiver_ty = if let Some((qualifier, type_name)) = receiver.split_once('.') {
+            if qualifier.is_empty()
+                || type_name.is_empty()
+                || type_name.contains('.')
+                || index
+                    .local_at(qualifier, reference.span.start_byte)
+                    .is_some()
+            {
+                return GoMemberRef::Pass;
+            }
+            match self.go_import_ref(&ext.file_path, qualifier) {
+                Some(ImportTargetRef::Repo(key)) => self.go_named(&cx, &key, type_name),
+                Some(ImportTargetRef::External(path)) => return GoMemberRef::External(path),
+                None => return GoMemberRef::Pass,
+            }
+        } else {
+            if index.local_type_at(receiver, reference.span.start_byte) {
+                return GoMemberRef::LocalType {
+                    receiver_type: receiver.to_string(),
+                };
+            }
+            if index
+                .local_at(receiver, reference.span.start_byte)
+                .is_some()
+            {
+                return GoMemberRef::Pass;
+            }
+            let Some(pkg_key) = self.go_pkg_of_file(&ext.file_path) else {
+                return GoMemberRef::Pass;
+            };
+            if !self
+                .go_model
+                .pkgs
+                .get(&pkg_key)
+                .is_some_and(|pkg| pkg.types.contains_key(receiver))
+            {
+                return GoMemberRef::Pass;
+            }
+            self.go_named(&cx, &pkg_key, receiver)
+        };
+        let described = |ty: &Ty| match deref(ty) {
+            Ty::Named { key, .. } => key.name.clone(),
+            _ => String::new(),
+        };
+        match self.go_member(&receiver_ty, &reference.name, &ext.file_path) {
+            Member::Field {
+                file,
+                key,
+                field_name,
+                ..
+            } => {
+                let symbol = format!("{file}::{}.{field_name}", key.name);
+                let indexed = self.symbol_index_get(&symbol).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|&(f, _, _, _)| self.resolve_path(f) == file)
+                });
+                if !indexed {
+                    return GoMemberRef::Pass;
+                }
+                let receiver_type = match described(&receiver_ty) {
+                    s if !s.is_empty() => s,
+                    _ => key.name,
+                };
+                GoMemberRef::Field {
+                    file,
+                    symbol,
+                    receiver_type,
+                }
+            }
+            Member::External(path) => GoMemberRef::External(path),
+            Member::Method { .. } | Member::Interface { .. } | Member::Absent | Member::Unknown => {
+                GoMemberRef::Pass
+            }
         }
     }
 
