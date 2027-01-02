@@ -1005,7 +1005,7 @@ func TestReviewCallbackEnforcesIsolationAndQuorum(t *testing.T) {
 			wantSummarySubs: []string{"- **Reviewers:** 2 of 2 completed (minimum 2)"},
 			forbidSummary:   []string{"**Gate failure:**"},
 		},
-		// Enough completed. That one failed stays visible.
+		// Enough completed for quorum, but one failed so coverage is incomplete.
 		{
 			name:      "three_reviewers_one_failed",
 			isolation: dc.ReviewIsolation{Probe: dc.IsolationPassed, Detail: "isolated"},
@@ -1014,10 +1014,15 @@ func TestReviewCallbackEnforcesIsolationAndQuorum(t *testing.T) {
 				{ID: "correctness", Persona: "correctness", Model: "m", Status: dc.ReviewerCompleted},
 				{ID: "tests", Persona: "tests", Model: "m", Status: dc.ReviewerFailed},
 			},
-			wantConclusion:  "success",
-			wantTitleSubs:   []string{"passed (2 of 3 reviewer(s) completed)"},
-			wantSummarySubs: []string{"- **Reviewers:** 2 of 3 completed (minimum 2)"},
-			forbidSummary:   []string{"**Gate failure:**"},
+			wantConclusion: "action_required",
+			wantTitleSubs:  []string{"action required", "incomplete coverage", "2 of 3 reviewer(s) completed"},
+			wantSummarySubs: []string{
+				"- **Reviewers:** 2 of 3 completed (minimum 2)",
+				"#### Coverage",
+				"- **Coverage:** incomplete; findings may be missing and human review is needed",
+				"- **Reviewer completion:** not every reviewer run completed",
+			},
+			forbidSummary: []string{"**Gate failure:**"},
 		},
 	}
 
