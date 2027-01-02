@@ -298,5 +298,9 @@ required-features = ["parse"]
 name = "cold_persist_fast_paths"
 required-features = ["parse"]
 
+[[test]]
+name = "cold_persist_optimization_parity"
+required-features = ["parse"]
+
 [lints.clippy]
 all = "warn"
