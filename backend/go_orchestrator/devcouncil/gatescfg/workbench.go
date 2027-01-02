@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -317,7 +318,7 @@ func checkEnvStateDir(stateDir, dbPath string) error {
 	dirInfo, err := os.Lstat(stateDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil
+			return checkMissingEnvStateDir(stateDir)
 		}
 		return err
 	}
@@ -326,6 +327,9 @@ func checkEnvStateDir(stateDir, dbPath string) error {
 	}
 	if !dirInfo.IsDir() {
 		return fmt.Errorf("%q is not a directory", stateDir)
+	}
+	if err := checkEnvStateDirAncestors(stateDir, filepath.Dir(stateDir)); err != nil {
+		return err
 	}
 	realDir, err := safefile.ResolvePath(stateDir)
 	if err != nil {
@@ -352,4 +356,98 @@ func checkEnvStateDir(stateDir, dbPath string) error {
 		return fmt.Errorf("%q is a directory, not a database file", dbPath)
 	}
 	return nil
+}
+
+const maxEnvStateDirWalkSteps = 256
+
+// checkMissingEnvStateDir walks upward from a nonexistent DEVCOUNCIL_STATE_DIR
+// to its deepest existing ancestor and verifies that neither that ancestor nor
+// any intermediate non-root ancestor above it traverses a user-created symlink
+// or non-directory.
+func checkMissingEnvStateDir(stateDir string) error {
+	cur := filepath.Dir(stateDir)
+	for steps := 0; steps < maxEnvStateDirWalkSteps; steps++ {
+		fi, err := os.Lstat(cur)
+		if err == nil {
+			if safefile.IsReparsePoint(fi) {
+				if isCanonicalOSRootAlias(cur) {
+					resolved, rerr := safefile.ResolvePath(cur)
+					if rerr != nil {
+						return rerr
+					}
+					rfi, serr := os.Stat(resolved)
+					if serr != nil {
+						return serr
+					}
+					if !rfi.IsDir() {
+						return fmt.Errorf("%q has non-directory ancestor %q", stateDir, cur)
+					}
+					return nil
+				}
+				return fmt.Errorf("%q resolves through a symlink at %q; %s must not traverse symlinks", stateDir, cur, WorkbenchStateDirEnv)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("%q has non-directory ancestor %q", stateDir, cur)
+			}
+			return checkEnvStateDirAncestors(stateDir, filepath.Dir(cur))
+		}
+		if errors.Is(err, syscall.ENOTDIR) {
+			return fmt.Errorf("%q has non-directory ancestor: %w", stateDir, err)
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return err
+		}
+		cur = parent
+	}
+	return fmt.Errorf("path depth limit exceeded while checking ancestors of %q", stateDir)
+}
+
+// checkEnvStateDirAncestors verifies that intermediate non-root ancestors
+// starting at start are real directories and not user-created symlinks, while
+// permitting canonical OS root aliases (such as /var or /tmp on macOS).
+func checkEnvStateDirAncestors(stateDir, start string) error {
+	cur := start
+	for steps := 0; steps < maxEnvStateDirWalkSteps; steps++ {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if safefile.IsReparsePoint(fi) {
+			if !isCanonicalOSRootAlias(cur) {
+				return fmt.Errorf("%q resolves through a symlink at %q; %s must not traverse symlinks", stateDir, cur, WorkbenchStateDirEnv)
+			}
+		} else if !fi.IsDir() {
+			return fmt.Errorf("%q has non-directory ancestor %q", stateDir, cur)
+		}
+		cur = parent
+	}
+	return fmt.Errorf("path depth limit exceeded while checking ancestors of %q", stateDir)
+}
+
+// isCanonicalOSRootAlias reports whether path is a well-known platform root
+// symlink (e.g., macOS /var -> private/var, /tmp -> private/tmp, /etc -> private/etc).
+func isCanonicalOSRootAlias(path string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	cleaned := filepath.Clean(path)
+	switch cleaned {
+	case "/var", "/tmp", "/etc":
+		target, err := os.Readlink(cleaned)
+		if err != nil {
+			return false
+		}
+		expected := "private" + cleaned
+		return target == expected || target == "/"+expected
+	default:
+		return false
+	}
 }
