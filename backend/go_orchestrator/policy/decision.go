@@ -156,10 +156,10 @@ const (
 	// grant or posture but yolo negotiates it.
 	RuleCommandHarnessOnly RuleID = "command.harness_only"
 	// RuleCommandRemotePrMutation refuses remote pull-request mutations
-	// (`gh pr merge`, `gh pr close`, `gh pr ready`, `gh pr reopen`, and mutating `gh api`
-	// pull-request calls) unless accompanied by a verified, single-use human
-	// approval ticket. Hard, so no lease, allowlist entry, grant, or posture
-	// (`dev`, `host`, `strict`) demotes it.
+	// (`gh pr merge`, `gh pr close`, `gh pr ready`, `gh pr reopen`, `gh pr review`,
+	// `gh pr edit`, and mutating `gh api` pull-request calls) unless accompanied by
+	// a verified, single-use human approval ticket. Hard, so no lease, allowlist
+	// entry, grant, or posture (`dev`, `host`, `strict`) demotes it.
 	RuleCommandRemotePrMutation RuleID = "command.remote_pr_mutation"
 	// RuleCommandGitReadArgument refuses unmodelled git subcommands and aliases,
 	// unsafe global options or GIT_* assignments on any git invocation, and
