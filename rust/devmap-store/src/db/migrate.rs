@@ -786,6 +786,13 @@ impl Store {
         Self::share_god_nodes(conn)
     }
 
+    /// The v50 rung: strip `$.dead_symbols` from every `generations.analysis_json`
+    /// row (including the latest), since `Store::latest_analysis()` now hydrates
+    /// `dead_symbols` from `generation_dead_symbols` and writers omit it.
+    fn migrate_to_v50(conn: &Connection) -> Result<()> {
+        Self::drop_dead_lists_before(conn, i64::MAX)
+    }
+
     /// Set `payload_nodes.is_test_scoped` from every stored extraction, one at
     /// a time so the migration holds one document and not the store's.
     ///
@@ -2207,6 +2214,11 @@ impl Store {
             Self::migrate_to_v49(conn)?;
             conn.execute("PRAGMA user_version = 49", [])?;
             version = 49;
+        }
+        if version == 49 {
+            Self::migrate_to_v50(conn)?;
+            conn.execute("PRAGMA user_version = 50", [])?;
+            version = 50;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

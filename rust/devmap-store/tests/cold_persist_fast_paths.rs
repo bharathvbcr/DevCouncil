@@ -181,8 +181,8 @@ fn sql_unresolved_class_counts(conn: &Connection) -> BTreeMap<String, usize> {
 
 #[test]
 fn latest_unresolved_class_counts_queries_ledger_rows_without_symbol_texts_scan() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 49);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 48);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 50);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 50);
 
     let dir = TempDir::new("eqp");
     let db = dir.path().join("devmap.sqlite");

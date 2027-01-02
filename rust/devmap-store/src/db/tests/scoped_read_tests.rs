@@ -186,6 +186,13 @@ fn an_analysis_whose_cuts_are_not_proven_is_not_cut() {
         cut(head, r#"],"communities":[],"status":"Ok","unwired":null}"#).as_deref(),
         Some(r#"{"total_files":1,"total_symbols":2,"total_edges":3,"status":"Ok","unwired":null}"#)
     );
+    // Schema 50+: `dead_symbols` is omitted, so `communities` is the first array.
+    let head_v50 =
+        br#"{"total_files":1,"total_symbols":2,"total_edges":3,"communities":[{"id":1}]"#;
+    assert_eq!(
+        cut(head_v50, r#"],"status":"Ok","unwired":null}"#).as_deref(),
+        Some(r#"{"total_files":1,"total_symbols":2,"total_edges":3,"status":"Ok","unwired":null}"#)
+    );
     // A `status` inside another object: its tail closes more than one.
     assert_eq!(
         cut(head, r#"{"x":[],"status":"Ok","b":1}],"communities":[]}"#),

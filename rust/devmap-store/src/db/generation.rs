@@ -384,7 +384,14 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
             while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                 let after = previous.as_deref();
                 laid_out_as_written &= match key.as_ref() {
-                    "communities" => after == Some("dead_symbols"),
+                    "dead_symbols" => !seen[1] && !seen[2],
+                    "communities" => {
+                        if seen[0] {
+                            after == Some("dead_symbols")
+                        } else {
+                            !seen[2]
+                        }
+                    }
                     "status" => after == Some("communities"),
                     _ => !matches!(after, Some("dead_symbols" | "communities")),
                 };
@@ -1912,8 +1919,54 @@ impl Store {
         let Some(raw) = raw else {
             return Ok(None);
         };
-        let mut summary: AnalysisSummary = serde_json::from_str(&raw)
+        #[derive(serde::Deserialize)]
+        struct StoredAnalysisSummary {
+            total_files: usize,
+            total_symbols: usize,
+            total_edges: usize,
+            #[serde(default)]
+            dead_symbols: Option<Vec<devmap_analyze::model::DeadSymbolReport>>,
+            communities: Vec<devmap_analyze::model::CommunityReport>,
+            status: AnalysisStatus,
+            #[serde(default)]
+            partial_causes: Option<devmap_analyze::model::PartialCauses>,
+            #[serde(default)]
+            unresolved_calls: usize,
+            #[serde(default)]
+            clone_coverage: devmap_analyze::clones::CloneCoverage,
+            #[serde(default)]
+            discovery_refused_files: Option<usize>,
+            #[serde(default)]
+            over_limit_files: Option<Vec<devmap_analyze::model::OverLimitFile>>,
+            #[serde(default)]
+            resolution_rate: devmap_analyze::resolution_rate::ResolutionRate,
+            #[serde(default)]
+            dead_clusters: devmap_analyze::dead_clusters::DeadClusterScan,
+            #[serde(default)]
+            unwired: Option<devmap_analyze::unwired::UnwiredScan>,
+        }
+        let stored: StoredAnalysisSummary = serde_json::from_str(&raw)
             .map_err(|error| refusal(format!("stored generation analysis is invalid: {error}")))?;
+        let dead_symbols = match stored.dead_symbols {
+            Some(inline) => inline,
+            None => Self::dead_symbols_by_ordinal_in(&snapshot, generation)?,
+        };
+        let mut summary = AnalysisSummary {
+            total_files: stored.total_files,
+            total_symbols: stored.total_symbols,
+            total_edges: stored.total_edges,
+            dead_symbols,
+            communities: stored.communities,
+            status: stored.status,
+            partial_causes: stored.partial_causes,
+            unresolved_calls: stored.unresolved_calls,
+            clone_coverage: stored.clone_coverage,
+            discovery_refused_files: stored.discovery_refused_files,
+            over_limit_files: stored.over_limit_files,
+            resolution_rate: stored.resolution_rate,
+            dead_clusters: stored.dead_clusters,
+            unwired: stored.unwired,
+        };
         if summary.discovery_refused_files.is_some() {
             let refused: usize = snapshot.query_row(
                 "SELECT COUNT(*) FROM generation_coverage_gaps

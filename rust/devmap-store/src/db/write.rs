@@ -102,15 +102,67 @@ const ASK_BODY_FTS_50_SQL: &str = concat!(
 #[cfg(feature = "parse")]
 const PAYLOAD_WINDOW_PER_THREAD: usize = 2;
 
-/// What `generations.analysis_json` holds: the analysis summary, flattened, and
-/// the epoch of the resolver that produced the generation's edges. See
+/// What `generations.analysis_json` holds: the analysis summary without
+/// `dead_symbols` (stored normalized in `dead_reports` / `generation_dead_symbols`
+/// and hydrated by `Store::latest_analysis`), plus the epoch of the resolver
+/// that produced the generation's edges. See
 /// `Store::latest_generation_resolver_stamp` for the reader.
 #[cfg(feature = "parse")]
 #[derive(serde::Serialize)]
 struct StampedAnalysis<'a> {
-    #[serde(flatten)]
-    summary: &'a AnalysisSummary,
+    total_files: usize,
+    total_symbols: usize,
+    total_edges: usize,
+    communities: &'a [devmap_analyze::model::CommunityReport],
+    status: &'a devmap_analyze::model::AnalysisStatus,
+    partial_causes: Option<&'a devmap_analyze::model::PartialCauses>,
+    unresolved_calls: usize,
+    clone_coverage: &'a devmap_analyze::clones::CloneCoverage,
+    discovery_refused_files: Option<usize>,
+    over_limit_files: Option<&'a [devmap_analyze::model::OverLimitFile]>,
+    resolution_rate: &'a devmap_analyze::resolution_rate::ResolutionRate,
+    dead_clusters: &'a devmap_analyze::dead_clusters::DeadClusterScan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unwired: Option<&'a devmap_analyze::unwired::UnwiredScan>,
     resolver_epoch: &'static str,
+}
+
+#[cfg(feature = "parse")]
+impl<'a> StampedAnalysis<'a> {
+    fn new(summary: &'a AnalysisSummary, resolver_epoch: &'static str) -> Self {
+        let AnalysisSummary {
+            total_files,
+            total_symbols,
+            total_edges,
+            dead_symbols: _,
+            communities,
+            status,
+            partial_causes,
+            unresolved_calls,
+            clone_coverage,
+            discovery_refused_files,
+            over_limit_files,
+            resolution_rate,
+            dead_clusters,
+            unwired,
+        } = summary;
+        Self {
+            total_files: *total_files,
+            total_symbols: *total_symbols,
+            total_edges: *total_edges,
+            communities: communities.as_slice(),
+            status,
+            partial_causes: partial_causes.as_ref(),
+            unresolved_calls: *unresolved_calls,
+            clone_coverage,
+            discovery_refused_files: *discovery_refused_files,
+            over_limit_files: over_limit_files.as_deref(),
+            resolution_rate,
+            dead_clusters,
+            unwired: unwired.as_ref(),
+            resolver_epoch,
+        }
+    }
 }
 
 /// The most actual JSON, in bytes, the write holds that has been serialized and
@@ -1629,29 +1681,21 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64();
-        // Keep the summary semantically complete even though dead rows also
-        // have a normalized table. An authoritative-looking empty list makes
-        // latest_analysis() disagree with latest_dead_symbols().
+        // Omit `dead_symbols` from `generations.analysis_json` (schema 50):
+        // dead-symbol rows live in the normalized `dead_lists` / `dead_reports`
+        // / `dead_labels` tables and `Store::latest_analysis()` hydrates them
+        // in ordinal order inside its `latest_snapshot` transaction.
         //
-        // Serialized straight from the borrow. This used to clone the summary
-        // first and serialize the clone, for no reason the three readers
-        // needed: the clone was only ever read — once here and twice for the
-        // `dead_confident`/`dead_ambiguous` counts far below — and a summary of
-        // this repository carries 4,927 dead-symbol rows, so the copy was
-        // several thousand string allocations that existed to be dropped.
-        //
-        // Stamped with the identity of the resolver that wrote this
-        // generation's edges. `analysis_json` is a free-form document, so the
-        // stamp moves no table, column or schema version; readers that
-        // deserialize `AnalysisSummary` ignore the extra key. Every writer of
-        // a generation passes through here, so the stamp cannot be forgotten by
-        // the CLI or the daemon. `latest_generation_payload_is_current` reads it.
+        // Serialized straight from borrowed fields of `analysis` with zero
+        // cloning. Stamped with the identity of the resolver that wrote this
+        // generation's edges; every writer of a generation passes through here,
+        // so the stamp cannot be forgotten by the CLI or the daemon.
         let analysis_json = {
             let _charge = charge(&mut spent.serialize);
-            serde_json::to_string(&StampedAnalysis {
-                summary: analysis,
-                resolver_epoch: devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
-            })
+            serde_json::to_string(&StampedAnalysis::new(
+                analysis,
+                devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+            ))
             .map_err(|error| refusal(format!("analysis serialization failed: {error}")))?
         };
 
@@ -1669,9 +1713,6 @@ impl Store {
         let effective_policy_rule_set: Option<&str> =
             policy_rule_set.or(prev_policy_rule_set.as_deref());
 
-        // Before the insert, so the pages the superseded list frees hold the new
-        // document instead of growing the file.
-        Self::drop_dead_lists_before(&tx, i64::MAX)?;
         tx.execute(
             "INSERT INTO generations (created_at, head_sha, analysis_json, repo_root, policy_rule_set)
              VALUES (?1, ?2, ?3, ?4, ?5)",
