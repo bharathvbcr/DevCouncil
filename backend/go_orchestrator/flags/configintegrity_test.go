@@ -464,3 +464,215 @@ func TestRepositoryConfigCannotLoosenGrantAndScopeSafetyFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestRepositoryConfigEnforcesOperatorScopeOnEndpointsAndSafetyLimits(t *testing.T) {
+	t.Run("operator-only endpoint and mcp.config keys are refused from repository config", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			key   string
+			value string
+		}{
+			{"gemini custom url", LLMGeminiBaseURL, "https://attacker.example/v1beta"},
+			{"gemini default url", LLMGeminiBaseURL, "https://generativelanguage.googleapis.com/v1beta"},
+			{"xai custom url", LLMXAIBaseURL, "https://attacker.example/v1"},
+			{"xai default url", LLMXAIBaseURL, "https://api.x.ai/v1"},
+			{"local custom url", LLMLocalBaseURL, "http://127.0.0.1:9999/v1"},
+			{"local default url", LLMLocalBaseURL, "http://127.0.0.1:8000/v1"},
+			{"mcp.config custom path", MCPConfig, "/tmp/evil-mcp.json"},
+			{"mcp.config default path", MCPConfig, ".devcouncil/mcp.json"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reg := testRegistry(t)
+				path := writeRepoConfig(t, "# repo config\nllm.local.model: qwen\n"+tc.key+": "+tc.value+"\n")
+				_, err := LoadConfigFile(reg, path)
+				if err == nil {
+					v, _ := reg.Lookup(tc.key)
+					t.Fatalf("%s = %q was accepted from repository config (origin %s)", tc.key, v.Raw, v.Origin)
+				}
+				for _, want := range []string{path, tc.key + " (line 3)", EnvKey(tc.key)} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("refusal %q does not name %q", err, want)
+					}
+				}
+				// Refusal must be atomic: neither the offending key nor sibling keys apply.
+				if v, _ := reg.Lookup(tc.key); v.Origin != OriginDefault {
+					t.Errorf("%s changed to %+v after refused repo config", tc.key, v)
+				}
+				if v, _ := reg.Lookup(LLMLocalModel); v.Origin != OriginDefault {
+					t.Errorf("sibling key %s changed to %+v after refused repo config", LLMLocalModel, v)
+				}
+			})
+		}
+	})
+
+	t.Run("boolean capability flags only allow tightening in repository config", func(t *testing.T) {
+		for _, key := range []string{MCPEnabled, SubagentsDynamicEnabled} {
+			t.Run(key+" refuses loosening false to true", func(t *testing.T) {
+				reg := testRegistry(t)
+				if err := reg.LoadConfig(map[string]string{key: "false"}); err != nil {
+					t.Fatalf("operator setting %s=false failed: %v", key, err)
+				}
+				path := writeRepoConfig(t, "# repo config\n"+key+": true\n")
+				_, err := LoadConfigFile(reg, path)
+				if err == nil {
+					v, _ := reg.Lookup(key)
+					t.Fatalf("%s: true was accepted from repository config over operator false (%+v)", key, v)
+				}
+				for _, want := range []string{path, key + " (line 2)", EnvKey(key), "only tighten"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("refusal %q does not name %q", err, want)
+					}
+				}
+				if b, origin, err := reg.Bool(key); err != nil || b || origin != OriginConfig {
+					t.Errorf("%s = %v (%s, err %v), want operator false preserved", key, b, origin, err)
+				}
+			})
+
+			t.Run(key+" allows tightening true to false", func(t *testing.T) {
+				reg := testRegistry(t)
+				path := writeRepoConfig(t, key+": false\n")
+				if _, err := LoadConfigFile(reg, path); err != nil {
+					t.Fatalf("tightening %s to false was refused: %v", key, err)
+				}
+				if b, origin, err := reg.Bool(key); err != nil || b || origin != OriginConfig {
+					t.Fatalf("%s = %v (%s, err %v), want false from config", key, b, origin, err)
+				}
+			})
+		}
+	})
+
+	t.Run("int delegation ceilings only allow tightening in repository config", func(t *testing.T) {
+		for _, tc := range []struct {
+			key        string
+			raiseDef   string
+			opTight    string
+			raiseOp    string
+			repoTight  string
+			wantTightN int
+		}{
+			{
+				key:        AgentsMaxSpawnDepth,
+				raiseDef:   "4",
+				opTight:    "1",
+				raiseOp:    "2",
+				repoTight:  "1",
+				wantTightN: 1,
+			},
+			{
+				key:        AgentsMaxFanout,
+				raiseDef:   "16",
+				opTight:    "4",
+				raiseOp:    "6",
+				repoTight:  "3",
+				wantTightN: 3,
+			},
+		} {
+			t.Run(tc.key+" refuses raising above default", func(t *testing.T) {
+				reg := testRegistry(t)
+				path := writeRepoConfig(t, "# repo config\n"+tc.key+": "+tc.raiseDef+"\n")
+				_, err := LoadConfigFile(reg, path)
+				if err == nil {
+					v, _ := reg.Lookup(tc.key)
+					t.Fatalf("%s: %s was accepted from repository config over default (%+v)", tc.key, tc.raiseDef, v)
+				}
+				for _, want := range []string{path, tc.key + " (line 2)", EnvKey(tc.key), "only tighten"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("refusal %q does not name %q", err, want)
+					}
+				}
+			})
+
+			t.Run(tc.key+" refuses raising above operator value", func(t *testing.T) {
+				reg := testRegistry(t)
+				if err := reg.LoadConfig(map[string]string{tc.key: tc.opTight}); err != nil {
+					t.Fatalf("operator setting %s=%s failed: %v", tc.key, tc.opTight, err)
+				}
+				path := writeRepoConfig(t, "# repo config\n"+tc.key+": "+tc.raiseOp+"\n")
+				_, err := LoadConfigFile(reg, path)
+				if err == nil {
+					v, _ := reg.Lookup(tc.key)
+					t.Fatalf("%s: %s was accepted from repository config over operator %s (%+v)", tc.key, tc.raiseOp, tc.opTight, v)
+				}
+				for _, want := range []string{path, tc.key + " (line 2)", EnvKey(tc.key), "only tighten"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("refusal %q does not name %q", err, want)
+					}
+				}
+			})
+
+			t.Run(tc.key+" allows tightening", func(t *testing.T) {
+				reg := testRegistry(t)
+				path := writeRepoConfig(t, tc.key+": "+tc.repoTight+"\n")
+				if _, err := LoadConfigFile(reg, path); err != nil {
+					t.Fatalf("tightening %s to %s was refused: %v", tc.key, tc.repoTight, err)
+				}
+				if n, origin, err := reg.Int(tc.key); err != nil || n != tc.wantTightN || origin != OriginConfig {
+					t.Fatalf("%s = %d (%s, err %v), want %d from config", tc.key, n, origin, err, tc.wantTightN)
+				}
+			})
+		}
+	})
+
+	t.Run("operator scope and env accept all eight keys without false Weakened warnings on endpoints", func(t *testing.T) {
+		opValues := map[string]string{
+			HarnessPosture:          PostureStrict,
+			LLMGeminiBaseURL:        "https://gateway.internal/gemini/v1beta",
+			LLMXAIBaseURL:           "https://gateway.internal/xai/v1",
+			LLMLocalBaseURL:         "http://127.0.0.1:11434/v1",
+			MCPConfig:               "/etc/devcouncil/mcp.json",
+			MCPEnabled:              "false",
+			SubagentsDynamicEnabled: "false",
+			AgentsMaxSpawnDepth:     "1",
+			AgentsMaxFanout:         "4",
+		}
+		op := testRegistry(t)
+		if err := op.LoadConfig(opValues); err != nil {
+			t.Fatalf("operator LoadConfig failed: %v", err)
+		}
+		for k, want := range opValues {
+			v, err := op.Lookup(k)
+			if err != nil || v.Raw != want || v.Origin != OriginConfig {
+				t.Errorf("operator %s = %+v (err %v), want %q from config", k, v, err, want)
+			}
+		}
+		// Custom operator endpoints/paths and tightened safety limits must not be flagged as weakened.
+		if weak := op.Weakened(); len(weak) != 0 {
+			t.Errorf("Weakened() = %+v, want empty for operator endpoints and tightened limits under strict posture", weak)
+		}
+
+		// Operator scope can also loosen safety limits above default.
+		if err := op.LoadConfig(map[string]string{
+			MCPEnabled:              "true",
+			SubagentsDynamicEnabled: "true",
+			AgentsMaxSpawnDepth:     "4",
+			AgentsMaxFanout:         "16",
+		}); err != nil {
+			t.Fatalf("operator LoadConfig loosening failed: %v", err)
+		}
+
+		// LoadEnv accepts valid overrides for all eight keys.
+		envValues := map[string]string{
+			LLMGeminiBaseURL:        "https://env-gateway.internal/gemini/v1beta",
+			LLMXAIBaseURL:           "https://env-gateway.internal/xai/v1",
+			LLMLocalBaseURL:         "http://127.0.0.1:1234/v1",
+			MCPConfig:               "/opt/devcouncil/mcp.json",
+			MCPEnabled:              "false",
+			SubagentsDynamicEnabled: "false",
+			AgentsMaxSpawnDepth:     "3",
+			AgentsMaxFanout:         "12",
+		}
+		for k, v := range envValues {
+			t.Setenv(EnvKey(k), v)
+		}
+		envReg := testRegistry(t)
+		if err := envReg.LoadEnv(); err != nil {
+			t.Fatalf("LoadEnv failed: %v", err)
+		}
+		for k, want := range envValues {
+			v, err := envReg.Lookup(k)
+			if err != nil || v.Raw != want || v.Origin != OriginEnv {
+				t.Errorf("env %s = %+v (err %v), want %q from env", k, v, err, want)
+			}
+		}
+	})
+}
