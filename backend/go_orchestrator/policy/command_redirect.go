@@ -414,6 +414,7 @@ func redirectTargetsMemo(command, root string, depth int, memo scanMemo) (redire
 	if err := s.descendCmdStrings(command); err != nil {
 		return redirectFindings{}, err
 	}
+	s.markPowerShellOpaque(command)
 	s.reconcileWithSubstitutions(command)
 	found := redirectFindings{
 		targets:      s.targets,

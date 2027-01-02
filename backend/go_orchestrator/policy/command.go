@@ -183,11 +183,14 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 	}
 	defer failClosed(&d, RuleCommandEngineUnavailable, command, taskID, g.HardRules)
 	// A refusal for what the gate could not read names the clause it read.
-	// When the line names cmd anywhere, it names the whole line instead, so a
-	// host attaching DegradedUnreadableOnly (WithUnreadableOnly reads Target)
-	// sees the cmd word in another clause; see NamesCmdProgram.
+	// When the line names cmd or PowerShell anywhere, it names the whole line
+	// instead, so a host attaching DegradedUnreadableOnly (WithUnreadableOnly
+	// reads Target) sees the cmd/PowerShell word in another clause; see
+	// NamesCmdProgram and NamesPowerShellProgram.
 	defer func() {
-		if d.Action == Deny && IsUnreadableRule(d.Rule) && !namesCmdProgram(d.Target) && namesCmdProgram(command) {
+		if d.Action == Deny && IsUnreadableRule(d.Rule) &&
+			!(namesCmdProgram(d.Target) || namesPowerShellProgram(d.Target)) &&
+			(namesCmdProgram(command) || namesPowerShellProgram(command)) {
 			d.Target = command
 		}
 	}()
@@ -288,7 +291,8 @@ func (g CommandGate) evaluateLine(command string, task *dc.Task, taskID string) 
 		// Of the readings that could not be read, one refused for a piece of a
 		// substitution goes first: no host softens that one (WithUnreadableOnly).
 		for _, other := range decisions {
-			if other.Action == Deny && IsUnreadableRule(other.Rule) && namesCmdProgram(other.Target) {
+			if other.Action == Deny && IsUnreadableRule(other.Rule) &&
+				(namesCmdProgram(other.Target) || namesPowerShellProgram(other.Target)) {
 				return refusedTwice(first, other)
 			}
 		}
@@ -466,6 +470,14 @@ func (g CommandGate) judgeSingleCommand(command string, task *dc.Task, depth int
 	// command_cmdexe.go.
 	if cs := readCmdString(command); cs.runs {
 		return g.judgeCmdString(&f, cs, normalized, task, taskID, depth)
+	}
+	// Direct PowerShell invocations fail closed in place of the operand rung;
+	// see command_powershell.go.
+	if ps := readPowerShellInvocation(command); ps.runs {
+		f.noteUnreadable(g.noteHardRules(deny(ps.rule, ps.reason, normalized, taskID)))
+		if d, found := f.verdict(); found {
+			return d
+		}
 	}
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
 	// A pattern or a whole directory that reaches a protected path. Ahead of

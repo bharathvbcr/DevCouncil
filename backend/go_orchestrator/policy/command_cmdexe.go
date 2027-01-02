@@ -324,31 +324,40 @@ var cmdExecWords = map[string]bool{"-exec": true, "-execdir": true, "-ok": true,
 // program a wrapper runs is checked, past its options and their values, not
 // its arguments: `xargs grep cmd` runs grep.
 func cmdProgramAt(words []shellWord, spans []shellWordSpan) int {
-	runsCmd := func(i int) bool {
-		return isCmdProgram(words[i].text) || isCmdProgram(strings.NewReplacer(`"`, "", "'", "").Replace(spans[i].raw))
+	return windowsProgramAt(words, spans, isCmdProgram)
+}
+
+// windowsProgramAt returns the index of the word in a clause that runs a
+// program matching match, or -1: the command word, or the program a wrapper,
+// launcher or find -exec runs (`xargs -0 <prog>`, `nice -n 5 <prog>`,
+// `-execdir <prog>`, `conhost <prog>`). Only the program a wrapper runs is
+// checked, past its options and their values, not its arguments.
+func windowsProgramAt(words []shellWord, spans []shellWordSpan, match func(string) bool) int {
+	runsMatch := func(i int) bool {
+		return match(words[i].text) || match(strings.NewReplacer(`"`, "", "'", "").Replace(spans[i].raw))
 	}
 	peel := peelCommand(words)
-	if peel.at >= 0 && runsCmd(peel.at) {
+	if peel.at >= 0 && runsMatch(peel.at) {
 		return peel.at
 	}
 	// Options the peel could not read, or a command the shell computes:
-	// which word is the program cannot be told, so any cmd word counts.
+	// which word is the program cannot be told, so any matching word counts.
 	if peel.unknown != "" || peel.computed != "" {
-		return cmdWordFrom(words, 0, runsCmd)
+		return cmdWordFrom(words, 0, runsMatch)
 	}
-	if at := cmdBehindWrapper(words, spans, peel.at, runsCmd, 0); at >= 0 {
+	if at := cmdBehindWrapper(words, spans, peel.at, runsMatch, 0); at >= 0 {
 		return at
 	}
-	// Behind a wrapper with a quoted name any cmd word counts: what cmd.exe and
-	// sh make of the quotes differs.
+	// Behind a wrapper with a quoted name any matching word counts: what
+	// Windows shells and sh make of the quotes differs.
 	if peel.quoted >= 0 {
-		if at := cmdWordFrom(words, peel.quoted+1, runsCmd); at >= 0 {
+		if at := cmdWordFrom(words, peel.quoted+1, runsMatch); at >= 0 {
 			return at
 		}
 	}
 	for i, w := range words {
 		if cmdExecWords[w.text] {
-			if at := cmdBehindWrapper(words, spans, i+1, runsCmd, 0); at >= 0 {
+			if at := cmdBehindWrapper(words, spans, i+1, runsMatch, 0); at >= 0 {
 				return at
 			}
 		}
@@ -1121,7 +1130,7 @@ func cmdCommandWordUnmodelled(segment string) (RuleID, string) {
 		return RuleCommandReparse, "`cmd /C` runs `" + clipForReason(segment) + "`, a second cmd.exe, " +
 			"whose own command string the gate does not read. Run the commands directly."
 	}
-	if base == "powershell" || base == "pwsh" {
+	if base == "powershell" || base == "pwsh" || base == "powershell_ise" {
 		return RuleCommandReparse, "`cmd /C` runs `" + clipForReason(segment) + "`, a PowerShell command " +
 			"whose own script or encoded payload the gate does not read. Run the commands directly."
 	}
@@ -1575,19 +1584,25 @@ func NamesCmdProgram(line string) bool { return namesCmdProgram(line) }
 
 // namesCmdProgram is NamesCmdProgram.
 func namesCmdProgram(line string) bool {
-	if namesCmdProgramAt(line, 0) || namesCmdProgramAt(withProgramsNamed(line), 0) {
+	return namesWindowsProgram(line, isCmdProgram)
+}
+
+// namesWindowsProgram reports whether line runs a program matching match in
+// command position in any clause, comment reading, or substitution span.
+func namesWindowsProgram(line string, match func(string) bool) bool {
+	if namesWindowsProgramAt(line, 0, match) || namesWindowsProgramAt(withProgramsNamed(line), 0, match) {
 		return true
 	}
 	others, complete := commentReadings(line)
 	return !complete || slices.ContainsFunc(others, func(other string) bool {
-		return namesCmdProgramAt(other, 0) || namesCmdProgramAt(withProgramsNamed(other), 0)
+		return namesWindowsProgramAt(other, 0, match) || namesWindowsProgramAt(withProgramsNamed(other), 0, match)
 	})
 }
 
-// namesCmdProgramAt is namesCmdProgram at a substitution nesting depth. A span
-// nested past maxSubstitutionDepth, or one the scanner cannot close, answers
-// true: a backstop that cannot read the line withholds the marker.
-func namesCmdProgramAt(line string, depth int) bool {
+// namesWindowsProgramAt is namesWindowsProgram at a substitution nesting depth.
+// A span nested past maxSubstitutionDepth, or one the scanner cannot close,
+// answers true: a backstop that cannot read the line withholds the marker.
+func namesWindowsProgramAt(line string, depth int, match func(string) bool) bool {
 	if depth > maxSubstitutionDepth {
 		return true
 	}
@@ -1597,7 +1612,7 @@ func namesCmdProgramAt(line string, depth int) bool {
 		for i, sp := range spans {
 			words[i] = sp.shellWord
 		}
-		if cmdProgramAt(words, spans) >= 0 {
+		if windowsProgramAt(words, spans, match) >= 0 {
 			return true
 		}
 	}
@@ -1606,7 +1621,7 @@ func namesCmdProgramAt(line string, depth int) bool {
 		return true
 	}
 	for _, sub := range subs {
-		if namesCmdProgramAt(sub, depth+1) {
+		if namesWindowsProgramAt(sub, depth+1, match) {
 			return true
 		}
 	}

@@ -183,6 +183,10 @@ ALLOW_TASK	git push origin HEAD:main	deny
 ALLOW_TASK	git push origin master:refs/heads/master	deny
 ALLOW_TASK	git push origin feature	deny
 ALLOW_TASK	GIT PUSH ORIGIN --FORCE	deny
+ALLOW_TASK	powershell -Command "echo hi"	deny
+ALLOW_TASK	powershell.exe -EncodedCommand ZQBjAGgAbwAgAGgAaQA=	deny
+ALLOW_TASK	pwsh -c "echo hi"	deny
+ALLOW_TASK	pwsh.exe -File script.ps1	deny
 ALLOW_NOTASK		deny
 ALLOW_NOTASK	   	deny
 ALLOW_NOTASK	dev status	deny
@@ -247,6 +251,10 @@ ALLOW_NOTASK	git push origin HEAD:main	deny
 ALLOW_NOTASK	git push origin master:refs/heads/master	deny
 ALLOW_NOTASK	git push origin feature	deny
 ALLOW_NOTASK	GIT PUSH ORIGIN --FORCE	deny
+ALLOW_NOTASK	powershell -Command "echo hi"	deny
+ALLOW_NOTASK	powershell.exe -EncodedCommand ZQBjAGgAbwAgAGgAaQA=	deny
+ALLOW_NOTASK	pwsh -c "echo hi"	deny
+ALLOW_NOTASK	pwsh.exe -File script.ps1	deny
 GIT		allow
 GIT	   	allow
 GIT	dev status	allow
