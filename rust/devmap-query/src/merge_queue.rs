@@ -548,7 +548,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
 
     let lookup = CsrDigestLookup::from_reader(&csr_reader);
     let mut precollected: Vec<PrecollectedMergeTarget> = Vec::with_capacity(unique_targets.len());
-    let mut resolved_commits: Vec<Option<String>> = Vec::with_capacity(unique_targets.len());
+    let mut resolved_targets: Vec<ResolvedMergeTarget> = Vec::with_capacity(unique_targets.len());
     type Gaps = (BTreeMap<String, BTreeSet<String>>, Vec<Unlocated>);
     let mut gaps_by_target: Vec<(String, Gaps)> = Vec::new();
     let mut history = BaseHistory::new(
@@ -567,11 +567,13 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
         }
         let col = match collect_target_dirty_nodes(store, &lookup, target, &mut history) {
             Ok(col) => col,
-            // A caller that stopped waiting is not a degraded plan.
+            // A caller that stopped waiting or named a path outside the
+            // repository's registered worktrees is not a degraded plan.
             Err(err)
                 if err
                     .downcast_ref::<crate::cancel::QueryCancelled>()
-                    .is_some() =>
+                    .is_some()
+                    || err.downcast_ref::<crate::PathOutsideRepoRoot>().is_some() =>
             {
                 return Err(err);
             }
@@ -605,7 +607,17 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
         if col.truncated {
             truncated = true;
         }
-        resolved_commits.push(col.commit_sha);
+        let resolved_target = match (col.commit_sha, col.worktree_path) {
+            (Some(sha), _) => ResolvedMergeTarget::Commit(sha),
+            (None, Some(path)) => ResolvedMergeTarget::Worktree(path),
+            (None, None) => {
+                return Err(anyhow::Error::new(crate::PathOutsideRepoRoot {
+                    requested: target.clone(),
+                    reason: "is outside the repository's registered worktrees".to_string(),
+                }));
+            }
+        };
+        resolved_targets.push(resolved_target);
         gaps_by_target.push((target.clone(), (col.unindexed, col.unlocated)));
         excluded.extend(col.excluded);
         precollected.push(PrecollectedMergeTarget {
@@ -645,7 +657,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
             repo_root,
             &base_sha,
             &precollected,
-            &resolved_commits,
+            &resolved_targets,
             deadline,
             engine.cancel(),
             quarantine_temp_dir,
@@ -1127,13 +1139,18 @@ fn snapshot_worktree_in_quarantine(
     Ok(commit_sha)
 }
 
+enum ResolvedMergeTarget {
+    Commit(String),
+    Worktree(std::path::PathBuf),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_native_git_merge_tree_with_program(
     program: &OsStr,
     repo_root: &Path,
     base_sha: &str,
     precollected: &[PrecollectedMergeTarget],
-    resolved_commits: &[Option<String>],
+    resolved_targets: &[ResolvedMergeTarget],
     deadline: Instant,
     cancel: &crate::cancel::Cancel,
     quarantine_temp_dir: Option<&Path>,
@@ -1173,9 +1190,9 @@ fn run_native_git_merge_tree_with_program(
     // be snapshotted is left out and named; the others are still checked.
     let mut effective_commits: Vec<(usize, String)> = Vec::with_capacity(precollected.len());
     let mut unverified_targets: Vec<UnverifiedMergeTarget> = Vec::new();
-    for (idx, (target, maybe_sha)) in precollected.iter().zip(resolved_commits.iter()).enumerate() {
-        let sha = match maybe_sha {
-            Some(sha) => {
+    for (idx, (target, resolved)) in precollected.iter().zip(resolved_targets.iter()).enumerate() {
+        let sha = match resolved {
+            ResolvedMergeTarget::Commit(sha) => {
                 if !is_valid_commit_hex(sha) {
                     return Err(format!(
                         "native git merge-tree refused non-commit SHA {sha:?} for target '{}'",
@@ -1184,7 +1201,7 @@ fn run_native_git_merge_tree_with_program(
                 }
                 sha.clone()
             }
-            None => {
+            ResolvedMergeTarget::Worktree(worktree_path) => {
                 // At most half of what is left, so one slow worktree cannot
                 // spend the time the other targets need.
                 let now = Instant::now();
@@ -1192,7 +1209,7 @@ fn run_native_git_merge_tree_with_program(
                 match snapshot_worktree_in_quarantine(
                     &quarantine,
                     program,
-                    Path::new(&target.target),
+                    worktree_path.as_path(),
                     idx,
                     now + share,
                     cancel,
@@ -6909,5 +6926,194 @@ pub fn handle(v: i32) -> i32 {
             "expected the directory-rename conflict: {:?}",
             report.conflict_matrix
         );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn merge_queue_plan_and_semantic_conflicts_enforce_registered_worktree_confinement() {
+        let base_dir = scratch_path("worktree-confinement");
+        let repo = base_dir.join("repo");
+        let sibling_repo = base_dir.join("sibling-repo");
+        let external_dir = base_dir.join("external-dir");
+        let linked_wt = base_dir.join("linked-wt");
+        let forged_git_dir = repo.join("forged-wt");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/lib.rs"]);
+
+        // Create a valid branch target.
+        run_git_ok(&repo, &["checkout", "-b", "feat/branch-a"]);
+        std::fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 2 }\n").unwrap();
+        run_git_ok(&repo, &["add", "src/lib.rs"]);
+        run_git_ok(&repo, &["commit", "-m", "branch a"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        // Create a valid registered linked worktree with a dirty change.
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/wt-b",
+                linked_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(
+            linked_wt.join("src/extra.rs"),
+            "pub fn extra() -> i32 { 3 }\n",
+        )
+        .unwrap();
+
+        // Create a sibling Git repository with a secret filename that must never leak.
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+        std::fs::write(
+            sibling_repo.join("secret_sibling_file.rs"),
+            "pub fn secret() {}\n",
+        )
+        .unwrap();
+        run_git_ok(&sibling_repo, &["init", "-b", "main"]);
+        run_git_ok(&sibling_repo, &["add", "."]);
+        run_git_ok(&sibling_repo, &["commit", "-m", "sibling base"]);
+        std::fs::write(
+            sibling_repo.join("untracked_secret_leak.txt"),
+            "TOP_SECRET_CONTENT\n",
+        )
+        .unwrap();
+
+        // Create a plain external directory with a secret file.
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::write(external_dir.join("outside_secret.txt"), "OUTSIDE\n").unwrap();
+
+        // Create a forged `.git` file pointing directly to the authorized repo's `.git`.
+        std::fs::create_dir_all(&forged_git_dir).unwrap();
+        std::fs::write(
+            forged_git_dir.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git").display()),
+        )
+        .unwrap();
+
+        // Create a forged `.git` file pointing to the registered linked worktree's gitdir.
+        let forged_backpointer = base_dir.join("forged-backpointer");
+        std::fs::create_dir_all(&forged_backpointer).unwrap();
+        let real_wt_gitdir = std::fs::read_to_string(linked_wt.join(".git")).unwrap();
+        std::fs::write(forged_backpointer.join(".git"), real_wt_gitdir).unwrap();
+
+        #[cfg(unix)]
+        let (external_symlink, symlinked_dotgit_dir) = {
+            let ext_link = repo.join("link-to-sibling");
+            std::os::unix::fs::symlink(&sibling_repo, &ext_link).unwrap();
+            let sym_dotgit = repo.join("symlinked-dotgit");
+            std::fs::create_dir_all(&sym_dotgit).unwrap();
+            std::os::unix::fs::symlink(repo.join(".git"), sym_dotgit.join(".git")).unwrap();
+            (ext_link, sym_dotgit)
+        };
+
+        let store = Store::open(&db_path).expect("open store");
+        let engine = crate::StoreQueryEngine::new(&store);
+
+        let mut forbidden_targets = vec![
+            external_dir.to_string_lossy().into_owned(),
+            sibling_repo.to_string_lossy().into_owned(),
+            base_dir.to_string_lossy().into_owned(),
+            "../sibling-repo".to_string(),
+            forged_git_dir.to_string_lossy().into_owned(),
+            "forged-wt".to_string(),
+            forged_backpointer.to_string_lossy().into_owned(),
+        ];
+        #[cfg(unix)]
+        {
+            forbidden_targets.push(external_symlink.to_string_lossy().into_owned());
+            forbidden_targets.push("link-to-sibling".to_string());
+            forbidden_targets.push(symlinked_dotgit_dir.to_string_lossy().into_owned());
+            forbidden_targets.push("symlinked-dotgit".to_string());
+        }
+
+        // Use a sentinel quarantine temp dir to prove snapshot_worktree_in_quarantine never runs.
+        let quarantine_probe = base_dir.join("quarantine-probe");
+        std::fs::create_dir_all(&quarantine_probe).unwrap();
+
+        for bad in &forbidden_targets {
+            let err = plan_merge_queue_inner_with_git_program_and_quarantine_dir(
+                &engine,
+                &repo,
+                &[bad.clone(), "feat/branch-a".to_string()],
+                &MergeQueuePlanOptions {
+                    base_ref: Some(base_sha.clone()),
+                    include_merge_tree: true,
+                    ..Default::default()
+                },
+                std::ffi::OsStr::new("git"),
+                Some(&quarantine_probe),
+            )
+            .expect_err(&format!(
+                "merge_queue_plan must reject unconfined target {bad}"
+            ));
+            assert!(
+                err.downcast_ref::<crate::PathOutsideRepoRoot>().is_some(),
+                "expected PathOutsideRepoRoot for {bad}, got: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("secret_sibling_file")
+                    && !msg.contains("untracked_secret_leak")
+                    && !msg.contains("outside_secret"),
+                "error leaked external filename for {bad}: {msg}"
+            );
+
+            let sem_err = engine
+                .semantic_conflicts(&repo, bad, "feat/branch-a", Some(&base_sha), 16)
+                .expect_err(&format!(
+                    "semantic_conflicts must reject unconfined target {bad}"
+                ));
+            assert!(
+                sem_err
+                    .downcast_ref::<crate::PathOutsideRepoRoot>()
+                    .is_some(),
+                "expected PathOutsideRepoRoot from semantic_conflicts for {bad}, got: {sem_err:?}"
+            );
+        }
+
+        // Quarantine directory must remain completely untouched.
+        assert_eq!(
+            std::fs::read_dir(&quarantine_probe).unwrap().count(),
+            0,
+            "snapshot_worktree_in_quarantine must not run for rejected targets"
+        );
+
+        // Valid targets: main checkout, registered linked worktree, and branch target all succeed.
+        let valid_plan = plan_merge_queue(
+            &repo,
+            &store,
+            &[
+                repo.to_string_lossy().into_owned(),
+                linked_wt.to_string_lossy().into_owned(),
+                "feat/branch-a".to_string(),
+            ],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                include_merge_tree: true,
+                ..Default::default()
+            },
+        )
+        .expect("valid registered worktrees and branch should succeed");
+        assert_eq!(valid_plan.targets_analyzed, 3);
+
+        let valid_sem = engine
+            .semantic_conflicts(
+                &repo,
+                linked_wt.to_str().unwrap(),
+                "feat/branch-a",
+                Some(&base_sha),
+                16,
+            )
+            .expect("semantic_conflicts should accept registered linked worktree and branch");
+        assert!(valid_sem.degraded_reason.is_none(), "{valid_sem:?}");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

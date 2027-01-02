@@ -2523,11 +2523,19 @@ trace or pass a symbol name, file path, or `file::symbol`"
                     "semantic_conflicts target exceeds {MAX_QUERY_BYTES} bytes"
                 ));
             }
+            if target_a.contains('\0') || target_b.contains('\0') {
+                return Err("semantic_conflicts target must not contain NUL bytes".to_string());
+            }
             if let Some(base) = base_ref {
                 if base.len() > MAX_QUERY_BYTES {
                     return Err(format!(
                         "semantic_conflicts base_ref exceeds {MAX_QUERY_BYTES} bytes"
                     ));
+                }
+                if base.contains('\0') {
+                    return Err(
+                        "semantic_conflicts base_ref must not contain NUL bytes".to_string()
+                    );
                 }
             }
             ("", default_budget(), 1, None)
@@ -2555,12 +2563,18 @@ trace or pass a symbol name, file path, or `file::symbol`"
                         "merge_queue_plan target exceeds {MAX_QUERY_BYTES} bytes"
                     ));
                 }
+                if target.contains('\0') {
+                    return Err("merge_queue_plan target must not contain NUL bytes".to_string());
+                }
             }
             if let Some(base) = base_ref {
                 if base.len() > MAX_QUERY_BYTES {
                     return Err(format!(
                         "merge_queue_plan base_ref exceeds {MAX_QUERY_BYTES} bytes"
                     ));
+                }
+                if base.contains('\0') {
+                    return Err("merge_queue_plan base_ref must not contain NUL bytes".to_string());
                 }
             }
             const MAX_EXTERNAL_CONFLICT_PAIRS: usize = 1024;
@@ -4385,6 +4399,8 @@ pub(crate) fn dispatch_with_stacked(
             limit,
         } => {
             let root = conflict_query_root(store, stacked)?;
+            devmap_query::resolve_conflict_target(&root, &target_a).map_err(anyhow::Error::new)?;
+            devmap_query::resolve_conflict_target(&root, &target_b).map_err(anyhow::Error::new)?;
             let report = engine.semantic_conflicts(
                 &root,
                 &target_a,
@@ -4406,6 +4422,10 @@ pub(crate) fn dispatch_with_stacked(
             external_conflicts,
         } => {
             let root = conflict_query_root(store, stacked)?;
+            for target in &targets {
+                devmap_query::resolve_conflict_target(&root, target)
+                    .map_err(anyhow::Error::new)?;
+            }
             let opts = devmap_query::MergeQueuePlanOptions {
                 base_ref,
                 limit,
@@ -4436,9 +4456,13 @@ fn conflict_query_root(
         Ok(root) => Ok(root),
         Err(_) if store.latest_generation_id()?.is_none() => Ok(store
             .db_path()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .map(std::path::Path::to_path_buf)
+            .and_then(|p| {
+                devmap_extract::paths::repo_root_from_store(p).or_else(|| {
+                    p.parent()
+                        .and_then(|p| p.parent())
+                        .map(std::path::Path::to_path_buf)
+                })
+            })
             .unwrap_or_default()),
         Err(err) => Err(err),
     }
@@ -7252,6 +7276,136 @@ mod tests {
                 "{path}: {value}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ipc_semantic_conflicts_and_merge_queue_plan_enforce_registered_worktree_confinement() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "devmap-serve-wt-confinement-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base_dir.join("repo");
+        let sibling_repo = base_dir.join("sibling-repo");
+        let external_dir = base_dir.join("external-dir");
+        let linked_wt = base_dir.join("linked-wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&sibling_repo).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        std::fs::write(repo.join("lib.rs"), "pub fn a() {}\n").unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane-a",
+                linked_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        std::fs::write(sibling_repo.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+        run_git(&sibling_repo, &["init", "-b", "main"]);
+        run_git(&sibling_repo, &["add", "."]);
+        run_git(&sibling_repo, &["commit", "-m", "sibling"]);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling_repo, repo.join("ext-link")).unwrap();
+        }
+
+        let db_path = devmap_extract::paths::store_path(&repo);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Arc::new(Store::open(&db_path).unwrap());
+
+        let send = |request: Value| {
+            let store = Arc::clone(&store);
+            async move {
+                let (mut client, server) = tokio::io::duplex(16 * 1024);
+                let task = tokio::spawn(handle_stream(server, store));
+                client
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                task.await.unwrap().unwrap();
+                serde_json::from_str::<Value>(response.trim()).unwrap()
+            }
+        };
+
+        let mut bad_targets = vec![
+            external_dir.to_string_lossy().into_owned(),
+            sibling_repo.to_string_lossy().into_owned(),
+            "../sibling-repo".to_string(),
+        ];
+        #[cfg(unix)]
+        bad_targets.push("ext-link".to_string());
+
+        for bad in &bad_targets {
+            let sem_resp = send(serde_json::json!({
+                "version": PROTOCOL_VERSION,
+                "cmd": "semantic_conflicts",
+                "target_a": bad,
+                "target_b": "main",
+            }))
+            .await;
+            assert_eq!(sem_resp["ok"], false, "{bad}: {sem_resp}");
+            assert_eq!(
+                sem_resp["error"]["code"], "invalid_parameters",
+                "{bad}: {sem_resp}"
+            );
+
+            let mq_resp = send(serde_json::json!({
+                "version": PROTOCOL_VERSION,
+                "cmd": "merge_queue_plan",
+                "targets": [bad, "main"],
+            }))
+            .await;
+            assert_eq!(mq_resp["ok"], false, "{bad}: {mq_resp}");
+            assert_eq!(
+                mq_resp["error"]["code"], "invalid_parameters",
+                "{bad}: {mq_resp}"
+            );
+        }
+
+        // Valid registered linked worktree and branch pass confinement validation
+        // (store is unbuilt, so engine returns ok: true with degraded unbuilt report,
+        // NOT invalid_parameters).
+        let ok_resp = send(serde_json::json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "merge_queue_plan",
+            "targets": [linked_wt.to_string_lossy(), "main"],
+        }))
+        .await;
+        assert_eq!(ok_resp["ok"], true, "{ok_resp}");
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 
     /// `search` with `budget: 0` answered `ok: true, shown: 0, hidden: 26`
