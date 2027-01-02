@@ -88,8 +88,12 @@ func (s *GitSession) In(dir string) *GitSession {
 // the fetch runs what the repository's config names. This is decision D9 in
 // ft-ff2153d9.
 func (s *GitSession) Command(ctx context.Context, args ...string) (*exec.Cmd, error) {
-	_, sub := splitSubcommand(args)
-	free := filterFree[sub]
+	subIdx, sub := splitSubcommand(args)
+	var subArgs []string
+	if subIdx < len(args) {
+		subArgs = args[subIdx+1:]
+	}
+	free := isFilterFree(sub, subArgs)
 	// The version is asked only when it decides something: a filter-free
 	// read skips the config listing on a git that honours GIT_NO_LAZY_FETCH,
 	// and any other read lists the config anyway and asks the version only
@@ -223,6 +227,28 @@ func splitSubcommand(args []string) (int, string) {
 // them. Listed this way round on purpose: a subcommand added later gets the
 // filter read until someone shows it cannot need one.
 var filterFree = map[string]bool{"rev-parse": true, "rev-list": true, "log": true}
+
+// isFilterFree reports whether sub with subArgs cannot invoke a repository
+// filter or textconv driver. cat-file reads raw git objects unless --filters
+// or --textconv is passed. Mirrored by dc-proc's is_filter_free.
+func isFilterFree(sub string, subArgs []string) bool {
+	if filterFree[sub] {
+		return true
+	}
+	if sub == "cat-file" {
+		for _, arg := range subArgs {
+			if arg == "--" {
+				break
+			}
+			if arg == "--filters" || strings.HasPrefix(arg, "--filters=") ||
+				arg == "--textconv" || strings.HasPrefix(arg, "--textconv=") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
 
 var subcommandGuards = map[string][]string{
 	"diff":   {"--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty"},

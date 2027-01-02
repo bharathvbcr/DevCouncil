@@ -12,14 +12,21 @@
 //! and sets `complete = false`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::time::Duration;
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ChildStdout;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use devmap_extract::languages::{liveness_unit_for_language, LivenessUnit};
 #[cfg(feature = "parse")]
 use devmap_extract::model::{ExtractedSymbol, ParseOutcome};
-use devmap_extract::subprocess::{git, run_bounded, Bounds, Captured};
+use devmap_extract::subprocess::{
+    config_scope, git_with_program, run_bounded, spawn_session, Bounds, Captured, Session,
+    SessionStdin,
+};
 use devmap_store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -254,8 +261,13 @@ const GIT_BOUNDS: Bounds = Bounds {
 /// Run git in `root` through the kernel's bounded runner. A spawn failure, a
 /// missed deadline or a capped stdout is an `Err`; a non-zero exit is returned
 /// for the caller to judge, as `run_bounded` does.
-fn run_git(root: &Path, args: &[&str], bounds: Bounds) -> Result<Captured> {
-    let mut command = git(root, args.iter().copied())
+fn run_git_with_program(
+    program: &OsStr,
+    root: &Path,
+    args: &[&str],
+    bounds: Bounds,
+) -> Result<Captured> {
+    let mut command = git_with_program(program, root, args.iter().copied())
         .map_err(|e| anyhow::anyhow!("git {args:?} in {}: {e}", root.display()))?;
     let out = run_bounded(&mut command, bounds)
         .map_err(|e| anyhow::anyhow!("git {args:?} in {}: {e}", root.display()))?;
@@ -269,10 +281,11 @@ fn run_git(root: &Path, args: &[&str], bounds: Bounds) -> Result<Captured> {
     Ok(out)
 }
 
-fn git_rev_parse(root: &Path, rev: &str) -> Result<String> {
+fn git_rev_parse_with_program(program: &OsStr, root: &Path, rev: &str) -> Result<String> {
     let rev = validate_rev(rev, "git")?;
     let spec = format!("{rev}^{{commit}}");
-    let out = run_git(
+    let out = run_git_with_program(
+        program,
         root,
         &["rev-parse", "--verify", "--quiet", &spec],
         GIT_BOUNDS,
@@ -286,9 +299,15 @@ fn git_rev_parse(root: &Path, rev: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn git_changed_files(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedEntry>> {
+fn git_changed_files_with_program(
+    program: &OsStr,
+    root: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<Vec<ChangedEntry>> {
     let range = format!("{base_sha}..{head_sha}");
-    let out = run_git(
+    let out = run_git_with_program(
+        program,
         root,
         &[
             "diff",
@@ -377,11 +396,12 @@ enum BlobRead {
     Content(String),
     TooLarge { bytes: u64 },
     Unreadable(String),
+    Cancelled,
 }
 
-fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
+fn git_read_blob_with_program(program: &OsStr, root: &Path, rev: &str, rel_path: &str) -> BlobRead {
     let spec = format!("{rev}:{rel_path}");
-    let size_out = run_git(root, &["cat-file", "-s", &spec], GIT_BOUNDS);
+    let size_out = run_git_with_program(program, root, &["cat-file", "-s", &spec], GIT_BOUNDS);
     match size_out {
         Ok(out) if out.status.success() => {
             if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
@@ -405,7 +425,7 @@ fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
             .saturating_add(1),
         ..GIT_BOUNDS
     };
-    let mut command = match git(root, ["cat-file", "-p", spec.as_str()]) {
+    let mut command = match git_with_program(program, root, ["cat-file", "-p", spec.as_str()]) {
         Ok(command) => command,
         Err(err) => return BlobRead::Unreadable(err.to_string()),
     };
@@ -427,6 +447,298 @@ fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
     }
 }
 
+/// Longest header line accepted from `git cat-file --batch*`.
+const BATCH_HEADER_LIMIT: u64 = 64 * 1024;
+
+/// Polling interval while waiting for a batch reply so cancellation is
+/// observed promptly.
+const BATCH_POLL: Duration = Duration::from_millis(50);
+
+/// Spawn timeout for starting a persistent `git cat-file` session.
+const BATCH_SPAWN_DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+enum BatchRecord {
+    Missing,
+    Ambiguous,
+    Object {
+        kind: String,
+        size: u64,
+        body: Option<Vec<u8>>,
+    },
+}
+
+type BatchAnswer = Result<BatchRecord, String>;
+
+enum BatchAskError {
+    Cancelled,
+    Failed(String),
+}
+
+struct BatchLane {
+    stdin: SessionStdin,
+    answers: Receiver<BatchAnswer>,
+    broken: Option<String>,
+    /// Dropped after `stdin` so the child receives EOF before `Session::kill`
+    /// guarantees process-group termination and reaping.
+    session: Session,
+}
+
+impl BatchLane {
+    fn start(program: &OsStr, repo: &Path, with_content: bool) -> Result<Self, String> {
+        let flag = if with_content {
+            "--batch"
+        } else {
+            "--batch-check"
+        };
+        let mut command = git_with_program(program, repo, ["cat-file", flag])
+            .map_err(|err| format!("git cat-file {flag}: {err}"))?;
+        let mut session = spawn_session(&mut command, BATCH_SPAWN_DEADLINE)
+            .map_err(|err| format!("git cat-file {flag}: {err}"))?;
+        let (Some(stdin), Some(stdout)) = (session.take_stdin(), session.take_stdout()) else {
+            session.kill();
+            return Err(format!("git cat-file {flag} started without its pipes"));
+        };
+        let (tx, answers) = mpsc::channel();
+        std::thread::spawn(move || read_batch_answers(stdout, with_content, tx));
+        Ok(Self {
+            stdin,
+            answers,
+            broken: None,
+            session,
+        })
+    }
+
+    fn ask(&mut self, spec: &str, cancel: &Cancel) -> Result<BatchRecord, BatchAskError> {
+        if cancel.is_cancelled() {
+            self.session.kill();
+            self.broken = Some("cancelled".to_string());
+            return Err(BatchAskError::Cancelled);
+        }
+        if let Some(broken) = &self.broken {
+            return Err(BatchAskError::Failed(broken.clone()));
+        }
+        let sent = self
+            .stdin
+            .write_all(spec.as_bytes())
+            .and_then(|()| self.stdin.write_all(b"\n"))
+            .and_then(|()| self.stdin.flush());
+        if let Err(error) = sent {
+            return Err(
+                self.break_with(format!("git cat-file stopped accepting requests: {error}"))
+            );
+        }
+        let give_up = Instant::now() + GIT_BOUNDS.deadline;
+        loop {
+            if cancel.is_cancelled() {
+                self.session.kill();
+                self.broken = Some("cancelled".to_string());
+                return Err(BatchAskError::Cancelled);
+            }
+            match self.answers.recv_timeout(BATCH_POLL) {
+                Ok(Ok(record)) => return Ok(record),
+                Ok(Err(message)) => {
+                    return Err(
+                        self.break_with(format!("git cat-file answered unreadably: {message}"))
+                    );
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < give_up => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(self.break_with("git cat-file timed out".to_string()));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.break_with("git cat-file ended before answering".to_string()));
+                }
+            }
+        }
+    }
+
+    fn break_with(&mut self, reason: String) -> BatchAskError {
+        self.session.kill();
+        self.broken = Some(reason.clone());
+        BatchAskError::Failed(reason)
+    }
+}
+
+fn read_batch_answers(stdout: ChildStdout, with_content: bool, tx: Sender<BatchAnswer>) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let mut line = Vec::new();
+        match reader
+            .by_ref()
+            .take(BATCH_HEADER_LIMIT)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => return,
+            Ok(_) if line.last() != Some(&b'\n') => {
+                let _ = tx.send(Err("a header line without an end".to_string()));
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let _ = tx.send(Err(error.to_string()));
+                return;
+            }
+        }
+        line.pop();
+        let header = String::from_utf8_lossy(&line).into_owned();
+        let answer = if header.ends_with(" missing") {
+            Ok(BatchRecord::Missing)
+        } else if header.ends_with(" ambiguous") {
+            Ok(BatchRecord::Ambiguous)
+        } else {
+            match parse_batch_header(&header) {
+                Some((kind, size)) => read_batch_body(&mut reader, with_content, kind, size),
+                None => Err(format!("unrecognised header {header:?}")),
+            }
+        };
+        let failed = answer.is_err();
+        if tx.send(answer).is_err() || failed {
+            return;
+        }
+    }
+}
+
+fn parse_batch_header(header: &str) -> Option<(String, u64)> {
+    let mut fields = header.split(' ');
+    let (oid, kind, size) = (fields.next()?, fields.next()?, fields.next()?);
+    if fields.next().is_some() || !matches!(oid.len(), 40 | 64) {
+        return None;
+    }
+    if !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((kind.to_string(), size.parse().ok()?))
+}
+
+fn read_batch_body(
+    reader: &mut BufReader<ChildStdout>,
+    with_content: bool,
+    kind: String,
+    size: u64,
+) -> BatchAnswer {
+    if !with_content {
+        return Ok(BatchRecord::Object {
+            kind,
+            size,
+            body: None,
+        });
+    }
+    let fits = usize::try_from(size).is_ok_and(|s| s as u64 <= devmap_extract::MAX_SOURCE_BYTES);
+    let body = if fits {
+        let mut body = vec![0u8; size as usize];
+        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+        Some(body)
+    } else {
+        let copied = std::io::copy(&mut reader.by_ref().take(size), &mut std::io::sink())
+            .map_err(|e| e.to_string())?;
+        if copied != size {
+            return Err("a body shorter than its header said".to_string());
+        }
+        None
+    };
+    let mut newline = [0u8; 1];
+    reader.read_exact(&mut newline).map_err(|e| e.to_string())?;
+    if newline[0] != b'\n' {
+        return Err("a body not followed by a newline".to_string());
+    }
+    Ok(BatchRecord::Object { kind, size, body })
+}
+
+/// Scoped two-stage `git cat-file` session pair (`--batch-check` + `--batch`)
+/// for reading blobs across a single `diff-check` run.
+struct DiffBlobReader {
+    program: OsString,
+    repo: PathBuf,
+    check: Option<Result<BatchLane, String>>,
+    content: Option<Result<BatchLane, String>>,
+}
+
+impl DiffBlobReader {
+    fn new(program: &OsStr, repo: &Path) -> Self {
+        Self {
+            program: program.to_os_string(),
+            repo: repo.to_path_buf(),
+            check: None,
+            content: None,
+        }
+    }
+
+    fn read(&mut self, rev: &str, rel_path: &str, cancel: &Cancel) -> BlobRead {
+        if cancel.is_cancelled() {
+            return BlobRead::Cancelled;
+        }
+        // Line-based `--batch` input cannot represent paths with newlines or NULs.
+        if rel_path.contains(['\n', '\0']) {
+            return git_read_blob_with_program(&self.program, &self.repo, rev, rel_path);
+        }
+        let spec = format!("{rev}:{rel_path}");
+
+        // Stage 1: verify object type and size via `--batch-check` without
+        // streaming oversized or non-blob payloads.
+        let check_lane = match self
+            .check
+            .get_or_insert_with(|| BatchLane::start(&self.program, &self.repo, false))
+        {
+            Ok(lane) => lane,
+            Err(reason) => return BlobRead::Unreadable(reason.clone()),
+        };
+        match check_lane.ask(&spec, cancel) {
+            Ok(BatchRecord::Object { kind, size, .. }) => {
+                if kind != "blob" {
+                    return BlobRead::Unreadable(format!(
+                        "path {rel_path:?} at {rev} is a {kind}, not a blob"
+                    ));
+                }
+                if size > devmap_extract::MAX_SOURCE_BYTES {
+                    return BlobRead::TooLarge { bytes: size };
+                }
+            }
+            Ok(BatchRecord::Missing) => {
+                return BlobRead::Unreadable(format!("path {rel_path:?} does not exist in {rev}"));
+            }
+            Ok(BatchRecord::Ambiguous) => {
+                return BlobRead::Unreadable(format!("path {rel_path:?} at {rev} is ambiguous"));
+            }
+            Err(BatchAskError::Cancelled) => return BlobRead::Cancelled,
+            Err(BatchAskError::Failed(reason)) => return BlobRead::Unreadable(reason),
+        }
+
+        // Stage 2: read eligible blob bytes via `--batch`.
+        let content_lane = match self
+            .content
+            .get_or_insert_with(|| BatchLane::start(&self.program, &self.repo, true))
+        {
+            Ok(lane) => lane,
+            Err(reason) => return BlobRead::Unreadable(reason.clone()),
+        };
+        match content_lane.ask(&spec, cancel) {
+            Ok(BatchRecord::Object { kind, size, body }) => {
+                if kind != "blob" {
+                    return BlobRead::Unreadable(format!(
+                        "path {rel_path:?} at {rev} is a {kind}, not a blob"
+                    ));
+                }
+                let Some(bytes) = body else {
+                    return BlobRead::TooLarge { bytes: size };
+                };
+                match String::from_utf8(bytes) {
+                    Ok(text) => BlobRead::Content(text),
+                    Err(_) => BlobRead::Unreadable("blob is not valid UTF-8".to_string()),
+                }
+            }
+            Ok(BatchRecord::Missing) => {
+                BlobRead::Unreadable(format!("path {rel_path:?} does not exist in {rev}"))
+            }
+            Ok(BatchRecord::Ambiguous) => {
+                BlobRead::Unreadable(format!("path {rel_path:?} at {rev} is ambiguous"))
+            }
+            Err(BatchAskError::Cancelled) => BlobRead::Cancelled,
+            Err(BatchAskError::Failed(reason)) => BlobRead::Unreadable(reason),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum DiffCheckSource<'a> {
     Plain(&'a Store),
@@ -434,10 +746,10 @@ enum DiffCheckSource<'a> {
 }
 
 impl<'a> DiffCheckSource<'a> {
-    fn indexed_head(self, root: &Path) -> Result<Option<String>> {
+    fn indexed_head(self, program: &OsStr, root: &Path) -> Result<Option<String>> {
         match self {
             Self::Plain(store) => Ok(store.latest_generation_head_sha()?),
-            Self::Stacked(_) => Ok(git_rev_parse(root, "HEAD").ok()),
+            Self::Stacked(_) => Ok(git_rev_parse_with_program(program, root, "HEAD").ok()),
         }
     }
 
@@ -670,6 +982,18 @@ fn diff_check_source(
     since: &str,
     options: &DiffCheckOptions,
 ) -> Result<DiffCheckReport> {
+    diff_check_source_with_git(source, OsStr::new("git"), root, since, options, true)
+}
+
+fn diff_check_source_with_git(
+    source: DiffCheckSource<'_>,
+    git_program: &OsStr,
+    root: &Path,
+    since: &str,
+    options: &DiffCheckOptions,
+    use_batch: bool,
+) -> Result<DiffCheckReport> {
+    let _config = config_scope();
     let (has_generation, freshness) = match source {
         DiffCheckSource::Plain(store) => (
             store.latest_generation_id()?.is_some(),
@@ -694,8 +1018,8 @@ fn diff_check_source(
     } else {
         (crate::model::IndexState::Ready, None)
     };
-    let base_sha = git_rev_parse(root, since)?;
-    let indexed_head = source.indexed_head(root)?;
+    let base_sha = git_rev_parse_with_program(git_program, root, since)?;
+    let indexed_head = source.indexed_head(git_program, root)?;
     let head_rev = match options.head.as_deref() {
         Some(h) => h.to_string(),
         None => indexed_head
@@ -703,13 +1027,13 @@ fn diff_check_source(
             .filter(|s| !s.is_empty() && s != "unavailable")
             .unwrap_or_else(|| "HEAD".to_string()),
     };
-    let head_sha = git_rev_parse(root, &head_rev)?;
+    let head_sha = git_rev_parse_with_program(git_program, root, &head_rev)?;
     let change = format!("{base_sha}..{head_sha}");
 
     let mut degraded: Vec<DiffCheckDegraded> = Vec::new();
     let mut findings: Vec<DiffCheckFinding> = Vec::new();
 
-    let entries = match git_changed_files(root, &base_sha, &head_sha) {
+    let entries = match git_changed_files_with_program(git_program, root, &base_sha, &head_sha) {
         Ok(entries) => entries,
         Err(err) => {
             degraded.push(DiffCheckDegraded {
@@ -745,6 +1069,7 @@ fn diff_check_source(
 
     // Keep track of changed paths to scope route shape findings cleanly when needed.
     let mut changed_eligible_paths: BTreeSet<String> = BTreeSet::new();
+    let mut blob_reader = DiffBlobReader::new(git_program, root);
 
     for entry in &entries {
         if options.cancel.is_cancelled() {
@@ -798,59 +1123,95 @@ fn diff_check_source(
         // Read base source (empty for Added).
         let base_source = match &entry.kind {
             FileChangeKind::Added => String::new(),
-            _ => match git_read_blob(root, &base_sha, old_path) {
-                BlobRead::Content(src) => src,
-                BlobRead::TooLarge { bytes } => {
-                    degraded.push(DiffCheckDegraded {
-                        code: "file_too_large".to_string(),
-                        path: Some(old_path.to_string()),
-                        reason: format!(
-                            "base version of `{old_path}` is {bytes} bytes, exceeding MAX_SOURCE_BYTES ({})",
-                            devmap_extract::MAX_SOURCE_BYTES
-                        ),
-                    });
-                    continue;
+            _ => {
+                let read = if use_batch {
+                    blob_reader.read(&base_sha, old_path, &options.cancel)
+                } else {
+                    git_read_blob_with_program(git_program, root, &base_sha, old_path)
+                };
+                match read {
+                    BlobRead::Content(src) => src,
+                    BlobRead::TooLarge { bytes } => {
+                        degraded.push(DiffCheckDegraded {
+                            code: "file_too_large".to_string(),
+                            path: Some(old_path.to_string()),
+                            reason: format!(
+                                "base version of `{old_path}` is {bytes} bytes, exceeding MAX_SOURCE_BYTES ({})",
+                                devmap_extract::MAX_SOURCE_BYTES
+                            ),
+                        });
+                        continue;
+                    }
+                    BlobRead::Unreadable(reason) => {
+                        degraded.push(DiffCheckDegraded {
+                            code: "unreadable_source".to_string(),
+                            path: Some(old_path.to_string()),
+                            reason: format!(
+                                "could not read base version of `{old_path}`: {reason}"
+                            ),
+                        });
+                        continue;
+                    }
+                    BlobRead::Cancelled => {
+                        cancelled = true;
+                        degraded.push(DiffCheckDegraded {
+                            code: "cancelled".to_string(),
+                            path: None,
+                            reason: "diff-check cancelled before all changed files were analyzed"
+                                .to_string(),
+                        });
+                        break;
+                    }
                 }
-                BlobRead::Unreadable(reason) => {
-                    degraded.push(DiffCheckDegraded {
-                        code: "unreadable_source".to_string(),
-                        path: Some(old_path.to_string()),
-                        reason: format!("could not read base version of `{old_path}`: {reason}"),
-                    });
-                    continue;
-                }
-            },
+            }
         };
 
         // Read head source (empty for Deleted).
         let head_source = match &entry.kind {
             FileChangeKind::Deleted => String::new(),
-            _ => match git_read_blob(root, &head_sha, &entry.path) {
-                BlobRead::Content(src) => src,
-                BlobRead::TooLarge { bytes } => {
-                    degraded.push(DiffCheckDegraded {
-                        code: "file_too_large".to_string(),
-                        path: Some(entry.path.clone()),
-                        reason: format!(
-                            "head version of `{}` is {bytes} bytes, exceeding MAX_SOURCE_BYTES ({})",
-                            entry.path,
-                            devmap_extract::MAX_SOURCE_BYTES
-                        ),
-                    });
-                    continue;
+            _ => {
+                let read = if use_batch {
+                    blob_reader.read(&head_sha, &entry.path, &options.cancel)
+                } else {
+                    git_read_blob_with_program(git_program, root, &head_sha, &entry.path)
+                };
+                match read {
+                    BlobRead::Content(src) => src,
+                    BlobRead::TooLarge { bytes } => {
+                        degraded.push(DiffCheckDegraded {
+                            code: "file_too_large".to_string(),
+                            path: Some(entry.path.clone()),
+                            reason: format!(
+                                "head version of `{}` is {bytes} bytes, exceeding MAX_SOURCE_BYTES ({})",
+                                entry.path,
+                                devmap_extract::MAX_SOURCE_BYTES
+                            ),
+                        });
+                        continue;
+                    }
+                    BlobRead::Unreadable(reason) => {
+                        degraded.push(DiffCheckDegraded {
+                            code: "unreadable_source".to_string(),
+                            path: Some(entry.path.clone()),
+                            reason: format!(
+                                "could not read head version of `{}`: {reason}",
+                                entry.path
+                            ),
+                        });
+                        continue;
+                    }
+                    BlobRead::Cancelled => {
+                        cancelled = true;
+                        degraded.push(DiffCheckDegraded {
+                            code: "cancelled".to_string(),
+                            path: None,
+                            reason: "diff-check cancelled before all changed files were analyzed"
+                                .to_string(),
+                        });
+                        break;
+                    }
                 }
-                BlobRead::Unreadable(reason) => {
-                    degraded.push(DiffCheckDegraded {
-                        code: "unreadable_source".to_string(),
-                        path: Some(entry.path.clone()),
-                        reason: format!(
-                            "could not read head version of `{}`: {reason}",
-                            entry.path
-                        ),
-                    });
-                    continue;
-                }
-            },
+            }
         };
 
         #[cfg(feature = "parse")]
@@ -1624,6 +1985,302 @@ mod tests {
             Some(2),
             "degraded diff_check must roll up into honesty.caveats: {degraded_json}"
         );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    fn make_counting_git(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = dir.join("git_spawns.log");
+        let wrapper = dir.join("counting-git");
+        let real_git = Command::new("which")
+            .arg("git")
+            .output()
+            .expect("locate git");
+        assert!(real_git.status.success(), "git must be on PATH");
+        let real_git = String::from_utf8_lossy(&real_git.stdout).trim().to_string();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            real_git
+        );
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        (wrapper, log)
+    }
+
+    #[cfg(unix)]
+    fn logged_subcommands(log: &Path) -> Vec<String> {
+        let Ok(text) = fs::read_to_string(log) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(|line| {
+                let mut words = line.split_whitespace();
+                while let Some(word) = words.next() {
+                    if word == "-c" || word == "-C" {
+                        let _ = words.next();
+                    } else if !word.starts_with('-') {
+                        return word.to_string();
+                    }
+                }
+                String::new()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn diff_check_batch_parity_and_bounded_git_spawns() {
+        let (repo, _) = init_repo();
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        // Base commit: 10 helper files, lib/caller for breaking changes, deleted,
+        // renamed, non-UTF-8, missing-index, oversized, and (on Unix) symlink.
+        for i in 0..10 {
+            let content = format!("def helper_{i:02}(x):\n    return x + {i}\n");
+            fs::write(repo.join(format!("src/mod_{i:02}.py")), content).unwrap();
+        }
+        let lib_base = "def keep_sig(a):\n    return a + 1\n\ndef drop_me(x):\n    return x * 2\n";
+        let caller_base =
+            "from lib import keep_sig, drop_me\n\ndef run():\n    return keep_sig(1) + drop_me(2)\n";
+        let deleted_base = "def gone():\n    return 1\n";
+        let renamed_content = "def moved(a, b, c):\n    return a + b + c\n";
+        let unindexed_base = "def unindexed():\n    return 1\n";
+        let oversized_base = "def small():\n    return 1\n";
+        let binary_base = "def bin_ok():\n    return 1\n";
+
+        fs::write(repo.join("lib.py"), lib_base).unwrap();
+        fs::write(repo.join("caller.py"), caller_base).unwrap();
+        fs::write(repo.join("src/deleted.py"), deleted_base).unwrap();
+        fs::write(repo.join("src/old_name.py"), renamed_content).unwrap();
+        fs::write(repo.join("src/unindexed.py"), unindexed_base).unwrap();
+        fs::write(repo.join("src/oversized.py"), oversized_base).unwrap();
+        fs::write(repo.join("src/binary.py"), binary_base).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("mod_00.py", repo.join("src/link.py")).unwrap();
+
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        // Head commit: modify 10 helpers, break lib.py, add added.py, delete deleted.py,
+        // rename old_name.py -> new_name.py, update symlink, write non-UTF-8, write oversized,
+        // modify unindexed.py.
+        let mut indexed_files: Vec<(String, String)> = Vec::new();
+        for i in 0..10 {
+            let path = format!("src/mod_{i:02}.py");
+            let content = format!("def helper_{i:02}(x):\n    return x + {i} + 1\n");
+            fs::write(repo.join(&path), &content).unwrap();
+            indexed_files.push((path, content));
+        }
+        let lib_head = "def keep_sig(a, b):\n    return a + b\n";
+        let caller_head = "# touched\nfrom lib import keep_sig, drop_me\n\ndef run():\n    return keep_sig(1) + drop_me(2)\n";
+        let added_head = "def newly_added():\n    return 42\n";
+        let oversized_head = "#".repeat((devmap_extract::MAX_SOURCE_BYTES as usize) + 64);
+
+        fs::write(repo.join("lib.py"), lib_head).unwrap();
+        fs::write(repo.join("caller.py"), caller_head).unwrap();
+        fs::write(repo.join("src/added.py"), added_head).unwrap();
+        fs::remove_file(repo.join("src/deleted.py")).unwrap();
+        fs::remove_file(repo.join("src/old_name.py")).unwrap();
+        fs::write(repo.join("src/new_name.py"), renamed_content).unwrap();
+        fs::write(
+            repo.join("src/unindexed.py"),
+            "def unindexed():\n    return 2\n",
+        )
+        .unwrap();
+        fs::write(repo.join("src/oversized.py"), &oversized_head).unwrap();
+        fs::write(
+            repo.join("src/binary.py"),
+            b"def bin_bad():\n    return '\xff\xfe'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(repo.join("src/link.py")).unwrap();
+            std::os::unix::fs::symlink("mod_01.py", repo.join("src/link.py")).unwrap();
+        }
+
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-m", "head"]);
+        let head_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        indexed_files.push(("lib.py".into(), lib_head.into()));
+        indexed_files.push(("caller.py".into(), caller_head.into()));
+        indexed_files.push(("src/added.py".into(), added_head.into()));
+        indexed_files.push(("src/new_name.py".into(), renamed_content.into()));
+        indexed_files.push(("src/oversized.py".into(), oversized_base.into()));
+        indexed_files.push(("src/binary.py".into(), binary_base.into()));
+        #[cfg(unix)]
+        indexed_files.push(("src/link.py".into(), "mod_01.py".into()));
+
+        let refs: Vec<(&str, &str)> = indexed_files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let store = build_store(&repo, &refs, &head_sha);
+
+        #[cfg(unix)]
+        let (wrapper_dir, git_program, spawn_log) = {
+            let wrapper_dir = std::env::temp_dir().join(format!(
+                "devmap_diff_check_wrapper_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&wrapper_dir).unwrap();
+            let (wrapper, log) = make_counting_git(&wrapper_dir);
+            (wrapper_dir, wrapper.into_os_string(), log)
+        };
+        #[cfg(not(unix))]
+        let git_program = OsString::from("git");
+
+        let batch_report = diff_check_source_with_git(
+            DiffCheckSource::Plain(&store),
+            &git_program,
+            &repo,
+            &base_sha,
+            &DiffCheckOptions::default(),
+            true,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let batch_spawns = {
+            let spawns = logged_subcommands(&spawn_log);
+            let _ = fs::remove_file(&spawn_log);
+            spawns
+        };
+
+        let oneshot_report = diff_check_source_with_git(
+            DiffCheckSource::Plain(&store),
+            &git_program,
+            &repo,
+            &base_sha,
+            &DiffCheckOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let oneshot_spawns = logged_subcommands(&spawn_log);
+
+        // Exact JSON parity across all change kinds and degraded modes.
+        let batch_json = serde_json::to_value(&batch_report).unwrap();
+        let oneshot_json = serde_json::to_value(&oneshot_report).unwrap();
+        assert_eq!(batch_json, oneshot_json);
+
+        assert!(batch_report
+            .degraded
+            .iter()
+            .any(|d| d.code == "file_too_large" && d.path.as_deref() == Some("src/oversized.py")));
+        assert!(
+            batch_report
+                .degraded
+                .iter()
+                .any(|d| d.code == "file_not_indexed"
+                    && d.path.as_deref() == Some("src/unindexed.py"))
+        );
+        assert!(batch_report
+            .degraded
+            .iter()
+            .any(|d| d.code == "unreadable_source" && d.path.as_deref() == Some("src/binary.py")));
+        assert!(batch_report
+            .findings
+            .iter()
+            .any(|f| f.kind == DiffCheckFindingKind::BreakingSignatureChanged
+                && f.symbol.as_deref() == Some("keep_sig")));
+        assert!(batch_report
+            .findings
+            .iter()
+            .any(|f| f.kind == DiffCheckFindingKind::BreakingSymbolRemoved
+                && f.symbol.as_deref() == Some("drop_me")));
+
+        #[cfg(unix)]
+        {
+            let batch_cat_file = batch_spawns
+                .iter()
+                .filter(|s| s.as_str() == "cat-file")
+                .count();
+            let batch_config = batch_spawns
+                .iter()
+                .filter(|s| s.as_str() == "config")
+                .count();
+            let oneshot_cat_file = oneshot_spawns
+                .iter()
+                .filter(|s| s.as_str() == "cat-file")
+                .count();
+            assert!(
+                batch_cat_file <= 2,
+                "expected at most 2 persistent cat-file spawns, got {batch_cat_file}: {batch_spawns:?}"
+            );
+            assert!(
+                batch_config <= 1,
+                "expected at most 1 cached git config probe, got {batch_config}: {batch_spawns:?}"
+            );
+            assert!(
+                batch_spawns.len() <= 8,
+                "expected constant bounded git spawns, got {}: {batch_spawns:?}",
+                batch_spawns.len()
+            );
+            assert!(
+                oneshot_cat_file >= 40,
+                "expected one-shot baseline to spawn many cat-file processes, got {oneshot_cat_file}"
+            );
+            let _ = fs::remove_dir_all(&wrapper_dir);
+        }
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn diff_blob_reader_handles_non_blob_cancel_and_newline_fallback() {
+        let (repo, _) = init_repo();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/ok.py"), "def ok():\n    return 1\n").unwrap();
+        #[cfg(unix)]
+        fs::write(repo.join("src/line\nname.py"), "def nl():\n    return 2\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        let sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let cancel = Cancel::new();
+        let mut reader = DiffBlobReader::new(OsStr::new("git"), &repo);
+
+        // Tree object is rejected by --batch-check without spawning --batch.
+        match reader.read(&sha, "src", &cancel) {
+            BlobRead::Unreadable(reason) => {
+                assert!(reason.contains("tree"), "unexpected reason: {reason}");
+            }
+            other => panic!(
+                "expected Unreadable for tree, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert!(
+            reader.content.is_none(),
+            "non-blob entry must not spawn the --batch content session"
+        );
+
+        // Path with a newline falls back to one-shot cat-file.
+        #[cfg(unix)]
+        match reader.read(&sha, "src/line\nname.py", &cancel) {
+            BlobRead::Content(text) => assert_eq!(text, "def nl():\n    return 2\n"),
+            BlobRead::TooLarge { bytes } => panic!("unexpected TooLarge({bytes})"),
+            BlobRead::Unreadable(r) => panic!("unexpected Unreadable({r})"),
+            BlobRead::Cancelled => panic!("unexpected Cancelled"),
+        }
+
+        // Cancelled token short-circuits cleanly.
+        cancel.cancel();
+        assert!(matches!(
+            reader.read(&sha, "src/ok.py", &cancel),
+            BlobRead::Cancelled
+        ));
 
         let _ = fs::remove_dir_all(&repo);
     }
