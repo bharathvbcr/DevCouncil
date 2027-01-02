@@ -11,9 +11,12 @@ use devmap_extract::extract_file;
 /// Every row of both tables, for the probe files that only look.
 #[allow(dead_code)]
 pub(super) fn print_tables(resolver: &Resolver) {
-    for (fqn, rows) in &resolver.jvm_decl_by_fqn {
+    let Some(jvm) = resolver.jvm.as_deref() else {
+        return;
+    };
+    for (fqn, rows) in &jvm.jvm_decl_by_fqn {
         for row in rows.iter() {
-            let d = &resolver.jvm_decl_rows[row];
+            let d = &jvm.jvm_decl_rows[row];
             eprintln!(
                 "  DECL {fqn} -> {:?} id={} sym={} top={:?} cont={:?} rcv={:?} {:?} x{}",
                 d.kind,
@@ -27,11 +30,11 @@ pub(super) fn print_tables(resolver: &Resolver) {
             );
         }
     }
-    for ((owner, name), rows) in &resolver.jvm_members {
-        let owner = &resolver.jvm_decl_rows[*owner].id;
+    for ((owner, name), rows) in &jvm.jvm_members {
+        let owner = &jvm.jvm_decl_rows[*owner].id;
         let ids: Vec<&str> = rows
             .iter()
-            .map(|row| &*resolver.jvm_decl_rows[row].id.path)
+            .map(|row| &*jvm.jvm_decl_rows[row].id.path)
             .collect();
         eprintln!("  MEM {}::{} . {name} -> {ids:?}", owner.file, owner.path);
     }
@@ -241,7 +244,10 @@ fn a_reindex_replaces_the_tables_and_a_headerless_file_has_no_rows() {
     resolver.index_extractions(&second);
     assert!(resolver.jvm_decls("a.Repo").is_empty());
     assert!(resolver.jvm_decls(".Bare").is_empty());
-    assert!(resolver.jvm_decl_rows.is_empty() && resolver.jvm_decl_index.is_empty());
+    assert!(resolver
+        .jvm
+        .as_deref()
+        .is_none_or(|j| j.jvm_decl_rows.is_empty() && j.jvm_decl_index.is_empty()));
 }
 
 /// A package is never empty or dotted at an end, so an FQN cannot start with
@@ -427,14 +433,15 @@ fn symbols_at_or_after_a_parse_error_are_uncertain_and_never_top_level() {
     certain(only(&resolver, "p.Before.ok"));
     let package = Package::new("p").expect("valid");
     assert!(resolver.jvm_package_is_unsure(&package));
-    for row in resolver
+    let jvm = resolver.jvm.as_deref().expect("jvm tables allocated");
+    for row in jvm
         .jvm_decl_rows
         .iter()
         .filter(|d| d.placement != Placement::Certain)
     {
         assert_eq!(row.top_level(), None, "{row:?}");
     }
-    assert!(resolver
+    assert!(jvm
         .jvm_decl_rows
         .iter()
         .any(|d| d.placement == Placement::Uncertain(Doubt::PartialParse)));
@@ -449,7 +456,8 @@ fn a_class_the_grammar_loses_leaves_its_members_uncertain() {
     let source = "package p\n\nclass 日本 {\n    fun h(): Int = 1\n}\nclass After {\n    fun a(): Int = 1\n}\n";
     let resolver = indexed(&[("p/Cjk.kt", source)]);
 
-    for row in resolver
+    let jvm = resolver.jvm.as_deref().expect("jvm tables allocated");
+    for row in jvm
         .jvm_decl_rows
         .iter()
         .filter(|d| d.id.path.ends_with('h'))

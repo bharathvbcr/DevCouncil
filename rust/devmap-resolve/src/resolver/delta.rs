@@ -799,7 +799,10 @@ impl Resolver {
     /// corpus. A JS/TS `export * from` asks for every name of its target, which
     /// [`Self::published_names_moved`] compares.
     pub(super) fn is_glob_reexport_target(&self, file_path: &str) -> bool {
-        if self
+        let Some(rust) = self.rust.as_deref() else {
+            return false;
+        };
+        if rust
             .rust_module_globs
             .as_untracked()
             .values()
@@ -807,7 +810,7 @@ impl Resolver {
         {
             return true;
         }
-        if self
+        if rust
             .rust_restricted_module_globs
             .as_untracked()
             .values()
@@ -1021,11 +1024,13 @@ impl Resolver {
                     );
                 }
             }
-            for k in &keys.go_package_symbol_keys {
-                self.go_package_symbols.note_fingerprint(k, &mut before);
-            }
-            for k in &keys.go_package_method_keys {
-                self.go_package_methods.note_fingerprint(k, &mut before);
+            if let Some(go) = self.go.as_deref() {
+                for k in &keys.go_package_symbol_keys {
+                    go.go_package_symbols.note_fingerprint(k, &mut before);
+                }
+                for k in &keys.go_package_method_keys {
+                    go.go_package_methods.note_fingerprint(k, &mut before);
+                }
             }
             for k in &keys.inert_value_keys {
                 self.inert_values.note_fingerprint(k, &mut before);
@@ -1042,24 +1047,26 @@ impl Resolver {
         // What a block glob provides is held under the position of its `use`. The
         // surface hash has the file's imports in order, so the nth is the nth.
         let mut t_rust_glob_names: BTreeSet<(String, usize)> = BTreeSet::new();
-        for (prior, next) in prior_exts.iter().zip(changed) {
-            let mut moved = Vec::new();
-            for (was, is) in prior.imports.iter().zip(&next.imports) {
-                let (was, is) = (was.span.start_byte, is.span.start_byte);
-                let key = (next.file_path.clone(), was);
-                if was != is && self.rust_glob_names.as_untracked().contains_key(&key) {
-                    moved.push((key, (next.file_path.clone(), is)));
+        if let Some(rust) = self.rust.as_mut() {
+            for (prior, next) in prior_exts.iter().zip(changed) {
+                let mut moved = Vec::new();
+                for (was, is) in prior.imports.iter().zip(&next.imports) {
+                    let (was, is) = (was.span.start_byte, is.span.start_byte);
+                    let key = (next.file_path.clone(), was);
+                    if was != is && rust.rust_glob_names.as_untracked().contains_key(&key) {
+                        moved.push((key, (next.file_path.clone(), is)));
+                    }
                 }
+                for key in moved.iter().flat_map(|(was, is)| [was, is]) {
+                    rust.rust_glob_names.note_fingerprint(key, &mut before);
+                    t_rust_glob_names.insert(key.clone());
+                }
+                let held: Vec<_> = moved
+                    .into_iter()
+                    .filter_map(|(was, is)| Some((is, rust.rust_glob_names.remove(&was)?)))
+                    .collect();
+                rust.rust_glob_names.extend(held);
             }
-            for key in moved.iter().flat_map(|(was, is)| [was, is]) {
-                self.rust_glob_names.note_fingerprint(key, &mut before);
-                t_rust_glob_names.insert(key.clone());
-            }
-            let held: Vec<_> = moved
-                .into_iter()
-                .filter_map(|(was, is)| Some((is, self.rust_glob_names.remove(&was)?)))
-                .collect();
-            self.rust_glob_names.extend(held);
         }
 
         // Build Pass2Universe once before mutating per-file entries (file path
@@ -1092,14 +1099,14 @@ impl Resolver {
         let mut t_field_initializers: BTreeSet<String> = BTreeSet::new();
         let mut t_rust_signatures: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_unexported_symbols: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
-        let mut t_shared_identities: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_return_types: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut t_shared_identities: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
+        let mut t_return_types: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_qualified_names: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_symbol_parents: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_scope_children: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> = BTreeSet::new();
         let mut t_scope_locals: BTreeSet<(PathId, SymbolStrId, SymbolStrId)> = BTreeSet::new();
         let mut t_uppercase_local_names: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut t_value_imports: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut t_value_imports: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         let mut t_module_value_types: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_module_value_members: BTreeSet<(String, String)> = BTreeSet::new();
         let mut t_module_value_factories: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1191,21 +1198,23 @@ impl Resolver {
                     }
                 }
             }
-            for k in &old_keys.go_package_symbol_keys {
-                t_go_pkg_syms.insert(k.clone());
-                if let Some(entries) = self.go_package_symbols.as_mut_untracked().get_mut(k) {
-                    entries.retain(|e| e.0 != file);
-                    if entries.is_empty() {
-                        self.go_package_symbols.remove(k);
+            if let Some(go) = self.go.as_mut() {
+                for k in &old_keys.go_package_symbol_keys {
+                    t_go_pkg_syms.insert(k.clone());
+                    if let Some(entries) = go.go_package_symbols.as_mut_untracked().get_mut(k) {
+                        entries.retain(|e| e.0 != file);
+                        if entries.is_empty() {
+                            go.go_package_symbols.remove(k);
+                        }
                     }
                 }
-            }
-            for k in &old_keys.go_package_method_keys {
-                t_go_pkg_methods.insert(k.clone());
-                if let Some(entries) = self.go_package_methods.as_mut_untracked().get_mut(k) {
-                    entries.retain(|e| e.0 != file);
-                    if entries.is_empty() {
-                        self.go_package_methods.remove(k);
+                for k in &old_keys.go_package_method_keys {
+                    t_go_pkg_methods.insert(k.clone());
+                    if let Some(entries) = go.go_package_methods.as_mut_untracked().get_mut(k) {
+                        entries.retain(|e| e.0 != file);
+                        if entries.is_empty() {
+                            go.go_package_methods.remove(k);
+                        }
                     }
                 }
             }
@@ -1220,35 +1229,23 @@ impl Resolver {
             self.file_symbols
                 .note_interned_fingerprint(&pid, &self.interner, &mut before);
             self.file_symbols.remove(&pid);
-            self.path_module_bindings
-                .note_fingerprint(file, &mut before);
-            self.path_module_bindings.remove(file);
-            self.py_search_dirs.note_fingerprint(file, &mut before);
-            self.py_search_dirs.remove(file);
-            self.rust_site_scope.note_fingerprint(file, &mut before);
-            self.rust_site_scope.remove(file);
-            self.rust_impl_row_files.note_fingerprint(file, &mut before);
-            self.rust_impl_row_files.remove(file);
             self.import_bindings
                 .note_interned_fingerprint(&pid, &self.interner, &mut before);
             self.import_bindings.remove(&pid);
-            self.external_imports.note_fingerprint(file, &mut before);
-            self.external_imports.remove(file);
-            self.unindexed_local_imports
-                .note_fingerprint(file, &mut before);
-            self.unindexed_local_imports.remove(file);
+            self.external_imports
+                .note_interned_fingerprint(&pid, &self.interner, &mut before);
+            self.external_imports.remove(&pid);
+            self.unindexed_local_imports.note_interned_fingerprint(
+                &pid,
+                &self.interner,
+                &mut before,
+            );
+            self.unindexed_local_imports.remove(&pid);
             self.external_module_roots
                 .note_fingerprint(file, &mut before);
             self.external_module_roots.remove(file);
             self.local_module_roots.note_fingerprint(file, &mut before);
             self.local_module_roots.remove(file);
-            self.rust_cargo_external_roots
-                .note_fingerprint(file, &mut before);
-            self.rust_cargo_external_roots.remove(file);
-            self.python_import_binds.note_fingerprint(file, &mut before);
-            self.python_import_binds.remove(file);
-            self.py_facts_extracted.note_fingerprint(file, &mut before);
-            self.py_facts_extracted.remove(file);
             self.js_objects.note_fingerprint(file, &mut before);
             self.js_objects.remove(file);
 
@@ -1292,25 +1289,22 @@ impl Resolver {
             ));
 
             // `(file, ...)` composite-keyed maps/sets.
-            t_rust_signatures.extend(remove_tuple2_by_file(
-                &mut self.rust_signatures,
-                file,
-                &mut before,
-            ));
             t_unexported_symbols.extend(remove_interned_set_range(
                 &mut self.unexported_symbols,
                 (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
                 &self.interner,
                 &mut before,
             ));
-            t_shared_identities.extend(remove_set_tuple2_by_file(
+            t_shared_identities.extend(remove_interned_set_range(
                 &mut self.shared_identities,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
-            t_return_types.extend(remove_tuple2_by_file(
+            t_return_types.extend(remove_interned_map_range(
                 &mut self.return_types,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_qualified_names.extend(remove_interned_map_range(
@@ -1344,9 +1338,10 @@ impl Resolver {
                 file,
                 &mut before,
             ));
-            t_value_imports.extend(remove_tuple2_by_file(
+            t_value_imports.extend(remove_interned_map_range(
                 &mut self.value_imports,
-                file,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &self.interner,
                 &mut before,
             ));
             t_module_value_types.extend(remove_tuple2_by_file(
@@ -1364,108 +1359,134 @@ impl Resolver {
                 file,
                 &mut before,
             ));
-            t_rust_import_targets.extend(remove_tuple3_by_file(
-                &mut self.rust_import_targets,
-                file,
-                &mut before,
-            ));
-            t_rust_cfg_bodies.extend(remove_set_tuple2_by_file(
-                &mut self.rust_cfg_bodies,
-                file,
-                &mut before,
-            ));
-            t_rust_method_impls.extend(remove_tuple3_by_file(
-                &mut self.rust_method_impls,
-                file,
-                &mut before,
-            ));
-            t_rust_local_bindings.extend(remove_interned_map_range(
-                &mut self.rust_local_bindings,
-                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
-                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
-                &self.interner,
-                &mut before,
-            ));
-            t_svelte_store_bindings.extend(remove_tuple3_by_file(
-                &mut self.svelte_store_bindings,
-                file,
-                &mut before,
-            ));
-            t_svelte_store_factories.extend(remove_tuple2_by_file(
-                &mut self.svelte_store_factories,
-                file,
-                &mut before,
-            ));
-            t_python_bases.extend(remove_tuple2_by_file(
-                &mut self.python_bases,
-                file,
-                &mut before,
-            ));
-            t_python_decorated.extend(remove_set_tuple2_by_file(
-                &mut self.python_decorated,
-                file,
-                &mut before,
-            ));
-            t_python_class_enclosers.extend(remove_tuple2_by_file(
-                &mut self.python_class_enclosers,
-                file,
-                &mut before,
-            ));
-            t_python_scoped_imports.extend(remove_tuple2_by_file(
-                &mut self.python_scoped_import_bindings,
-                file,
-                &mut before,
-            ));
-            t_python_ambiguous_scoped.extend(remove_set_tuple2_by_file(
-                &mut self.python_ambiguous_scoped_imports,
-                file,
-                &mut before,
-            ));
-            t_py_local_rebindings.extend(remove_set_tuple3_by_file(
-                &mut self.py_local_rebindings,
-                file,
-                &mut before,
-            ));
-            t_py_multi_bound_locals.extend(remove_set_tuple3_by_file(
-                &mut self.py_multi_bound_locals,
-                file,
-                &mut before,
-            ));
-            t_py_callable_params.extend(remove_set_tuple3_by_file(
-                &mut self.py_callable_params,
-                file,
-                &mut before,
-            ));
-            t_py_attr_assigns.extend(remove_tuple3_by_file(
-                &mut self.py_attr_assigns,
-                file,
-                &mut before,
-            ));
-            t_py_tuple_unpacks.extend(remove_tuple3_by_file(
-                &mut self.py_tuple_unpacks,
-                file,
-                &mut before,
-            ));
-            t_py_return_shapes.extend(remove_tuple2_by_file(
-                &mut self.py_return_shapes,
-                file,
-                &mut before,
-            ));
-            t_py_fixtures.extend(remove_tuple2_by_file(
-                &mut self.py_fixtures,
-                file,
-                &mut before,
-            ));
-            t_py_fixture_functions.extend(remove_set_tuple2_by_file(
-                &mut self.py_fixture_functions,
-                file,
-                &mut before,
-            ));
-            t_py_parametrized_params.extend(remove_tuple2_by_file(
-                &mut self.py_parametrized_params,
-                file,
-                &mut before,
-            ));
+            if let Some(rust) = self.rust.as_mut() {
+                rust.rust_site_scope.note_fingerprint(file, &mut before);
+                rust.rust_site_scope.remove(file);
+                rust.rust_impl_row_files.note_fingerprint(file, &mut before);
+                rust.rust_impl_row_files.remove(file);
+                rust.rust_cargo_external_roots
+                    .note_fingerprint(file, &mut before);
+                rust.rust_cargo_external_roots.remove(file);
+                t_rust_signatures.extend(remove_tuple2_by_file(
+                    &mut rust.rust_signatures,
+                    file,
+                    &mut before,
+                ));
+                t_rust_import_targets.extend(remove_tuple3_by_file(
+                    &mut rust.rust_import_targets,
+                    file,
+                    &mut before,
+                ));
+                t_rust_cfg_bodies.extend(remove_set_tuple2_by_file(
+                    &mut rust.rust_cfg_bodies,
+                    file,
+                    &mut before,
+                ));
+                t_rust_method_impls.extend(remove_tuple3_by_file(
+                    &mut rust.rust_method_impls,
+                    file,
+                    &mut before,
+                ));
+                t_rust_local_bindings.extend(remove_interned_map_range(
+                    &mut rust.rust_local_bindings,
+                    (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                        ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                    &self.interner,
+                    &mut before,
+                ));
+            }
+            if let Some(svelte) = self.svelte.as_mut() {
+                t_svelte_store_bindings.extend(remove_tuple3_by_file(
+                    &mut svelte.svelte_store_bindings,
+                    file,
+                    &mut before,
+                ));
+                t_svelte_store_factories.extend(remove_tuple2_by_file(
+                    &mut svelte.svelte_store_factories,
+                    file,
+                    &mut before,
+                ));
+            }
+            if let Some(py) = self.python.as_mut() {
+                py.path_module_bindings.note_fingerprint(file, &mut before);
+                py.path_module_bindings.remove(file);
+                py.py_search_dirs.note_fingerprint(file, &mut before);
+                py.py_search_dirs.remove(file);
+                py.python_import_binds.note_fingerprint(file, &mut before);
+                py.python_import_binds.remove(file);
+                py.py_facts_extracted.note_fingerprint(file, &mut before);
+                py.py_facts_extracted.remove(file);
+                t_python_bases.extend(remove_tuple2_by_file(
+                    &mut py.python_bases,
+                    file,
+                    &mut before,
+                ));
+                t_python_decorated.extend(remove_set_tuple2_by_file(
+                    &mut py.python_decorated,
+                    file,
+                    &mut before,
+                ));
+                t_python_class_enclosers.extend(remove_tuple2_by_file(
+                    &mut py.python_class_enclosers,
+                    file,
+                    &mut before,
+                ));
+                t_python_scoped_imports.extend(remove_tuple2_by_file(
+                    &mut py.python_scoped_import_bindings,
+                    file,
+                    &mut before,
+                ));
+                t_python_ambiguous_scoped.extend(remove_set_tuple2_by_file(
+                    &mut py.python_ambiguous_scoped_imports,
+                    file,
+                    &mut before,
+                ));
+                t_py_local_rebindings.extend(remove_set_tuple3_by_file(
+                    &mut py.py_local_rebindings,
+                    file,
+                    &mut before,
+                ));
+                t_py_multi_bound_locals.extend(remove_set_tuple3_by_file(
+                    &mut py.py_multi_bound_locals,
+                    file,
+                    &mut before,
+                ));
+                t_py_callable_params.extend(remove_set_tuple3_by_file(
+                    &mut py.py_callable_params,
+                    file,
+                    &mut before,
+                ));
+                t_py_attr_assigns.extend(remove_tuple3_by_file(
+                    &mut py.py_attr_assigns,
+                    file,
+                    &mut before,
+                ));
+                t_py_tuple_unpacks.extend(remove_tuple3_by_file(
+                    &mut py.py_tuple_unpacks,
+                    file,
+                    &mut before,
+                ));
+                t_py_return_shapes.extend(remove_tuple2_by_file(
+                    &mut py.py_return_shapes,
+                    file,
+                    &mut before,
+                ));
+                t_py_fixtures.extend(remove_tuple2_by_file(
+                    &mut py.py_fixtures,
+                    file,
+                    &mut before,
+                ));
+                t_py_fixture_functions.extend(remove_set_tuple2_by_file(
+                    &mut py.py_fixture_functions,
+                    file,
+                    &mut before,
+                ));
+                t_py_parametrized_params.extend(remove_tuple2_by_file(
+                    &mut py.py_parametrized_params,
+                    file,
+                    &mut before,
+                ));
+            }
         }
 
         let t_rust_crates = self.update_parse_state(changed, &mut before);
@@ -1493,14 +1514,27 @@ impl Resolver {
             self.apply_rust_macro_facts_for_file(ext);
         }
         // Pass 2 reads the chains.
-        let mut t_reexport_chains: BTreeSet<String> = BTreeSet::new();
+        let mut t_reexport_chains: BTreeSet<(PathId, SymbolStrId)> = BTreeSet::new();
         for (key, end) in new_chains {
-            self.reexport_chains.note_fingerprint(&key, &mut before);
-            match end {
-                Some(end) => self.reexport_chains.insert(key.clone(), end),
-                None => self.reexport_chains.remove(&key),
+            let Some((file, name)) = key.split_once("::") else {
+                continue;
             };
-            t_reexport_chains.insert(key);
+            let k = (
+                self.interner.intern_path(file),
+                self.interner.intern_str(name),
+            );
+            self.reexport_chains
+                .note_interned_fingerprint(&k, &self.interner, &mut before);
+            match end {
+                Some(end) => {
+                    let end_id = self.interner.intern_str(&end);
+                    self.reexport_chains.insert(k, end_id);
+                }
+                None => {
+                    self.reexport_chains.remove(&k);
+                }
+            }
+            t_reexport_chains.insert(k);
         }
         let asked_before = self.imported_names.len();
         for ext in changed {
@@ -1587,14 +1621,21 @@ impl Resolver {
                 &mut t_field_initializers,
             );
 
-            collect_tuple2_by_file(&self.rust_signatures, file, &mut t_rust_signatures);
             collect_interned_set_range(
                 &self.unexported_symbols,
                 (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
                 &mut t_unexported_symbols,
             );
-            collect_set_tuple2_by_file(&self.shared_identities, file, &mut t_shared_identities);
-            collect_tuple2_by_file(&self.return_types, file, &mut t_return_types);
+            collect_interned_set_range(
+                &self.shared_identities,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_shared_identities,
+            );
+            collect_interned_map_range(
+                &self.return_types,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_return_types,
+            );
             collect_interned_map_range(
                 &self.qualified_names,
                 (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
@@ -1622,7 +1663,11 @@ impl Resolver {
                 file,
                 &mut t_uppercase_local_names,
             );
-            collect_tuple2_by_file(&self.value_imports, file, &mut t_value_imports);
+            collect_interned_map_range(
+                &self.value_imports,
+                (pid, SymbolStrId::MIN)..=(pid, SymbolStrId::MAX),
+                &mut t_value_imports,
+            );
             collect_tuple2_by_file(&self.module_value_types, file, &mut t_module_value_types);
             collect_tuple2_by_file(
                 &self.module_value_members,
@@ -1634,63 +1679,74 @@ impl Resolver {
                 file,
                 &mut t_module_value_factories,
             );
-            collect_tuple3_by_file(&self.rust_import_targets, file, &mut t_rust_import_targets);
-            collect_set_tuple2_by_file(&self.rust_cfg_bodies, file, &mut t_rust_cfg_bodies);
-            collect_tuple3_by_file(&self.rust_method_impls, file, &mut t_rust_method_impls);
-            collect_interned_map_range(
-                &self.rust_local_bindings,
-                (pid, SymbolStrId::MIN, SymbolStrId::MIN)
-                    ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
-                &mut t_rust_local_bindings,
-            );
-            collect_tuple3_by_file(
-                &self.svelte_store_bindings,
-                file,
-                &mut t_svelte_store_bindings,
-            );
-            collect_tuple2_by_file(
-                &self.svelte_store_factories,
-                file,
-                &mut t_svelte_store_factories,
-            );
-            collect_tuple2_by_file(&self.python_bases, file, &mut t_python_bases);
-            collect_set_tuple2_by_file(&self.python_decorated, file, &mut t_python_decorated);
-            collect_tuple2_by_file(
-                &self.python_class_enclosers,
-                file,
-                &mut t_python_class_enclosers,
-            );
-            collect_tuple2_by_file(
-                &self.python_scoped_import_bindings,
-                file,
-                &mut t_python_scoped_imports,
-            );
-            collect_set_tuple2_by_file(
-                &self.python_ambiguous_scoped_imports,
-                file,
-                &mut t_python_ambiguous_scoped,
-            );
-            collect_set_tuple3_by_file(&self.py_local_rebindings, file, &mut t_py_local_rebindings);
-            collect_set_tuple3_by_file(
-                &self.py_multi_bound_locals,
-                file,
-                &mut t_py_multi_bound_locals,
-            );
-            collect_set_tuple3_by_file(&self.py_callable_params, file, &mut t_py_callable_params);
-            collect_tuple3_by_file(&self.py_attr_assigns, file, &mut t_py_attr_assigns);
-            collect_tuple3_by_file(&self.py_tuple_unpacks, file, &mut t_py_tuple_unpacks);
-            collect_tuple2_by_file(&self.py_return_shapes, file, &mut t_py_return_shapes);
-            collect_tuple2_by_file(&self.py_fixtures, file, &mut t_py_fixtures);
-            collect_set_tuple2_by_file(
-                &self.py_fixture_functions,
-                file,
-                &mut t_py_fixture_functions,
-            );
-            collect_tuple2_by_file(
-                &self.py_parametrized_params,
-                file,
-                &mut t_py_parametrized_params,
-            );
+            if let Some(rust) = self.rust.as_deref() {
+                collect_tuple2_by_file(&rust.rust_signatures, file, &mut t_rust_signatures);
+                collect_tuple3_by_file(&rust.rust_import_targets, file, &mut t_rust_import_targets);
+                collect_set_tuple2_by_file(&rust.rust_cfg_bodies, file, &mut t_rust_cfg_bodies);
+                collect_tuple3_by_file(&rust.rust_method_impls, file, &mut t_rust_method_impls);
+                collect_interned_map_range(
+                    &rust.rust_local_bindings,
+                    (pid, SymbolStrId::MIN, SymbolStrId::MIN)
+                        ..=(pid, SymbolStrId::MAX, SymbolStrId::MAX),
+                    &mut t_rust_local_bindings,
+                );
+            }
+            if let Some(svelte) = self.svelte.as_deref() {
+                collect_tuple3_by_file(
+                    &svelte.svelte_store_bindings,
+                    file,
+                    &mut t_svelte_store_bindings,
+                );
+                collect_tuple2_by_file(
+                    &svelte.svelte_store_factories,
+                    file,
+                    &mut t_svelte_store_factories,
+                );
+            }
+            if let Some(py) = self.python.as_deref() {
+                collect_tuple2_by_file(&py.python_bases, file, &mut t_python_bases);
+                collect_set_tuple2_by_file(&py.python_decorated, file, &mut t_python_decorated);
+                collect_tuple2_by_file(
+                    &py.python_class_enclosers,
+                    file,
+                    &mut t_python_class_enclosers,
+                );
+                collect_tuple2_by_file(
+                    &py.python_scoped_import_bindings,
+                    file,
+                    &mut t_python_scoped_imports,
+                );
+                collect_set_tuple2_by_file(
+                    &py.python_ambiguous_scoped_imports,
+                    file,
+                    &mut t_python_ambiguous_scoped,
+                );
+                collect_set_tuple3_by_file(
+                    &py.py_local_rebindings,
+                    file,
+                    &mut t_py_local_rebindings,
+                );
+                collect_set_tuple3_by_file(
+                    &py.py_multi_bound_locals,
+                    file,
+                    &mut t_py_multi_bound_locals,
+                );
+                collect_set_tuple3_by_file(&py.py_callable_params, file, &mut t_py_callable_params);
+                collect_tuple3_by_file(&py.py_attr_assigns, file, &mut t_py_attr_assigns);
+                collect_tuple3_by_file(&py.py_tuple_unpacks, file, &mut t_py_tuple_unpacks);
+                collect_tuple2_by_file(&py.py_return_shapes, file, &mut t_py_return_shapes);
+                collect_tuple2_by_file(&py.py_fixtures, file, &mut t_py_fixtures);
+                collect_set_tuple2_by_file(
+                    &py.py_fixture_functions,
+                    file,
+                    &mut t_py_fixture_functions,
+                );
+                collect_tuple2_by_file(
+                    &py.py_parametrized_params,
+                    file,
+                    &mut t_py_parametrized_params,
+                );
+            }
 
             self.file_surface_digests.insert(
                 file.to_string(),
@@ -1737,14 +1793,16 @@ impl Resolver {
                 }
             }
         }
-        for k in &t_go_pkg_syms {
-            if let Some(v) = self.go_package_symbols.as_mut_untracked().get_mut(k) {
-                stabilize_by_file(v, |e| e.0.as_str());
+        if let Some(go) = self.go.as_mut() {
+            for k in &t_go_pkg_syms {
+                if let Some(v) = go.go_package_symbols.as_mut_untracked().get_mut(k) {
+                    stabilize_by_file(v, |e| e.0.as_str());
+                }
             }
-        }
-        for k in &t_go_pkg_methods {
-            if let Some(v) = self.go_package_methods.as_mut_untracked().get_mut(k) {
-                stabilize_by_file(v, |e| e.0.as_str());
+            for k in &t_go_pkg_methods {
+                if let Some(v) = go.go_package_methods.as_mut_untracked().get_mut(k) {
+                    stabilize_by_file(v, |e| e.0.as_str());
+                }
             }
         }
 
@@ -1799,20 +1857,22 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
-            &self.go_package_symbols,
-            &t_go_pkg_syms,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.go_package_methods,
-            &t_go_pkg_methods,
-            &before,
-            fps,
-            &mut mutated,
-        );
+        if let Some(go) = self.go.as_deref() {
+            refresh_map_keys(
+                &go.go_package_symbols,
+                &t_go_pkg_syms,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &go.go_package_methods,
+                &t_go_pkg_methods,
+                &before,
+                fps,
+                &mut mutated,
+            );
+        }
         let inert_values_changed = refresh_set_keys(
             &self.inert_values,
             &t_inert_values,
@@ -1829,57 +1889,8 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_set_keys(
-            &self.python_dynamic_all,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.rust_opaque_publishers,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.rust_crate_macros,
-            &t_rust_crates,
-            &before,
-            fps,
-            &mut mutated,
-        );
 
         // File-keyed tables.
-        refresh_map_keys(
-            &self.path_module_bindings,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.py_search_dirs,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.rust_site_scope,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.rust_impl_row_files,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
         refresh_interned_map_keys(
             &self.import_bindings,
             &t_file_ids,
@@ -1888,16 +1899,18 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.external_imports,
-            &t_file_symbols,
+            &t_file_ids,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.unindexed_local_imports,
-            &t_file_symbols,
+            &t_file_ids,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -1911,27 +1924,6 @@ impl Resolver {
         );
         refresh_map_keys(
             &self.local_module_roots,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.rust_cargo_external_roots,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.python_import_binds,
-            &t_file_symbols,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.py_facts_extracted,
             &t_file_symbols,
             &before,
             fps,
@@ -1987,13 +1979,6 @@ impl Resolver {
         );
 
         // Composite `(file, ...)`-keyed tables.
-        refresh_map_keys(
-            &self.rust_signatures,
-            &t_rust_signatures,
-            &before,
-            fps,
-            &mut mutated,
-        );
         refresh_interned_set_keys(
             &self.unexported_symbols,
             &t_unexported_symbols,
@@ -2002,16 +1987,18 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_set_keys(
+        refresh_interned_set_keys(
             &self.shared_identities,
             &t_shared_identities,
+            interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.return_types,
             &t_return_types,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -2055,9 +2042,10 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
+        refresh_interned_map_keys(
             &self.value_imports,
             &t_value_imports,
+            interner,
             &before,
             fps,
             &mut mutated,
@@ -2083,161 +2071,239 @@ impl Resolver {
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
-            &self.rust_glob_names,
-            &t_rust_glob_names,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.rust_import_targets,
-            &t_rust_import_targets,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.rust_cfg_bodies,
-            &t_rust_cfg_bodies,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.rust_method_impls,
-            &t_rust_method_impls,
-            &before,
-            fps,
-            &mut mutated,
-        );
         refresh_interned_map_keys(
-            &self.rust_local_bindings,
-            &t_rust_local_bindings,
+            &self.reexport_chains,
+            &t_reexport_chains,
             interner,
             &before,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(
-            &self.svelte_store_bindings,
-            &t_svelte_store_bindings,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.svelte_store_factories,
-            &t_svelte_store_factories,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.python_bases,
-            &t_python_bases,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.python_decorated,
-            &t_python_decorated,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.python_class_enclosers,
-            &t_python_class_enclosers,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.reexport_chains,
-            &t_reexport_chains,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.python_scoped_import_bindings,
-            &t_python_scoped_imports,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.python_ambiguous_scoped_imports,
-            &t_python_ambiguous_scoped,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.py_local_rebindings,
-            &t_py_local_rebindings,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.py_multi_bound_locals,
-            &t_py_multi_bound_locals,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.py_callable_params,
-            &t_py_callable_params,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.py_attr_assigns,
-            &t_py_attr_assigns,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.py_tuple_unpacks,
-            &t_py_tuple_unpacks,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.py_return_shapes,
-            &t_py_return_shapes,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.py_fixtures,
-            &t_py_fixtures,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_set_keys(
-            &self.py_fixture_functions,
-            &t_py_fixture_functions,
-            &before,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(
-            &self.py_parametrized_params,
-            &t_py_parametrized_params,
-            &before,
-            fps,
-            &mut mutated,
-        );
+        if let Some(rust) = self.rust.as_deref() {
+            refresh_set_keys(
+                &rust.rust_opaque_publishers,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &rust.rust_crate_macros,
+                &t_rust_crates,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &rust.rust_site_scope,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_set_keys(
+                &rust.rust_impl_row_files,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &rust.rust_cargo_external_roots,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &rust.rust_signatures,
+                &t_rust_signatures,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &rust.rust_glob_names,
+                &t_rust_glob_names,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &rust.rust_import_targets,
+                &t_rust_import_targets,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_set_keys(
+                &rust.rust_cfg_bodies,
+                &t_rust_cfg_bodies,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &rust.rust_method_impls,
+                &t_rust_method_impls,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_interned_map_keys(
+                &rust.rust_local_bindings,
+                &t_rust_local_bindings,
+                interner,
+                &before,
+                fps,
+                &mut mutated,
+            );
+        }
+        if let Some(svelte) = self.svelte.as_deref() {
+            refresh_map_keys(
+                &svelte.svelte_store_bindings,
+                &t_svelte_store_bindings,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &svelte.svelte_store_factories,
+                &t_svelte_store_factories,
+                &before,
+                fps,
+                &mut mutated,
+            );
+        }
+        if let Some(py) = self.python.as_deref() {
+            refresh_set_keys(
+                &py.python_dynamic_all,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.path_module_bindings,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.py_search_dirs,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.python_import_binds,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_set_keys(
+                &py.py_facts_extracted,
+                &t_file_symbols,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.python_bases,
+                &t_python_bases,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_set_keys(
+                &py.python_decorated,
+                &t_python_decorated,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.python_class_enclosers,
+                &t_python_class_enclosers,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.python_scoped_import_bindings,
+                &t_python_scoped_imports,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_set_keys(
+                &py.python_ambiguous_scoped_imports,
+                &t_python_ambiguous_scoped,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_set_keys(
+                &py.py_local_rebindings,
+                &t_py_local_rebindings,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_set_keys(
+                &py.py_multi_bound_locals,
+                &t_py_multi_bound_locals,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_set_keys(
+                &py.py_callable_params,
+                &t_py_callable_params,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.py_attr_assigns,
+                &t_py_attr_assigns,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.py_tuple_unpacks,
+                &t_py_tuple_unpacks,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.py_return_shapes,
+                &t_py_return_shapes,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(&py.py_fixtures, &t_py_fixtures, &before, fps, &mut mutated);
+            refresh_set_keys(
+                &py.py_fixture_functions,
+                &t_py_fixture_functions,
+                &before,
+                fps,
+                &mut mutated,
+            );
+            refresh_map_keys(
+                &py.py_parametrized_params,
+                &t_py_parametrized_params,
+                &before,
+                fps,
+                &mut mutated,
+            );
+        }
 
         self.refresh_names_with_unexported_for_keys(&t_symbol_index);
 
@@ -2678,27 +2744,60 @@ mod tests {
                     }
                 )+};
             }
+            macro_rules! check_opt {
+                ($group:ident, |$key:ident| $filed:expr, $keys:ident, $($table:ident),+) => {
+                    if let Some(group) = resolver.$group.as_deref() {
+                        $(
+                            for $key in group.$table.as_untracked().$keys() {
+                                assert!(
+                                    $filed,
+                                    "{tree}: {} has a row filed under no file: {:?}",
+                                    stringify!($table),
+                                    $key
+                                );
+                                *rows.entry(stringify!($table)).or_default() += 1;
+                            }
+                        )+
+                    }
+                };
+            }
             // Keyed by the file path.
             check!(
                 |key| files.contains(key.text(&resolver)),
                 keys,
                 file_symbols,
-                path_module_bindings,
-                py_search_dirs,
-                rust_site_scope,
                 import_bindings,
                 external_imports,
                 unindexed_local_imports,
                 external_module_roots,
                 local_module_roots,
-                rust_cargo_external_roots,
-                python_import_binds,
                 js_objects
             );
-            check!(
+            check_opt!(
+                python,
+                |key| files.contains(key.text(&resolver)),
+                keys,
+                path_module_bindings,
+                py_search_dirs,
+                python_import_binds
+            );
+            check_opt!(
+                rust,
+                |key| files.contains(key.text(&resolver)),
+                keys,
+                rust_site_scope,
+                rust_cargo_external_roots
+            );
+            check_opt!(
+                rust,
                 |key| files.contains(key.text(&resolver)),
                 iter,
-                rust_impl_row_files,
+                rust_impl_row_files
+            );
+            check_opt!(
+                python,
+                |key| files.contains(key.text(&resolver)),
+                iter,
                 py_facts_extracted
             );
             // Keyed by a string that begins `{file}:`.
@@ -2722,7 +2821,6 @@ mod tests {
                 receiver_types,
                 scoped_receiver_types,
                 declared_types,
-                rust_signatures,
                 return_types,
                 qualified_names,
                 symbol_parents,
@@ -2730,12 +2828,28 @@ mod tests {
                 value_imports,
                 module_value_types,
                 module_value_members,
-                module_value_factories,
+                module_value_factories
+            );
+            check_opt!(
+                rust,
+                |key| files.contains(key.0.text(&resolver)),
+                keys,
+                rust_signatures,
                 rust_import_targets,
                 rust_method_impls,
-                rust_local_bindings,
+                rust_local_bindings
+            );
+            check_opt!(
+                svelte,
+                |key| files.contains(key.0.text(&resolver)),
+                keys,
                 svelte_store_bindings,
-                svelte_store_factories,
+                svelte_store_factories
+            );
+            check_opt!(
+                python,
+                |key| files.contains(key.0.text(&resolver)),
+                keys,
                 python_bases,
                 python_class_enclosers,
                 python_scoped_import_bindings,
@@ -2751,8 +2865,18 @@ mod tests {
                 unexported_symbols,
                 shared_identities,
                 scope_locals,
-                uppercase_local_names,
-                rust_cfg_bodies,
+                uppercase_local_names
+            );
+            check_opt!(
+                rust,
+                |key| files.contains(key.0.text(&resolver)),
+                iter,
+                rust_cfg_bodies
+            );
+            check_opt!(
+                python,
+                |key| files.contains(key.0.text(&resolver)),
+                iter,
                 python_decorated,
                 python_ambiguous_scoped_imports,
                 py_local_rebindings,
@@ -2902,7 +3026,10 @@ mod tests {
         // The whole snapshot is not comparable: some of its hash sets encode in
         // iteration order. The Go model, which holds the signatures, is.
         let model = |resolver: &Resolver| {
-            crate::resolver::bincodec::to_bytes(&resolver.go_model).expect("encode Go model")
+            crate::resolver::bincodec::to_bytes(
+                &resolver.go.as_deref().expect("go tables").go_model,
+            )
+            .expect("encode Go model")
         };
         assert!(
             model(&delta) == model(&cold),
@@ -3140,17 +3267,17 @@ mod tests {
         assert!(!ts_graph.contains_key("leaf1.ts"));
         assert!(!ts_graph.contains_key("leaf2.ts"));
 
-        // Verify old DMRSLV06 header is cleanly rejected on load.
+        // Verify old DMRSLV07 header is cleanly rejected on load.
         let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
-        assert_eq!(&snap[..8], b"DMRSLV07");
-        snap[..8].copy_from_slice(b"DMRSLV06");
+        assert_eq!(&snap[..8], b"DMRSLV08");
+        snap[..8].copy_from_slice(b"DMRSLV07");
         let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
-            Ok(_) => panic!("DMRSLV06 snapshot must be rejected cleanly"),
+            Ok(_) => panic!("DMRSLV07 snapshot must be rejected cleanly"),
             Err(err) => err,
         };
         assert!(
             !err.is_empty(),
-            "rejected DMRSLV06 snapshot should return a diagnostic error"
+            "rejected DMRSLV07 snapshot should return a diagnostic error"
         );
     }
 

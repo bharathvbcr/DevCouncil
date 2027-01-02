@@ -718,7 +718,7 @@ impl Resolver {
         if shapes.contains_key(&factory_key) {
             return StructuralMember::Shape(factory_key);
         }
-        if let Some(written) = self.return_types.get(&(callee_file.clone(), callee_qname)) {
+        if let Some(written) = self.return_types_get(&callee_file, &callee_qname) {
             if let Some(nominal) =
                 Self::admissible_nominal_type_for(Some(LangFamily::JsTs), written)
             {
@@ -948,7 +948,7 @@ impl Resolver {
         if self.structural_types.contains_key(&factory_key) {
             return Some(StructuralMember::Shape(factory_key));
         }
-        if let Some(written) = self.return_types.get(&(callee_file.clone(), callee_qname)) {
+        if let Some(written) = self.return_types_get(&callee_file, &callee_qname) {
             if let Some(nominal) =
                 Self::admissible_nominal_type_for(Some(LangFamily::JsTs), written)
             {

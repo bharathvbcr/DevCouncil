@@ -1119,6 +1119,10 @@ impl<K: Ord, V> TrackedMap<K, V> {
         }
     }
 
+    pub(super) fn table_id(&self) -> TableId {
+        self.table
+    }
+
     pub(super) fn clear(&mut self) {
         self.inner.clear();
     }
@@ -1322,6 +1326,10 @@ impl<K: Ord> TrackedSet<K> {
             table,
             inner: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn table_id(&self) -> TableId {
+        self.table
     }
 
     pub(super) fn clear(&mut self) {
@@ -1552,6 +1560,10 @@ impl<T> TrackedValue<T> {
         Self { table, inner }
     }
 
+    pub(super) fn table_id(&self) -> TableId {
+        self.table
+    }
+
     pub(super) fn set(&mut self, value: T) {
         self.inner = value;
     }
@@ -1567,6 +1579,108 @@ impl<T: fmt::Debug> TrackedValue<T> {
         let mut h = DetHasher::new();
         fingerprint_debug(&self.inner, &mut h);
         put_fingerprint(out, whole_bucket_id(self.table), h.finish_non_zero());
+    }
+}
+
+/// Read `key` from a `TrackedMap` inside an optional language table box.
+/// When `opt` is `None`, records the exact `bucket_id(table, key)` dependency
+/// before returning `None`.
+#[inline]
+pub(super) fn opt_map_get<'a, T, K, V, Q>(
+    opt: Option<&'a T>,
+    table: TableId,
+    proj: impl FnOnce(&'a T) -> &'a TrackedMap<K, V>,
+    key: &Q,
+) -> Option<&'a V>
+where
+    K: Ord + Borrow<Q> + 'a,
+    V: 'a,
+    Q: Ord + SpelledKey + ?Sized,
+{
+    match opt {
+        Some(t) => {
+            let map = proj(t);
+            debug_assert_eq!(map.table_id(), table);
+            map.get(key)
+        }
+        None => {
+            record_bucket(bucket_id(table, key));
+            None
+        }
+    }
+}
+
+/// Check `contains_key(key)` on a `TrackedMap` inside an optional language
+/// table box, recording `bucket_id(table, key)` when `None`.
+#[inline]
+pub(super) fn opt_map_contains_key<'a, T, K, V, Q>(
+    opt: Option<&'a T>,
+    table: TableId,
+    proj: impl FnOnce(&'a T) -> &'a TrackedMap<K, V>,
+    key: &Q,
+) -> bool
+where
+    K: Ord + Borrow<Q> + 'a,
+    V: 'a,
+    Q: Ord + SpelledKey + ?Sized,
+{
+    match opt {
+        Some(t) => {
+            let map = proj(t);
+            debug_assert_eq!(map.table_id(), table);
+            map.contains_key(key)
+        }
+        None => {
+            record_bucket(bucket_id(table, key));
+            false
+        }
+    }
+}
+
+/// Check `contains(key)` on a `TrackedSet` inside an optional language table
+/// box, recording `bucket_id(table, key)` when `None`.
+#[inline]
+pub(super) fn opt_set_contains<'a, T, K, Q>(
+    opt: Option<&'a T>,
+    table: TableId,
+    proj: impl FnOnce(&'a T) -> &'a TrackedSet<K>,
+    key: &Q,
+) -> bool
+where
+    K: Ord + Borrow<Q> + 'a,
+    Q: Ord + SpelledKey + ?Sized,
+{
+    match opt {
+        Some(t) => {
+            let set = proj(t);
+            debug_assert_eq!(set.table_id(), table);
+            set.contains(key)
+        }
+        None => {
+            record_bucket(bucket_id(table, key));
+            false
+        }
+    }
+}
+
+/// Read a `TrackedValue` inside an optional language table box, recording
+/// `whole_bucket_id(table)` when `None`.
+#[inline]
+pub(super) fn opt_value_get<'a, T, V: 'a>(
+    opt: Option<&'a T>,
+    table: TableId,
+    proj: impl FnOnce(&'a T) -> &'a TrackedValue<V>,
+) -> Option<&'a V> {
+    match opt {
+        Some(t) => {
+            let val = proj(t);
+            debug_assert_eq!(val.table_id(), table);
+            Some(val.get())
+        }
+        None => {
+            record_bucket(whole_bucket_id(table));
+            None
+        }
     }
 }
 

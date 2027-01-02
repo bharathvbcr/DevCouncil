@@ -31,6 +31,7 @@ use devmap_extract::model::{
 };
 use devmap_extract::rustsig;
 
+use super::deps::{self, TableId};
 use super::receiver_types::ChainReceiverOutcome;
 use super::{LangFamily, Resolver};
 
@@ -801,7 +802,12 @@ impl Resolver {
         let file = ext.file_path.as_str();
         let scope = call.caller_symbol.as_deref();
         let method = call.callee_name.as_str();
-        if !self.rust_blanket_methods.contains_key(method) {
+        if !deps::opt_map_contains_key(
+            self.rust.as_deref(),
+            TableId::RustBlanketMethods,
+            |r| &r.rust_blanket_methods,
+            method,
+        ) {
             return None;
         }
         let root = Self::path_root(text);
@@ -958,7 +964,13 @@ impl Resolver {
     /// in an item-level macro of a file that declares that type.
     fn rust_item_macro_declares(&self, type_name: &str, method: &str) -> bool {
         !self.type_methods_contains(LangFamily::Rust, type_name, method)
-            && self.rust_item_macro_names.get(method).is_some_and(|files| {
+            && deps::opt_map_get(
+                self.rust.as_deref(),
+                TableId::RustItemMacroNames,
+                |r| &r.rust_item_macro_names,
+                method,
+            )
+            .is_some_and(|files| {
                 files
                     .iter()
                     .any(|file| self.declares_type_at(Some(file), type_name))
@@ -1288,7 +1300,7 @@ impl Resolver {
         let Some(declared) = declared else {
             return false;
         };
-        !self.return_types.contains_key(&declared)
+        !self.return_types_contains(&declared.0, &declared.1)
             || self
                 .method_return_nominal_type(family, file, scope, base, method)
                 .is_some_and(|ty| ty == base)

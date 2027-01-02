@@ -1622,10 +1622,13 @@ impl Resolver {
         }
         if let Some(named) = scope.named.get(name) {
             for import in named.iter().filter(|n| n.scope == level) {
-                let target = self
-                    .rust_import_targets
-                    .get(&(file.to_string(), import.at, name.to_string()))
-                    .map(|(f, n)| (f.as_str(), n.as_str()));
+                let target = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustImportTargets,
+                    |r| &r.rust_import_targets,
+                    &(file.to_string(), import.at, name.to_string()),
+                )
+                .map(|(f, n)| (f.as_str(), n.as_str()));
                 arms.push(ExplicitArm::Named {
                     at: import.at,
                     local: name,
@@ -1750,7 +1753,12 @@ impl Resolver {
     /// what the index can prove of the glob imports in scope. `None` for a file
     /// this resolver holds no Rust scope for.
     fn rust_lookup_at_scope(&self, file: &str, name: &str, mut level: usize) -> Option<Lookup> {
-        let scope = self.rust_site_scope.get(file)?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )?;
         let unknown = |abstain: Option<&'static str>| Lookup {
             origin: RustOrigin::Unknown,
             import_at: None,
@@ -1761,7 +1769,12 @@ impl Resolver {
         if !scope.known {
             return Some(unknown(None));
         }
-        let glob_answer = |at: usize| match self.rust_glob_names.get(&(file.to_string(), at)) {
+        let glob_answer = |at: usize| match deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustGlobNames,
+            |t| &t.rust_glob_names,
+            &(file.to_string(), at),
+        ) {
             None => GlobAnswer::Unknown,
             Some(provided) => match provided.get(name) {
                 None => GlobAnswer::Irrelevant,
@@ -1868,7 +1881,12 @@ impl Resolver {
     /// glob imports in scope. `None` for a file this resolver
     /// holds no Rust scope for.
     fn rust_lookup(&self, file: &str, name: &str, pos: usize) -> Option<Lookup> {
-        let scope = self.rust_site_scope.get(file)?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )?;
         let level = scope.scope_at(pos);
         self.rust_lookup_at_scope(file, name, level)
     }
@@ -1892,7 +1910,12 @@ impl Resolver {
             return None;
         }
         let (at, local) = lookup.import_at?;
-        self.rust_import_targets.get(&(file.to_string(), at, local))
+        deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustImportTargets,
+            |t| &t.rust_import_targets,
+            &(file.to_string(), at, local),
+        )
     }
 
     /// The `(file, declared name)` an import binds `name` to where it is read at
@@ -1917,12 +1940,15 @@ impl Resolver {
                 .map(|(f, s)| (f.as_str(), s.as_str())),
             // A block glob the index proved to provide the name binds it to its
             // own declaration; any other glob is told by the file-wide table.
-            RustOrigin::Glob if lookup.glob_at.is_some() => self
-                .rust_glob_names
-                .get(&(file.to_string(), lookup.glob_at?))?
-                .get(name)?
-                .as_ref()
-                .map(|(f, s)| (f.as_str(), s.as_str())),
+            RustOrigin::Glob if lookup.glob_at.is_some() => deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustGlobNames,
+                |t| &t.rust_glob_names,
+                &(file.to_string(), lookup.glob_at?),
+            )?
+            .get(name)?
+            .as_ref()
+            .map(|(f, s)| (f.as_str(), s.as_str())),
             RustOrigin::Glob | RustOrigin::Mod => self.import_bindings_get(file, name),
             RustOrigin::Absent | RustOrigin::Own | RustOrigin::Unknown => None,
         }
@@ -1938,23 +1964,28 @@ impl Resolver {
         if target_file == file {
             return false;
         }
-        let Some(spec) = self
-            .rust_site_scope
-            .get(file)
-            .and_then(|scope| scope.sole_block_glob_specifier_if_unmacroed(site.pos))
-        else {
+        let Some(spec) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .and_then(|scope| scope.sole_block_glob_specifier_if_unmacroed(site.pos)) else {
             return false;
         };
         self.resolve_import_path(file, "rust", spec)
             .map(ResolvedImportTarget::into_path)
             .as_deref()
             == Some(target_file)
-            && self
-                .rust_site_scope
-                .get(target_file)
-                .filter(|s| s.is_known())
-                .and_then(|s| s.root_decl(name))
-                .is_some_and(|decl| self.rust_decl_is_visible_to(file, target_file, &decl.vis))
+            && deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |t| &t.rust_site_scope,
+                target_file,
+            )
+            .filter(|s| s.is_known())
+            .and_then(|s| s.root_decl(name))
+            .is_some_and(|decl| self.rust_decl_is_visible_to(file, target_file, &decl.vis))
     }
 
     /// Whether any in-repo glob import visible at `site` in `file` resolves to
@@ -1962,7 +1993,13 @@ impl Resolver {
     /// `target_file == file`, or transitively through `rust_module_globs` /
     /// same-crate `rust_scope_globs`).
     fn rust_glob_in_scope_reaches(&self, file: &str, target_file: &str, site: Site) -> bool {
-        let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.is_known()) else {
+        let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .filter(|s| s.is_known()) else {
             return false;
         };
         let at = scope.scope_at(site.pos);
@@ -1989,7 +2026,7 @@ impl Resolver {
                 let parts: Vec<&str> = spec.split("::").filter(|s| !s.is_empty()).collect();
                 if !parts.is_empty() {
                     for (resolved, inline) in
-                        self.rust_module_graph.resolve_rel_path(file, 0, &parts)
+                        self.rust_module_graph().resolve_rel_path(file, 0, &parts)
                     {
                         if inline.is_empty() {
                             if resolved == target_file {
@@ -2009,7 +2046,15 @@ impl Resolver {
             if hops > 32 {
                 break;
             }
-            for next in self.rust_module_globs.get(&current).into_iter().flatten() {
+            for next in deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustModuleGlobs,
+                |t| &t.rust_module_globs,
+                &current,
+            )
+            .into_iter()
+            .flatten()
+            {
                 if next == target_file {
                     return true;
                 }
@@ -2018,10 +2063,18 @@ impl Resolver {
                 }
             }
             if self
-                .rust_module_graph
+                .rust_module_graph()
                 .shares_crate_or_unowned(file, &current)
             {
-                for next in self.rust_scope_globs.get(&current).into_iter().flatten() {
+                for next in deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustScopeGlobs,
+                    |t| &t.rust_scope_globs,
+                    &current,
+                )
+                .into_iter()
+                .flatten()
+                {
                     if next == target_file {
                         return true;
                     }
@@ -2081,8 +2134,8 @@ impl Resolver {
         }
         match self.rust_origin_at(file, name, site) {
             Some(RustOrigin::Absent) => {
-                !(self.rust_module_graph.is_unowned(file)
-                    || self.rust_module_graph.is_unowned(target_file))
+                !(self.rust_module_graph().is_unowned(file)
+                    || self.rust_module_graph().is_unowned(target_file))
             }
             Some(RustOrigin::Glob) => !self.rust_glob_in_scope_reaches(file, target_file, site),
             Some(RustOrigin::Unknown) => {
@@ -2161,7 +2214,12 @@ impl Resolver {
         name: &str,
         site: Site,
     ) -> Option<String> {
-        let scope = self.rust_site_scope.get(file)?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )?;
         let declared = scope.namesakes.get(name)?;
         let lookup = self.rust_lookup(file, name, site.pos)?;
         if lookup.origin != RustOrigin::Own {
@@ -2191,7 +2249,12 @@ impl Resolver {
         if family != LangFamily::Rust {
             return RustVisResult::Visible;
         }
-        let Some(target_scope) = self.rust_site_scope.get(target_file) else {
+        let Some(target_scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            target_file,
+        ) else {
             return RustVisResult::Visible;
         };
         let Some(decls) = target_scope.item_decls(target_symbol) else {
@@ -2200,15 +2263,18 @@ impl Resolver {
         if decls.is_empty() {
             return RustVisResult::Visible;
         }
-        let caller_inline = self
-            .rust_site_scope
-            .get(caller_file)
-            .map(|s| s.inline_chain_at(caller_site.pos))
-            .unwrap_or_default();
+        let caller_inline = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            caller_file,
+        )
+        .map(|s| s.inline_chain_at(caller_site.pos))
+        .unwrap_or_default();
         let mut last_hidden: Option<RustVisResult> = None;
         for decl in decls {
             let target_inline = target_scope.module_chain_of(decl.scope);
-            match self.rust_module_graph.check_vis(
+            match self.rust_module_graph().check_vis(
                 caller_file,
                 &caller_inline,
                 target_file,
@@ -2234,7 +2300,12 @@ impl Resolver {
         target_file: &str,
         target_symbol: &str,
     ) -> RustVisResult {
-        if let Some(target_scope) = self.rust_site_scope.get(target_file) {
+        if let Some(target_scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            target_file,
+        ) {
             if let Some(decls) = target_scope.item_decls(target_symbol) {
                 if !decls.is_empty() && decls.iter().all(|d| d.vis == RustVis::Private) {
                     return RustVisResult::Visible;
@@ -2307,7 +2378,7 @@ impl Resolver {
         declarer: &str,
         vis: &RustVis,
     ) -> bool {
-        self.rust_module_graph
+        self.rust_module_graph()
             .check_vis(importer, &[], declarer, &[], vis, declarer)
             == RustVisResult::Visible
     }
@@ -2355,7 +2426,13 @@ impl Resolver {
         if self.rust_interim_files.contains_key(file) {
             return false;
         }
-        let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.known) else {
+        let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .filter(|s| s.known) else {
             return false;
         };
         if scope.scopes.len() <= 1 {
@@ -2377,7 +2454,12 @@ impl Resolver {
         scope_id: usize,
         name: &str,
     ) -> Option<(String, SymbolKind)> {
-        let scope = self.rust_site_scope.get(file)?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )?;
         for (path, kind, family, identity) in self.symbol_index_get(name)? {
             if self.resolve_path(*path) != file || *family != LangFamily::Rust {
                 continue;
@@ -2399,7 +2481,12 @@ impl Resolver {
         name: &str,
         decl_scope: usize,
     ) -> Option<SymbolKind> {
-        let scope = self.rust_site_scope.get(file)?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )?;
         if decl_scope == 0 || scope.scopes[decl_scope].module {
             return self.symbol_kind_in(file, name);
         }
@@ -2463,10 +2550,13 @@ impl Resolver {
             if let Some(Ok((target_mod_file, inline_chain))) =
                 self.rust_exact_module_target_from(file, Site::of(site_pos), mod_path)
             {
-                if let Some(target_scope_id) = self
-                    .rust_site_scope
-                    .get(&target_mod_file)
-                    .and_then(|s| s.module_scope_for_chain(&inline_chain))
+                if let Some(target_scope_id) = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |r| &r.rust_site_scope,
+                    &target_mod_file,
+                )
+                .and_then(|s| s.module_scope_for_chain(&inline_chain))
                 {
                     return self.rust_type_origin(&target_mod_file, target_scope_id, tail);
                 }
@@ -2484,11 +2574,14 @@ impl Resolver {
         scope_id: usize,
         type_path: &str,
     ) -> Option<(String, String)> {
-        let site_pos = self
-            .rust_site_scope
-            .get(file)
-            .and_then(|scope| scope.scopes.get(scope_id))
-            .map_or(0, |scope| scope.start);
+        let site_pos = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |r| &r.rust_site_scope,
+            file,
+        )
+        .and_then(|scope| scope.scopes.get(scope_id))
+        .map_or(0, |scope| scope.start);
         self.rust_resolve_type_path_origin(file, site_pos, scope_id, type_path)
             .one()
     }
@@ -2504,7 +2597,12 @@ impl Resolver {
         path: &str,
     ) -> Option<String> {
         let mut path = path.to_string();
-        let Some(scope) = self.rust_site_scope.get(file) else {
+        let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        ) else {
             return Some(path);
         };
         // A `use rand::rand;` names itself again; each name is read once.
@@ -2542,7 +2640,13 @@ impl Resolver {
         scope_id: usize,
         name: &str,
     ) -> Option<&str> {
-        let imported_as_item = self.rust_site_scope.get(file).is_some_and(|scope| {
+        let imported_as_item = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .is_some_and(|scope| {
             scope
                 .named
                 .get(name)
@@ -2571,7 +2675,13 @@ impl Resolver {
         if self.rust_interim_files.contains_key(file) {
             return None;
         }
-        let site_scope = self.rust_site_scope.get(file).filter(|s| s.is_known())?;
+        let site_scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .filter(|s| s.is_known())?;
         let module_path = scope
             .and_then(|s| s.rsplit_once("::").map(|(m, _)| m))
             .unwrap_or("");
@@ -2596,7 +2706,13 @@ impl Resolver {
         if caller == module_file {
             return self.rust_item_origin(module_file, 0, name, &|_| true).one();
         }
-        let scope = self.rust_site_scope.get(module_file).filter(|s| s.known)?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            module_file,
+        )
+        .filter(|s| s.known)?;
         if !scope.exports.contains(name) {
             return None;
         }
@@ -2645,7 +2761,13 @@ impl Resolver {
         {
             return;
         }
-        let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.known) else {
+        let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .filter(|s| s.known) else {
             return;
         };
         if level >= scope.scopes.len() {
@@ -2697,7 +2819,12 @@ impl Resolver {
                     continue;
                 }
                 if !is_module {
-                    match self.rust_glob_names.get(&(file.to_string(), glob.at)) {
+                    match deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustGlobNames,
+                        |t| &t.rust_glob_names,
+                        &(file.to_string(), glob.at),
+                    ) {
                         None => {
                             walk.shadows = true;
                             return;
@@ -2783,7 +2910,12 @@ impl Resolver {
                         self.rust_exact_module_target_from(file, Site::of(*at), specifier)
                     {
                         if !inline_chain.is_empty() {
-                            if let Some(mod_scope) = self.rust_site_scope.get(&mod_file) {
+                            if let Some(mod_scope) = deps::opt_map_get(
+                                self.rust.as_deref(),
+                                deps::TableId::RustSiteScope,
+                                |t| &t.rust_site_scope,
+                                &mod_file,
+                            ) {
                                 if let Some(target_scope) =
                                     mod_scope.module_scope_for_chain(&inline_chain)
                                 {
@@ -2806,7 +2938,12 @@ impl Resolver {
                 if let Some(Ok((mod_file, inline_chain))) =
                     self.rust_exact_module_target_from(file, Site::of(*at), specifier)
                 {
-                    if let Some(mod_scope) = self.rust_site_scope.get(&mod_file) {
+                    if let Some(mod_scope) = deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustSiteScope,
+                        |t| &t.rust_site_scope,
+                        &mod_file,
+                    ) {
                         if let Some(target_scope) = mod_scope.module_scope_for_chain(&inline_chain)
                         {
                             self.rust_origin_walk(
@@ -2846,7 +2983,12 @@ impl Resolver {
                 self.rust_exact_module_target_from(file, Site::of(glob.at), &glob.specifier)
             {
                 if mod_file == file && !inline_chain.is_empty() {
-                    if let Some(mod_scope) = self.rust_site_scope.get(file) {
+                    if let Some(mod_scope) = deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustSiteScope,
+                        |t| &t.rust_site_scope,
+                        file,
+                    ) {
                         if let Some(target_scope) = mod_scope.module_scope_for_chain(&inline_chain)
                         {
                             self.rust_origin_walk(
@@ -2867,10 +3009,13 @@ impl Resolver {
             walk.abstain.get_or_insert(reason);
             return;
         }
-        if let Some(target_scope) = self
-            .rust_site_scope
-            .get(target_file.as_str())
-            .filter(|s| s.known)
+        if let Some(target_scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            target_file.as_str(),
+        )
+        .filter(|s| s.known)
         {
             if let Some(outcome) = self.rust_explicit_in(&target_file, target_scope, 0, name, 0) {
                 match outcome {
@@ -2934,27 +3079,36 @@ impl Resolver {
         let name = trait_path.rsplit("::").next().unwrap_or(trait_path);
         let qualified = trait_path.contains("::");
         let is_trait = |kind: SymbolKind| kind == SymbolKind::Trait;
-        let impl_scope_id = self
-            .rust_site_scope
-            .get(impl_file)
-            .and_then(|s| s.module_scope_for_path_str(impl_module))
-            .unwrap_or(0);
+        let impl_scope_id = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            impl_file,
+        )
+        .and_then(|s| s.module_scope_for_path_str(impl_module))
+        .unwrap_or(0);
         let origin = if let Some((mod_path, tail)) = trait_path.rsplit_once("::") {
             if mod_path == "self" {
                 self.rust_item_origin(impl_file, impl_scope_id, tail, &is_trait)
             } else {
-                let site_pos = self
-                    .rust_site_scope
-                    .get(impl_file)
-                    .and_then(|s| s.scopes.get(impl_scope_id))
-                    .map_or(0, |s| s.start);
+                let site_pos = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |t| &t.rust_site_scope,
+                    impl_file,
+                )
+                .and_then(|s| s.scopes.get(impl_scope_id))
+                .map_or(0, |s| s.start);
                 if let Some(Ok((target_mod_file, inline_chain))) =
                     self.rust_exact_module_target_from(impl_file, Site::of(site_pos), mod_path)
                 {
-                    if let Some(target_scope_id) = self
-                        .rust_site_scope
-                        .get(&target_mod_file)
-                        .and_then(|s| s.module_scope_for_chain(&inline_chain))
+                    if let Some(target_scope_id) = deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustSiteScope,
+                        |t| &t.rust_site_scope,
+                        &target_mod_file,
+                    )
+                    .and_then(|s| s.module_scope_for_chain(&inline_chain))
                     {
                         self.rust_item_origin(&target_mod_file, target_scope_id, tail, &is_trait)
                     } else {
@@ -3024,7 +3178,7 @@ impl Resolver {
                 })
             }
             (None, None) => self
-                .rust_module_graph
+                .rust_module_graph()
                 .shares_crate_or_unowned(caller_file, target_file),
             _ => false,
         }
@@ -3044,11 +3198,13 @@ impl Resolver {
         if self.rust_interim_files.contains_key(caller_file) {
             return false;
         }
-        let Some(site_scope) = self
-            .rust_site_scope
-            .get(caller_file)
-            .filter(|s| s.is_known())
-        else {
+        let Some(site_scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            caller_file,
+        )
+        .filter(|s| s.is_known()) else {
             return false;
         };
         let site_scope_id = if let Some(pos) = site_pos {
@@ -3068,11 +3224,16 @@ impl Resolver {
             return false;
         };
         let owner_tail = owner.rsplit(['.', ':']).next().unwrap_or(owner);
-        let Some(records) = self.rust_method_impls.get(&(
-            target_file.to_string(),
-            owner_tail.to_string(),
-            method.to_string(),
-        )) else {
+        let Some(records) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustMethodImpls,
+            |t| &t.rust_method_impls,
+            &(
+                target_file.to_string(),
+                owner_tail.to_string(),
+                method.to_string(),
+            ),
+        ) else {
             return false;
         };
         records
@@ -3092,10 +3253,7 @@ impl Resolver {
     }
 
     pub(super) fn rust_external_import_module(&self, file: &str, name: &str) -> Option<&str> {
-        self.external_imports
-            .get(file)?
-            .get(name)
-            .map(String::as_str)
+        self.external_imports_get(file, name)
     }
 
     fn rust_binds_externally(
@@ -3108,7 +3266,13 @@ impl Resolver {
         if depth > Self::RUST_ORIGIN_MAX_DEPTH || self.rust_interim_files.contains_key(file) {
             return false;
         }
-        let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.known) else {
+        let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .filter(|s| s.known) else {
             return false;
         };
         if level >= scope.scopes.len() {
@@ -3147,7 +3311,12 @@ impl Resolver {
                     continue;
                 }
                 if !is_module {
-                    match self.rust_glob_names.get(&(file.to_string(), g.at)) {
+                    match deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustGlobNames,
+                        |t| &t.rust_glob_names,
+                        &(file.to_string(), g.at),
+                    ) {
                         None => return true,
                         Some(provided) => match provided.get(name) {
                             Some(Some((tf, tn))) => {
@@ -3200,7 +3369,12 @@ impl Resolver {
         if record.owner.contains('.') {
             return impl_file == home.0 && record.owner == home.1;
         }
-        let Some(impl_scope) = self.rust_site_scope.get(impl_file) else {
+        let Some(impl_scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            impl_file,
+        ) else {
             return false;
         };
         let Some(impl_scope_id) = impl_scope.module_scope_for_path_str(&record.module) else {
@@ -3215,10 +3389,13 @@ impl Resolver {
             if let Some(Ok((target_mod_file, inline_chain))) =
                 self.rust_exact_module_target_from(impl_file, Site::of(site_pos), mod_path)
             {
-                if let Some(target_scope_id) = self
-                    .rust_site_scope
-                    .get(&target_mod_file)
-                    .and_then(|s| s.module_scope_for_chain(&inline_chain))
+                if let Some(target_scope_id) = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |t| &t.rust_site_scope,
+                    &target_mod_file,
+                )
+                .and_then(|s| s.module_scope_for_chain(&inline_chain))
                 {
                     return self.rust_type_origin(&target_mod_file, target_scope_id, tail)
                         == RustOriginOutcome::One(home.clone());
@@ -3260,11 +3437,12 @@ impl Resolver {
         let mut candidates: Vec<(&str, &str, Option<&RustImplRecord>)> = Vec::new();
         for (impl_file, symbol) in uniq_hits {
             let tail = ty.rsplit("::").next().unwrap_or(ty);
-            match self.rust_method_impls.get(&(
-                impl_file.to_string(),
-                tail.to_string(),
-                callee.to_string(),
-            )) {
+            match deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustMethodImpls,
+                |t| &t.rust_method_impls,
+                &(impl_file.to_string(), tail.to_string(), callee.to_string()),
+            ) {
                 Some(records) => {
                     let matching: Vec<&RustImplRecord> = records
                         .iter()
@@ -3282,18 +3460,25 @@ impl Resolver {
                     }
                 }
                 None => {
-                    if self.rust_impl_row_files.contains(impl_file) {
+                    if deps::opt_set_contains(
+                        self.rust.as_deref(),
+                        deps::TableId::RustImplRowFiles,
+                        |t| &t.rust_impl_row_files,
+                        impl_file,
+                    ) {
                         return RustPick::Abstain("rust_impl_owner_not_ranked".to_string());
                     }
-                    if self
-                        .rust_site_scope
-                        .get(impl_file)
-                        .and_then(|s| s.module_scope_for_path_str(""))
-                        .is_some_and(|scope_id| {
-                            self.rust_type_origin(impl_file, scope_id, ty)
-                                == RustOriginOutcome::One(home.clone())
-                        })
-                    {
+                    if deps::opt_map_get(
+                        self.rust.as_deref(),
+                        deps::TableId::RustSiteScope,
+                        |t| &t.rust_site_scope,
+                        impl_file,
+                    )
+                    .and_then(|s| s.module_scope_for_path_str(""))
+                    .is_some_and(|scope_id| {
+                        self.rust_type_origin(impl_file, scope_id, ty)
+                            == RustOriginOutcome::One(home.clone())
+                    }) {
                         candidates.push((impl_file, symbol, None));
                     }
                 }
@@ -3323,9 +3508,12 @@ impl Resolver {
                     if targets.iter().all(|(f, s)| {
                         *f == *first_file
                             && (!require_cfg
-                                || self
-                                    .rust_cfg_bodies
-                                    .contains(&((*f).to_string(), (*s).to_string())))
+                                || deps::opt_set_contains(
+                                    self.rust.as_deref(),
+                                    deps::TableId::RustCfgBodies,
+                                    |r| &r.rust_cfg_bodies,
+                                    &((*f).to_string(), (*s).to_string()),
+                                ))
                     }) =>
                 {
                     let owned: Vec<(String, String)> = targets
@@ -3439,7 +3627,12 @@ impl Resolver {
         }
         let file = ext.file_path.as_str();
         let caller = call.caller_symbol.as_deref();
-        let scope = self.rust_site_scope.get(file)?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )?;
         let site_scope_id = scope.scope_at(call.span.start_byte);
 
         // Perf opt #2: before touching `rust_generic_receiver_type`,
@@ -3457,7 +3650,12 @@ impl Resolver {
             let direct_hit =
                 self.type_methods_contains(LangFamily::Rust, receiver, &call.callee_name);
             if !direct_hit
-                && !self.rust_aliased_names.contains(receiver)
+                && !deps::opt_set_contains(
+                    self.rust.as_deref(),
+                    deps::TableId::RustAliasedNames,
+                    |t| &t.rust_aliased_names,
+                    receiver,
+                )
                 && !scope.has_decl_named(receiver)
             {
                 return None;
@@ -3648,7 +3846,12 @@ impl Resolver {
         {
             return None;
         }
-        let scope = self.rust_site_scope.get(file)?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )?;
         let site_scope_id = scope.scope_at(site_pos);
         let module_scope_id = scope.module_of(site_scope_id);
         let home = self
@@ -3686,7 +3889,13 @@ impl Resolver {
         if self.rust_interim_files.contains_key(file) {
             return None;
         }
-        let scope = self.rust_site_scope.get(file).filter(|s| s.is_known())?;
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .filter(|s| s.is_known())?;
         let site_scope_id = scope.scope_at(site.pos);
         if scope.is_in_gated_twin_module(site_scope_id) {
             return None;
@@ -3728,7 +3937,13 @@ impl Resolver {
         if self.rust_interim_files.contains_key(file) {
             return false;
         }
-        let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.is_known()) else {
+        let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .filter(|s| s.is_known()) else {
             return false;
         };
         if self.symbol_kind_in(file, enclosing) == Some(SymbolKind::Trait) {
@@ -4794,10 +5009,14 @@ impl Resolver {
     /// The key of the crate `file` belongs to: the directory of its nearest
     /// manifest, or [`NO_MANIFEST`].
     pub(super) fn rust_crate_key(&self, file: &str) -> String {
-        self.rust_crate_of_file
-            .get(file)
-            .cloned()
-            .unwrap_or_else(|| rust_crate_key_in(&self.rust_manifest_crates, file))
+        deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustCrateOfFile,
+            |t| &t.rust_crate_of_file,
+            file,
+        )
+        .cloned()
+        .unwrap_or_else(|| rust_crate_key_in(&self.rust_manifest_crates, file))
     }
 
     /// The crate whose manifest names `package` as its package or library name.
@@ -4840,18 +5059,26 @@ impl Resolver {
             memo: RefCell::new(BTreeMap::new()),
             extern_memo: RefCell::new(BTreeMap::new()),
         };
-        let files: Vec<String> = self.rust_site_scope.keys().cloned().collect();
+        let files: Vec<String> = self
+            .rust
+            .as_deref()
+            .map(|r| r.rust_site_scope.keys().cloned().collect())
+            .unwrap_or_default();
         for file in files {
             let Some(ext) = by_file.get(file.as_str()) else {
                 continue;
             };
-            let Some(mut scope) = self.rust_site_scope.remove(&file) else {
+            let Some(mut scope) = self
+                .rust
+                .as_deref_mut()
+                .and_then(|r| r.rust_site_scope.remove(&file))
+            else {
                 continue;
             };
             scope.apply_macros(ext, &|scope, at, call| {
                 self.rust_macro_call_is_silent(&pass, &file, scope, at, call)
             });
-            self.rust_site_scope.insert(file, scope);
+            self.rust_mut().rust_site_scope.insert(file, scope);
         }
     }
 
@@ -4861,14 +5088,20 @@ impl Resolver {
         if ext.language != "rust" {
             return;
         }
-        let Some(mut scope) = self.rust_site_scope.remove(&ext.file_path) else {
+        let Some(mut scope) = self
+            .rust
+            .as_deref_mut()
+            .and_then(|r| r.rust_site_scope.remove(&ext.file_path))
+        else {
             return;
         };
         let own_globs: Vec<String> = scope.globs.iter().map(|g| g.specifier.clone()).collect();
         let globs: BTreeMap<&str, Vec<&str>> = self
-            .rust_site_scope
-            .as_untracked()
-            .iter()
+            .rust
+            .as_deref()
+            .map(|r| r.rust_site_scope.as_untracked())
+            .into_iter()
+            .flatten()
             .map(|(file, fscope)| {
                 (
                     file.as_str(),
@@ -4888,7 +5121,9 @@ impl Resolver {
         scope.apply_macros(ext, &|scope, at, call| {
             self.rust_macro_call_is_silent(&pass, &ext.file_path, scope, at, call)
         });
-        self.rust_site_scope.insert(ext.file_path.clone(), scope);
+        self.rust_mut()
+            .rust_site_scope
+            .insert(ext.file_path.clone(), scope);
     }
 
     /// How deep a macro of the crate may invoke another before the walk gives
@@ -4969,11 +5204,13 @@ impl Resolver {
             return false;
         }
         let crate_key = self.rust_crate_key(file);
-        let Some(env) = self
-            .rust_crate_macros
-            .get(&crate_key)
-            .filter(|env| env.complete && !env.macro_use)
-        else {
+        let Some(env) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustCrateMacros,
+            |r| &r.rust_crate_macros,
+            &crate_key,
+        )
+        .filter(|env| env.complete && !env.macro_use) else {
             return false;
         };
         let Some(invokes) = env.inert.get(name) else {
@@ -5013,11 +5250,13 @@ impl Resolver {
         name: &str,
     ) -> bool {
         let crate_key = self.rust_crate_key(file);
-        let Some(env) = self
-            .rust_crate_macros
-            .get(&crate_key)
-            .filter(|env| env.complete && !env.macro_use)
-        else {
+        let Some(env) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustCrateMacros,
+            |r| &r.rust_crate_macros,
+            &crate_key,
+        )
+        .filter(|env| env.complete && !env.macro_use) else {
             return false;
         };
         if env.no_std
@@ -5058,11 +5297,13 @@ impl Resolver {
         path: &str,
     ) -> bool {
         let crate_key = self.rust_crate_key(file);
-        let Some(env) = self
-            .rust_crate_macros
-            .get(&crate_key)
-            .filter(|env| env.complete && !env.macro_use)
-        else {
+        let Some(env) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustCrateMacros,
+            |r| &r.rust_crate_macros,
+            &crate_key,
+        )
+        .filter(|env| env.complete && !env.macro_use) else {
             return false;
         };
         let mut segments: Vec<&str> = path.split("::").map(str::trim).collect();
@@ -5199,7 +5440,12 @@ impl Resolver {
             return false;
         }
         let key = self.rust_crate_key(file);
-        let Some(env) = self.rust_crate_macros.get(&key) else {
+        let Some(env) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustCrateMacros,
+            |t| &t.rust_crate_macros,
+            &key,
+        ) else {
             return true;
         };
         let root = specifier
@@ -5247,7 +5493,12 @@ impl Resolver {
         name: &str,
         seen: &mut BTreeSet<(String, String)>,
     ) -> bool {
-        let Some(env) = self.rust_crate_macros.get(key) else {
+        let Some(env) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustCrateMacros,
+            |t| &t.rust_crate_macros,
+            key,
+        ) else {
             return true;
         };
         if !env.complete
@@ -5407,7 +5658,12 @@ impl Resolver {
             return None;
         }
         let symbol = self.qualified_for(file, name);
-        let scope = self.rust_site_scope.get(file);
+        let scope = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        );
         if let Some(vis) = scope.and_then(|s| s.root_decl_vis(file, name)) {
             return Some(vis.clone());
         }
@@ -5424,7 +5680,14 @@ impl Resolver {
         if name == base || self.symbol_kind_in(file, name) == Some(SymbolKind::File) {
             return false;
         }
-        if let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.is_known()) {
+        if let Some(scope) = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            file,
+        )
+        .filter(|s| s.is_known())
+        {
             return scope.root_decl(name).is_some();
         }
         self.symbol_kind_in(file, name).is_some() && self.declared_at_file_level(file, name)
@@ -5436,14 +5699,21 @@ impl Resolver {
     pub(super) fn demote_restricted_rust_chains(&mut self) {
         let mut kept = BTreeMap::new();
         let mut demoted = BTreeMap::new();
-        for (key, terminal) in std::mem::take(self.reexport_chains.as_mut_untracked()) {
+        for (key, terminal_id) in std::mem::take(self.reexport_chains.as_mut_untracked()) {
+            let terminal = self.resolve_str(terminal_id).to_string();
             let Some((file, name)) = terminal.rsplit_once("::") else {
-                kept.insert(key, terminal);
+                kept.insert(key, terminal_id);
                 continue;
             };
-            let is_rust = file.ends_with(".rs") || self.rust_site_scope.contains_key(file);
+            let is_rust = file.ends_with(".rs")
+                || deps::opt_map_contains_key(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |t| &t.rust_site_scope,
+                    file,
+                );
             if !is_rust {
-                kept.insert(key, terminal);
+                kept.insert(key, terminal_id);
                 continue;
             }
             let Some(vis) = self.rust_root_item_vis(file, name) else {
@@ -5452,11 +5722,13 @@ impl Resolver {
             };
             match vis {
                 RustVis::Public => {
-                    kept.insert(key, terminal);
+                    kept.insert(key, terminal_id);
                 }
                 RustVis::Crate | RustVis::Super | RustVis::In(_) | RustVis::Unknown => {
+                    let key_str =
+                        format!("{}::{}", self.resolve_path(key.0), self.resolve_str(key.1));
                     demoted.insert(
-                        key,
+                        key_str,
                         RustRestrictedHop {
                             terminal_file: file.to_string(),
                             terminal_name: name.to_string(),
@@ -5473,7 +5745,9 @@ impl Resolver {
             }
         }
         self.reexport_chains.replace(kept);
-        self.rust_demoted_chains.replace(demoted);
+        if !demoted.is_empty() || self.rust.is_some() {
+            self.rust_mut().rust_demoted_chains.replace(demoted);
+        }
     }
 
     pub(super) fn merge_glob_cutoffs(
@@ -5515,8 +5789,16 @@ impl Resolver {
                     vis: glob.vis.clone(),
                 });
         }
-        let seed = self.rust_demoted_chains.as_untracked();
-        let mut collisions = self.rust_glob_collisions.as_untracked().clone();
+        let empty_seed = BTreeMap::new();
+        let seed = self
+            .rust
+            .as_deref()
+            .map_or(&empty_seed, |r| r.rust_demoted_chains.as_untracked());
+        let mut collisions = self
+            .rust
+            .as_deref()
+            .map(|r| r.rust_glob_collisions.as_untracked().clone())
+            .unwrap_or_default();
         let mut hops: BTreeMap<String, RustRestrictedHop> = seed.clone();
         if named.is_empty() && globs.is_empty() {
             return RustRestrictedMaps {
@@ -5584,7 +5866,12 @@ impl Resolver {
             .iter()
             .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
         {
-            let scope = self.rust_site_scope.get(&ext.file_path);
+            let scope = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustSiteScope,
+                |t| &t.rust_site_scope,
+                &ext.file_path,
+            );
             for imp in &ext.imports {
                 if scope.is_some_and(|s| s.is_known() && !s.is_root_scope_at(imp.span.start_byte)) {
                     continue;
@@ -5603,7 +5890,7 @@ impl Resolver {
                     continue;
                 };
                 if !self
-                    .rust_module_graph
+                    .rust_module_graph()
                     .vis_anchors_valid(&ext.file_path, &vis)
                 {
                     continue;
@@ -5718,7 +6005,12 @@ impl Resolver {
                     continue;
                 }
                 let key = format!("{}::{name}", glob.file);
-                if Self::glob_name_collides(&self.rust_restricted_claims, &key) {
+                if deps::opt_set_contains(
+                    self.rust.as_deref(),
+                    deps::TableId::RustRestrictedClaims,
+                    |t| &t.rust_restricted_claims,
+                    &key,
+                ) {
                     collisions.insert(key);
                     continue;
                 }
@@ -5778,7 +6070,7 @@ impl Resolver {
         decl_label: &str,
     ) -> RustVisResult {
         for c in constraints {
-            if let RustVisResult::Hidden { reason } = self.rust_module_graph.check_vis(
+            if let RustVisResult::Hidden { reason } = self.rust_module_graph().check_vis(
                 caller,
                 caller_chain,
                 &c.anchor_file,
@@ -5804,7 +6096,7 @@ impl Resolver {
                 return None;
             }
             if !matches!(
-                self.rust_module_graph
+                self.rust_module_graph()
                     .check_vis(viewer, &[], file, &[], &vis, name),
                 RustVisResult::Visible
             ) {
@@ -5820,7 +6112,7 @@ impl Resolver {
             };
             return Some((file.to_string(), name.to_string(), constraints));
         }
-        if let Some(terminal) = self.reexport_chains.get(&format!("{file}::{name}")) {
+        if let Some(terminal) = self.reexport_chains_get(file, name) {
             return terminal
                 .rsplit_once("::")
                 .filter(|(terminal_file, terminal_name)| {
@@ -5861,8 +6153,14 @@ impl Resolver {
                 if let Some(vis) = self.rust_root_item_vis(target, name) {
                     if !matches!(vis, RustVis::Private | RustVis::SelfOnly)
                         && matches!(
-                            self.rust_module_graph
-                                .check_vis(viewer, &[], target, &[], &vis, name),
+                            self.rust_module_graph().check_vis(
+                                viewer,
+                                &[],
+                                target,
+                                &[],
+                                &vis,
+                                name
+                            ),
                             RustVisResult::Visible
                         )
                     {
@@ -5872,18 +6170,24 @@ impl Resolver {
             }
         }
         let prefix = format!("{target}::");
-        for (name, terminal) in Self::prefixed(self.reexport_chains.as_untracked(), &prefix) {
-            if name.is_empty() || name.contains("::") || name == "*" {
-                continue;
-            }
-            let importable =
-                terminal
-                    .rsplit_once("::")
-                    .is_some_and(|(terminal_file, terminal_name)| {
-                        self.rust_declared_file_level(terminal_file, terminal_name)
-                    });
-            if importable {
-                names.insert(name.to_string());
+        if let Some(target_pid) = self.interner.lookup_path(target) {
+            for (&(_, name_id), &terminal_id) in self.reexport_chains.as_untracked().range(
+                (target_pid, super::SymbolStrId::MIN)..=(target_pid, super::SymbolStrId::MAX),
+            ) {
+                let name = self.resolve_str(name_id);
+                if name.is_empty() || name.contains("::") || name == "*" {
+                    continue;
+                }
+                let terminal = self.resolve_str(terminal_id);
+                let importable =
+                    terminal
+                        .rsplit_once("::")
+                        .is_some_and(|(terminal_file, terminal_name)| {
+                            self.rust_declared_file_level(terminal_file, terminal_name)
+                        });
+                if importable {
+                    names.insert(name.to_string());
+                }
             }
         }
         for (name, hop) in Self::prefixed(hops, &prefix) {
@@ -5913,10 +6217,14 @@ impl Resolver {
     }
 
     pub(super) fn rust_caller_inline_chain(&self, caller: &str, site: Site) -> Vec<String> {
-        self.rust_site_scope
-            .get(caller)
-            .map(|scope| scope.inline_chain_at(site.pos))
-            .unwrap_or_default()
+        deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustSiteScope,
+            |t| &t.rust_site_scope,
+            caller,
+        )
+        .map(|scope| scope.inline_chain_at(site.pos))
+        .unwrap_or_default()
     }
 
     /// `(terminal_file, terminal_name)` of a restricted hop `caller` at `site`
@@ -5928,9 +6236,12 @@ impl Resolver {
         reexport_file: &str,
         name: &str,
     ) -> Option<(String, String)> {
-        let hop = self
-            .rust_restricted_reexports
-            .get(&format!("{reexport_file}::{name}"))?;
+        let hop = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustRestrictedReexports,
+            |t| &t.rust_restricted_reexports,
+            &format!("{reexport_file}::{name}"),
+        )?;
         let caller_chain = self.rust_caller_inline_chain(caller, site);
         matches!(
             self.rust_constraints_visible(
@@ -5953,9 +6264,12 @@ impl Resolver {
         reexport_file: &str,
         name: &str,
     ) -> Option<String> {
-        let hop = self
-            .rust_restricted_reexports
-            .get(&format!("{reexport_file}::{name}"))?;
+        let hop = deps::opt_map_get(
+            self.rust.as_deref(),
+            deps::TableId::RustRestrictedReexports,
+            |t| &t.rust_restricted_reexports,
+            &format!("{reexport_file}::{name}"),
+        )?;
         let caller_chain = self.rust_caller_inline_chain(caller, site);
         match self.rust_constraints_visible(
             caller,
@@ -5978,7 +6292,7 @@ impl Resolver {
     ) -> bool {
         let caller_chain = self.rust_caller_inline_chain(caller, site);
         matches!(
-            self.rust_module_graph.check_vis(
+            self.rust_module_graph().check_vis(
                 caller,
                 &caller_chain,
                 &entry.anchor_file,

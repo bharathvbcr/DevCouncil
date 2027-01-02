@@ -55,10 +55,20 @@ impl Resolver {
     /// anywhere — in which case that declaration, and not an import's, is what
     /// the name means in `file`.
     pub(super) fn own_module_declares(&self, file: &str, name: &str) -> bool {
-        self.swift_module_by_file.get(file).is_some_and(|modules| {
+        deps::opt_map_get(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleByFile,
+            |s| &s.swift_module_by_file,
+            file,
+        )
+        .is_some_and(|modules| {
             modules.iter().any(|module| {
-                self.swift_module_symbols
-                    .contains_key(&(module.clone(), name.to_string()))
+                deps::opt_map_contains_key(
+                    self.swift.as_deref(),
+                    deps::TableId::SwiftModuleSymbols,
+                    |s| &s.swift_module_symbols,
+                    &(module.clone(), name.to_string()),
+                )
             })
         })
     }
@@ -70,11 +80,18 @@ impl Resolver {
         accept: impl Fn(SymbolKind) -> bool,
     ) -> Option<(String, String, String)> {
         let mut answers: BTreeSet<(String, String, String)> = BTreeSet::new();
-        for module in self.swift_module_by_file.get(file)? {
-            let Some(hits) = self
-                .swift_module_symbols
-                .get(&(module.clone(), name.to_string()))
-            else {
+        for module in deps::opt_map_get(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleByFile,
+            |s| &s.swift_module_by_file,
+            file,
+        )? {
+            let Some(hits) = deps::opt_map_get(
+                self.swift.as_deref(),
+                deps::TableId::SwiftModuleSymbols,
+                |s| &s.swift_module_symbols,
+                &(module.clone(), name.to_string()),
+            ) else {
                 continue;
             };
             let mut visible = hits.iter().filter(|(path, symbol, kind)| {
@@ -105,19 +122,33 @@ impl Resolver {
             .split('.')
             .next()
             .filter(|part| !part.is_empty())?;
-        if self.swift_module_files.contains_key(first) {
+        if deps::opt_map_contains_key(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleFiles,
+            |s| &s.swift_module_files,
+            first,
+        ) {
             return Some(first);
         }
         let last = specifier.rsplit('.').next()?;
-        self.swift_module_files.contains_key(last).then_some(last)
+        deps::opt_map_contains_key(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleFiles,
+            |s| &s.swift_module_files,
+            last,
+        )
+        .then_some(last)
     }
 
     /// The file in an imported Swift module that uniquely declares `name`.
     pub(super) fn swift_file_declaring(&self, specifier: &str, name: &str) -> Option<String> {
         let module = self.swift_module_named_by(specifier)?;
-        let hits = self
-            .swift_module_symbols
-            .get(&(module.to_string(), name.to_string()))?;
+        let hits = deps::opt_map_get(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleSymbols,
+            |s| &s.swift_module_symbols,
+            &(module.to_string(), name.to_string()),
+        )?;
         let mut visible = hits
             .iter()
             .filter(|(_, _, kind)| *kind != SymbolKind::Method);
@@ -129,10 +160,14 @@ impl Resolver {
         let Some(module) = self.swift_module_named_by(specifier) else {
             return Vec::new();
         };
-        self.swift_module_files
-            .get(module)
-            .map(|files| files.iter().cloned().collect())
-            .unwrap_or_default()
+        deps::opt_map_get(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleFiles,
+            |s| &s.swift_module_files,
+            module,
+        )
+        .map(|files| files.iter().cloned().collect())
+        .unwrap_or_default()
     }
 
     pub(super) fn swift_import_edge_targets(&self, specifier: &str) -> Vec<String> {
@@ -147,12 +182,14 @@ impl Resolver {
     /// `import struct Foundation.Date` records `Date → Foundation`, and
     /// classification needs `Foundation` as the module that was imported.
     pub(super) fn imported_swift_modules(&self, file: &str) -> Vec<String> {
-        let Some(map) = self.external_imports.get(file) else {
+        let Some(map) = self.external_imports_file(file) else {
             return Vec::new();
         };
         let mut modules = BTreeSet::new();
-        for (local, specifier) in map {
-            for name in [local.as_str(), specifier.as_str()] {
+        for (&local_id, &spec_id) in map {
+            let local = self.resolve_str(local_id);
+            let specifier = self.resolve_str(spec_id);
+            for name in [local, specifier] {
                 if let Some(root) = name.split('.').next().filter(|part| !part.is_empty()) {
                     modules.insert(root.to_string());
                 }
@@ -220,9 +257,7 @@ impl Resolver {
         }
         self.lookup_in_package(module_file, name)
             .or_else(|| {
-                let terminal = self
-                    .reexport_chains
-                    .get(&format!("{module_file}::{name}"))?;
+                let terminal = self.reexport_chains_get(module_file, name)?;
                 let (file, declared) = terminal.rsplit_once("::")?;
                 self.lookup_in_package(file, declared)
             })
@@ -259,7 +294,12 @@ impl Resolver {
             return None;
         }
         let dir = Self::parent_dir(file);
-        let package = self.go_package_by_file.get(file)?;
+        let package = deps::opt_map_get(
+            self.go.as_deref(),
+            deps::TableId::GoPackageByFile,
+            |g| &g.go_package_by_file,
+            file,
+        )?;
         let mut candidates: Vec<(String, String)> = hits
             .iter()
             .filter_map(|&(pid, _, _, sym_id)| {
@@ -268,7 +308,12 @@ impl Resolver {
                 (path.ends_with(".go")
                     && !path.ends_with("_test.go")
                     && Self::parent_dir(path) == dir
-                    && self.go_package_by_file.get(path) == Some(package)
+                    && deps::opt_map_get(
+                        self.go.as_deref(),
+                        deps::TableId::GoPackageByFile,
+                        |g| &g.go_package_by_file,
+                        path,
+                    ) == Some(package)
                     && eligible(path, identity))
                 .then(|| (path.to_string(), identity.to_string()))
             })
@@ -727,9 +772,7 @@ impl Resolver {
                 (found_file, found)
             }
         };
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?;
+        let written = self.return_types_get(&callee_file, &callee)?;
         let written = written
             .trim()
             .strip_prefix("some ")
@@ -757,18 +800,25 @@ impl Resolver {
             // (`id<Item>(_:) -> Item`: a second unassigned mention, the clause)
             // or of its type (`Box<Element>`: a mention on the type's own
             // header) is not the same-named declared type.
-            let mentions = self
-                .swift_unassigned_type_mentions
-                .get(&(callee_file.clone(), callee.clone(), nominal.clone()))
-                .copied()
-                .unwrap_or(0);
+            let mentions = deps::opt_map_get(
+                self.swift.as_deref(),
+                deps::TableId::SwiftUnassignedTypeMentions,
+                |s| &s.swift_unassigned_type_mentions,
+                &(callee_file.clone(), callee.clone(), nominal.clone()),
+            )
+            .copied()
+            .unwrap_or(0);
             let owner = self
                 .declaring_type_of(&callee_file, &callee)
                 .map(|owner| owner.rsplit('.').next().unwrap_or(owner).to_string());
             if mentions != 1
                 || owner.is_some_and(|owner| {
-                    self.swift_type_header_mentions
-                        .contains(&(owner, nominal.clone()))
+                    deps::opt_set_contains(
+                        self.swift.as_deref(),
+                        deps::TableId::SwiftTypeHeaderMentions,
+                        |s| &s.swift_type_header_mentions,
+                        &(owner, nominal.clone()),
+                    )
                 })
             {
                 return None;
@@ -985,11 +1035,12 @@ impl Resolver {
                             for &(hit_pid, hit_sid) in hits {
                                 let hit_file = self.resolve_path(hit_pid);
                                 let hit_symbol = self.resolve_str(hit_sid);
-                                if let Some(records) = self.rust_method_impls.get(&(
-                                    hit_file.to_string(),
-                                    sub.clone(),
-                                    method.to_string(),
-                                )) {
+                                if let Some(records) = deps::opt_map_get(
+                                    self.rust.as_deref(),
+                                    deps::TableId::RustMethodImpls,
+                                    |r| &r.rust_method_impls,
+                                    &(hit_file.to_string(), sub.clone(), method.to_string()),
+                                ) {
                                     let matching: Vec<_> = records
                                         .iter()
                                         .filter(|r| r.symbol.is_empty() || r.symbol == hit_symbol)
@@ -1013,8 +1064,12 @@ impl Resolver {
                                         candidates
                                             .insert((hit_file.to_string(), hit_symbol.to_string()));
                                     }
-                                } else if !self.rust_impl_row_files.contains(hit_file)
-                                    && !self.rust_interim_files.contains_key(hit_file)
+                                } else if !deps::opt_set_contains(
+                                    self.rust.as_deref(),
+                                    deps::TableId::RustImplRowFiles,
+                                    |r| &r.rust_impl_row_files,
+                                    hit_file,
+                                ) && !self.rust_interim_files.contains_key(hit_file)
                                 {
                                     candidates
                                         .insert((hit_file.to_string(), hit_symbol.to_string()));
@@ -1231,10 +1286,13 @@ impl Resolver {
             let written_path =
                 Self::rust_receiver_written_type_path(ext, scope, receiver, binding, class_type)?;
             if !self.rust_interim_files.contains_key(&ext.file_path) {
-                if let Some(site_scope) = self
-                    .rust_site_scope
-                    .get(&ext.file_path)
-                    .filter(|s| s.is_known())
+                if let Some(site_scope) = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |r| &r.rust_site_scope,
+                    ext.file_path.as_str(),
+                )
+                .filter(|s| s.is_known())
                 {
                     let site_scope_id = site_scope.scope_at(site_pos);
                     if site_scope.is_in_gated_twin_module(site_scope_id) {
@@ -1331,10 +1389,7 @@ impl Resolver {
     ) -> bool {
         let is_external_root = |q: &str| {
             crate::builtins::is_reserved_module_root(LangFamily::Rust, q)
-                || self
-                    .external_imports
-                    .get(&ext.file_path)
-                    .is_some_and(|imports| imports.contains_key(q))
+                || self.external_imports_get(&ext.file_path, q).is_some()
                 || self
                     .external_module_roots
                     .get(&ext.file_path)
@@ -1411,9 +1466,8 @@ impl Resolver {
         });
         !has_same_file_decl
             && self
-                .external_imports
-                .get(&ext.file_path)
-                .is_some_and(|imports| imports.contains_key(class_type))
+                .external_imports_get(&ext.file_path, class_type)
+                .is_some()
     }
 
     /// Whether the type of `receiver` may have come from a path rather than from
@@ -1793,7 +1847,12 @@ impl Resolver {
         let file = ext.file_path.as_str();
         let (declaring_file, _) = self.lookup_in_package(file, class_type)?;
         let dir = Self::parent_dir(&declaring_file);
-        let package = self.go_package_by_file.get(&declaring_file)?;
+        let package = deps::opt_map_get(
+            self.go.as_deref(),
+            deps::TableId::GoPackageByFile,
+            |g| &g.go_package_by_file,
+            declaring_file.as_str(),
+        )?;
         let source_is_test = file.ends_with("_test.go");
         let mut own: Vec<(&str, &str)> = hits
             .iter()
@@ -1801,7 +1860,12 @@ impl Resolver {
             .filter(|&(path, _)| {
                 path.ends_with(".go")
                     && Self::parent_dir(path) == dir
-                    && self.go_package_by_file.get(path) == Some(package)
+                    && deps::opt_map_get(
+                        self.go.as_deref(),
+                        deps::TableId::GoPackageByFile,
+                        |g| &g.go_package_by_file,
+                        path,
+                    ) == Some(package)
                     && (source_is_test || !path.ends_with("_test.go"))
             })
             .collect();

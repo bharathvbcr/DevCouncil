@@ -379,7 +379,12 @@ impl Resolver {
     ) -> Option<ResolvedEdge> {
         let caller = ext.file_path.as_str();
         if !inline_chain.is_empty() {
-            let scope = self.rust_site_scope.get(module_file)?;
+            let scope = deps::opt_map_get(
+                self.rust.as_deref(),
+                TableId::RustSiteScope,
+                |r| &r.rust_site_scope,
+                module_file,
+            )?;
             let target_scope_id = scope.module_scope_for_chain(inline_chain)?;
             if let Some((decl_symbol, kind)) =
                 self.rust_symbol_in_scope(module_file, target_scope_id, name)
@@ -455,10 +460,13 @@ impl Resolver {
             {
                 decl_file = barrel_file;
                 decl_name = barrel_name;
-            } else if self
-                .rust_site_scope
-                .get(module_file)
-                .is_some_and(|s| s.is_known())
+            } else if deps::opt_map_get(
+                self.rust.as_deref(),
+                TableId::RustSiteScope,
+                |r| &r.rust_site_scope,
+                module_file,
+            )
+            .is_some_and(|s| s.is_known())
             {
                 return None;
             }

@@ -151,21 +151,21 @@ fn snapshot_roundtrip_and_magic_version_parity() {
     cold.index_extractions(&corpus);
     let cold_json = canonical_resolution_json(&cold, &corpus);
 
-    let mut bytes = cold.to_snapshot_bytes().expect("serialize DMRSLV07");
-    assert_eq!(&bytes[..8], b"DMRSLV07", "snapshot magic must be DMRSLV07");
+    let mut bytes = cold.to_snapshot_bytes().expect("serialize DMRSLV08");
+    assert_eq!(&bytes[..8], b"DMRSLV08", "snapshot magic must be DMRSLV08");
 
-    let restored = Resolver::from_snapshot_bytes(&bytes, &manifests).expect("deserialize DMRSLV07");
+    let restored = Resolver::from_snapshot_bytes(&bytes, &manifests).expect("deserialize DMRSLV08");
     let restored_json = canonical_resolution_json(&restored, &corpus);
     assert_eq!(
         cold_json, restored_json,
-        "resolution output after DMRSLV07 round-trip must match cold index"
+        "resolution output after DMRSLV08 round-trip must match cold index"
     );
 
-    // Prior format DMRSLV06 must be cleanly rejected.
-    bytes[..8].copy_from_slice(b"DMRSLV06");
+    // Prior format DMRSLV07 must be cleanly rejected.
+    bytes[..8].copy_from_slice(b"DMRSLV07");
     assert!(
         Resolver::from_snapshot_bytes(&bytes, &manifests).is_err(),
-        "DMRSLV06 snapshot must be rejected"
+        "DMRSLV07 snapshot must be rejected"
     );
 }
 
@@ -297,9 +297,12 @@ export class SharedClient {{
     resolver.index_extractions(&corpus);
 
     let (unique_paths, unique_strings, arena_heap_bytes) = resolver.interner_stats();
+    // Each file has a unique path (`packages/service_XX/src/handler.ts`) and a
+    // unique parent directory (`packages/service_XX/src`) interned by `files_by_dir`.
     assert_eq!(
-        unique_paths, file_count,
-        "each unique file path should be interned exactly once"
+        unique_paths,
+        file_count * 2,
+        "each unique file path and parent directory should be interned exactly once"
     );
     // Each file declares ~7 unique file-qualified names plus ~10 repeated bare
     // symbol/method/field/receiver names (`SharedService`, `SharedClient`,

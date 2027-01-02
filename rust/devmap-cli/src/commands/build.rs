@@ -5,9 +5,9 @@ use devmap_resolve::interned::{
     UnresolvedClassRef, UnresolvedRef,
 };
 use devmap_resolve::resolver::{
-    DeltaIndexOutcome, ResolutionChunkSink, DEFAULT_RESOLUTION_CHUNK_SIZE,
+    DeltaIndexOutcome, ResolutionChunkSink, StreamedResolutionError, DEFAULT_RESOLUTION_CHUNK_SIZE,
 };
-use devmap_resolve::{ResolutionLimits, Resolver};
+use devmap_resolve::{LangTableGroup, LimitPolicy, ResolutionLimits, Resolver};
 use devmap_store::payload_stage::{PayloadStagingDb, PreparedStagedBatch, StagedBatchSender};
 use devmap_store::reuse_cache::{
     apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_hashes,
@@ -20,9 +20,10 @@ use devmap_store::reuse_cache::{
     Stage2SidecarWriter, StreamedReuseMetadata,
 };
 use devmap_store::{
-    current_git_head, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
-    serialize_delta_limits_json, serialize_delta_usage_json, DeltaGenerationPersist,
-    DeltaResolverPatchPersist, GenerationSidecars, GenerationWriteOpts, Store, TempBlobFile,
+    current_git_head, decode_resolver_snapshot_zst_from_file,
+    encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst, serialize_delta_limits_json,
+    serialize_delta_usage_json, DeltaGenerationPersist, DeltaResolverPatchPersist,
+    GenerationSidecars, GenerationWriteOpts, Store, TempBlobFile,
     DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, GENERATION_RETENTION,
 };
 
@@ -1574,7 +1575,6 @@ fn run_build(
                 changed_file_state(&store, &extractions)
             })?)
         };
-        drop(manifests);
         progress.stage(
             2,
             format_args!("resolving {}", progress::count(extractions.len(), "file")),
@@ -1583,6 +1583,25 @@ fn run_build(
         let disabled_rung = resolver_degraded_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+        let resolver_can_snapshot = resolver.can_snapshot();
+        // Stream-compress the Resolver snapshot to a temporary file before
+        // Stage 2 so Stage 2 can drop per-language table groups as each
+        // language's last chunk finishes resolving without losing the complete
+        // snapshot for delta persistence.
+        let mut resolver_snapshot_file = if !disabled_rung && resolver_can_snapshot {
+            encode_resolver_snapshot_zst_to_temp_file(&resolver, staging_dir)
+                .ok()
+                .map(std::sync::Arc::new)
+        } else {
+            None
+        };
+        let mut last_chunk_by_lang: [Option<usize>; LangTableGroup::COUNT] =
+            [None; LangTableGroup::COUNT];
+        for (idx, ext) in extractions.iter().enumerate() {
+            if let Some(group) = LangTableGroup::for_extraction(ext) {
+                last_chunk_by_lang[group.index()] = Some(idx / DEFAULT_RESOLUTION_CHUNK_SIZE);
+            }
+        }
         let loaded = load_resolution_reuse(
             path,
             &store,
@@ -1607,7 +1626,7 @@ fn run_build(
         }
         drop(reuse_diagnostics);
         let mut reused_any = !reused_files.is_empty();
-        let collect_deps = !disabled_rung && resolver.can_snapshot();
+        let collect_deps = !disabled_rung && resolver_can_snapshot;
         let sidecar_writer = Stage2SidecarWriter::new(staging_dir, collect_deps)
             .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream init failed: {err}"))?;
         let mut chunk_sink = InterningResolutionChunkSink::with_sidecar(sidecar_writer);
@@ -1627,8 +1646,15 @@ fn run_build(
                 .load_extractions_range(start, count)
                 .map_err(|err| err.to_string())
         };
-        let mut summary = resolver
-            .resolve_all_streaming_from_chunks_with_limits_reusing(
+        // Never drop language tables early while `reused_any` is true so a
+        // reuse-fallback retry always sees the complete resolver tables.
+        let initial_drop_schedule = if !reused_any && resolver_snapshot_file.is_some() {
+            Some(last_chunk_by_lang)
+        } else {
+            None
+        };
+        let mut summary = match resolver
+            .resolve_all_streaming_from_chunks_with_limits_reusing_dropping(
                 staged_file_count,
                 &seam_state,
                 limits,
@@ -1636,8 +1662,38 @@ fn run_build(
                 DEFAULT_RESOLUTION_CHUNK_SIZE,
                 load_chunk,
                 &mut chunk_sink,
-            )
-            .map_err(|err| anyhow::anyhow!("{err}"))?;
+                initial_drop_schedule,
+                devmap_store::release_freed_heap_pages,
+            ) {
+            Ok(summary) => summary,
+            Err(StreamedResolutionError::Limit(_))
+                if limits.on_exceed == LimitPolicy::Degrade && resolver_snapshot_file.is_some() =>
+            {
+                let snap_path = resolver_snapshot_file
+                    .as_ref()
+                    .expect("checked is_some")
+                    .path()
+                    .to_path_buf();
+                resolver = decode_resolver_snapshot_zst_from_file(&snap_path, &manifests).map_err(
+                    |err| anyhow::anyhow!("reload resolver snapshot for degraded retry: {err}"),
+                )?;
+                chunk_sink
+                    .reset_for_retry()
+                    .map_err(|err| anyhow::anyhow!("stage 2 interning sink reset failed: {err}"))?;
+                resolver
+                    .resolve_all_streaming_from_chunks_degraded_with_limits_reusing(
+                        staged_file_count,
+                        &seam_state,
+                        limits,
+                        &reused_files,
+                        DEFAULT_RESOLUTION_CHUNK_SIZE,
+                        load_chunk,
+                        &mut chunk_sink,
+                    )
+                    .map_err(|err| anyhow::anyhow!("{err}"))?
+            }
+            Err(err) => return Err(anyhow::anyhow!("{err}")),
+        };
         drop(reused_files);
         if reuse_must_fall_back_streamed(
             reused_any,
@@ -1661,17 +1717,53 @@ fn run_build(
                 .reset_for_retry()
                 .map_err(|err| anyhow::anyhow!("stage 2 interning sink reset failed: {err}"))?;
             let empty_reused = std::collections::BTreeMap::new();
-            summary = resolver
-                .resolve_all_streaming_from_chunks_with_limits_reusing(
-                    staged_file_count,
-                    &seam_state,
-                    limits,
-                    &empty_reused,
-                    DEFAULT_RESOLUTION_CHUNK_SIZE,
-                    load_chunk,
-                    &mut chunk_sink,
-                )
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            let fallback_drop_schedule = if resolver_snapshot_file.is_some() {
+                Some(last_chunk_by_lang)
+            } else {
+                None
+            };
+            summary = match resolver.resolve_all_streaming_from_chunks_with_limits_reusing_dropping(
+                staged_file_count,
+                &seam_state,
+                limits,
+                &empty_reused,
+                DEFAULT_RESOLUTION_CHUNK_SIZE,
+                load_chunk,
+                &mut chunk_sink,
+                fallback_drop_schedule,
+                devmap_store::release_freed_heap_pages,
+            ) {
+                Ok(summary) => summary,
+                Err(StreamedResolutionError::Limit(_))
+                    if limits.on_exceed == LimitPolicy::Degrade
+                        && resolver_snapshot_file.is_some() =>
+                {
+                    let snap_path = resolver_snapshot_file
+                        .as_ref()
+                        .expect("checked is_some")
+                        .path()
+                        .to_path_buf();
+                    resolver = decode_resolver_snapshot_zst_from_file(&snap_path, &manifests)
+                        .map_err(|err| {
+                            anyhow::anyhow!("reload resolver snapshot for degraded retry: {err}")
+                        })?;
+                    chunk_sink.reset_for_retry().map_err(|err| {
+                        anyhow::anyhow!("stage 2 interning sink reset failed: {err}")
+                    })?;
+                    resolver
+                        .resolve_all_streaming_from_chunks_degraded_with_limits_reusing(
+                            staged_file_count,
+                            &seam_state,
+                            limits,
+                            &empty_reused,
+                            DEFAULT_RESOLUTION_CHUNK_SIZE,
+                            load_chunk,
+                            &mut chunk_sink,
+                        )
+                        .map_err(|err| anyhow::anyhow!("{err}"))?
+                }
+                Err(err) => return Err(anyhow::anyhow!("{err}")),
+            };
         }
 
         let files_resolved = summary.files_resolved;
@@ -1681,19 +1773,12 @@ fn run_build(
             Some(saved) if reused_any => saved.plus(summary.budget),
             _ => summary.budget,
         };
-        let can_persist_delta =
-            !disabled_rung && resolver.can_snapshot() && !summary.has_budget_gaps;
-
-        // Stream-compress the Resolver snapshot to a temporary file and DROP
-        // `resolver` IMMEDIATELY before finalizing/sorting the interned graph.
-        let mut resolver_snapshot_file = if can_persist_delta {
-            encode_resolver_snapshot_zst_to_temp_file(&resolver, staging_dir)
-                .ok()
-                .map(std::sync::Arc::new)
-        } else {
-            None
-        };
+        let can_persist_delta = !disabled_rung && resolver_can_snapshot && !summary.has_budget_gaps;
+        if !can_persist_delta {
+            resolver_snapshot_file = None;
+        }
         drop(resolver);
+        drop(manifests);
 
         let (interner, pool, raw_edges, sidecar_writer) = chunk_sink.into_parts_with_sidecar();
         let (unresolved_sidecar, delta_file_state) = sidecar_writer

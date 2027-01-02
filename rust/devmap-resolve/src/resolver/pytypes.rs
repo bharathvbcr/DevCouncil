@@ -181,7 +181,12 @@ impl Resolver {
             return Some(Self::python_type_key(&identity).to_string());
         }
         let root = written.split('.').next().unwrap_or(written);
-        let binds = self.python_import_binds.get(declaring_file);
+        let binds = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonImportBinds,
+            |p| &p.python_import_binds,
+            declaring_file,
+        );
         let import_bound =
             binds.is_some_and(|binds| binds.contains_key(root) || binds.contains_key("*"));
         (!import_bound).then(|| written.to_string())
@@ -201,10 +206,13 @@ impl Resolver {
         if explicit == 1 {
             return true;
         }
-        let stars = self
-            .python_import_binds
-            .get(file)
-            .and_then(|binds| binds.get("*"));
+        let stars = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonImportBinds,
+            |p| &p.python_import_binds,
+            file,
+        )
+        .and_then(|binds| binds.get("*"));
         stars.is_none_or(|stars| {
             stars
                 .iter()
@@ -221,14 +229,17 @@ impl Resolver {
     /// the callable `scope`, which shadows an import or module-level binding of
     /// that name for every read written in it.
     fn python_nested_declares(&self, file: &str, scope: &str, name: &str) -> bool {
-        let nested_class = self
-            .python_class_enclosers
-            .get(&(file.to_string(), name.to_string()))
-            .is_some_and(|enclosers| {
-                enclosers
-                    .iter()
-                    .any(|(enclosing, is_callable)| *is_callable && enclosing == scope)
-            });
+        let nested_class = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonClassEnclosers,
+            |p| &p.python_class_enclosers,
+            &(file.to_string(), name.to_string()),
+        )
+        .is_some_and(|enclosers| {
+            enclosers
+                .iter()
+                .any(|(enclosing, is_callable)| *is_callable && enclosing == scope)
+        });
         nested_class
             || self.symbol_index_get(name).into_iter().flatten().any(
                 |&(pid, kind, family, sym_id)| {
@@ -338,10 +349,13 @@ impl Resolver {
             MroAnswer::Found(found) => Some(found),
             MroAnswer::Abstain | MroAnswer::Capped(_) => None,
             MroAnswer::NotScoped
-                if self
-                    .python_bases
-                    .get(&(class_file.to_string(), type_key.to_string()))
-                    .is_some_and(|bases| bases.iter().any(|base| base == OPAQUE_BASE)) =>
+                if deps::opt_map_get(
+                    self.python.as_deref(),
+                    TableId::PythonBases,
+                    |t| &t.python_bases,
+                    &(class_file.to_string(), type_key.to_string()),
+                )
+                .is_some_and(|bases| bases.iter().any(|base| base == OPAQUE_BASE)) =>
             {
                 None
             }
@@ -377,10 +391,13 @@ impl Resolver {
             // The flat table keeps no position and no unnamed bases, so it
             // cannot speak for a class that writes one.
             MroAnswer::NotScoped
-                if self
-                    .python_bases
-                    .get(&(class_file.to_string(), type_key.to_string()))
-                    .is_some_and(|bases| bases.iter().any(|base| base == OPAQUE_BASE)) =>
+                if deps::opt_map_get(
+                    self.python.as_deref(),
+                    deps::TableId::PythonBases,
+                    |p| &p.python_bases,
+                    &(class_file.to_string(), type_key.to_string()),
+                )
+                .is_some_and(|bases| bases.iter().any(|base| base == OPAQUE_BASE)) =>
             {
                 None
             }
@@ -409,11 +426,15 @@ impl Resolver {
             // the root's own file for the root, and every file that declares a
             // class of that name for the links the flat table names by bare name.
             let opaque_in = |path: &str| {
-                self.python_bases
-                    .get(&(path.to_string(), current.clone()))
-                    .map_or(0, |bases| {
-                        bases.iter().filter(|base| *base == OPAQUE_BASE).count()
-                    })
+                deps::opt_map_get(
+                    self.python.as_deref(),
+                    deps::TableId::PythonBases,
+                    |p| &p.python_bases,
+                    &(path.to_string(), current.clone()),
+                )
+                .map_or(0, |bases| {
+                    bases.iter().filter(|base| *base == OPAQUE_BASE).count()
+                })
             };
             let opaque = if depth == 0 {
                 opaque_in(file)
@@ -453,10 +474,12 @@ impl Resolver {
     fn python_base_is_rebound_around(&self, file: &str, identity: &str, written: &str) -> bool {
         let key = Self::python_type_key(identity);
         let bare = key.rsplit('.').next().unwrap_or(key);
-        let Some(enclosers) = self
-            .python_class_enclosers
-            .get(&(file.to_string(), bare.to_string()))
-        else {
+        let Some(enclosers) = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonClassEnclosers,
+            |p| &p.python_class_enclosers,
+            &(file.to_string(), bare.to_string()),
+        ) else {
             return false;
         };
         let root = written.split('.').next().unwrap_or(written);
@@ -464,9 +487,13 @@ impl Resolver {
             if *is_callable {
                 self.python_scope_binds_name(file, enclosing, root, 1)
             } else {
-                self.python_scoped_import_bindings
-                    .get(&(file.to_string(), enclosing.clone()))
-                    .is_some_and(|names| names.contains_key(root))
+                deps::opt_map_get(
+                    self.python.as_deref(),
+                    deps::TableId::PythonScopedImportBindings,
+                    |p| &p.python_scoped_import_bindings,
+                    &(file.to_string(), enclosing.clone()),
+                )
+                .is_some_and(|names| names.contains_key(root))
             }
         })
     }
@@ -506,14 +533,8 @@ impl Resolver {
     /// particular name and does not count.
     fn python_name_is_imported(&self, file: &str, name: &str) -> bool {
         self.import_bindings_get(file, name).is_some()
-            || self
-                .external_imports
-                .get(file)
-                .is_some_and(|bound| bound.contains_key(name))
-            || self
-                .unindexed_local_imports
-                .get(file)
-                .is_some_and(|bound| bound.contains_key(name))
+            || self.external_imports_get(file, name).is_some()
+            || self.unindexed_local_imports_get(file, name).is_some()
     }
 
     /// The MRO node a base written in `file` as `written` denotes.
@@ -815,13 +836,16 @@ impl Resolver {
         // A later `from m import *` is not read as rebinding the marker: the
         // member is identified by the module the import resolved, and the one
         // import of it is the only binding the file's own imports make.
-        let binds: BTreeSet<&PythonImportBind> = self
-            .python_import_binds
-            .get(file)
-            .and_then(|bound| bound.get(root))?
-            .iter()
-            .filter(|bind| !matches!(bind, PythonImportBind::Star(_)))
-            .collect();
+        let binds: BTreeSet<&PythonImportBind> = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonImportBinds,
+            |p| &p.python_import_binds,
+            file,
+        )
+        .and_then(|bound| bound.get(root))?
+        .iter()
+        .filter(|bind| !matches!(bind, PythonImportBind::Star(_)))
+        .collect();
         let mut only = binds.into_iter();
         let (Some(bind), None) = (only.next(), only.next()) else {
             return None;
@@ -881,7 +905,13 @@ impl Resolver {
     /// import rebinds it only when `m` could define it
     /// ([`Self::python_star_may_define`]). `None` when no import binds it.
     fn python_effective_binds(&self, file: &str, name: &str) -> Option<BTreeSet<PythonImportBind>> {
-        let bound = self.python_import_binds.get(file)?.get(name)?;
+        let bound = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonImportBinds,
+            |p| &p.python_import_binds,
+            file,
+        )?
+        .get(name)?;
         Some(
             bound
                 .iter()
@@ -910,7 +940,12 @@ impl Resolver {
         };
         // An `__all__` built any way but one literal list exports what the
         // module computes, which no fact here reads.
-        if self.python_dynamic_all.contains(&module) {
+        if deps::opt_set_contains(
+            self.python.as_deref(),
+            deps::TableId::PythonDynamicAll,
+            |p| &p.python_dynamic_all,
+            module.as_str(),
+        ) {
             return true;
         }
         if let Some(listed) = self.python_literal_all(&module) {
@@ -919,9 +954,13 @@ impl Resolver {
         if name.starts_with('_') {
             return false;
         }
-        self.python_import_binds
-            .get(&module)
-            .is_some_and(|bound| bound.contains_key(name) || bound.contains_key("*"))
+        deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonImportBinds,
+            |p| &p.python_import_binds,
+            module.as_str(),
+        )
+        .is_some_and(|bound| bound.contains_key(name) || bound.contains_key("*"))
             || self.python_declares_at_file_level(&module, name)
             || self.file_scope_declares(&module, name)
     }
@@ -929,7 +968,12 @@ impl Resolver {
     /// The names the `__all__` of the indexed module `file` lists, when it is a
     /// literal list. `None` when the module has none, or computes it.
     pub(super) fn python_literal_all(&self, file: &str) -> Option<BTreeSet<&str>> {
-        if self.python_dynamic_all.contains(file) {
+        if deps::opt_set_contains(
+            self.python.as_deref(),
+            deps::TableId::PythonDynamicAll,
+            |p| &p.python_dynamic_all,
+            file,
+        ) {
             return None;
         }
         // The table, not the names listed now: a name added to the list, or a
@@ -1025,10 +1069,13 @@ impl Resolver {
         // (`self_type_at`), so only a class reached through a base, which the
         // walk names by its dotted identity, is affected.
         if depth > 0
-            && self
-                .python_class_enclosers
-                .get(&(file.clone(), bare.clone()))
-                .is_some_and(|enclosers| enclosers.iter().any(|(_, callable)| *callable))
+            && deps::opt_map_get(
+                self.python.as_deref(),
+                deps::TableId::PythonClassEnclosers,
+                |p| &p.python_class_enclosers,
+                &(file.clone(), bare.clone()),
+            )
+            .is_some_and(|enclosers| enclosers.iter().any(|(_, callable)| *callable))
         {
             return Err(if self.python_class_declarations(file, &bare) > 0 {
                 MroStop::Abstain
@@ -1036,7 +1083,12 @@ impl Resolver {
                 MroStop::NotScoped
             });
         }
-        let written: &[String] = match self.python_bases.get(&(file.clone(), key)) {
+        let written: &[String] = match deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonBases,
+            |p| &p.python_bases,
+            &(file.clone(), key),
+        ) {
             Some(bases) => bases,
             // The root of the walk has no recorded heritage: nothing here says
             // whether that is a class with no bases or a key this table never
@@ -1372,10 +1424,13 @@ impl Resolver {
             // A class body's names are not in scope inside its methods, but a
             // read written in the class body itself sees its imports.
             if class_tail.is_some() && own_body {
-                if let Some(bound) = self
-                    .python_scoped_import_bindings
-                    .get(&(file.to_string(), current.clone()))
-                    .and_then(|names| names.get(root))
+                if let Some(bound) = deps::opt_map_get(
+                    self.python.as_deref(),
+                    deps::TableId::PythonScopedImportBindings,
+                    |p| &p.python_scoped_import_bindings,
+                    &(file.to_string(), current.clone()),
+                )
+                .and_then(|names| names.get(root))
                 {
                     return Some(ScopeHit::Import(bound.as_ref()));
                 }
@@ -1387,16 +1442,20 @@ impl Resolver {
                 {
                     return Some(ScopeHit::Local);
                 }
-                if let Some(bound) = self
-                    .python_scoped_import_bindings
-                    .get(&(file.to_string(), current.clone()))
-                    .and_then(|names| names.get(root))
+                if let Some(bound) = deps::opt_map_get(
+                    self.python.as_deref(),
+                    deps::TableId::PythonScopedImportBindings,
+                    |p| &p.python_scoped_import_bindings,
+                    &(file.to_string(), current.clone()),
+                )
+                .and_then(|names| names.get(root))
                 {
-                    if self.py_local_rebindings.contains(&(
-                        file.to_string(),
-                        current.clone(),
-                        root.to_string(),
-                    )) {
+                    if deps::opt_set_contains(
+                        self.python.as_deref(),
+                        deps::TableId::PyLocalRebindings,
+                        |p| &p.py_local_rebindings,
+                        &(file.to_string(), current.clone(), root.to_string()),
+                    ) {
                         return Some(ScopeHit::Local);
                     }
                     return Some(ScopeHit::Import(bound.as_ref()));
@@ -1405,8 +1464,12 @@ impl Resolver {
             callable = false;
             let enclosers = class_tail.as_deref().and_then(|tail| {
                 let bare = tail.rsplit('.').next().unwrap_or(tail);
-                self.python_class_enclosers
-                    .get(&(file.to_string(), bare.to_string()))
+                deps::opt_map_get(
+                    self.python.as_deref(),
+                    deps::TableId::PythonClassEnclosers,
+                    |p| &p.python_class_enclosers,
+                    &(file.to_string(), bare.to_string()),
+                )
             });
             if let Some(enclosers) = enclosers {
                 let mut classes = Vec::new();
@@ -1466,9 +1529,12 @@ impl Resolver {
         let flat = self.import_bindings_get(file, name)?;
         // Only functions bind it, and to different things: the flat table
         // holds one of them, and no function enclosing this read is the one.
-        (!self
-            .python_ambiguous_scoped_imports
-            .contains(&(file.to_string(), name.to_string())))
+        (!deps::opt_set_contains(
+            self.python.as_deref(),
+            deps::TableId::PythonAmbiguousScopedImports,
+            |p| &p.python_ambiguous_scoped_imports,
+            &(file.to_string(), name.to_string()),
+        ))
         .then_some(flat)
     }
 
@@ -1485,20 +1551,29 @@ impl Resolver {
         let Some(scope) = scope.filter(|s| !s.is_empty() && *s != file) else {
             return false;
         };
-        if !self.py_facts_extracted.contains(file) {
+        if !deps::opt_set_contains(
+            self.python.as_deref(),
+            deps::TableId::PyFactsExtracted,
+            |p| &p.py_facts_extracted,
+            file,
+        ) {
             return false;
         }
-        let has_scoped_import = self
-            .python_scoped_import_bindings
-            .get(&(file.to_string(), scope.to_string()))
-            .and_then(|names| names.get(name))
-            .is_some_and(Option::is_some);
+        let has_scoped_import = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PythonScopedImportBindings,
+            |p| &p.python_scoped_import_bindings,
+            &(file.to_string(), scope.to_string()),
+        )
+        .and_then(|names| names.get(name))
+        .is_some_and(Option::is_some);
         has_scoped_import
-            && !self.py_local_rebindings.contains(&(
-                file.to_string(),
-                scope.to_string(),
-                name.to_string(),
-            ))
+            && !deps::opt_set_contains(
+                self.python.as_deref(),
+                deps::TableId::PyLocalRebindings,
+                |p| &p.py_local_rebindings,
+                &(file.to_string(), scope.to_string(), name.to_string()),
+            )
     }
 
     /// Resolve a Python local variable or parameter's receiver type using
@@ -1518,17 +1593,32 @@ impl Resolver {
         if depth >= MAX_PYFACTS_DEPTH
             || scope.is_empty()
             || scope == file
-            || !self.py_facts_extracted.contains(file)
+            || !deps::opt_set_contains(
+                self.python.as_deref(),
+                deps::TableId::PyFactsExtracted,
+                |p| &p.py_facts_extracted,
+                file,
+            )
         {
             return None;
         }
         let key = (file.to_string(), scope.to_string(), name.to_string());
-        if self.py_multi_bound_locals.contains(&key) {
+        if deps::opt_set_contains(
+            self.python.as_deref(),
+            deps::TableId::PyMultiBoundLocals,
+            |p| &p.py_multi_bound_locals,
+            &key,
+        ) {
             return None;
         }
 
         // 1. Attribute-read assignment: `log = result.loss_log` (`py.Z6e`).
-        if let Some(assigns) = self.py_attr_assigns.get(&key) {
+        if let Some(assigns) = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PyAttrAssigns,
+            |p| &p.py_attr_assigns,
+            &key,
+        ) {
             if let [(receiver, attr)] = assigns.as_slice() {
                 if receiver != name {
                     let owner = if Self::receiver_is_self(receiver) {
@@ -1559,7 +1649,12 @@ impl Resolver {
         }
 
         // 2. Tuple-unpack assignment: `table, other = unannotated_pair()` (`py.Z4`).
-        if let Some(unpacks) = self.py_tuple_unpacks.get(&key) {
+        if let Some(unpacks) = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PyTupleUnpacks,
+            |p| &p.py_tuple_unpacks,
+            &key,
+        ) {
             if let [(callee, index, arity)] = unpacks.as_slice() {
                 if let Some(ty) =
                     self.python_tuple_unpack_type(file, scope, callee, *index, *arity, depth + 1)
@@ -1570,7 +1665,12 @@ impl Resolver {
         }
 
         // 3. Pytest fixture parameter (`py.Z5`, `py.C23b`).
-        if self.py_callable_params.contains(&key) {
+        if deps::opt_set_contains(
+            self.python.as_deref(),
+            deps::TableId::PyCallableParams,
+            |p| &p.py_callable_params,
+            &key,
+        ) {
             if let Some(ty) = self.python_pytest_fixture_type(file, scope, name, depth + 1) {
                 return Some(ty);
             }
@@ -1633,9 +1733,12 @@ impl Resolver {
     ) -> Option<String> {
         let (callee_file, callee_qname) =
             self.python_resolve_callable(file, Some(scope), callee)?;
-        let returns = self
-            .py_return_shapes
-            .get(&(callee_file.clone(), callee_qname.clone()))?;
+        let returns = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PyReturnShapes,
+            |p| &p.py_return_shapes,
+            &(callee_file.clone(), callee_qname.clone()),
+        )?;
         if returns.is_empty() {
             return None;
         }
@@ -1673,11 +1776,12 @@ impl Resolver {
         match expr {
             PyReturnExpr::Opaque => None,
             PyReturnExpr::Local(var) => {
-                if self.py_multi_bound_locals.contains(&(
-                    file.to_string(),
-                    fn_qname.to_string(),
-                    var.clone(),
-                )) {
+                if deps::opt_set_contains(
+                    self.python.as_deref(),
+                    deps::TableId::PyMultiBoundLocals,
+                    |p| &p.py_multi_bound_locals,
+                    &(file.to_string(), fn_qname.to_string(), var.clone()),
+                ) {
                     return None;
                 }
                 let raw = self
@@ -1714,16 +1818,16 @@ impl Resolver {
         if depth >= 8 {
             return None;
         }
-        if let Some(written) = self
-            .return_types
-            .get(&(file.to_string(), fn_qname.to_string()))
-        {
+        if let Some(written) = self.return_types_get(file, fn_qname) {
             let nominal = Self::admissible_nominal_type(written)?;
             return self.python_annotation_class(file, &nominal);
         }
-        let returns = self
-            .py_return_shapes
-            .get(&(file.to_string(), fn_qname.to_string()))?;
+        let returns = deps::opt_map_get(
+            self.python.as_deref(),
+            deps::TableId::PyReturnShapes,
+            |p| &p.py_return_shapes,
+            &(file.to_string(), fn_qname.to_string()),
+        )?;
         if returns.is_empty() {
             return None;
         }
@@ -1759,9 +1863,12 @@ impl Resolver {
             .next()
             .unwrap_or(scope);
         let is_fixture_consumer = bare.starts_with("test_")
-            || self
-                .py_fixture_functions
-                .contains(&(file.to_string(), scope.to_string()));
+            || deps::opt_set_contains(
+                self.python.as_deref(),
+                deps::TableId::PyFixtureFunctions,
+                |p| &p.py_fixture_functions,
+                &(file.to_string(), scope.to_string()),
+            );
         if !is_fixture_consumer {
             return None;
         }
@@ -1769,9 +1876,13 @@ impl Resolver {
         // Abstain if `@pytest.mark.parametrize` on this function or its
         // enclosing class overrides `param` (or is opaque).
         let is_parametrized = |target: &str| {
-            self.py_parametrized_params
-                .get(&(file.to_string(), target.to_string()))
-                .is_some_and(|(names, opaque)| *opaque || names.contains(param))
+            deps::opt_map_get(
+                self.python.as_deref(),
+                deps::TableId::PyParametrizedParams,
+                |p| &p.py_parametrized_params,
+                &(file.to_string(), target.to_string()),
+            )
+            .is_some_and(|(names, opaque)| *opaque || names.contains(param))
         };
         if is_parametrized(scope) {
             return None;
@@ -1806,10 +1917,12 @@ impl Resolver {
         }
 
         for candidate_file in search_files {
-            if let Some(fixtures) = self
-                .py_fixtures
-                .get(&(candidate_file.clone(), param.to_string()))
-            {
+            if let Some(fixtures) = deps::opt_map_get(
+                self.python.as_deref(),
+                deps::TableId::PyFixtures,
+                |p| &p.py_fixtures,
+                &(candidate_file.clone(), param.to_string()),
+            ) {
                 return match fixtures.as_slice() {
                     [fixture_qname] => {
                         self.python_callable_return_type(&candidate_file, fixture_qname, depth + 1)

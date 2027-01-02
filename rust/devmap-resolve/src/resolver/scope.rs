@@ -308,7 +308,12 @@ impl Resolver {
             return false;
         };
         let name = target.rsplit(['.', ':']).next().unwrap_or(target);
-        if self.swift_type_aliases.contains_key(name) {
+        if deps::opt_map_contains_key(
+            self.swift.as_deref(),
+            deps::TableId::SwiftTypeAliases,
+            |s| &s.swift_type_aliases,
+            name,
+        ) {
             return false;
         }
         let Some(caller_type) =
@@ -475,28 +480,27 @@ impl Resolver {
             if crate::builtins::is_reserved_module_root(LangFamily::Rust, root) {
                 return true;
             }
-            if let Some(imports) = self.external_imports.get(caller_file) {
-                if imports.contains_key(qualifier) || imports.contains_key(root) {
-                    return true;
-                }
+            if self.external_imports_get(caller_file, qualifier).is_some()
+                || self.external_imports_get(caller_file, root).is_some()
+            {
+                return true;
             }
             if self
                 .external_module_roots
                 .get(caller_file)
                 .is_some_and(|roots| roots.contains(root))
-                || self
-                    .rust_cargo_external_roots
-                    .get(caller_file)
-                    .is_some_and(|roots| roots.contains(root))
+                || deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustCargoExternalRoots,
+                    |r| &r.rust_cargo_external_roots,
+                    caller_file,
+                )
+                .is_some_and(|roots| roots.contains(root))
             {
                 return true;
             }
         }
-        if self
-            .external_imports
-            .get(caller_file)
-            .is_some_and(|imports| imports.contains_key(type_name))
-        {
+        if self.external_imports_get(caller_file, type_name).is_some() {
             return true;
         }
         if self.import_bindings_get(caller_file, type_name).is_some() {
@@ -509,14 +513,22 @@ impl Resolver {
         for _ in 0..4 {
             let mut next = Vec::new();
             for file in &current {
-                let has_super_glob = self
-                    .rust_site_scope
-                    .get(file)
-                    .is_some_and(|scope| scope.visible_globs(0).contains(&"super"));
+                let has_super_glob = deps::opt_map_get(
+                    self.rust.as_deref(),
+                    deps::TableId::RustSiteScope,
+                    |r| &r.rust_site_scope,
+                    file.as_str(),
+                )
+                .is_some_and(|scope| scope.visible_globs(0).contains(&"super"));
                 if !has_super_glob {
                     continue;
                 }
-                for parent in self.rust_module_graph.parent_files_of(file) {
+                let parents = self
+                    .rust
+                    .as_deref()
+                    .map(|r| r.rust_module_graph.parent_files_of(file))
+                    .unwrap_or_default();
+                for parent in parents {
                     let parent_declares_local =
                         self.symbol_index_get(type_name).into_iter().flatten().any(
                             |(path, kind, candidate_family, _)| {
@@ -535,11 +547,7 @@ impl Resolver {
                     if parent_declares_local {
                         return false;
                     }
-                    if self
-                        .external_imports
-                        .get(&parent)
-                        .is_some_and(|imports| imports.contains_key(type_name))
-                    {
+                    if self.external_imports_get(&parent, type_name).is_some() {
                         return true;
                     }
                     next.push(parent);
@@ -651,7 +659,13 @@ impl Resolver {
         }
         let mut current = type_name.to_string();
         for _ in 0..Self::RUST_DEREF_HOPS {
-            let Some(next) = self.rust_deref_targets.get(&current).and_then(Clone::clone) else {
+            let Some(next) = deps::opt_map_get(
+                self.rust.as_deref(),
+                deps::TableId::RustDerefTargets,
+                |r| &r.rust_deref_targets,
+                current.as_str(),
+            )
+            .and_then(Clone::clone) else {
                 return false;
             };
             if self.type_has_method(family, &next, method) {
@@ -774,14 +788,21 @@ impl Resolver {
         if ext.file_path == target_file {
             return false;
         }
-        let Some(target_modules) = self
-            .swift_module_by_file
-            .get(target_file)
-            .filter(|mods| !mods.is_empty())
-        else {
+        let Some(target_modules) = deps::opt_map_get(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleByFile,
+            |s| &s.swift_module_by_file,
+            target_file,
+        )
+        .filter(|mods| !mods.is_empty()) else {
             return false;
         };
-        if let Some(caller_modules) = self.swift_module_by_file.get(&ext.file_path) {
+        if let Some(caller_modules) = deps::opt_map_get(
+            self.swift.as_deref(),
+            deps::TableId::SwiftModuleByFile,
+            |s| &s.swift_module_by_file,
+            ext.file_path.as_str(),
+        ) {
             if caller_modules.iter().any(|m| target_modules.contains(m)) {
                 return false;
             }

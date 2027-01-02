@@ -134,8 +134,9 @@ impl Resolver {
         }
 
         if self
-            .jvm_imports
-            .get(file)
+            .jvm
+            .as_deref()
+            .and_then(|j| j.jvm_imports.get(file))
             .is_some_and(|imports| imports.unreadable_static)
         {
             return abstain(format!(
@@ -178,7 +179,7 @@ impl Resolver {
     /// Look up the constructed `type` span for a Java `object_creation_expression`
     /// recorded in `JavaFacts::constructor_type_spans`.
     fn java_ctor_type_span(&self, file: &str, call_span: &Span) -> Option<Span> {
-        let spans = self.jvm_ctor_type_spans.get(file)?;
+        let spans = self.jvm.as_deref()?.jvm_ctor_type_spans.get(file)?;
         let idx = spans.partition_point(|entry| {
             (entry.call_start, entry.call_end) < (call_span.start_byte, call_span.end_byte)
         });
@@ -250,8 +251,9 @@ impl Resolver {
         // Only bare identifiers actually appearing as the `object` receiver of
         // a Java `field_access` or `method_invocation` (`Tag.SelfClose`, `Tag.of(...)`).
         let is_receiver = self
-            .jvm_static_receiver_sites
-            .get(file)
+            .jvm
+            .as_deref()
+            .and_then(|j| j.jvm_static_receiver_sites.get(file))
             .is_some_and(|sites| sites.binary_search(&reference.span.start_byte).is_ok());
         if !is_receiver {
             return None;
@@ -296,8 +298,9 @@ impl Resolver {
     /// qualifier included (`p.Base`, `AAClass.BBClass`, `Range.Spans`) when it
     /// was written with one, else `name`.
     fn java_written_spelling<'a>(&'a self, file: &str, region: &Span, name: &'a str) -> &'a str {
-        self.jvm_qualified_types
-            .get(file)
+        self.jvm
+            .as_deref()
+            .and_then(|j| j.jvm_qualified_types.get(file))
             .and_then(|qualified| jvm_tables::written_spelling(qualified, region, name))
             .unwrap_or(name)
     }
@@ -462,15 +465,20 @@ impl Resolver {
 
     fn java_why(&self, site: &NameSite<'_>, name: &str) -> Why {
         let _ = name;
-        if self.jvm_imports.get(site.file).is_some_and(|imports| {
-            imports.stars.iter().any(|star| {
-                star.is_static
-                    && self
-                        .jvm_decls(&star.source)
-                        .iter()
-                        .all(|row| !is_type_row(row))
+        if self
+            .jvm
+            .as_deref()
+            .and_then(|j| j.jvm_imports.get(site.file))
+            .is_some_and(|imports| {
+                imports.stars.iter().any(|star| {
+                    star.is_static
+                        && self
+                            .jvm_decls(&star.source)
+                            .iter()
+                            .all(|row| !is_type_row(row))
+                })
             })
-        }) {
+        {
             return Why::UnindexedStaticImport;
         }
         if self.java_chain_has_unresolved_supertype(site) {

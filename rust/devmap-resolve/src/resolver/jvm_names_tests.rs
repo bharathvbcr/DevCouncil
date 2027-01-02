@@ -1215,9 +1215,25 @@ fn verdicts_are_memoised_on_file_scope_name_and_namespace() {
         "make",
         Value,
     );
-    let after_first = k.resolver.name_memo.lock().expect("memo").len();
+    let after_first = k
+        .resolver
+        .jvm
+        .as_deref()
+        .expect("jvm tables")
+        .name_memo
+        .lock()
+        .expect("memo")
+        .len();
     let second = k.resolve("p/C.kt", "make()\n}", Some("p/C.kt::C.b"), "make", Value);
-    let after_second = k.resolver.name_memo.lock().expect("memo").len();
+    let after_second = k
+        .resolver
+        .jvm
+        .as_deref()
+        .expect("jvm tables")
+        .name_memo
+        .lock()
+        .expect("memo")
+        .len();
     assert_eq!(first, decl("p/C.kt", "C.make"));
     assert_eq!(first, second);
     assert!(after_first >= 1);
@@ -1227,14 +1243,31 @@ fn verdicts_are_memoised_on_file_scope_name_and_namespace() {
     );
     let other_namespace = k.resolve("p/C.kt", "make()\n}", Some("p/C.kt::C.b"), "make", Type);
     assert_eq!(other_namespace, NameVerdict::Unbound);
-    assert!(k.resolver.name_memo.lock().expect("memo").len() > after_second);
+    assert!(
+        k.resolver
+            .jvm
+            .as_deref()
+            .expect("jvm tables")
+            .name_memo
+            .lock()
+            .expect("memo")
+            .len()
+            > after_second
+    );
 
     // A new index starts from an empty memo.
     let mut resolver = Resolver::new();
     let extractions = vec![extract_file("p/C.kt", src)];
     resolver.index_extractions(&extractions);
     resolver.index_extractions(&extractions);
-    assert!(resolver.name_memo.lock().expect("memo").is_empty());
+    assert!(resolver
+        .jvm
+        .as_deref()
+        .expect("jvm tables")
+        .name_memo
+        .lock()
+        .expect("memo")
+        .is_empty());
 }
 
 // ---------------------------------------------- imports, defaults, allow-list

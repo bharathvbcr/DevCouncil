@@ -125,10 +125,7 @@ impl Resolver {
         callee: &str,
         this: Option<&TypeDecl>,
     ) -> Option<TypeDecl> {
-        let written = self
-            .return_types
-            .get(&(callee_file.to_string(), callee.to_string()))?
-            .trim();
+        let written = self.return_types_get(callee_file, callee)?.trim();
         if written == "this" {
             return this.cloned();
         }

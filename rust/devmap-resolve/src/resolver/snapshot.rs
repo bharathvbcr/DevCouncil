@@ -14,7 +14,7 @@ use super::Resolver;
 
 /// Format magic and version header for serialized [`Resolver`] snapshots.
 /// Bump this whenever any serialized field or semantic invariant changes.
-const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV07";
+const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV08";
 
 /// Lightweight per-file surface digest recorded during
 /// [`Resolver::index_extractions`] and maintained by
@@ -169,7 +169,9 @@ impl Resolver {
         }
         resolver.fingerprints_built = was_built;
         // Rehydrate skipped lazy caches.
-        resolver.go_model.rehydrate_caches();
+        if let Some(go) = resolver.go.as_mut() {
+            go.go_model.rehydrate_caches();
+        }
         resolver.rebuild_names_with_unexported();
         resolver.disabled_rungs = Self::rungs_disabled_by_env();
         if !resolver.disabled_rungs.is_empty() {
