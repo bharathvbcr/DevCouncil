@@ -902,17 +902,62 @@ fn is_unmistakable_type(ty: &str) -> bool {
         && base.ends_with('>'))
 }
 
-/// Where the value of a quoted header name starts when it is the first string
-/// of a list: Go's `http.Header` marshals to `{"Authorization":["Bearer …"]}`.
-fn skip_list_open(line: &str, val_start: usize) -> usize {
+/// Scans every comma-separated quoted string inside a JSON-style array
+/// `[...]` starting at `val_start` on the same line: Go's `http.Header`
+/// marshals to `{"Authorization":["Bearer …","Opaque …"]}`.
+///
+/// Non-string primitives (such as `null`) are skipped without emitting spans.
+/// Truncated arrays or unclosed quotes stop at line end or unexpected
+/// structure without consuming trailing JSON fields. Returns the collected
+/// inner value spans and the next cursor offset (past `]` when closed).
+fn quoted_list_value_spans(
+    line: &str,
+    val_start: usize,
+) -> Option<(Vec<std::ops::Range<usize>>, usize)> {
     let bytes = line.as_bytes();
-    if bytes.get(val_start) == Some(&b'[') {
-        let first = skip_ws(bytes, val_start + 1);
-        if matches!(bytes.get(first), Some(b'"' | b'\'')) {
-            return first;
+    if bytes.get(val_start) != Some(&b'[') {
+        return None;
+    }
+    let mut spans = Vec::new();
+    let mut i = skip_ws(bytes, val_start + 1);
+    if bytes.get(i) == Some(&b']') {
+        return Some((spans, i + 1));
+    }
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'') {
+            match quoted_same_line_end(line, i) {
+                Some(end) => {
+                    spans.push(i + 1..end - 1);
+                    i = skip_ws(bytes, end);
+                }
+                None => {
+                    spans.push(i + 1..line.len());
+                    return Some((spans, line.len()));
+                }
+            }
+        } else if bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'+' | b'.') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b'_' | b'-' | b'+' | b'.'))
+            {
+                i += 1;
+            }
+            i = skip_ws(bytes, i);
+        } else {
+            break;
+        }
+        match bytes.get(i) {
+            Some(&b',') => {
+                i = skip_ws(bytes, i + 1);
+                if bytes.get(i) == Some(&b']') {
+                    return Some((spans, i + 1));
+                }
+            }
+            Some(&b']') => return Some((spans, i + 1)),
+            _ => break,
         }
     }
-    val_start
+    Some((spans, i))
 }
 
 /// The end of the bare value a *quoted* header name maps to, or `None` when
@@ -943,16 +988,62 @@ fn quoted_name_bare_value_end(line: &str, start: usize) -> Option<usize> {
     Some(start + rest[..end].trim_end().len())
 }
 
-/// The value of a header written inside a JSON string, its quotes escaped:
-/// `{\"Authorization\": \"Opaque abc123\"}`. `name_end` is the byte after the
-/// name. Returns the value's span and where to resume scanning.
+/// Scans an escaped JSON string starting at `start` (immediately after the
+/// opening `delimiter`, e.g. `\"` or `\\\"`) until the matching closing
+/// `delimiter`, an enclosing quote at a shallower escape depth, or line end.
+/// Returns `(span_end, next_cursor, closed_by_delimiter)`.
+fn escaped_string_end(line: &str, start: usize, delimiter: &str) -> (usize, usize, bool) {
+    let bytes = line.as_bytes();
+    let slashes = delimiter.len() - 1;
+    let quote = bytes[start - 1];
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' || b == b'\n' {
+            return (i, i, false);
+        }
+        if b == b'\\' {
+            let mut bs = 1;
+            while i + bs < bytes.len() && bytes[i + bs] == b'\\' {
+                bs += 1;
+            }
+            if bytes.get(i + bs) == Some(&quote) {
+                if bs == slashes {
+                    return (i, i + bs + 1, true);
+                }
+                if bs < slashes {
+                    return (i, i, false);
+                }
+                if bs.is_multiple_of(2) {
+                    return (i + bs, i + bs, false);
+                }
+                // Escaped quote inside the string value (e.g. `\\\"` inside `\"...\"`).
+                i += bs + 1;
+                continue;
+            }
+            i += bs;
+            continue;
+        }
+        if b == quote {
+            return (i, i, false);
+        }
+        i += 1;
+    }
+    (bytes.len(), bytes.len(), false)
+}
+
+/// The value(s) of a header written inside a JSON string, its quotes escaped:
+/// `{\"Authorization\": \"Opaque abc123\"}` or
+/// `{\"Authorization\": [\"Opaque abc123\", \"Opaque def456\"]}`. `name_end`
+/// is the byte after the name. Returns the value spans and where to resume
+/// scanning.
 ///
 /// The closing quote is the same run of backslashes and quote that follows
 /// the name, so a document escaped twice (`\\\"`) is read the same way.
-fn escaped_json_header_value(
+fn escaped_json_header_values(
     line: &str,
     name_end: usize,
-) -> Option<(std::ops::Range<usize>, usize)> {
+) -> Option<(Vec<std::ops::Range<usize>>, usize)> {
     let bytes = line.as_bytes();
     let slashes = bytes[name_end..]
         .iter()
@@ -968,21 +1059,51 @@ fn escaped_json_header_value(
         return None;
     }
     let open = skip_ws(bytes, sep + 1);
-    if !line[open..].starts_with(delimiter) {
+    if line[open..].starts_with(delimiter) {
+        let start = open + delimiter.len();
+        let (end, next, _) = escaped_string_end(line, start, delimiter);
+        return Some((std::iter::once(start..end).collect(), next));
+    }
+    if bytes.get(open) != Some(&b'[') {
         return None;
     }
-    let start = open + delimiter.len();
-    let (end, next) = match line[start..].find(delimiter) {
-        Some(at) => (start + at, start + at + delimiter.len()),
-        None => {
-            let end = start
-                + line[start..]
-                    .find(['"', '\''])
-                    .unwrap_or(line.len() - start);
-            (end, end)
+    let mut spans = Vec::new();
+    let mut i = skip_ws(bytes, open + 1);
+    if bytes.get(i) == Some(&b']') {
+        return Some((spans, i + 1));
+    }
+    while i < bytes.len() {
+        if line[i..].starts_with(delimiter) {
+            let start = i + delimiter.len();
+            let (end, next, closed) = escaped_string_end(line, start, delimiter);
+            spans.push(start..end);
+            if !closed {
+                return Some((spans, next));
+            }
+            i = skip_ws(bytes, next);
+        } else if bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'+' | b'.') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b'_' | b'-' | b'+' | b'.'))
+            {
+                i += 1;
+            }
+            i = skip_ws(bytes, i);
+        } else {
+            break;
         }
-    };
-    Some((start..end, next))
+        match bytes.get(i) {
+            Some(&b',') => {
+                i = skip_ws(bytes, i + 1);
+                if bytes.get(i) == Some(&b']') {
+                    return Some((spans, i + 1));
+                }
+            }
+            Some(&b']') => return Some((spans, i + 1)),
+            _ => break,
+        }
+    }
+    Some((spans, i))
 }
 
 /// Strict-egress span scanner for `Authorization` headers: the whole value,
@@ -1008,9 +1129,11 @@ pub(crate) fn strict_authorization_header_spans(line: &str) -> Vec<std::ops::Ran
             continue;
         }
         let open = quotes.before(line, found);
-        if let Some((value, next)) = escaped_json_header_value(line, name_end) {
-            if strict_withholds_auth(&line[value.clone()]) {
-                spans.push(value);
+        if let Some((values, next)) = escaped_json_header_values(line, name_end) {
+            for value in values {
+                if strict_withholds_auth(&line[value.clone()]) {
+                    spans.push(value);
+                }
             }
             cursor = next.max(name_end);
             continue;
@@ -1026,11 +1149,17 @@ pub(crate) fn strict_authorization_header_spans(line: &str) -> Vec<std::ops::Ran
             continue;
         };
         let is_equals = header_separator_is_equals(line, val_start);
-        let val_start = if name_quoted {
-            skip_list_open(line, val_start)
-        } else {
-            val_start
-        };
+        if name_quoted && let Some((values, next)) = quoted_list_value_spans(line, val_start) {
+            for value in values {
+                if (!is_equals || match_auth_scheme(line, value.start).is_some())
+                    && strict_withholds_auth(&line[value.clone()])
+                {
+                    spans.push(value);
+                }
+            }
+            cursor = next.max(name_end);
+            continue;
+        }
         let quoted_value = matches!(bytes.get(val_start), Some(b'"' | b'\''));
         let scheme_at = if quoted_value {
             val_start + 1
@@ -1133,9 +1262,11 @@ pub(crate) fn strict_cookie_header_spans(line: &str) -> Vec<std::ops::Range<usiz
             continue;
         }
         let open = quotes.before(line, name_start);
-        if let Some((value, next)) = escaped_json_header_value(line, name_end) {
-            if strict_withholds_cookie(&line[value.clone()]) {
-                spans.push(value);
+        if let Some((values, next)) = escaped_json_header_values(line, name_end) {
+            for value in values {
+                if strict_withholds_cookie(&line[value.clone()]) {
+                    spans.push(value);
+                }
             }
             cursor = next.max(name_end);
             continue;
@@ -1158,11 +1289,15 @@ pub(crate) fn strict_cookie_header_spans(line: &str) -> Vec<std::ops::Range<usiz
             cursor = name_end;
             continue;
         }
-        let val_start = if name_quoted {
-            skip_list_open(line, val_start)
-        } else {
-            val_start
-        };
+        if name_quoted && let Some((values, next)) = quoted_list_value_spans(line, val_start) {
+            for value in values {
+                if strict_withholds_cookie(&line[value.clone()]) {
+                    spans.push(value);
+                }
+            }
+            cursor = next.max(name_end);
+            continue;
+        }
 
         // Form 1: quoted value `"..."` or `'...'`, or an unclosed quote to EOL.
         if matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
