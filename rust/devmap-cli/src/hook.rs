@@ -998,35 +998,57 @@ pub(crate) fn canonicalize_existing(path: &Path) -> anyhow::Result<PathBuf> {
         .with_context(|| format!("cannot resolve {}", path.display()))
 }
 
+fn hook_state_dirs(root: &Path) -> Vec<PathBuf> {
+    let raw = std::env::var_os(devmap_extract::paths::STATE_ROOT_ENV);
+    hook_state_dirs_for(root, raw.as_deref())
+}
+
+fn hook_state_dirs_for(root: &Path, state_root_env: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    // Ignore flat DEVMAP_HOME for hook discovery, but honour scoped
+    // DEVMAP_STATE_ROOT (when set and absolute) because it maps each worktree
+    // to its own isolated directory. Otherwise check both in-repo layout names.
+    if let Some(scoped) =
+        state_root_env.and_then(|raw| devmap_extract::paths::scoped_state_dir(root, Path::new(raw)))
+    {
+        vec![scoped]
+    } else {
+        vec![
+            root.join(devmap_extract::paths::STATE_DIR),
+            root.join(devmap_extract::paths::LEGACY_STATE_DIR),
+        ]
+    }
+}
+
 fn has_sqlite_store(root: &Path) -> bool {
-    root.join(".devmap")
-        .join("codeintel")
-        .join("devmap.sqlite")
-        .is_file()
-        || root
-            .join(".devcouncil")
-            .join("codeintel")
-            .join("devmap.sqlite")
-            .is_file()
+    has_sqlite_store_in(&hook_state_dirs(root))
+}
+
+fn has_sqlite_store_in(dirs: &[PathBuf]) -> bool {
+    dirs.iter()
+        .any(|dir| dir.join("codeintel").join("devmap.sqlite").is_file())
 }
 
 fn has_stack_lease(root: &Path) -> bool {
-    root.join(".devmap")
-        .join("codeintel")
-        .join("stack_lease.json")
-        .is_file()
-        || root
-            .join(".devcouncil")
-            .join("codeintel")
-            .join("stack_lease.json")
-            .is_file()
+    has_stack_lease_in(&hook_state_dirs(root))
+}
+
+fn has_stack_lease_in(dirs: &[PathBuf]) -> bool {
+    dirs.iter()
+        .any(|dir| dir.join("codeintel").join("stack_lease.json").is_file())
 }
 
 fn store_exists(root: &Path) -> bool {
-    // Clear DEVMAP_HOME influence for hook discovery: the store must live under
-    // the repository itself. Check both layout names directly for either a
-    // standalone SQLite store or a zero-copy stacked worktree lease.
+    // Clear flat DEVMAP_HOME influence for hook discovery, while checking the
+    // resolved DEVMAP_STATE_ROOT directory (when set and absolute) or the
+    // in-repo layout names for either a standalone SQLite store or a zero-copy
+    // stacked worktree lease.
     has_sqlite_store(root) || has_stack_lease(root)
+}
+
+#[cfg(test)]
+fn store_exists_with_state_root(root: &Path, state_root_env: Option<&std::ffi::OsStr>) -> bool {
+    let dirs = hook_state_dirs_for(root, state_root_env);
+    has_sqlite_store_in(&dirs) || has_stack_lease_in(&dirs)
 }
 
 #[cfg(test)]
@@ -13791,6 +13813,67 @@ mod attack_hook_trust {
         assert!(
             after_added.contains("unwired file: fresh_orphan.py"),
             "expected stacked unwired warning for fresh_orphan.py: {after_added}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn store_exists_detects_state_root_stores_and_ignores_flat_devmap_home() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-hook-state-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_sqlite = base.join("repo-sqlite");
+        let repo_stacked = base.join("repo-stacked");
+        let flat_home = base.join("flat-home");
+        let state_root = base.join("state-root");
+        fs::create_dir_all(&repo_sqlite).unwrap();
+        fs::create_dir_all(&repo_stacked).unwrap();
+        fs::create_dir_all(flat_home.join("codeintel")).unwrap();
+        fs::write(flat_home.join("codeintel/devmap.sqlite"), b"stub").unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+
+        // 1. Without DEVMAP_STATE_ROOT, hook discovery checks only in-repo dirs
+        //    (ignoring any flat DEVMAP_HOME store).
+        assert!(
+            !store_exists_with_state_root(&repo_sqlite, None),
+            "hook discovery must ignore stores outside the repo when DEVMAP_STATE_ROOT is unset"
+        );
+        assert!(
+            !store_exists_with_state_root(
+                &repo_sqlite,
+                Some(std::ffi::OsStr::new("relative/root"))
+            ),
+            "relative DEVMAP_STATE_ROOT must fall back to in-repo dirs"
+        );
+
+        // 2. Scoped DEVMAP_STATE_ROOT detects both devmap.sqlite and stack_lease.json.
+        let sr_os = state_root.as_os_str();
+        assert!(
+            !store_exists_with_state_root(&repo_sqlite, Some(sr_os)),
+            "empty scoped state dir should not report store_exists"
+        );
+        let scoped_sqlite_dir =
+            devmap_extract::paths::scoped_state_dir(&repo_sqlite, &state_root).unwrap();
+        fs::create_dir_all(scoped_sqlite_dir.join("codeintel")).unwrap();
+        fs::write(scoped_sqlite_dir.join("codeintel/devmap.sqlite"), b"stub").unwrap();
+        assert!(
+            store_exists_with_state_root(&repo_sqlite, Some(sr_os)),
+            "store_exists must detect devmap.sqlite under DEVMAP_STATE_ROOT"
+        );
+
+        let scoped_stacked_dir =
+            devmap_extract::paths::scoped_state_dir(&repo_stacked, &state_root).unwrap();
+        fs::create_dir_all(scoped_stacked_dir.join("codeintel")).unwrap();
+        fs::write(scoped_stacked_dir.join("codeintel/stack_lease.json"), b"{}").unwrap();
+        assert!(
+            store_exists_with_state_root(&repo_stacked, Some(sr_os)),
+            "store_exists must detect stack_lease.json under DEVMAP_STATE_ROOT"
         );
 
         let _ = fs::remove_dir_all(&base);

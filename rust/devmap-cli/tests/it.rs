@@ -157,6 +157,7 @@ mod small_native_stack;
 mod sqlite_delta_reuse;
 mod standalone_namespace;
 mod state_discovery_contract;
+mod state_root_worktrees;
 mod status_names_budget_refused_files;
 mod status_names_what_it_could_not_read;
 mod status_reason_parity;

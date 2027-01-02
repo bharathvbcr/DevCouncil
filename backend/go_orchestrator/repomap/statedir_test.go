@@ -117,3 +117,64 @@ func TestStorePathPrecedence(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveStateDirWithRootPrecedenceAndSymlinks(t *testing.T) {
+	stateRoot, err := filepath.Abs(filepath.FromSlash("/mnt/state/devmap"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	flatHome, err := filepath.Abs(filepath.FromSlash("/var/flat-home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.FromSlash("/nonexistent/projects/DevCouncil")
+	dirs := func(present ...string) func(string) bool {
+		set := map[string]bool{}
+		for _, p := range present {
+			set[filepath.Join(root, p)] = true
+		}
+		return func(p string) bool { return set[p] }
+	}
+
+	// Rung 1: DEVMAP_HOME beats DEVMAP_STATE_ROOT and in-repo dirs.
+	if got := ResolveStateDirWithRoot(root, flatHome, stateRoot, dirs(".devmap", ".devcouncil")); got != flatHome {
+		t.Fatalf("DEVMAP_HOME should win: got %q, want %q", got, flatHome)
+	}
+
+	// Rung 2: absolute DEVMAP_STATE_ROOT beats in-repo .devmap and .devcouncil.
+	gotScoped := ResolveStateDirWithRoot(root, "", stateRoot, dirs(".devmap", ".devcouncil"))
+	wantScoped := filepath.Join(stateRoot, ScopedWorktreesSubdir, ScopedWorktreeDirName(root))
+	if gotScoped != wantScoped {
+		t.Fatalf("DEVMAP_STATE_ROOT: got %q, want %q", gotScoped, wantScoped)
+	}
+
+	// Distinct worktrees receive distinct scoped directories.
+	wt2 := filepath.FromSlash("/nonexistent/projects/DevCouncil-wt2")
+	gotWT2 := ResolveStateDirWithRoot(wt2, "", stateRoot, dirs())
+	if gotWT2 == gotScoped {
+		t.Fatalf("distinct worktrees collided on %q", gotScoped)
+	}
+
+	// Relative and empty DEVMAP_STATE_ROOT fall through to in-repo dirs.
+	if got := ResolveStateDirWithRoot(root, "", "relative/state", dirs(".devcouncil")); got != filepath.Join(root, ".devcouncil") {
+		t.Fatalf("relative DEVMAP_STATE_ROOT should fall through: got %q", got)
+	}
+	if got := ResolveStateDirWithRoot(root, "", "", dirs(".devcouncil")); got != filepath.Join(root, ".devcouncil") {
+		t.Fatalf("empty DEVMAP_STATE_ROOT should fall through: got %q", got)
+	}
+
+	// Symlinked roots canonicalize to the same scoped directory.
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-wt")
+	linkDir := filepath.Join(base, "link-wt")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, linkDir); err == nil {
+		gotReal, ok1 := ScopedStateDir(realDir, stateRoot)
+		gotLink, ok2 := ScopedStateDir(linkDir, stateRoot)
+		if !ok1 || !ok2 || gotReal != gotLink {
+			t.Fatalf("symlinked root mismatch: real=%q (%v), link=%q (%v)", gotReal, ok1, gotLink, ok2)
+		}
+	}
+}

@@ -277,6 +277,13 @@ const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
              line, or add `disallowedTools:` if deliberate",
         ),
     },
+    WarningDiagnosticSpec {
+        field: "state_root_warning",
+        code: "state_root",
+        severity: "warning",
+        category: "host",
+        remedy: Some("Set DEVMAP_STATE_ROOT to an absolute directory path or unset it"),
+    },
 ];
 
 /// Build the canonical `diagnostics` array from the populated doctor report.
@@ -474,6 +481,12 @@ fn doctor_report(
         ),
     });
     extend_agent_tools(&mut report, root);
+    if let Some(fields) = report.as_object_mut() {
+        fields.insert(
+            "state_root_warning".into(),
+            serde_json::json!(devmap_extract::paths::state_root_warning()),
+        );
+    }
     let diagnostics: Vec<serde_json::Value> = collect_diagnostics(&report)
         .into_iter()
         .map(|d| d.to_json())
